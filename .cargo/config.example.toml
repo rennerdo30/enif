@@ -1,0 +1,4 @@
+# Copy to .cargo/config.toml (gitignored) to customize local build settings.
+# [build]
+# jobs = 8
+# target-dir = "target"
