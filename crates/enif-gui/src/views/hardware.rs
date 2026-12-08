@@ -1,12 +1,15 @@
-use eframe::egui::{self, Align, Button, Color32, Layout, ProgressBar, RichText, ScrollArea, Ui, vec2};
+use eframe::egui::{self, Align, Layout, ProgressBar, RichText, ScrollArea, Ui, vec2};
 use enif_core::{
     BackendPreference, KvCacheQuant, LoadPreset, RopeScaling, SplitMode, estimate_vram_fit,
     format_bytes,
 };
 
 use crate::app::EnifApp;
-use crate::backend::BackendCommand;
-use crate::theme::{Palette, badge, card_frame, fit_badge, mono, semibold, subcard_frame};
+use crate::theme::{Palette, badge, fit_badge, mono, semibold, subcard_frame};
+use crate::widgets::{
+    pill_toggle, primary_button, section_card, segmented_control, segmented_memory_bar,
+    subtle_button,
+};
 
 pub fn draw(app: &mut EnifApp, ui: &mut Ui) {
     ScrollArea::vertical()
@@ -16,8 +19,8 @@ pub fn draw(app: &mut EnifApp, ui: &mut Ui) {
             let gap = 10.0;
             let left_w = ((total_w - gap) * 0.52).max(320.0);
             let right_w = (total_w - gap - left_w).max(300.0);
+            let row_h = 274.0;
 
-            let row_h = 264.0;
             // Row 1: Detected Hardware (left) + llama.cpp Runtime Manager (right)
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
@@ -41,18 +44,15 @@ pub fn draw(app: &mut EnifApp, ui: &mut Ui) {
 
             ui.add_space(10.0);
 
-            // Row 2: Per-Model & Default Load Preset Editor
+            // Row 2: Model Load Preset Studio with live Stacked VRAM Budget Bar
             draw_preset_editor(app, ui);
         });
 }
 
 fn draw_hardware_card(app: &EnifApp, ui: &mut Ui, height: f32) {
-    card_frame().show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.set_min_height(height - 24.0);
-
+    section_card(ui, Some(height), |ui| {
         ui.horizontal(|ui| {
-            ui.label(semibold("Detected Hardware", 14.5, Palette::TEXT_PRIMARY));
+            ui.label(semibold("Detected Hardware", 14.0, Palette::TEXT_PRIMARY));
             badge(
                 ui,
                 &format!("{}/{}", app.hardware.os, app.hardware.arch),
@@ -61,7 +61,10 @@ fn draw_hardware_card(app: &EnifApp, ui: &mut Ui, height: f32) {
             );
             badge(
                 ui,
-                &format!("Recommended: {}", app.hardware.recommended_backend.short_name().to_uppercase()),
+                &format!(
+                    "Recommended: {}",
+                    app.hardware.recommended_backend.short_name().to_uppercase()
+                ),
                 Palette::ACCENT,
                 Palette::ACCENT_DIM,
             );
@@ -69,11 +72,14 @@ fn draw_hardware_card(app: &EnifApp, ui: &mut Ui, height: f32) {
 
         ui.add_space(8.0);
 
-        // GPUs
         if app.hardware.gpus.is_empty() {
             subcard_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(semibold("No GPU detected — CPU inference fallback", 12.5, Palette::AMBER));
+                ui.label(semibold(
+                    "No GPU detected — CPU inference fallback",
+                    12.5,
+                    Palette::AMBER,
+                ));
             });
         } else {
             for gpu in &app.hardware.gpus {
@@ -81,21 +87,16 @@ fn draw_hardware_card(app: &EnifApp, ui: &mut Ui, height: f32) {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.label(semibold(&gpu.name, 13.0, Palette::TEXT_PRIMARY));
-                        badge(
-                            ui,
-                            gpu.vendor.label(),
-                            Palette::ACCENT,
-                            Palette::ACCENT_DIM,
-                        );
+                        badge(ui, gpu.vendor.label(), Palette::ACCENT, Palette::ACCENT_DIM);
                         if gpu.is_integrated {
                             badge(ui, "iGPU", Palette::TEXT_SECONDARY, Palette::BG_INPUT);
                         } else if gpu.is_unified_memory {
                             badge(ui, "UNIFIED", Palette::PURPLE, Palette::PURPLE_BG);
                         } else {
-                            badge(ui, "DISCRETE", Palette::GREEN, Palette::GREEN_BG);
+                            badge(ui, "DISCRETE", Palette::GREEN_BRIGHT, Palette::GREEN_BG);
                         }
                     });
-                    ui.add_space(4.0);
+                    ui.add_space(5.0);
                     let ratio = if gpu.vram_total_bytes > 0 {
                         (gpu.vram_used_bytes as f32 / gpu.vram_total_bytes as f32).clamp(0.0, 1.0)
                     } else {
@@ -110,7 +111,7 @@ fn draw_hardware_card(app: &EnifApp, ui: &mut Ui, height: f32) {
                                 Palette::GREEN
                             }),
                     );
-                    ui.add_space(2.0);
+                    ui.add_space(3.0);
                     ui.label(mono(
                         format!(
                             "VRAM: {} used / {} total ({} free)",
@@ -118,28 +119,28 @@ fn draw_hardware_card(app: &EnifApp, ui: &mut Ui, height: f32) {
                             format_bytes(gpu.vram_total_bytes),
                             format_bytes(gpu.vram_free_bytes)
                         ),
-                        11.5,
+                        11.0,
                         Palette::TEXT_SECONDARY,
                     ));
                 });
-                ui.add_space(5.0);
+                ui.add_space(6.0);
             }
         }
 
-        // CPU & System RAM
         subcard_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(semibold(&app.hardware.cpu_brand, 12.5, Palette::TEXT_PRIMARY));
+            ui.add_space(2.0);
             ui.label(mono(
                 format!(
-                    "{} physical / {} logical cores · CPU {:.0}% · RAM {} used / {} total",
+                    "{}P / {}L cores · CPU {:.0}% · RAM {} / {}",
                     app.hardware.cpu_physical_cores,
                     app.hardware.cpu_logical_cores,
                     app.hardware.cpu_usage_percent,
                     format_bytes(app.hardware.ram_used_bytes),
                     format_bytes(app.hardware.ram_total_bytes)
                 ),
-                11.5,
+                11.0,
                 Palette::TEXT_SECONDARY,
             ));
         });
@@ -147,14 +148,11 @@ fn draw_hardware_card(app: &EnifApp, ui: &mut Ui, height: f32) {
 }
 
 fn draw_runtime_card(app: &mut EnifApp, ui: &mut Ui, height: f32) {
-    card_frame().show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.set_min_height(height - 24.0);
-
+    section_card(ui, Some(height), |ui| {
         ui.horizontal(|ui| {
-            ui.label(semibold("Inference Runtime (llama.cpp)", 14.5, Palette::TEXT_PRIMARY));
+            ui.label(semibold("Inference Runtime (llama.cpp)", 14.0, Palette::TEXT_PRIMARY));
             if app.runtime_binary.is_some() {
-                badge(ui, "READY", Palette::GREEN, Palette::GREEN_BG);
+                badge(ui, "READY", Palette::GREEN_BRIGHT, Palette::GREEN_BG);
             } else {
                 badge(ui, "NOT INSTALLED", Palette::AMBER, Palette::AMBER_BG);
             }
@@ -162,24 +160,24 @@ fn draw_runtime_card(app: &mut EnifApp, ui: &mut Ui, height: f32) {
 
         ui.add_space(8.0);
 
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Accelerator Backend").color(Palette::TEXT_SECONDARY));
-            egui::ComboBox::from_id_salt("backend_pref_combo")
-                .width(210.0)
-                .selected_text(app.config.backend_preference.label())
-                .show_ui(ui, |ui| {
-                    for pref in BackendPreference::ALL {
-                        if ui
-                            .selectable_value(&mut app.config.backend_preference, pref, pref.label())
-                            .changed()
-                        {
-                            app.save_config();
-                        }
-                    }
-                });
-        });
+        ui.label(RichText::new("Accelerator Backend").color(Palette::TEXT_MUTED).size(11.5));
+        ui.add_space(3.0);
+        if segmented_control(
+            ui,
+            &mut app.config.backend_preference,
+            &[
+                (BackendPreference::Auto, "Auto"),
+                (BackendPreference::Cuda, "CUDA"),
+                (BackendPreference::Vulkan, "Vulkan"),
+                (BackendPreference::Rocm, "ROCm"),
+                (BackendPreference::Metal, "Metal"),
+                (BackendPreference::Cpu, "CPU"),
+            ],
+        ) {
+            app.save_config();
+        }
 
-        ui.add_space(6.0);
+        ui.add_space(8.0);
 
         subcard_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -196,6 +194,7 @@ fn draw_runtime_card(app: &mut EnifApp, ui: &mut Ui, height: f32) {
                         badge(ui, ver, Palette::TEXT_SECONDARY, Palette::BG_INPUT);
                     }
                 });
+                ui.add_space(3.0);
                 ui.label(mono(
                     bin.path.display().to_string(),
                     11.0,
@@ -207,47 +206,40 @@ fn draw_runtime_card(app: &mut EnifApp, ui: &mut Ui, height: f32) {
                     12.5,
                     Palette::AMBER,
                 ));
+                ui.add_space(2.0);
                 ui.label(
-                    RichText::new("Click Install below to fetch the official prebuilt llama.cpp binary for your OS and GPU — no local CUDA/ROCm compiler needed.")
+                    RichText::new("One click fetches the official prebuilt llama.cpp binary for your OS and GPU — zero local CUDA/ROCm compilation needed.")
                         .color(Palette::TEXT_SECONDARY)
                         .size(11.5),
                 );
             }
         });
 
-        ui.add_space(8.0);
+        ui.add_space(10.0);
 
         if let Some((done, total, msg)) = &app.runtime_install_progress {
             let pct = if *total > 0 {
                 (*done as f32 / *total as f32).clamp(0.0, 1.0)
             } else {
-                0.0
+                0.08
             };
             ui.label(RichText::new(msg).color(Palette::ACCENT).size(12.0));
+            ui.add_space(3.0);
             ui.add(ProgressBar::new(pct).desired_height(7.0).fill(Palette::ACCENT));
         } else {
             ui.horizontal(|ui| {
                 let resolved = app.hardware.resolve_backend(app.config.backend_preference);
-                if ui
-                    .add(
-                        Button::new(semibold(
-                            format!("Install / Update ({})", resolved.short_name().to_uppercase()),
-                            12.5,
-                            Color32::WHITE,
-                        ))
-                        .fill(Color32::from_rgb(2, 132, 199)),
-                    )
-                    .clicked()
+                if primary_button(
+                    ui,
+                    &format!("Install / Update ({})", resolved.short_name().to_uppercase()),
+                    vec2(170.0, 28.0),
+                )
+                .clicked()
                 {
-                    app.runtime_install_progress =
-                        Some((0, 0, "Contacting GitHub Releases…".to_string()));
-                    app.send(BackendCommand::InstallRuntime {
-                        backend: resolved,
-                        runtime_dir: app.config.runtime_dir.clone(),
-                    });
+                    app.start_auto_install_runtime();
                 }
 
-                if ui.button("Pick Custom Binary…").clicked()
+                if subtle_button(ui, "Pick Custom Binary…").clicked()
                     && let Some(path) = rfd::FileDialog::new().pick_file()
                 {
                     app.config.custom_llama_server_path = Some(path);
@@ -260,12 +252,9 @@ fn draw_runtime_card(app: &mut EnifApp, ui: &mut Ui, height: f32) {
 }
 
 fn draw_preset_editor(app: &mut EnifApp, ui: &mut Ui) {
-    card_frame().show(ui, |ui| {
-        ui.set_width(ui.available_width());
-
-        // Header + target selector (Default vs per-model override)
+    section_card(ui, None, |ui| {
         ui.horizontal(|ui| {
-            ui.label(semibold("Model Load Presets", 14.5, Palette::TEXT_PRIMARY));
+            ui.label(semibold("Model Load Preset Studio", 14.0, Palette::TEXT_PRIMARY));
 
             let selected_label = app
                 .selected_preset_target
@@ -273,7 +262,7 @@ fn draw_preset_editor(app: &mut EnifApp, ui: &mut Ui) {
                 .unwrap_or("Global Default Preset");
 
             egui::ComboBox::from_id_salt("preset_target_combo")
-                .width(290.0)
+                .width(300.0)
                 .selected_text(selected_label)
                 .show_ui(ui, |ui| {
                     ui.selectable_value(
@@ -297,17 +286,11 @@ fn draw_preset_editor(app: &mut EnifApp, ui: &mut Ui) {
                 });
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .add(
-                        Button::new(semibold("Save Preset", 12.5, Color32::WHITE))
-                            .fill(Color32::from_rgb(2, 132, 199)),
-                    )
-                    .clicked()
-                {
+                if primary_button(ui, "Save Preset", vec2(96.0, 27.0)).clicked() {
                     app.save_config();
                     app.push_toast("Saved load preset to config.toml", false);
                 }
-                if ui.button("Reset to Defaults").clicked() {
+                if subtle_button(ui, "Reset to Defaults").clicked() {
                     if let Some(id) = &app.selected_preset_target {
                         app.config.model_presets.remove(id);
                     } else {
@@ -318,7 +301,7 @@ fn draw_preset_editor(app: &mut EnifApp, ui: &mut Ui) {
             });
         });
 
-        ui.add_space(10.0);
+        ui.add_space(12.0);
 
         let target_model = app
             .selected_preset_target
@@ -344,13 +327,13 @@ fn draw_preset_editor(app: &mut EnifApp, ui: &mut Ui) {
 
         egui::Grid::new("preset_editor_grid")
             .num_columns(4)
-            .spacing(vec2(18.0, 10.0))
+            .spacing(vec2(20.0, 11.0))
             .show(ui, |ui| {
                 // Row 1: GPU Offload Layers + Context Length
                 ui.label(RichText::new("GPU Offload Layers").color(Palette::TEXT_SECONDARY));
                 ui.horizontal(|ui| {
                     let mut auto_all = preset.gpu_layers.is_none();
-                    if ui.checkbox(&mut auto_all, "All").changed() {
+                    if pill_toggle(ui, &mut auto_all, "All").changed() {
                         preset.gpu_layers = if auto_all { None } else { Some(max_layers) };
                     }
                     if let Some(ref mut ngl) = preset.gpu_layers {
@@ -362,42 +345,49 @@ fn draw_preset_editor(app: &mut EnifApp, ui: &mut Ui) {
 
                 ui.label(RichText::new("Context Length (n_ctx)").color(Palette::TEXT_SECONDARY));
                 ui.horizontal(|ui| {
+                    segmented_control(
+                        ui,
+                        &mut preset.context_length,
+                        &[
+                            (4096, "4K"),
+                            (8192, "8K"),
+                            (16384, "16K"),
+                            (32768, "32K"),
+                        ],
+                    );
                     ui.add(
                         egui::DragValue::new(&mut preset.context_length)
                             .range(512..=262_144)
                             .speed(256),
                     );
-                    for quick in [4096u32, 8192, 16384, 32768] {
-                        if ui.small_button(format!("{}K", quick / 1024)).clicked() {
-                            preset.context_length = quick;
-                        }
-                    }
                 });
                 ui.end_row();
 
                 // Row 2: Flash Attention + KV Cache Quantization
                 ui.label(RichText::new("Flash Attention").color(Palette::TEXT_SECONDARY));
-                ui.checkbox(&mut preset.flash_attention, "Enable Flash Attention (-fa)");
+                pill_toggle(ui, &mut preset.flash_attention, "Enable Flash Attention (-fa)");
 
                 ui.label(RichText::new("KV Cache Quant (K / V)").color(Palette::TEXT_SECONDARY));
                 ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_salt("kv_k_combo")
-                        .width(74.0)
-                        .selected_text(preset.kv_cache_k.cli_value())
-                        .show_ui(ui, |ui| {
-                            for q in KvCacheQuant::ALL {
-                                ui.selectable_value(&mut preset.kv_cache_k, q, q.cli_value());
-                            }
-                        });
-                    ui.label("/");
-                    egui::ComboBox::from_id_salt("kv_v_combo")
-                        .width(74.0)
-                        .selected_text(preset.kv_cache_v.cli_value())
-                        .show_ui(ui, |ui| {
-                            for q in KvCacheQuant::ALL {
-                                ui.selectable_value(&mut preset.kv_cache_v, q, q.cli_value());
-                            }
-                        });
+                    segmented_control(
+                        ui,
+                        &mut preset.kv_cache_k,
+                        &[
+                            (KvCacheQuant::F16, "f16"),
+                            (KvCacheQuant::Q8_0, "q8_0"),
+                            (KvCacheQuant::Q4_0, "q4_0"),
+                        ],
+                    );
+                    ui.label(RichText::new("/").color(Palette::TEXT_MUTED));
+                    segmented_control(
+                        ui,
+                        &mut preset.kv_cache_v,
+                        &[
+                            (KvCacheQuant::F16, "f16"),
+                            (KvCacheQuant::Q8_0, "q8_0"),
+                            (KvCacheQuant::Q4_0, "q4_0"),
+                        ],
+                    );
                 });
                 ui.end_row();
 
@@ -421,7 +411,7 @@ fn draw_preset_editor(app: &mut EnifApp, ui: &mut Ui) {
                 ui.label(RichText::new("CPU Threads").color(Palette::TEXT_SECONDARY));
                 ui.horizontal(|ui| {
                     let mut auto_threads = preset.threads.is_none();
-                    if ui.checkbox(&mut auto_threads, "Auto").changed() {
+                    if pill_toggle(ui, &mut auto_threads, "Auto").changed() {
                         preset.threads = if auto_threads {
                             None
                         } else {
@@ -435,40 +425,42 @@ fn draw_preset_editor(app: &mut EnifApp, ui: &mut Ui) {
                 ui.end_row();
 
                 // Row 4: Memory flags + RoPE Scaling
-                ui.label(RichText::new("Memory Mapping").color(Palette::TEXT_SECONDARY));
+                ui.label(RichText::new("Memory & Mode").color(Palette::TEXT_SECONDARY));
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut preset.mmap, "mmap");
-                    ui.checkbox(&mut preset.mlock, "mlock");
-                    ui.checkbox(&mut preset.embeddings, "Embeddings");
+                    pill_toggle(ui, &mut preset.mmap, "mmap");
+                    pill_toggle(ui, &mut preset.mlock, "mlock");
+                    pill_toggle(ui, &mut preset.embeddings, "Embeddings");
                 });
 
                 ui.label(RichText::new("RoPE Scaling").color(Palette::TEXT_SECONDARY));
-                egui::ComboBox::from_id_salt("rope_scaling_combo")
-                    .width(150.0)
-                    .selected_text(preset.rope_scaling.label())
-                    .show_ui(ui, |ui| {
-                        for r in RopeScaling::ALL {
-                            ui.selectable_value(&mut preset.rope_scaling, r, r.label());
-                        }
-                    });
+                segmented_control(
+                    ui,
+                    &mut preset.rope_scaling,
+                    &[
+                        (RopeScaling::None, "Model Default"),
+                        (RopeScaling::Linear, "Linear"),
+                        (RopeScaling::Yarn, "YaRN"),
+                    ],
+                );
                 ui.end_row();
 
                 // Row 5: Multi-GPU Split + Parallel Slots
                 ui.label(RichText::new("Multi-GPU Split").color(Palette::TEXT_SECONDARY));
                 ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_salt("split_mode_combo")
-                        .width(110.0)
-                        .selected_text(preset.split_mode.label())
-                        .show_ui(ui, |ui| {
-                            for s in SplitMode::ALL {
-                                ui.selectable_value(&mut preset.split_mode, s, s.label());
-                            }
-                        });
+                    segmented_control(
+                        ui,
+                        &mut preset.split_mode,
+                        &[
+                            (SplitMode::Layer, "Layer"),
+                            (SplitMode::Row, "Row"),
+                            (SplitMode::None, "Single"),
+                        ],
+                    );
                     let ts = preset.tensor_split.get_or_insert_with(String::new);
                     ui.add(
                         egui::TextEdit::singleline(ts)
-                            .hint_text("e.g. 50,50")
-                            .desired_width(92.0),
+                            .hint_text("50,50")
+                            .desired_width(72.0),
                     );
                 });
 
@@ -477,33 +469,48 @@ fn draw_preset_editor(app: &mut EnifApp, ui: &mut Ui) {
                 ui.end_row();
             });
 
-        // Live VRAM footprint preview when inspecting a specific local model
+        // Stacked Memory Budget Visualization (Weights + KV Cache + Runtime vs GPU VRAM!)
         if let Some(model) = target_model {
+            let total_vram = app.hardware.total_vram_bytes();
             let est = estimate_vram_fit(
                 model.total_bytes,
                 model.metadata.as_ref(),
                 preset,
-                app.hardware.total_vram_bytes(),
+                total_vram,
                 app.hardware.ram_total_bytes,
             );
-            ui.add_space(10.0);
+            ui.add_space(12.0);
             subcard_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(semibold("Estimated Footprint:", 12.0, Palette::TEXT_PRIMARY));
+                    ui.label(semibold("VRAM Footprint Breakdown", 12.0, Palette::TEXT_PRIMARY));
                     fit_badge(ui, est.fit);
                     ui.label(mono(
                         format!(
-                            "Weights {} + KV Cache {} + Runtime {} = Total {}",
+                            "Weights {}  +  KV Cache {}  +  Runtime {}  =  Total {}  (GPU {})",
                             format_bytes(est.weights_bytes),
                             format_bytes(est.kv_cache_bytes),
                             format_bytes(est.compute_overhead_bytes),
-                            format_bytes(est.total_required_bytes)
+                            format_bytes(est.total_required_bytes),
+                            format_bytes(total_vram)
                         ),
-                        11.5,
+                        11.0,
                         Palette::TEXT_SECONDARY,
                     ));
                 });
+                if total_vram > 0 {
+                    ui.add_space(6.0);
+                    segmented_memory_bar(
+                        ui,
+                        &[
+                            (est.weights_bytes, Palette::GREEN, "Weights"),
+                            (est.kv_cache_bytes, Palette::ACCENT, "KV Cache"),
+                            (est.compute_overhead_bytes, Palette::PURPLE, "Compute"),
+                        ],
+                        total_vram.max(est.total_required_bytes),
+                        8.0,
+                    );
+                }
             });
         }
     });

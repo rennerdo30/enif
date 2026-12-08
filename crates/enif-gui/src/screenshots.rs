@@ -1,11 +1,10 @@
 //! Headless offscreen screenshot harness using `egui_kittest` (wgpu).
 //!
-//! Renders every screen of `EnifApp` with realistic populated fixtures to PNG files so the
-//! visual layout, information hierarchy, contrast, and spacing can be inspected directly
-//! without opening any window on the desktop.
+//! Renders every screen of `EnifApp` (including the Windows 11 custom titlebar caption buttons
+//! and the first-run runtime auto-install onboarding banner) to PNG files for visual review.
 //!
 //! Run:
-//! `cargo test -p enif-gui --features screenshots render_all_screenshots -- --ignored --nocapture`
+//! `ENIF_SCREENSHOT_DIR=E:/AgentData/reports/enif-screenshots cargo test -p enif-gui --features screenshots render_all_screenshots -- --ignored --nocapture`
 
 use std::path::PathBuf;
 
@@ -24,7 +23,7 @@ use crate::theme::install_theme;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
-fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab) -> EnifApp {
+fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool) -> EnifApp {
     let mut config = AppConfig::default();
     config.models_dir = PathBuf::from("models");
     config.runtime_dir = PathBuf::from("runtime");
@@ -51,8 +50,16 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab) -> EnifApp {
                 name: "AMD Radeon RX 9070 XT".into(),
                 vendor: GpuVendor::Amd,
                 vram_total_bytes: 16 * GIB,
-                vram_used_bytes: 10 * GIB + 300 * 1024 * 1024,
-                vram_free_bytes: 5 * GIB + 724 * 1024 * 1024,
+                vram_used_bytes: if runtime_installed {
+                    10 * GIB + 300 * 1024 * 1024
+                } else {
+                    180 * 1024 * 1024
+                },
+                vram_free_bytes: if runtime_installed {
+                    5 * GIB + 724 * 1024 * 1024
+                } else {
+                    15 * GIB + 844 * 1024 * 1024
+                },
                 vram_budget_bytes: 16 * GIB,
                 is_integrated: false,
                 is_unified_memory: false,
@@ -191,14 +198,17 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab) -> EnifApp {
         },
     ];
 
-    let mut qwen_preset = LoadPreset::default();
-    qwen_preset.context_length = 16384;
-    qwen_preset.kv_cache_k = KvCacheQuant::Q8_0;
-    qwen_preset.kv_cache_v = KvCacheQuant::Q8_0;
-
-    let mut embed_preset = LoadPreset::default();
-    embed_preset.context_length = 8192;
-    embed_preset.embeddings = true;
+    let qwen_preset = LoadPreset {
+        context_length: 16384,
+        kv_cache_k: KvCacheQuant::Q8_0,
+        kv_cache_v: KvCacheQuant::Q8_0,
+        ..Default::default()
+    };
+    let embed_preset = LoadPreset {
+        context_length: 8192,
+        embeddings: true,
+        ..Default::default()
+    };
 
     let slots = vec![
         LoadedSlotInfo {
@@ -226,7 +236,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab) -> EnifApp {
             pid: Some(18495),
             backend: BackendPreference::Vulkan,
             preset: embed_preset,
-            estimated_vram_bytes: 340_000_000,
+            estimated_vram_bytes: 1_240_000_000,
             status: SlotStatus::Ready,
             loaded_at: now - Duration::minutes(12),
             last_used_at: now - Duration::seconds(48),
@@ -286,6 +296,40 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab) -> EnifApp {
             tokens_per_sec: Some(64.0),
             request_preview: "Summarize the GGUF v3 binary header layout and metadata value type tags.".into(),
             response_preview: "GGUF v3 begins with magic bytes `GGUF`, a u32 version (3), u64 tensor_count, and u64 metadata_kv_count...".into(),
+            error: None,
+        },
+        RequestLogEntry {
+            id: Uuid::new_v4(),
+            timestamp: now - Duration::minutes(4),
+            method: "POST".into(),
+            path: "/v1/chat/completions".into(),
+            model: "bartowski/Qwen2.5-Coder-14B-Instruct-Q4_K_M".into(),
+            status: 200,
+            streaming: true,
+            duration_ms: 1720,
+            ttft_ms: Some(98),
+            prompt_tokens: Some(312),
+            completion_tokens: Some(108),
+            tokens_per_sec: Some(67.8),
+            request_preview: "Explain Vulkan cooperative matrix acceleration in llama.cpp.".into(),
+            response_preview: "Cooperative matrix extensions allow subgroup-level matrix multiply-accumulate operations...".into(),
+            error: None,
+        },
+        RequestLogEntry {
+            id: Uuid::new_v4(),
+            timestamp: now - Duration::minutes(6),
+            method: "POST".into(),
+            path: "/v1/chat/completions".into(),
+            model: "bartowski/Qwen2.5-Coder-14B-Instruct-Q4_K_M".into(),
+            status: 200,
+            streaming: true,
+            duration_ms: 2650,
+            ttft_ms: Some(118),
+            prompt_tokens: Some(640),
+            completion_tokens: Some(156),
+            tokens_per_sec: Some(61.5),
+            request_preview: "Generate a Cargo workspace deny.toml allowing MIT and Apache-2.0.".into(),
+            response_preview: "Here is a clean deny.toml license allowlist...".into(),
             error: None,
         },
     ];
@@ -375,6 +419,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab) -> EnifApp {
 
     EnifApp {
         bridge: None,
+        custom_chrome: true,
         config,
         nav,
         models_subtab,
@@ -382,21 +427,26 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab) -> EnifApp {
         server_endpoint: "http://127.0.0.1:1234/v1".into(),
         server_error: None,
         hardware: hw,
-        runtime_binary: Some(RuntimeBinary {
+        runtime_binary: runtime_installed.then(|| RuntimeBinary {
             path: PathBuf::from("runtime/vulkan/llama-server.exe"),
             backend: BackendPreference::Vulkan,
             version: Some("b5412".into()),
             source: RuntimeSource::Managed,
         }),
         runtime_install_progress: None,
+        pending_load_after_install: None,
         local_models,
-        slots,
-        request_logs,
+        slots: if runtime_installed { slots } else { Vec::new() },
+        request_logs: if runtime_installed {
+            request_logs
+        } else {
+            Vec::new()
+        },
         quick_load_model_id: Some("bartowski/Qwen2.5-Coder-14B-Instruct-Q4_K_M".into()),
         show_api_key: false,
         snippet_lang: SnippetLang::Curl,
         log_filter: String::new(),
-        selected_log_id: Some(first_log_id),
+        selected_log_id: runtime_installed.then_some(first_log_id),
         local_model_filter: String::new(),
         selected_preset_target: Some("bartowski/Qwen2.5-Coder-14B-Instruct-Q4_K_M".into()),
         hf_query: "Qwen2.5-Coder".into(),
@@ -437,16 +487,17 @@ fn render_all_screenshots() {
     std::fs::create_dir_all(&out_dir).expect("create screenshot output dir");
 
     let cases = [
-        ("01_server_home.png", NavTab::Server, ModelsSubTab::Local, vec2(1360.0, 840.0)),
-        ("02_models_local.png", NavTab::Models, ModelsSubTab::Local, vec2(1360.0, 840.0)),
-        ("03_models_discover_hf.png", NavTab::Models, ModelsSubTab::Discover, vec2(1360.0, 840.0)),
-        ("04_models_downloads.png", NavTab::Models, ModelsSubTab::Downloads, vec2(1360.0, 840.0)),
-        ("05_hardware_presets.png", NavTab::Hardware, ModelsSubTab::Local, vec2(1360.0, 840.0)),
-        ("06_playground.png", NavTab::Playground, ModelsSubTab::Local, vec2(1360.0, 840.0)),
-        ("07_server_compact.png", NavTab::Server, ModelsSubTab::Local, vec2(1040.0, 680.0)),
+        ("01_server_home.png", NavTab::Server, ModelsSubTab::Local, true, vec2(1380.0, 860.0)),
+        ("02_server_first_run_onboarding.png", NavTab::Server, ModelsSubTab::Local, false, vec2(1380.0, 860.0)),
+        ("03_models_local.png", NavTab::Models, ModelsSubTab::Local, true, vec2(1380.0, 860.0)),
+        ("04_models_discover_hf.png", NavTab::Models, ModelsSubTab::Discover, true, vec2(1380.0, 860.0)),
+        ("05_models_downloads.png", NavTab::Models, ModelsSubTab::Downloads, true, vec2(1380.0, 860.0)),
+        ("06_hardware_presets.png", NavTab::Hardware, ModelsSubTab::Local, true, vec2(1380.0, 860.0)),
+        ("07_playground.png", NavTab::Playground, ModelsSubTab::Local, true, vec2(1380.0, 860.0)),
+        ("08_server_compact.png", NavTab::Server, ModelsSubTab::Local, true, vec2(1040.0, 680.0)),
     ];
 
-    for (file_name, nav, subtab, size) in cases {
+    for (file_name, nav, subtab, runtime_installed, size) in cases {
         let mut harness = Harness::builder()
             .with_size(size)
             .with_pixels_per_point(1.0)
@@ -456,7 +507,7 @@ fn render_all_screenshots() {
             .wgpu()
             .build_eframe(move |cc| {
                 install_theme(&cc.egui_ctx);
-                fixture_app(nav, subtab)
+                fixture_app(nav, subtab, runtime_installed)
             });
         harness.run_steps(3);
         let image = harness.render().expect("render offscreen screenshot");

@@ -2,10 +2,12 @@
 
 mod app;
 mod backend;
+mod frame;
 #[cfg(all(test, feature = "screenshots"))]
 mod screenshots;
 mod theme;
 mod views;
+mod widgets;
 
 use eframe::egui::vec2;
 
@@ -21,8 +23,8 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Enif — Local Model Server")
-            .with_inner_size(vec2(1320.0, 820.0))
-            .with_min_inner_size(vec2(960.0, 620.0)),
+            .with_inner_size(vec2(1380.0, 860.0))
+            .with_min_inner_size(vec2(980.0, 640.0)),
         ..Default::default()
     };
 

@@ -1210,6 +1210,7 @@ dependencies = [
  "enif-runtime",
  "enif-server",
  "futures-util",
+ "raw-window-handle",
  "reqwest",
  "rfd",
  "serde",
@@ -1218,6 +1219,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

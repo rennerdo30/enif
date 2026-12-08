@@ -7,38 +7,61 @@ use eframe::egui::{
 };
 
 pub const SEMIBOLD: &str = "enif-semibold";
+pub const ICONS: &str = "enif-icons";
 
-/// Crisp dark-mode server-first palette (slate-obsidian surfaces, high-contrast ink).
+pub fn has_icon_font(ctx: &egui::Context) -> bool {
+    ctx.fonts(|f| f.definitions().font_data.contains_key("icons"))
+}
+
+/// Refined dark workstation palette with clear 3-tier surface hierarchy and high contrast.
 pub struct Palette;
 
 impl Palette {
-    pub const BG_CANVAS: Color32 = Color32::from_rgb(13, 16, 22);
-    pub const BG_SIDEBAR: Color32 = Color32::from_rgb(17, 21, 29);
-    pub const BG_SURFACE: Color32 = Color32::from_rgb(22, 27, 37);
-    pub const BG_ELEVATED: Color32 = Color32::from_rgb(28, 35, 47);
-    pub const BG_INPUT: Color32 = Color32::from_rgb(15, 19, 26);
+    // Canvas & chrome tiers
+    pub const BG_CANVAS: Color32 = Color32::from_rgb(9, 12, 17);
+    pub const BG_CHROME: Color32 = Color32::from_rgb(13, 17, 25);
+    pub const BG_SURFACE: Color32 = Color32::from_rgb(17, 22, 33);
+    pub const BG_ELEVATED: Color32 = Color32::from_rgb(22, 29, 43);
+    pub const BG_HOVER: Color32 = Color32::from_rgb(30, 39, 57);
+    pub const BG_INPUT: Color32 = Color32::from_rgb(10, 14, 21);
 
-    pub const BORDER: Color32 = Color32::from_rgb(41, 50, 66);
-    pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(31, 38, 51);
+    // Borders & subtle specular hairlines
+    pub const BORDER: Color32 = Color32::from_rgb(36, 47, 67);
+    pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(27, 35, 51);
+    pub const BORDER_HIGHLIGHT: Color32 = Color32::from_rgb(52, 67, 94);
 
-    pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(233, 239, 247);
+    // Typography hierarchy
+    pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(238, 243, 250);
     pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(148, 163, 184);
     pub const TEXT_MUTED: Color32 = Color32::from_rgb(100, 116, 139);
 
+    // Semantic accents
     pub const ACCENT: Color32 = Color32::from_rgb(56, 189, 248); // Sky 400
-    pub const ACCENT_DIM: Color32 = Color32::from_rgb(20, 52, 74);
+    pub const ACCENT_SOLID: Color32 = Color32::from_rgb(14, 165, 233); // Sky 500
+    pub const ACCENT_DIM: Color32 = Color32::from_rgb(17, 45, 67);
 
-    pub const GREEN: Color32 = Color32::from_rgb(34, 197, 94);
-    pub const GREEN_BG: Color32 = Color32::from_rgb(18, 49, 32);
+    pub const BRAND_GOLD: Color32 = Color32::from_rgb(251, 191, 36); // Enif star gold
+
+    pub const GREEN: Color32 = Color32::from_rgb(16, 185, 129); // Emerald 500
+    pub const GREEN_BRIGHT: Color32 = Color32::from_rgb(52, 211, 153);
+    pub const GREEN_BG: Color32 = Color32::from_rgb(13, 44, 34);
 
     pub const AMBER: Color32 = Color32::from_rgb(245, 158, 11);
-    pub const AMBER_BG: Color32 = Color32::from_rgb(56, 40, 16);
+    pub const AMBER_BG: Color32 = Color32::from_rgb(47, 34, 14);
 
-    pub const RED: Color32 = Color32::from_rgb(239, 68, 68);
-    pub const RED_BG: Color32 = Color32::from_rgb(58, 22, 25);
+    pub const RED: Color32 = Color32::from_rgb(244, 63, 94); // Rose 500
+    pub const RED_BG: Color32 = Color32::from_rgb(52, 18, 28);
 
     pub const PURPLE: Color32 = Color32::from_rgb(167, 139, 250);
-    pub const PURPLE_BG: Color32 = Color32::from_rgb(39, 30, 64);
+    pub const PURPLE_BG: Color32 = Color32::from_rgb(35, 27, 60);
+
+    // Slot color palette for multi-model VRAM segmentation
+    pub const SLOT_COLORS: [Color32; 4] = [
+        Color32::from_rgb(16, 185, 129),  // Emerald
+        Color32::from_rgb(167, 139, 250), // Violet
+        Color32::from_rgb(56, 189, 248),  // Sky
+        Color32::from_rgb(245, 158, 11),  // Amber
+    ];
 }
 
 pub fn install_theme(ctx: &egui::Context) {
@@ -52,32 +75,32 @@ pub fn install_theme(ctx: &egui::Context) {
     visuals.faint_bg_color = Palette::BG_ELEVATED;
     visuals.code_bg_color = Palette::BG_INPUT;
     visuals.window_stroke = Stroke::new(1.0, Palette::BORDER);
-    visuals.window_corner_radius = CornerRadius::same(8);
+    visuals.window_corner_radius = CornerRadius::same(10);
     visuals.window_shadow = Shadow::NONE;
 
     visuals.widgets.noninteractive.bg_fill = Palette::BG_SURFACE;
     visuals.widgets.noninteractive.weak_bg_fill = Palette::BG_SURFACE;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Palette::BORDER_SUBTLE);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, Palette::TEXT_PRIMARY);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(7);
 
     visuals.widgets.inactive.bg_fill = Palette::BG_ELEVATED;
     visuals.widgets.inactive.weak_bg_fill = Palette::BG_ELEVATED;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Palette::BORDER);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, Palette::TEXT_PRIMARY);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(7);
 
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(37, 46, 62);
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(37, 46, 62);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Palette::ACCENT);
+    visuals.widgets.hovered.bg_fill = Palette::BG_HOVER;
+    visuals.widgets.hovered.weak_bg_fill = Palette::BG_HOVER;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Palette::BORDER_HIGHLIGHT);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, Palette::TEXT_PRIMARY);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(7);
 
     visuals.widgets.active.bg_fill = Palette::ACCENT_DIM;
     visuals.widgets.active.weak_bg_fill = Palette::ACCENT_DIM;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0, Palette::ACCENT);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0, Palette::TEXT_PRIMARY);
-    visuals.widgets.active.corner_radius = CornerRadius::same(6);
+    visuals.widgets.active.corner_radius = CornerRadius::same(7);
 
     visuals.selection.bg_fill = Palette::ACCENT_DIM;
     visuals.selection.stroke = Stroke::new(1.0, Palette::ACCENT);
@@ -87,9 +110,10 @@ pub fn install_theme(ctx: &egui::Context) {
     ctx.global_style_mut(|style| {
         style.visuals = visuals;
         style.spacing.item_spacing = vec2(8.0, 6.0);
-        style.spacing.button_padding = vec2(10.0, 5.0);
-        style.spacing.window_margin = Margin::same(12);
-        style.spacing.interact_size = vec2(40.0, 26.0);
+        style.spacing.button_padding = vec2(11.0, 5.5);
+        style.spacing.window_margin = Margin::same(14);
+        style.spacing.interact_size = vec2(40.0, 28.0);
+        style.spacing.combo_height = 240.0;
         style.text_styles.insert(
             TextStyle::Heading,
             FontId::new(16.0, FontFamily::Name(SEMIBOLD.into())),
@@ -110,7 +134,7 @@ pub fn install_theme(ctx: &egui::Context) {
 }
 
 fn install_os_fonts(ctx: &egui::Context) {
-    let (regular, semibold, mono) = os_font_candidates();
+    let (regular, semibold, mono, icons) = os_font_candidates();
     let mut defs = FontDefinitions::empty();
 
     if let Some(data) = load_first(&regular) {
@@ -147,7 +171,14 @@ fn install_os_fonts(ctx: &egui::Context) {
             .push("regular".into());
     }
 
-    // Ensure proportional falls back to mono if needed and vice-versa.
+    if let Some(data) = load_first(&icons) {
+        defs.font_data.insert("icons".into(), data);
+        defs.families
+            .entry(FontFamily::Name(ICONS.into()))
+            .or_default()
+            .push("icons".into());
+    }
+
     if defs.font_data.contains_key("regular") {
         defs.families
             .entry(FontFamily::Name(SEMIBOLD.into()))
@@ -155,6 +186,10 @@ fn install_os_fonts(ctx: &egui::Context) {
             .push("regular".into());
         defs.families
             .entry(FontFamily::Monospace)
+            .or_default()
+            .push("regular".into());
+        defs.families
+            .entry(FontFamily::Name(ICONS.into()))
             .or_default()
             .push("regular".into());
     }
@@ -173,7 +208,8 @@ fn load_first(paths: &[PathBuf]) -> Option<Arc<FontData>> {
     None
 }
 
-fn os_font_candidates() -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
+#[allow(clippy::type_complexity)]
+fn os_font_candidates() -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
     if cfg!(windows) {
         let fonts = std::env::var_os("WINDIR")
             .map(PathBuf::from)
@@ -187,6 +223,7 @@ fn os_font_candidates() -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
                 fonts.join("consola.ttf"),
                 fonts.join("lucon.ttf"),
             ],
+            vec![fonts.join("SegoeIcons.ttf"), fonts.join("segmdl2.ttf")],
         )
     } else if cfg!(target_os = "macos") {
         let sys = PathBuf::from("/System/Library/Fonts");
@@ -198,6 +235,7 @@ fn os_font_candidates() -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
                 sys.join("Menlo.ttc"),
                 sys.join("Monaco.ttf"),
             ],
+            Vec::new(),
         )
     } else {
         let mut reg = Vec::new();
@@ -222,7 +260,7 @@ fn os_font_candidates() -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
                 d.join("truetype/liberation/LiberationMono-Regular.ttf"),
             ]);
         }
-        (reg, sb, mono)
+        (reg, sb, mono, Vec::new())
     }
 }
 
@@ -238,32 +276,24 @@ pub fn mono(text: impl Into<String>, size: f32, color: Color32) -> RichText {
         .color(color)
 }
 
-pub fn card_frame() -> egui::Frame {
-    egui::Frame::NONE
-        .fill(Palette::BG_SURFACE)
-        .stroke(Stroke::new(1.0, Palette::BORDER_SUBTLE))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(12))
-}
-
 pub fn subcard_frame() -> egui::Frame {
     egui::Frame::NONE
         .fill(Palette::BG_ELEVATED)
         .stroke(Stroke::new(1.0, Palette::BORDER))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(10, 8))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(12, 9))
 }
 
 pub fn badge(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) {
     egui::Frame::NONE
         .fill(bg)
-        .stroke(Stroke::new(1.0, fg.linear_multiply(0.35)))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(6, 2))
+        .stroke(Stroke::new(1.0, fg.linear_multiply(0.32)))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::symmetric(7, 2))
         .show(ui, |ui| {
             ui.label(
                 RichText::new(text)
-                    .font(FontId::new(11.0, FontFamily::Name(SEMIBOLD.into())))
+                    .font(FontId::new(10.5, FontFamily::Name(SEMIBOLD.into())))
                     .color(fg),
             );
         });
@@ -271,7 +301,7 @@ pub fn badge(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) {
 
 pub fn fit_badge(ui: &mut Ui, fit: enif_core::VramFitLevel) {
     let (fg, bg) = match fit {
-        enif_core::VramFitLevel::FullGpu => (Palette::GREEN, Palette::GREEN_BG),
+        enif_core::VramFitLevel::FullGpu => (Palette::GREEN_BRIGHT, Palette::GREEN_BG),
         enif_core::VramFitLevel::PartialOffload => (Palette::AMBER, Palette::AMBER_BG),
         enif_core::VramFitLevel::TooLarge => (Palette::RED, Palette::RED_BG),
         enif_core::VramFitLevel::Unknown => (Palette::TEXT_SECONDARY, Palette::BG_ELEVATED),
@@ -288,19 +318,19 @@ pub fn mini_gauge(
     width: f32,
 ) {
     ui.allocate_ui_with_layout(
-        vec2(width, 32.0),
+        vec2(width, 28.0),
         egui::Layout::top_down(egui::Align::Min),
         |ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing.y = 3.0;
             ui.horizontal(|ui| {
                 ui.set_width(width);
-                ui.label(semibold(label, 11.0, Palette::TEXT_SECONDARY));
+                ui.label(semibold(label, 10.5, Palette::TEXT_MUTED));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(mono(value_text, 11.0, Palette::TEXT_PRIMARY));
+                    ui.label(mono(value_text, 10.5, Palette::TEXT_PRIMARY));
                 });
             });
-            let (rect, _) = ui.allocate_exact_size(vec2(width, 5.0), egui::Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(vec2(width, 4.5), egui::Sense::hover());
             let p = ui.painter();
             p.rect_filled(rect, CornerRadius::same(3), Palette::BG_INPUT);
             let fill_w = (rect.width() * ratio.clamp(0.0, 1.0))
