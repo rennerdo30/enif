@@ -1,18 +1,36 @@
 //! Modern Windows 11 borderless frame with native caption behavior.
 //!
 //! Content extends seamlessly into the title bar while retaining native Windows 11:
-//! - rounded corners, dark frame border, and drop shadow (`DwmSetWindowAttribute`)
-//! - edge resize handles (`HTTOP`, `HTTOPLEFT`, `HTTOPRIGHT`, side/bottom DWM borders)
-//! - Aero Snap drag and double-click to maximize/restore on empty titlebar space
-//! - Windows 11 Snap Layouts flyout on hover over the maximize button (`HTMAXBUTTON`)
+//! - rounded corners, themed frame border/caption colors, drop shadow (`DwmSetWindowAttribute`)
+//! - edge resize handles (`HTTOP`, `HTTOPLEFT`, `HTTOPRIGHT`; side/bottom via DWM borders)
+//! - Aero Snap drag, double-click to maximize/restore and the system menu on empty titlebar space
+//! - the Snap Layouts flyout on hover over the maximize button (`HTMAXBUTTON`)
+//!
+//! Non-Windows platforms keep their native decorations; all functions become no-ops.
+
+/// Titlebar geometry in physical pixels, published every frame by the UI.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct CaptionGeometry {
+    /// Height of the draggable caption band.
+    pub height: f32,
+    /// Horizontal spans inside the caption band that host interactive controls.
+    pub interactive_spans: Vec<(f32, f32)>,
+    /// Left edge of the caption button strip.
+    pub buttons_left: f32,
+    /// Horizontal span of the maximize button (reported as `HTMAXBUTTON`).
+    pub max_button: (f32, f32),
+}
 
 #[cfg(windows)]
 mod win {
-    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
     use std::sync::{Mutex, OnceLock};
 
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+    };
     use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
     use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -27,11 +45,17 @@ mod win {
         WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
     };
 
-    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
-    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
-    const DWMWA_BORDER_COLOR: u32 = 34;
-    const DWMWCP_ROUND: u32 = 2;
+    use super::CaptionGeometry;
 
+    /// Subclass id for `SetWindowSubclass`.
+    const SUBCLASS_ID: usize = 1;
+    /// Frame colors in COLORREF (0x00BBGGRR), matching the active palette's chrome + hairline.
+    const DARK_BORDER: u32 = 0x002F_2825;
+    const DARK_CAPTION: u32 = 0x000F_0C0B;
+    const LIGHT_BORDER: u32 = 0x00D5_CDC8;
+    const LIGHT_CAPTION: u32 = 0x00F3_F0EE;
+
+    static HWND_RAW: AtomicIsize = AtomicIsize::new(0);
     static CAPTION_HEIGHT: AtomicI32 = AtomicI32::new(0);
     static BUTTONS_LEFT: AtomicI32 = AtomicI32::new(i32::MAX);
     static MAX_LEFT: AtomicI32 = AtomicI32::new(0);
@@ -42,13 +66,6 @@ mod win {
     static MAX_PRESSED: AtomicBool = AtomicBool::new(false);
     static INSTALLED: AtomicBool = AtomicBool::new(false);
     static REPAINT: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
-
-    pub struct CaptionGeometry {
-        pub height: f32,
-        pub interactive_spans: Vec<(f32, f32)>,
-        pub buttons_left: f32,
-        pub max_button: (f32, f32),
-    }
 
     pub fn is_custom_frame_active() -> bool {
         INSTALLED.load(Ordering::Relaxed)
@@ -64,9 +81,11 @@ mod win {
         let spans = INTERACTIVE_SPANS.get_or_init(|| Mutex::new(Vec::new()));
         if let Ok(mut guard) = spans.lock() {
             guard.clear();
-            for &(l, r) in &c.interactive_spans {
-                guard.push((l.round() as i32, r.round() as i32));
-            }
+            guard.extend(
+                c.interactive_spans
+                    .iter()
+                    .map(|&(l, r)| (l.floor() as i32, r.ceil() as i32)),
+            );
         }
     }
 
@@ -84,40 +103,53 @@ mod win {
         }
     }
 
+    unsafe fn set_attr_u32(hwnd: HWND, attr: i32, value: u32) {
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                attr as _,
+                (&raw const value).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+
+    /// Applies dark or light DWM frame attributes (border, caption, immersive dark mode).
+    pub fn set_dark(dark: bool) {
+        let raw = HWND_RAW.load(Ordering::Relaxed);
+        if raw == 0 {
+            return;
+        }
+        let hwnd = raw as HWND;
+        let (border, caption) = if dark {
+            (DARK_BORDER, DARK_CAPTION)
+        } else {
+            (LIGHT_BORDER, LIGHT_CAPTION)
+        };
+        unsafe {
+            set_attr_u32(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, u32::from(dark));
+            set_attr_u32(hwnd, DWMWA_BORDER_COLOR, border);
+            set_attr_u32(hwnd, DWMWA_CAPTION_COLOR, caption);
+        }
+    }
+
     pub fn install(
         window: &impl raw_window_handle::HasWindowHandle,
+        dark: bool,
         repaint: impl Fn() + Send + Sync + 'static,
     ) -> bool {
         let Some(hwnd) = hwnd_of(window) else {
             return false;
         };
         let _ = REPAINT.set(Box::new(repaint));
-
-        let dark: i32 = 1;
-        let corner: u32 = DWMWCP_ROUND;
-        // Subtle slate border color in COLORREF (0x00BBGGRR) matching Palette::BORDER (#252F42).
-        let border_color: u32 = 0x0042_2F25;
+        HWND_RAW.store(hwnd as isize, Ordering::Relaxed);
 
         unsafe {
-            DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                (&raw const dark).cast(),
-                4,
-            );
-            DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                (&raw const corner).cast(),
-                4,
-            );
-            DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_BORDER_COLOR,
-                (&raw const border_color).cast(),
-                4,
-            );
-            SetWindowSubclass(hwnd, Some(subclass_proc), 1, 0);
+            set_attr_u32(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND as u32);
+        }
+        set_dark(dark);
+        unsafe {
+            SetWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID, 0);
             SetWindowPos(
                 hwnd,
                 std::ptr::null_mut(),
@@ -168,12 +200,9 @@ mod win {
         }
         if let Some(lock) = INTERACTIVE_SPANS.get()
             && let Ok(spans) = lock.lock()
+            && spans.iter().any(|&(l, r)| x >= l && x < r)
         {
-            for &(l, r) in spans.iter() {
-                if x >= l && x < r {
-                    return HTCLIENT;
-                }
-            }
+            return HTCLIENT;
         }
         HTCAPTION
     }
@@ -188,6 +217,9 @@ mod win {
     ) -> LRESULT {
         unsafe {
             match msg {
+                // Extend the client area over the system caption; keep the side/bottom resize
+                // borders that DWM paints invisibly. When maximized, inset the top so content
+                // is not pushed off-screen.
                 WM_NCCALCSIZE if wparam != 0 => {
                     let params = lparam as *mut NCCALCSIZE_PARAMS;
                     let original_top = (*params).rgrc[0].top;
@@ -248,6 +280,8 @@ mod win {
                     set_flag(&MAX_PRESSED, false);
                     DefSubclassProc(hwnd, msg, wparam, lparam)
                 }
+                // Swallow the classic max-button press so DWM doesn't paint legacy chrome;
+                // keep the pressed visual for our painted button.
                 WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if wparam == HTMAXBUTTON as WPARAM => {
                     set_flag(&MAX_PRESSED, true);
                     0
@@ -272,12 +306,7 @@ mod win {
 
 #[cfg(not(windows))]
 mod win {
-    pub struct CaptionGeometry {
-        pub height: f32,
-        pub interactive_spans: Vec<(f32, f32)>,
-        pub buttons_left: f32,
-        pub max_button: (f32, f32),
-    }
+    use super::CaptionGeometry;
 
     pub fn is_custom_frame_active() -> bool {
         false
@@ -285,18 +314,19 @@ mod win {
 
     pub fn set_caption(_c: &CaptionGeometry) {}
 
+    pub fn set_dark(_dark: bool) {}
+
     pub fn max_button_state() -> (bool, bool) {
         (false, false)
     }
 
     pub fn install(
         _window: &impl raw_window_handle::HasWindowHandle,
+        _dark: bool,
         _repaint: impl Fn() + Send + Sync + 'static,
     ) -> bool {
         false
     }
 }
 
-pub use win::{
-    CaptionGeometry, install, is_custom_frame_active, max_button_state, set_caption,
-};
+pub use win::{install, is_custom_frame_active, max_button_state, set_caption, set_dark};

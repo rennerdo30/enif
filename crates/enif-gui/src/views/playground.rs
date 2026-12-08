@@ -1,236 +1,348 @@
+//! Playground: a restrained sanity-check scratchpad against the live local endpoint.
+//! Deliberately secondary to the server — no chat history management, just verify & measure.
+
 use eframe::egui::{
-    self, Align, Button, Color32, CornerRadius, Layout, Margin, RichText, ScrollArea, Stroke, Ui,
-    vec2,
+    self, Align, CornerRadius, Layout, Rect, RichText, ScrollArea, Sense, Stroke, Ui, pos2, vec2,
 };
 
+use super::short_model_name;
 use crate::app::{EnifApp, PlaygroundMessage};
 use crate::backend::BackendCommand;
-use crate::theme::{Palette, badge, mono, semibold, subcard_frame};
-use crate::widgets::{section_card, subtle_button};
+use crate::theme::{metrics, mono_font, overline, p, regular, regular_font, semibold, type_scale};
+use crate::widgets::{
+    Btn, FieldOpts, IconKind, PAGE_HEADER_H, button_h, button_sm, dropdown, empty_state, hairline,
+    menu_item, page_header, panel_at, slider, stat, stepper_u32, tag, text_area, text_field,
+};
+
+const SIDEBAR_W: f32 = 300.0;
+const COMPOSER_H: f32 = 40.0;
+const MIN_H: f32 = 420.0;
 
 pub fn draw(app: &mut EnifApp, ui: &mut Ui) {
-    // Secondary utility control header
-    section_card(ui, None, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(semibold("Quick Test Playground", 14.0, Palette::TEXT_PRIMARY));
-            badge(ui, "UTILITY", Palette::TEXT_SECONDARY, Palette::BG_ELEVATED);
+    let pal = p();
+    let mut clear = false;
+    page_header(
+        ui,
+        "Playground",
+        "Quick sanity check against the live endpoint — measure first-token latency and speed",
+        |ui| {
+            if button_sm(ui, Btn::Ghost, Some(IconKind::Trash), "Clear").clicked() {
+                clear = true;
+            }
+            tag(ui, "UTILITY", pal.text_2, pal.raised);
+        },
+    );
+    if clear {
+        app.playground_messages.clear();
+        app.playground_last_metrics = None;
+    }
+    ui.add_space(8.0);
+
+    let w = ui.available_width();
+    let h = (app.canvas_size.y - PAGE_HEADER_H - 8.0 - app.banner_height()).max(MIN_H);
+    let origin = ui.cursor().min;
+    let side = Rect::from_min_size(pos2(origin.x + w - SIDEBAR_W, origin.y), vec2(SIDEBAR_W, h));
+    let main = Rect::from_min_size(origin, vec2(w - SIDEBAR_W - metrics::GAP, h));
+    panel_at(ui, main, |ui| draw_transcript(app, ui));
+    panel_at(ui, side, |ui| draw_settings(app, ui));
+}
+
+fn target_model(app: &EnifApp) -> Option<String> {
+    app.playground_model
+        .clone()
+        .or_else(|| app.slots.first().map(|s| s.model_id.clone()))
+}
+
+fn draw_settings(app: &mut EnifApp, ui: &mut Ui) {
+    let pal = p();
+    let w = ui.available_width();
+    ui.spacing_mut().item_spacing.y = 0.0;
+
+    ui.label(overline("Target model"));
+    ui.add_space(6.0);
+    let selected = target_model(app)
+        .as_deref()
+        .map(short_model_name)
+        .unwrap_or("No model loaded")
+        .to_string();
+    let mut pick = None;
+    dropdown(ui, &selected, w, |ui| {
+        for s in &app.slots {
+            if menu_item(
+                ui,
+                short_model_name(&s.model_id),
+                "loaded",
+                app.playground_model.as_deref() == Some(s.model_id.as_str()),
+            )
+            .clicked()
+            {
+                pick = Some(s.model_id.clone());
+            }
+        }
+        if app.config.server.jit_load {
+            for m in &app.local_models {
+                if !app.slots.iter().any(|s| s.model_id == m.id)
+                    && menu_item(
+                        ui,
+                        short_model_name(&m.id),
+                        "on request",
+                        app.playground_model.as_deref() == Some(m.id.as_str()),
+                    )
+                    .clicked()
+                {
+                    pick = Some(m.id.clone());
+                }
+            }
+        }
+    });
+    if let Some(id) = pick {
+        app.playground_model = Some(id);
+    }
+    ui.add_space(18.0);
+
+    ui.horizontal(|ui| {
+        ui.label(overline("Temperature"));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(
-                RichText::new("Sanity-check scratchpad targeting your live OpenAI-compatible Enif endpoint.")
-                    .color(Palette::TEXT_MUTED)
-                    .size(12.0),
-            );
-        });
-
-        ui.add_space(8.0);
-
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Target Slot").color(Palette::TEXT_MUTED).size(11.5));
-            let active_model = app
-                .playground_model
-                .clone()
-                .or_else(|| app.slots.first().map(|s| s.model_id.clone()))
-                .unwrap_or_else(|| "No model loaded".to_string());
-
-            egui::ComboBox::from_id_salt("playground_model_combo")
-                .width(280.0)
-                .selected_text(&active_model)
-                .show_ui(ui, |ui| {
-                    for s in &app.slots {
-                        if ui
-                            .selectable_label(
-                                app.playground_model.as_deref() == Some(s.model_id.as_str()),
-                                &s.model_id,
-                            )
-                            .clicked()
-                        {
-                            app.playground_model = Some(s.model_id.clone());
-                        }
-                    }
-                    if app.config.server.jit_load {
-                        for m in &app.local_models {
-                            if !app.slots.iter().any(|s| s.model_id == m.id)
-                                && ui
-                                    .selectable_label(
-                                        app.playground_model.as_deref() == Some(m.id.as_str()),
-                                        format!("{} (JIT)", m.id),
-                                    )
-                                    .clicked()
-                            {
-                                app.playground_model = Some(m.id.clone());
-                            }
-                        }
-                    }
-                });
-
-            ui.label(RichText::new("Temp").color(Palette::TEXT_MUTED).size(11.5));
-            ui.add(
-                egui::DragValue::new(&mut app.playground_temperature)
-                    .range(0.0..=2.0)
-                    .speed(0.05)
-                    .fixed_decimals(2),
-            );
-
-            ui.label(RichText::new("Max Tokens").color(Palette::TEXT_MUTED).size(11.5));
-            ui.add(
-                egui::DragValue::new(&mut app.playground_max_tokens)
-                    .range(32..=32768)
-                    .speed(32),
-            );
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if subtle_button(ui, "Clear").clicked() {
-                    app.playground_messages.clear();
-                    app.playground_last_metrics = None;
-                }
-                if let Some((ttft, tps)) = app.playground_last_metrics {
-                    let mut parts = Vec::new();
-                    if let Some(ms) = ttft {
-                        parts.push(format!("TTFT {ms}ms"));
-                    }
-                    if let Some(t) = tps {
-                        parts.push(format!("{t:.1} tok/s"));
-                    }
-                    if !parts.is_empty() {
-                        badge(ui, &parts.join(" · "), Palette::GREEN_BRIGHT, Palette::GREEN_BG);
-                    }
-                }
-            });
-        });
-
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("System").color(Palette::TEXT_MUTED).size(11.5));
-            ui.add(
-                egui::TextEdit::singleline(&mut app.playground_system_prompt)
-                    .hint_text("Optional system prompt")
-                    .desired_width(ui.available_width()),
+                RichText::new(format!("{:.2}", app.playground_temperature))
+                    .font(mono_font(type_scale::LABEL))
+                    .color(pal.text),
             );
         });
     });
+    ui.add_space(4.0);
+    let mut t = f64::from(app.playground_temperature);
+    if slider(ui, "pg_temp", &mut t, 0.0, 2.0, 0.05, w) {
+        app.playground_temperature = t as f32;
+    }
+    ui.add_space(16.0);
 
+    ui.horizontal(|ui| {
+        ui.label(overline("Max tokens"));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            stepper_u32(
+                ui,
+                "pg_max",
+                &mut app.playground_max_tokens,
+                (32, 32768),
+                32,
+                "",
+                120.0,
+            );
+        });
+    });
+    ui.add_space(18.0);
+
+    ui.label(overline("System prompt"));
+    ui.add_space(6.0);
+    text_area(
+        ui,
+        &mut app.playground_system_prompt,
+        "Optional system prompt",
+        w,
+        3,
+    );
+    ui.add_space(18.0);
+    hairline(ui);
+    ui.add_space(14.0);
+
+    ui.label(overline("Last run"));
     ui.add_space(10.0);
+    let (ttft, tps) = app.playground_last_metrics.unwrap_or((None, None));
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 36.0;
+        stat(
+            ui,
+            "First token",
+            &ttft.map_or("—".into(), |t| t.to_string()),
+            if ttft.is_some() { "ms" } else { "" },
+            pal.text,
+        );
+        stat(
+            ui,
+            "Speed",
+            &tps.map_or("—".into(), |t| format!("{t:.1}")),
+            if tps.is_some() { "tok/s" } else { "" },
+            pal.text,
+        );
+    });
+    ui.add_space(14.0);
+    let note = if app.server_running {
+        "Requests go through the same OpenAI-compatible endpoint your clients use."
+    } else {
+        "Start the server from the title bar to send requests."
+    };
+    ui.add(
+        egui::Label::new(regular(
+            note,
+            type_scale::CAPTION,
+            if app.server_running {
+                pal.text_3
+            } else {
+                pal.amber
+            },
+        ))
+        .wrap(),
+    );
+}
 
-    // Compact transcript + floating composer
-    let avail_h = ui.available_height().max(260.0);
-    section_card(ui, Some(avail_h), |ui| {
-        let transcript_h = (avail_h - 74.0).max(160.0);
+fn draw_transcript(app: &mut EnifApp, ui: &mut Ui) {
+    let pal = p();
+    let full = ui.max_rect();
+    let list = Rect::from_min_max(
+        full.min,
+        pos2(full.right(), full.bottom() - COMPOSER_H - 16.0),
+    );
+    let composer = Rect::from_min_max(pos2(full.left(), full.bottom() - COMPOSER_H), full.max);
+    let model_label = target_model(app)
+        .as_deref()
+        .map(short_model_name)
+        .unwrap_or("assistant")
+        .to_string();
+    let time = ui.input(|i| i.time);
+
+    crate::widgets::place(ui, list, Layout::top_down(Align::Min), |ui| {
+        if app.playground_messages.is_empty() {
+            ui.add_space((list.height() / 2.0 - 60.0).max(0.0));
+            empty_state(
+                ui,
+                IconKind::Playground,
+                "Send a quick prompt",
+                "Verify a loaded model responds and see real first-token latency and tok/s.",
+            );
+            return;
+        }
         ScrollArea::vertical()
-            .id_salt("playground_transcript_scroll")
-            .min_scrolled_height(transcript_h)
-            .max_height(transcript_h)
+            .id_salt("pg_transcript")
+            .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.set_min_height(transcript_h);
-                if app.playground_messages.is_empty() {
-                    ui.add_space(40.0);
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            RichText::new("Send a quick prompt to verify your loaded model and inspect real TTFT / tok/s.")
-                                .color(Palette::TEXT_MUTED),
-                        );
-                    });
-                } else {
-                    for msg in &app.playground_messages {
-                        let (label, accent, bg) = if msg.role == "user" {
-                            ("USER", Palette::ACCENT, Palette::BG_ELEVATED)
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let n = app.playground_messages.len();
+                for (i, msg) in app.playground_messages.iter().enumerate() {
+                    let user = msg.role == "user";
+                    let w = ui.available_width();
+                    egui::Frame::NONE
+                        .fill(if user {
+                            pal.raised
                         } else {
-                            ("ASSISTANT", Palette::GREEN_BRIGHT, Palette::BG_INPUT)
-                        };
-                        egui::Frame::NONE
-                            .fill(bg)
-                            .stroke(Stroke::new(1.0, Palette::BORDER_SUBTLE))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(12, 9))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.label(semibold(label, 10.0, accent));
-                                ui.add_space(3.0);
-                                ui.label(RichText::new(&msg.content).color(Palette::TEXT_PRIMARY));
+                            egui::Color32::TRANSPARENT
+                        })
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(14, 12))
+                        .show(ui, |ui| {
+                            ui.set_width(w - 28.0);
+                            ui.horizontal(|ui| {
+                                let (col, label) = if user {
+                                    (pal.accent, "You".to_string())
+                                } else {
+                                    (pal.green, model_label.clone())
+                                };
+                                let (r, _) =
+                                    ui.allocate_exact_size(vec2(8.0, 12.0), Sense::hover());
+                                ui.painter().circle_filled(r.center(), 3.0, col);
+                                ui.label(semibold(label, type_scale::LABEL, pal.text_2));
                             });
-                        ui.add_space(7.0);
-                    }
+                            ui.add_space(6.0);
+                            let streaming = !user && i + 1 == n && app.playground_streaming;
+                            let mut text = msg.content.clone();
+                            if streaming && ((time * 2.0) as i64) % 2 == 0 {
+                                text.push('▍');
+                            }
+                            if text.is_empty() {
+                                text = "…".into();
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(text)
+                                        .font(regular_font(type_scale::BODY + 0.5))
+                                        .color(pal.text),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    ui.add_space(8.0);
                 }
             });
+    });
 
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            let input_w = (ui.available_width() - 96.0).max(200.0);
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut app.playground_input)
-                    .hint_text("Type a quick sanity-check prompt and press Enter…")
-                    .desired_width(input_w),
-            );
-
-            let can_send = !app.playground_streaming
-                && !app.playground_input.trim().is_empty()
-                && app.server_running;
-            let btn_clicked = ui
-                .add_enabled(
-                    can_send,
-                    Button::new(semibold(
-                        if app.playground_streaming {
-                            "Streaming…"
-                        } else {
-                            "Send"
-                        },
-                        12.5,
-                        Color32::WHITE,
-                    ))
-                    .fill(Palette::ACCENT_SOLID)
-                    .stroke(Stroke::new(1.0, Palette::ACCENT))
-                    .corner_radius(CornerRadius::same(7))
-                    .min_size(vec2(86.0, 28.0)),
+    // Composer.
+    ui.painter().line_segment(
+        [
+            pos2(full.left(), composer.top() - 8.0),
+            pos2(full.right(), composer.top() - 8.0),
+        ],
+        Stroke::new(1.0, pal.line_soft),
+    );
+    crate::widgets::place(ui, composer, Layout::left_to_right(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let can_send = !app.playground_streaming
+            && !app.playground_input.trim().is_empty()
+            && app.server_running;
+        let send_w = 108.0;
+        let resp = text_field(
+            ui,
+            &mut app.playground_input,
+            if app.server_running {
+                "Type a sanity-check prompt and press Enter"
+            } else {
+                "Start the server to send a prompt"
+            },
+            ui.available_width() - send_w - 8.0,
+            FieldOpts {
+                height: Some(COMPOSER_H),
+                ..Default::default()
+            },
+        );
+        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let clicked = ui
+            .add_enabled_ui(can_send, |ui| {
+                button_h(
+                    ui,
+                    Btn::Primary,
+                    Some(IconKind::Send),
+                    if app.playground_streaming {
+                        "Streaming"
+                    } else {
+                        "Send"
+                    },
+                    COMPOSER_H,
+                    send_w,
                 )
-                .clicked();
-            let enter_pressed =
-                resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let submit = can_send && (enter_pressed || btn_clicked);
-
-            if submit {
-                let model = app
-                    .playground_model
-                    .clone()
-                    .or_else(|| app.slots.first().map(|s| s.model_id.clone()))
-                    .unwrap_or_else(|| "default".to_string());
-                let prompt = app.playground_input.trim().to_string();
-                app.playground_input.clear();
-                app.playground_messages.push(PlaygroundMessage {
-                    role: "user".into(),
-                    content: prompt,
-                });
-                let history: Vec<(String, String)> = app
-                    .playground_messages
-                    .iter()
-                    .map(|m| (m.role.clone(), m.content.clone()))
-                    .collect();
-                app.playground_messages.push(PlaygroundMessage {
-                    role: "assistant".into(),
-                    content: String::new(),
-                });
-                app.playground_streaming = true;
-
-                app.send(BackendCommand::PlaygroundSend {
-                    endpoint_v1: app.active_endpoint_v1(),
-                    api_key: app.config.server.api_key.clone(),
-                    model,
-                    system_prompt: app.playground_system_prompt.clone(),
-                    messages: history,
-                    temperature: app.playground_temperature,
-                    max_tokens: app.playground_max_tokens,
-                });
-            }
-        });
-
-        if !app.server_running {
-            ui.add_space(4.0);
-            subcard_frame().show(ui, |ui| {
-                ui.label(mono(
-                    "Start the Local Server in the top bar before testing.",
-                    11.5,
-                    Palette::AMBER,
-                ));
-            });
+            })
+            .inner
+            .clicked();
+        if can_send && (enter || clicked) {
+            submit(app);
         }
+    });
+}
+
+fn submit(app: &mut EnifApp) {
+    let model = target_model(app).unwrap_or_else(|| "default".to_string());
+    let prompt = app.playground_input.trim().to_string();
+    app.playground_input.clear();
+    app.playground_messages.push(PlaygroundMessage {
+        role: "user".into(),
+        content: prompt,
+    });
+    let history: Vec<(String, String)> = app
+        .playground_messages
+        .iter()
+        .map(|m| (m.role.clone(), m.content.clone()))
+        .collect();
+    app.playground_messages.push(PlaygroundMessage {
+        role: "assistant".into(),
+        content: String::new(),
+    });
+    app.playground_streaming = true;
+    app.send(BackendCommand::PlaygroundSend {
+        endpoint_v1: app.active_endpoint_v1(),
+        api_key: app.config.server.api_key.clone(),
+        model,
+        system_prompt: app.playground_system_prompt.clone(),
+        messages: history,
+        temperature: app.playground_temperature,
+        max_tokens: app.playground_max_tokens,
     });
 }

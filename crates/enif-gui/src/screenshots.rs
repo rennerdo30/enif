@@ -4,7 +4,7 @@
 //! and the first-run runtime auto-install onboarding banner) to PNG files for visual review.
 //!
 //! Run:
-//! `ENIF_SCREENSHOT_DIR=E:/AgentData/reports/enif-screenshots cargo test -p enif-gui --features screenshots render_all_screenshots -- --ignored --nocapture`
+//! `ENIF_SCREENSHOT_DIR=./screenshots cargo test -p enif-gui --features screenshots render_all_screenshots -- --ignored --nocapture`
 
 use std::path::PathBuf;
 
@@ -19,15 +19,17 @@ use enif_server::RequestLogEntry;
 use uuid::Uuid;
 
 use crate::app::{EnifApp, ModelsSubTab, NavTab, PlaygroundMessage, SnippetLang};
-use crate::theme::install_theme;
+use crate::theme::{apply_palette, install_theme};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
 fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool) -> EnifApp {
-    let mut config = AppConfig::default();
-    config.models_dir = PathBuf::from("models");
-    config.runtime_dir = PathBuf::from("runtime");
-    config.backend_preference = BackendPreference::Auto;
+    let mut config = AppConfig {
+        models_dir: PathBuf::from("models"),
+        runtime_dir: PathBuf::from("runtime"),
+        backend_preference: BackendPreference::Auto,
+        ..AppConfig::default()
+    };
     config.server.host = "127.0.0.1".into();
     config.server.port = 1234;
     config.server.cors_enabled = true;
@@ -162,7 +164,9 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
         LocalModel {
             id: "bartowski/Llama-3.3-70B-Instruct-Q4_K_M".into(),
             display_name: "Llama-3.3-70B-Instruct".into(),
-            path: PathBuf::from("models/bartowski/Llama-3.3-70B-Instruct-Q4_K_M-00001-of-00002.gguf"),
+            path: PathBuf::from(
+                "models/bartowski/Llama-3.3-70B-Instruct-Q4_K_M-00001-of-00002.gguf",
+            ),
             shard_paths: vec![
                 PathBuf::from("models/bartowski/Llama-3.3-70B-Instruct-Q4_K_M-00001-of-00002.gguf"),
                 PathBuf::from("models/bartowski/Llama-3.3-70B-Instruct-Q4_K_M-00002-of-00002.gguf"),
@@ -420,6 +424,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
     EnifApp {
         bridge: None,
         custom_chrome: true,
+        dark: true,
         config,
         nav,
         models_subtab,
@@ -475,6 +480,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
         playground_streaming: false,
         playground_last_metrics: Some((Some(112), Some(66.1))),
         toast: None,
+        canvas_size: eframe::egui::Vec2::ZERO,
     }
 }
 
@@ -486,18 +492,84 @@ fn render_all_screenshots() {
         .unwrap_or_else(|| std::env::temp_dir().join("enif-screenshots"));
     std::fs::create_dir_all(&out_dir).expect("create screenshot output dir");
 
+    const FULL: eframe::egui::Vec2 = vec2(1380.0, 860.0);
+    const COMPACT: eframe::egui::Vec2 = vec2(1040.0, 680.0);
     let cases = [
-        ("01_server_home.png", NavTab::Server, ModelsSubTab::Local, true, vec2(1380.0, 860.0)),
-        ("02_server_first_run_onboarding.png", NavTab::Server, ModelsSubTab::Local, false, vec2(1380.0, 860.0)),
-        ("03_models_local.png", NavTab::Models, ModelsSubTab::Local, true, vec2(1380.0, 860.0)),
-        ("04_models_discover_hf.png", NavTab::Models, ModelsSubTab::Discover, true, vec2(1380.0, 860.0)),
-        ("05_models_downloads.png", NavTab::Models, ModelsSubTab::Downloads, true, vec2(1380.0, 860.0)),
-        ("06_hardware_presets.png", NavTab::Hardware, ModelsSubTab::Local, true, vec2(1380.0, 860.0)),
-        ("07_playground.png", NavTab::Playground, ModelsSubTab::Local, true, vec2(1380.0, 860.0)),
-        ("08_server_compact.png", NavTab::Server, ModelsSubTab::Local, true, vec2(1040.0, 680.0)),
+        (
+            "01_server_home.png",
+            NavTab::Server,
+            ModelsSubTab::Local,
+            true,
+            FULL,
+            true,
+        ),
+        (
+            "02_server_first_run_onboarding.png",
+            NavTab::Server,
+            ModelsSubTab::Local,
+            false,
+            FULL,
+            true,
+        ),
+        (
+            "03_models_local.png",
+            NavTab::Models,
+            ModelsSubTab::Local,
+            true,
+            FULL,
+            true,
+        ),
+        (
+            "04_models_discover_hf.png",
+            NavTab::Models,
+            ModelsSubTab::Discover,
+            true,
+            FULL,
+            true,
+        ),
+        (
+            "05_models_downloads.png",
+            NavTab::Models,
+            ModelsSubTab::Downloads,
+            true,
+            FULL,
+            true,
+        ),
+        (
+            "06_hardware_presets.png",
+            NavTab::Hardware,
+            ModelsSubTab::Local,
+            true,
+            FULL,
+            true,
+        ),
+        (
+            "07_playground.png",
+            NavTab::Playground,
+            ModelsSubTab::Local,
+            true,
+            FULL,
+            true,
+        ),
+        (
+            "08_server_compact.png",
+            NavTab::Server,
+            ModelsSubTab::Local,
+            true,
+            COMPACT,
+            true,
+        ),
+        (
+            "09_server_light.png",
+            NavTab::Server,
+            ModelsSubTab::Local,
+            true,
+            FULL,
+            false,
+        ),
     ];
 
-    for (file_name, nav, subtab, runtime_installed, size) in cases {
+    for (file_name, nav, subtab, runtime_installed, size, dark) in cases {
         let mut harness = Harness::builder()
             .with_size(size)
             .with_pixels_per_point(1.0)
@@ -507,7 +579,10 @@ fn render_all_screenshots() {
             .wgpu()
             .build_eframe(move |cc| {
                 install_theme(&cc.egui_ctx);
-                fixture_app(nav, subtab, runtime_installed)
+                apply_palette(&cc.egui_ctx, dark);
+                let mut app = fixture_app(nav, subtab, runtime_installed);
+                app.dark = dark;
+                app
             });
         harness.run_steps(3);
         let image = harness.render().expect("render offscreen screenshot");

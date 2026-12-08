@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Align2, Button, Color32, CornerRadius, FontFamily, FontId, Layout, Margin,
-    ProgressBar, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
+    self, Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Order, Rect,
+    RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 use enif_core::{AppConfig, LocalModel, format_bytes};
 use enif_hf::{DownloadStatus, DownloadTaskInfo, HfGgufOption, HfRepoSummary};
@@ -12,15 +12,31 @@ use enif_server::RequestLogEntry;
 
 use crate::backend::{BackendBridge, BackendCommand, BackendEvent};
 use crate::frame;
-use crate::theme::{self, Palette, install_theme, mini_gauge, mono, semibold};
+use crate::theme::{
+    self, alpha, apply_palette, icon_font, install_theme, metrics, mono_font, p, regular_font,
+    semibold_font, type_scale,
+};
 use crate::views;
-use crate::widgets::{IconKind, draw_enif_emblem, draw_icon, primary_button};
+use crate::widgets::{
+    Btn, IconKind, Pill, button, draw_enif_emblem, draw_icon, icon_button, paint_progress,
+    paint_text_fit, status_dot, text_galley,
+};
 
-const TITLEBAR_HEIGHT: f32 = 46.0;
+const TITLEBAR_HEIGHT: f32 = 44.0;
 const CAPTION_BTN_WIDTH: f32 = 46.0;
-const CAPTION_BTNS_TOTAL: f32 = CAPTION_BTN_WIDTH * 3.0;
+const CAPTION_BTN_COUNT: f32 = 3.0;
+const RAIL_WIDTH: f32 = 212.0;
+const RAIL_WIDTH_COMPACT: f32 = 64.0;
+/// Window width below which the navigation rail collapses to icons.
+const COMPACT_BREAKPOINT: f32 = 1180.0;
+const TOAST_SECS: u64 = 6;
+const TOAST_MAX_W: f32 = 440.0;
+/// Win11 close-button red (hover) as specified by the Fluent caption guidelines.
+const CLOSE_RED: Color32 = Color32::from_rgb(0xC4, 0x2B, 0x1C);
+const REPAINT_IDLE_MS: u64 = 400;
+const REPAINT_STREAM_MS: u64 = 33;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NavTab {
     Server,
     Models,
@@ -58,6 +74,7 @@ pub struct Toast {
 pub struct EnifApp {
     pub bridge: Option<BackendBridge>,
     pub custom_chrome: bool,
+    pub dark: bool,
     pub config: AppConfig,
     pub nav: NavTab,
     pub models_subtab: ModelsSubTab,
@@ -105,14 +122,19 @@ pub struct EnifApp {
 
     // Toast notification
     pub toast: Option<Toast>,
+
+    /// Visible size of the workspace canvas (excluding padding), updated every frame.
+    pub canvas_size: Vec2,
 }
 
 impl EnifApp {
     pub fn new_live(cc: &eframe::CreationContext<'_>) -> Self {
         install_theme(&cc.egui_ctx);
+        let dark = !matches!(cc.egui_ctx.system_theme(), Some(egui::Theme::Light));
+        apply_palette(&cc.egui_ctx, dark);
 
         let ctx_for_repaint = cc.egui_ctx.clone();
-        let custom_chrome = frame::install(cc, move || {
+        let custom_chrome = frame::install(cc, dark, move || {
             ctx_for_repaint.request_repaint();
         });
 
@@ -124,6 +146,7 @@ impl EnifApp {
         Self {
             bridge: Some(bridge),
             custom_chrome,
+            dark,
             config,
             nav: NavTab::Server,
             models_subtab: ModelsSubTab::Local,
@@ -161,6 +184,7 @@ impl EnifApp {
             playground_streaming: false,
             playground_last_metrics: None,
             toast: None,
+            canvas_size: Vec2::ZERO,
         }
     }
 
@@ -188,17 +212,25 @@ impl EnifApp {
         self.send(BackendCommand::StartServer(self.config.clone()));
     }
 
+    pub fn set_dark(&mut self, ctx: &egui::Context, dark: bool) {
+        self.dark = dark;
+        apply_palette(ctx, dark);
+        frame::set_dark(dark);
+    }
+
     /// Triggers one-click installation of the recommended `llama.cpp` runtime binary.
     pub fn start_auto_install_runtime(&mut self) {
         if self.runtime_install_progress.is_some() {
             return;
         }
-        let backend = self.hardware.resolve_backend(self.config.backend_preference);
+        let backend = self
+            .hardware
+            .resolve_backend(self.config.backend_preference);
         self.runtime_install_progress = Some((
             0,
             0,
             format!(
-                "Downloading official llama.cpp ({}) runtime…",
+                "Downloading llama.cpp runtime ({})…",
                 backend.short_name().to_uppercase()
             ),
         ));
@@ -217,12 +249,14 @@ impl EnifApp {
         };
 
         if self.runtime_binary.is_none() {
-            let backend = self.hardware.resolve_backend(self.config.backend_preference);
+            let backend = self
+                .hardware
+                .resolve_backend(self.config.backend_preference);
             self.pending_load_after_install = Some(model.id.clone());
             self.start_auto_install_runtime();
             self.push_toast(
                 format!(
-                    "Auto-installing {} runtime — will load {} automatically once ready",
+                    "Installing the {} runtime — {} loads automatically when it's ready",
                     backend.short_name().to_uppercase(),
                     model.display_name
                 ),
@@ -265,6 +299,27 @@ impl EnifApp {
             is_error,
             created_at: Instant::now(),
         });
+    }
+
+    pub fn ready_slot_count(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|s| s.status == SlotStatus::Ready)
+            .count()
+    }
+
+    pub fn active_download_count(&self) -> usize {
+        self.downloads
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.status,
+                    DownloadStatus::Queued
+                        | DownloadStatus::Downloading
+                        | DownloadStatus::Verifying
+                )
+            })
+            .count()
     }
 
     fn poll_backend(&mut self) {
@@ -408,243 +463,408 @@ impl EnifApp {
         }
 
         if let Some(toast) = &self.toast
-            && toast.created_at.elapsed() > Duration::from_secs(6)
+            && toast.created_at.elapsed() > Duration::from_secs(TOAST_SECS)
         {
             self.toast = None;
         }
     }
 
     pub fn draw_ui(&mut self, ui: &mut egui::Ui) {
-        // Unified modern top title bar + server status + live gauges + native Windows 11 caption controls
+        let pal = p();
+        let window_w = ui.ctx().content_rect().width();
+        let compact_rail = window_w < COMPACT_BREAKPOINT;
+        let rail_w = if compact_rail {
+            RAIL_WIDTH_COMPACT
+        } else {
+            RAIL_WIDTH
+        };
+
         egui::Panel::top("enif_titlebar")
             .exact_size(TITLEBAR_HEIGHT)
-            .frame(
-                egui::Frame::NONE
-                    .fill(Palette::BG_CHROME)
-                    .stroke(Stroke::NONE)
-                    .inner_margin(Margin::ZERO),
-            )
+            .frame(Frame::NONE.fill(pal.chrome))
             .show(ui, |ui| {
-                self.draw_titlebar(ui);
+                self.draw_titlebar(ui, rail_w);
             });
 
-        // Refined left navigation rail
         egui::Panel::left("enif_nav_rail")
-            .exact_size(196.0)
+            .exact_size(rail_w)
             .resizable(false)
-            .frame(
-                egui::Frame::NONE
-                    .fill(Palette::BG_CHROME)
-                    .stroke(Stroke::new(1.0, Palette::BORDER_SUBTLE))
-                    .inner_margin(Margin::symmetric(12, 14)),
-            )
+            .frame(Frame::NONE.fill(pal.chrome))
             .show(ui, |ui| {
-                self.draw_nav_rail(ui);
+                self.draw_nav_rail(ui, compact_rail);
             });
 
-        // Main workspace canvas
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::NONE
-                    .fill(Palette::BG_CANVAS)
-                    .inner_margin(Margin::same(14)),
-            )
+            .frame(Frame::NONE.fill(pal.canvas))
             .show(ui, |ui| {
-                // Proactive 1-click Runtime Onboarding Banner whenever llama-server is missing!
-                if self.runtime_binary.is_none() {
-                    self.draw_runtime_onboarding_banner(ui);
-                    ui.add_space(10.0);
-                }
+                let full = ui.max_rect();
+                // Soft inner corner where the canvas meets the chrome (top-left), for a
+                // "sheet on desk" layering.
+                ui.painter().line_segment(
+                    [full.left_top(), full.right_top()],
+                    Stroke::new(1.0, pal.line_soft),
+                );
+                ui.painter().line_segment(
+                    [full.left_top(), full.left_bottom()],
+                    Stroke::new(1.0, pal.line_soft),
+                );
 
-                // Dismissible toast notification
-                if let Some(toast) = self.toast.clone() {
-                    let (fg, bg) = if toast.is_error {
-                        (Palette::RED, Palette::RED_BG)
-                    } else {
-                        (Palette::GREEN_BRIGHT, Palette::GREEN_BG)
-                    };
-                    egui::Frame::NONE
-                        .fill(bg)
-                        .stroke(Stroke::new(1.0, fg.linear_multiply(0.45)))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.label(semibold(&toast.message, 12.0, fg));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.small_button("Dismiss").clicked() {
-                                        self.toast = None;
-                                    }
-                                });
+                self.canvas_size = vec2(
+                    full.width() - metrics::CANVAS_PAD * 2.0,
+                    full.height() - metrics::CANVAS_PAD * 2.0,
+                );
+                ScrollArea::vertical()
+                    .id_salt(("enif_canvas", self.nav))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        Frame::NONE
+                            .inner_margin(Margin::same(metrics::CANVAS_PAD as i8))
+                            .show(ui, |ui| {
+                                ui.set_width(self.canvas_size.x);
+                                ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                                if self.runtime_binary.is_none() && self.nav != NavTab::Hardware {
+                                    self.draw_runtime_onboarding_banner(ui);
+                                    ui.add_space(metrics::GAP);
+                                }
+                                match self.nav {
+                                    NavTab::Server => views::server::draw(self, ui),
+                                    NavTab::Models => views::models::draw(self, ui),
+                                    NavTab::Hardware => views::hardware::draw(self, ui),
+                                    NavTab::Playground => views::playground::draw(self, ui),
+                                }
                             });
-                        });
-                    ui.add_space(10.0);
-                }
-
-                match self.nav {
-                    NavTab::Server => views::server::draw(self, ui),
-                    NavTab::Models => views::models::draw(self, ui),
-                    NavTab::Hardware => views::hardware::draw(self, ui),
-                    NavTab::Playground => views::playground::draw(self, ui),
-                }
+                    });
             });
+
+        self.draw_toast(ui.ctx());
+    }
+
+    /// Height consumed by the onboarding banner (incl. gap) on the current page.
+    pub fn banner_height(&self) -> f32 {
+        if self.runtime_binary.is_none() && self.nav != NavTab::Hardware {
+            BANNER_H + metrics::GAP
+        } else {
+            0.0
+        }
     }
 
     fn draw_runtime_onboarding_banner(&mut self, ui: &mut Ui) {
-        let resolved = self.hardware.resolve_backend(self.config.backend_preference);
+        let pal = p();
+        let resolved = self
+            .hardware
+            .resolve_backend(self.config.backend_preference);
+        let backend = resolved.short_name().to_uppercase();
         let gpu_label = self
             .hardware
             .primary_gpu()
             .map(|g| g.name.clone())
             .unwrap_or_else(|| "CPU".to_string());
 
-        let border_col = if self.runtime_install_progress.is_some() {
-            Palette::ACCENT
-        } else {
-            Palette::AMBER
-        };
-        let bg_col = if self.runtime_install_progress.is_some() {
-            Color32::from_rgb(13, 29, 44)
-        } else {
-            Color32::from_rgb(33, 25, 13)
-        };
+        let (rect, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), BANNER_H), Sense::hover());
+        let painter = ui.painter().clone();
+        painter.rect(
+            rect,
+            CornerRadius::same(metrics::PANEL_RADIUS),
+            pal.surface,
+            Stroke::new(1.0, alpha(pal.accent, 0.38)),
+            StrokeKind::Inside,
+        );
+        // Soft accent wash fading in from the left edge.
+        let wash_w = 340.0_f32.min(rect.width());
+        let mut mesh = egui::Mesh::default();
+        let wr = Rect::from_min_size(rect.min + vec2(1.0, 1.0), vec2(wash_w, rect.height() - 2.0));
+        let c0 = alpha(pal.accent, if pal.dark { 0.10 } else { 0.08 });
+        mesh.colored_vertex(wr.left_top(), c0);
+        mesh.colored_vertex(wr.right_top(), Color32::TRANSPARENT);
+        mesh.colored_vertex(wr.left_bottom(), c0);
+        mesh.colored_vertex(wr.right_bottom(), Color32::TRANSPARENT);
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(1, 3, 2);
+        painter.add(egui::Shape::mesh(mesh));
 
-        egui::Frame::NONE
-            .fill(bg_col)
-            .stroke(Stroke::new(1.0, border_col.linear_multiply(0.55)))
-            .corner_radius(CornerRadius::same(9))
-            .inner_margin(Margin::symmetric(14, 10))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                if let Some((done, total, msg)) = self.runtime_install_progress.clone() {
-                    ui.horizontal(|ui| {
-                        let (ir, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-                        draw_icon(ui.painter(), ir.center(), 14.0, IconKind::Download, Palette::ACCENT);
-                        ui.label(semibold(&msg, 12.5, Palette::TEXT_PRIMARY));
-                        if total > 0 {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let pct = (done as f64 / total as f64) * 100.0;
-                                ui.label(mono(
-                                    format!(
-                                        "{:.0}% · {} / {}",
-                                        pct,
-                                        format_bytes(done),
-                                        format_bytes(total)
-                                    ),
-                                    11.5,
-                                    Palette::ACCENT,
-                                ));
-                            });
-                        }
-                    });
-                    ui.add_space(5.0);
-                    let frac = if total > 0 {
-                        (done as f32 / total as f32).clamp(0.0, 1.0)
-                    } else {
-                        0.08
-                    };
-                    ui.add(ProgressBar::new(frac).desired_height(6.0).fill(Palette::ACCENT));
+        let tile =
+            Rect::from_center_size(pos2(rect.left() + 38.0, rect.center().y), vec2(40.0, 40.0));
+        painter.rect_filled(tile, CornerRadius::same(10), pal.accent_soft);
+        let installing = self.runtime_install_progress.clone();
+        draw_icon(
+            &painter,
+            tile.center(),
+            18.0,
+            if installing.is_some() {
+                IconKind::Download
+            } else {
+                IconKind::Zap
+            },
+            pal.accent,
+        );
+
+        let text_left = tile.right() + 16.0;
+        let actions_w = if installing.is_some() { 320.0 } else { 330.0 };
+        let text_w = (rect.right() - 20.0 - actions_w - text_left).max(200.0);
+
+        let (title, sub) = match &installing {
+            Some((_, _, msg)) => (
+                msg.clone(),
+                format!(
+                    "Enif loads your model automatically as soon as the {backend} runtime is ready."
+                ),
+            ),
+            None => (
+                "Install the inference runtime to start serving".to_string(),
+                format!(
+                    "Detected {gpu_label} — the {backend} build of llama.cpp is recommended. One click, no compiling."
+                ),
+            ),
+        };
+        paint_text_fit(
+            &painter,
+            pos2(text_left, rect.center().y - 9.0),
+            Align2::LEFT_CENTER,
+            &title,
+            semibold_font(type_scale::BODY + 1.0),
+            pal.text,
+            text_w,
+        );
+        paint_text_fit(
+            &painter,
+            pos2(text_left, rect.center().y + 11.0),
+            Align2::LEFT_CENTER,
+            &sub,
+            regular_font(type_scale::LABEL),
+            pal.text_2,
+            text_w,
+        );
+
+        let actions = Rect::from_min_max(
+            pos2(rect.right() - 20.0 - actions_w, rect.top()),
+            pos2(rect.right() - 20.0, rect.bottom()),
+        );
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(actions)
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        match installing {
+            Some((done, total, _)) => {
+                let frac = (total > 0).then(|| (done as f32 / total as f32).clamp(0.0, 1.0));
+                let label = if total > 0 {
+                    format!(
+                        "{:.0}%  ·  {} / {}",
+                        frac.unwrap_or(0.0) * 100.0,
+                        format_bytes(done),
+                        format_bytes(total)
+                    )
                 } else {
-                    ui.horizontal(|ui| {
-                        let (ir, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-                        draw_icon(ui.painter(), ir.center(), 15.0, IconKind::Zap, Palette::AMBER);
-
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 1.0;
-                            ui.label(semibold(
-                                format!(
-                                    "Recommended runtime ready to install: llama.cpp ({})",
-                                    resolved.short_name().to_uppercase()
-                                ),
-                                13.0,
-                                Palette::TEXT_PRIMARY,
-                            ));
-                            ui.label(
-                                RichText::new(format!(
-                                    "Auto-detected {gpu_label} — install the official prebuilt inference engine in one click so models can load immediately."
-                                ))
-                                .color(Palette::TEXT_SECONDARY)
-                                .size(11.5),
-                            );
-                        });
-
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if primary_button(
-                                ui,
-                                &format!("Auto-Install {}", resolved.short_name().to_uppercase()),
-                                vec2(148.0, 28.0),
-                            )
-                            .clicked()
-                            {
-                                self.start_auto_install_runtime();
-                            }
-                            if ui.small_button("Choose Backend…").clicked() {
-                                self.nav = NavTab::Hardware;
-                            }
-                        });
-                    });
+                    "Connecting…".to_string()
+                };
+                child.vertical(|ui| {
+                    ui.set_width(actions_w);
+                    ui.label(
+                        RichText::new(label)
+                            .font(mono_font(type_scale::CAPTION))
+                            .color(pal.text_2),
+                    );
+                    ui.add_space(6.0);
+                    let (bar, _) = ui.allocate_exact_size(vec2(actions_w, 6.0), Sense::hover());
+                    paint_progress(ui, bar, frac, pal.accent, pal.line_soft);
+                });
+            }
+            None => {
+                child.spacing_mut().item_spacing.x = 8.0;
+                if button(
+                    &mut child,
+                    Btn::Primary,
+                    Some(IconKind::Download),
+                    &format!("Install {backend} runtime"),
+                )
+                .clicked()
+                {
+                    self.start_auto_install_runtime();
                 }
-            });
+                if button(&mut child, Btn::Ghost, None, "Choose backend").clicked() {
+                    self.nav = NavTab::Hardware;
+                }
+            }
+        }
     }
 
-    fn draw_titlebar(&mut self, ui: &mut Ui) {
+    fn draw_titlebar(&mut self, ui: &mut Ui, rail_w: f32) {
+        let pal = p();
         let full = ui.max_rect();
         let ppp = ui.ctx().pixels_per_point();
-
-        // Bottom divider hairline along the titlebar.
-        ui.painter().line_segment(
-            [pos2(full.left(), full.bottom() - 0.5), pos2(full.right(), full.bottom() - 0.5)],
-            Stroke::new(1.0, Palette::BORDER_SUBTLE),
-        );
+        let focused = ui.ctx().input(|i| i.viewport().focused.unwrap_or(true));
+        let compact = rail_w < RAIL_WIDTH;
 
         let show_caption = self.custom_chrome || frame::is_custom_frame_active();
         let buttons_left = if show_caption {
-            full.right() - CAPTION_BTNS_TOTAL
+            full.right() - CAPTION_BTN_WIDTH * CAPTION_BTN_COUNT
         } else {
             full.right()
         };
-
         let mut interactive_spans: Vec<(f32, f32)> = Vec::new();
+        let painter = ui.painter().clone();
+        let dim = |c: Color32| if focused { c } else { alpha(c, 0.55) };
 
-        // Left & right titlebar content area (stops cleanly before the Windows 11 caption buttons).
-        let content_rect = Rect::from_min_max(
-            pos2(full.left() + 14.0, full.top()),
-            pos2(buttons_left - 12.0, full.bottom()),
-        );
+        // Brand: emblem + wordmark, centered over the rail when compact.
+        let live = self.server_running;
+        if compact {
+            draw_enif_emblem(
+                &painter,
+                pos2(full.left() + rail_w / 2.0, full.center().y),
+                9.0,
+                live,
+            );
+        } else {
+            draw_enif_emblem(
+                &painter,
+                pos2(full.left() + 26.0, full.center().y),
+                9.0,
+                live,
+            );
+            painter.text(
+                pos2(full.left() + 44.0, full.center().y),
+                Align2::LEFT_CENTER,
+                "Enif",
+                semibold_font(type_scale::TITLE),
+                dim(pal.text),
+            );
+        }
 
+        // Server status capsule aligned with the canvas content column.
+        let capsule_left = full.left() + rail_w + metrics::CANVAS_PAD;
         let mut child = ui.new_child(
             egui::UiBuilder::new()
-                .max_rect(content_rect)
+                .max_rect(Rect::from_min_max(
+                    pos2(capsule_left, full.top()),
+                    pos2(buttons_left - 12.0, full.bottom()),
+                ))
                 .layout(Layout::left_to_right(Align::Center)),
         );
-
-        // Brand emblem + wordmark (draggable title region)
-        let (logo_rect, _) = child.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
-        draw_enif_emblem(child.painter(), logo_rect.center(), 9.5, self.server_running);
-        child.add_space(2.0);
-        child.label(semibold("ENIF", 15.0, Palette::TEXT_PRIMARY));
-        child.add_space(10.0);
-
-        // Interactive cluster 1: Server Power Toggle Pill
-        let btn_resp = if self.server_running {
-            child.add(
-                Button::new(semibold("● Online · Stop", 11.5, Palette::GREEN_BRIGHT))
-                    .fill(Palette::GREEN_BG)
-                    .stroke(Stroke::new(1.0, Palette::GREEN.linear_multiply(0.55)))
-                    .corner_radius(CornerRadius::same(14))
-                    .min_size(vec2(108.0, 26.0)),
+        let time = ui.input(|i| i.time);
+        let host_port = format!("{}:{}", self.config.server.host, self.config.server.port);
+        let (status_txt, status_col) = if self.server_running {
+            ("Serving", pal.green)
+        } else if self.server_error.is_some() {
+            ("Error", pal.red)
+        } else {
+            ("Stopped", pal.text_3)
+        };
+        let status_g = text_galley(
+            &child,
+            status_txt,
+            semibold_font(type_scale::LABEL),
+            dim(pal.text),
+        );
+        let host_g = text_galley(
+            &child,
+            &host_port,
+            mono_font(type_scale::CAPTION),
+            pal.text_3,
+        );
+        let btn_label = if self.server_running {
+            "Stop"
+        } else {
+            "Start server"
+        };
+        let btn_g = text_galley(
+            &child,
+            btn_label,
+            semibold_font(type_scale::LABEL - 0.5),
+            pal.text,
+        );
+        let left_w = 14.0 + 10.0 + status_g.size().x + 8.0 + host_g.size().x + 12.0;
+        let btn_w = 14.0 + 6.0 + btn_g.size().x + 20.0;
+        let cap_h = 30.0;
+        let (cap_rect, _) =
+            child.allocate_exact_size(vec2(left_w + btn_w + 4.0, cap_h), Sense::hover());
+        painter.rect(
+            cap_rect,
+            CornerRadius::same(15),
+            pal.input,
+            Stroke::new(1.0, pal.line),
+            StrokeKind::Inside,
+        );
+        let dot_c = pos2(cap_rect.left() + 15.0, cap_rect.center().y);
+        status_dot(
+            &painter,
+            dot_c,
+            status_col,
+            self.server_running.then_some(time),
+        );
+        if self.server_running {
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+        }
+        let sx = dot_c.x + 10.0;
+        painter.galley(
+            pos2(sx, cap_rect.center().y - status_g.size().y / 2.0),
+            status_g.clone(),
+            dim(pal.text),
+        );
+        painter.galley(
+            pos2(
+                sx + status_g.size().x + 8.0,
+                cap_rect.center().y - host_g.size().y / 2.0,
+            ),
+            host_g,
+            pal.text_3,
+        );
+        let btn_rect = Rect::from_min_max(
+            pos2(cap_rect.left() + left_w, cap_rect.top() + 3.0),
+            pos2(cap_rect.right() - 3.0, cap_rect.bottom() - 3.0),
+        );
+        let btn_resp = ui
+            .interact(btn_rect, Id::unique("enif_server_toggle"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(if self.server_running {
+                "Stop the local API server"
+            } else {
+                "Start the local API server"
+            });
+        let (bfill, bfg) = if self.server_running {
+            (
+                if btn_resp.hovered() {
+                    alpha(pal.red, 0.18)
+                } else {
+                    pal.raised
+                },
+                if btn_resp.hovered() {
+                    pal.red
+                } else {
+                    pal.text
+                },
             )
         } else {
-            child.add(
-                Button::new(semibold("▶ Start Server", 11.5, Color32::WHITE))
-                    .fill(Palette::GREEN)
-                    .stroke(Stroke::new(1.0, Palette::GREEN_BRIGHT))
-                    .corner_radius(CornerRadius::same(14))
-                    .min_size(vec2(108.0, 26.0)),
+            (
+                if btn_resp.hovered() {
+                    pal.accent_fill_hover
+                } else {
+                    pal.accent_fill
+                },
+                pal.on_accent,
             )
         };
-        interactive_spans.push((btn_resp.rect.left() * ppp, btn_resp.rect.right() * ppp));
+        painter.rect_filled(btn_rect, CornerRadius::same(12), bfill);
+        let bx = btn_rect.left() + 10.0;
+        draw_icon(
+            &painter,
+            pos2(bx + 7.0, btn_rect.center().y),
+            10.0,
+            if self.server_running {
+                IconKind::Stop
+            } else {
+                IconKind::Play
+            },
+            bfg,
+        );
+        painter.text(
+            pos2(bx + 20.0, btn_rect.center().y),
+            Align2::LEFT_CENTER,
+            btn_label,
+            semibold_font(type_scale::LABEL - 0.5),
+            bfg,
+        );
+        interactive_spans.push((btn_rect.left() * ppp, btn_rect.right() * ppp));
         if btn_resp.clicked() {
             if self.server_running {
                 self.send(BackendCommand::StopServer);
@@ -654,96 +874,58 @@ impl EnifApp {
             }
         }
 
-        child.add_space(8.0);
-
-        // Interactive cluster 2: Active Endpoint Pill + Copy button
-        let endpoint = self.active_endpoint_v1();
-        let pill_resp = egui::Frame::NONE
-            .fill(Palette::BG_INPUT)
-            .stroke(Stroke::new(
-                1.0,
-                if self.server_running {
-                    Palette::BORDER_HIGHLIGHT
-                } else {
-                    Palette::BORDER_SUBTLE
-                },
-            ))
-            .corner_radius(CornerRadius::same(14))
-            .inner_margin(Margin::symmetric(10, 3))
-            .show(&mut child, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(mono(
-                        &endpoint,
-                        11.5,
-                        if self.server_running {
-                            Palette::TEXT_PRIMARY
-                        } else {
-                            Palette::TEXT_MUTED
-                        },
-                    ));
-                    if ui
-                        .add(
-                            Button::new(semibold("Copy", 10.5, Palette::ACCENT))
-                                .fill(Palette::ACCENT_DIM)
-                                .corner_radius(CornerRadius::same(10))
-                                .min_size(vec2(38.0, 18.0)),
-                        )
-                        .clicked()
-                    {
-                        ui.ctx().copy_text(endpoint.clone());
-                        self.push_toast("Copied OpenAI API endpoint URL", false);
-                    }
-                });
-            })
-            .response;
-        interactive_spans.push((pill_resp.rect.left() * ppp, pill_resp.rect.right() * ppp));
-
-        // Right cluster inside titlebar: live compact VRAM & RAM gauges
-        let compact_gauges = content_rect.width() < 920.0;
-        let gauge_w = if compact_gauges { 134.0 } else { 174.0 };
-        child.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let ram_total = self.hardware.ram_total_bytes.max(1);
-            let ram_used = self.hardware.ram_used_bytes;
-            let ram_ratio = (ram_used as f32 / ram_total as f32).clamp(0.0, 1.0);
-            let ram_text = if compact_gauges {
-                format!("{}/{}", format_gib_short(ram_used), format_gib_short(ram_total))
+        // Right cluster: theme toggle + live VRAM / RAM meters.
+        let mut right = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(Rect::from_min_max(
+                    pos2(cap_rect.right() + 16.0, full.top()),
+                    pos2(buttons_left - 10.0, full.bottom()),
+                ))
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        right.spacing_mut().item_spacing.x = 18.0;
+        let theme_resp = icon_button(
+            &mut right,
+            if self.dark {
+                IconKind::Sun
             } else {
-                format!("{} / {}", format_bytes(ram_used), format_bytes(ram_total))
-            };
-            mini_gauge(ui, "RAM", &ram_text, ram_ratio, Palette::ACCENT, gauge_w);
+                IconKind::Moon
+            },
+            if self.dark {
+                "Switch to light theme"
+            } else {
+                "Switch to dark theme"
+            },
+            30.0,
+        );
+        interactive_spans.push((theme_resp.rect.left() * ppp, theme_resp.rect.right() * ppp));
+        if theme_resp.clicked() {
+            let dark = !self.dark;
+            self.set_dark(ui.ctx(), dark);
+        }
 
-            ui.add_space(12.0);
-
-            let vram_total = self.hardware.total_vram_bytes();
+        let meter_w = if compact { 140.0 } else { 150.0 };
+        let ram_total = self.hardware.ram_total_bytes.max(1);
+        let ram_used = self.hardware.ram_used_bytes;
+        titlebar_meter(
+            &mut right,
+            "RAM",
+            &format!("{} / {}", gib(ram_used), gib(ram_total)),
+            ram_used as f32 / ram_total as f32,
+            meter_w,
+        );
+        let vram_total = self.hardware.total_vram_bytes();
+        if vram_total > 0 {
             let vram_used = self.hardware.used_vram_bytes();
-            if vram_total > 0 {
-                let vram_ratio = (vram_used as f32 / vram_total as f32).clamp(0.0, 1.0);
-                let vram_text = if compact_gauges {
-                    format!(
-                        "{}/{}",
-                        format_gib_short(vram_used),
-                        format_gib_short(vram_total)
-                    )
-                } else {
-                    format!("{} / {}", format_bytes(vram_used), format_bytes(vram_total))
-                };
-                mini_gauge(
-                    ui,
-                    "VRAM",
-                    &vram_text,
-                    vram_ratio,
-                    if vram_ratio > 0.85 {
-                        Palette::AMBER
-                    } else {
-                        Palette::GREEN
-                    },
-                    gauge_w,
-                );
-            }
-        });
+            titlebar_meter(
+                &mut right,
+                "VRAM",
+                &format!("{} / {}", gib(vram_used), gib(vram_total)),
+                vram_used as f32 / vram_total as f32,
+                meter_w,
+            );
+        }
 
-        // Native Windows 11 Minimize / Maximize (Snap Layouts) / Close caption buttons
         if show_caption {
             let max_left = buttons_left + CAPTION_BTN_WIDTH;
             let max_right = buttons_left + 2.0 * CAPTION_BTN_WIDTH;
@@ -753,29 +935,21 @@ impl EnifApp {
                 buttons_left: buttons_left * ppp,
                 max_button: (max_left * ppp, max_right * ppp),
             });
-
             self.draw_caption_buttons(
                 ui,
-                Rect::from_min_max(
-                    pos2(buttons_left, full.top()),
-                    pos2(full.right(), full.bottom()),
-                ),
+                Rect::from_min_max(pos2(buttons_left, full.top()), full.right_bottom()),
             );
         }
     }
 
-    /// Windows 11 caption buttons with authentic Segoe Fluent Icons glyphs, hover washes,
-    /// red close highlight, and native `HTMAXBUTTON` Snap Layouts hover state.
+    /// Windows 11 caption buttons: Segoe Fluent Icons glyphs, Fluent hover/pressed washes,
+    /// red close, inactive-window dimming and native `HTMAXBUTTON` Snap Layouts state.
     fn draw_caption_buttons(&self, ui: &mut Ui, rect: Rect) {
+        let pal = p();
         let ctx = ui.ctx().clone();
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
-        let glyph_col = if focused {
-            Palette::TEXT_PRIMARY
-        } else {
-            Palette::TEXT_MUTED
-        };
-        let icon_font = FontId::new(10.0, FontFamily::Name(theme::ICONS.into()));
+        let glyph_col = if focused { pal.text } else { pal.text_3 };
         let has_icons = theme::has_icon_font(&ctx);
         let (max_hover, max_pressed) = frame::max_button_state();
         let painter = ui.painter_at(rect);
@@ -785,12 +959,10 @@ impl EnifApp {
                 pos2(rect.left() + CAPTION_BTN_WIDTH * i as f32, rect.top()),
                 vec2(CAPTION_BTN_WIDTH, rect.height()),
             );
-
             let (hovered, pressed, clicked) = if kind == "max" && frame::is_custom_frame_active() {
                 (max_hover, max_pressed, false)
             } else {
-                let resp =
-                    ui.interact(r, egui::Id::unique(("enif_caption", kind)), Sense::click());
+                let resp = ui.interact(r, Id::unique(("enif_caption", kind)), Sense::click());
                 (
                     resp.hovered(),
                     resp.is_pointer_button_down_on(),
@@ -798,12 +970,11 @@ impl EnifApp {
                 )
             };
 
-            let close_red = Color32::from_rgb(0xC4, 0x2B, 0x1C);
             let (fill, fg) = match (kind, hovered, pressed) {
-                ("close", true, true) => (Color32::from_rgb(0xA6, 0x24, 0x18), Color32::WHITE),
-                ("close", true, false) => (close_red, Color32::WHITE),
-                (_, true, true) => (Color32::from_rgba_unmultiplied(255, 255, 255, 24), glyph_col),
-                (_, true, false) => (Color32::from_rgba_unmultiplied(255, 255, 255, 16), glyph_col),
+                ("close", true, true) => (CLOSE_RED.gamma_multiply(0.9), Color32::WHITE),
+                ("close", true, false) => (CLOSE_RED, Color32::WHITE),
+                (_, true, true) => (pal.caption_pressed, glyph_col),
+                (_, true, false) => (pal.caption_hover, glyph_col),
                 _ => (Color32::TRANSPARENT, glyph_col),
             };
             painter.rect_filled(r, CornerRadius::ZERO, fill);
@@ -816,9 +987,9 @@ impl EnifApp {
                     "max" => "\u{E922}",
                     _ => "\u{E8BB}",
                 };
-                painter.text(c, Align2::CENTER_CENTER, glyph, icon_font.clone(), fg);
+                painter.text(c, Align2::CENTER_CENTER, glyph, icon_font(10.0), fg);
             } else {
-                let s = Stroke::new(1.1, fg);
+                let s = Stroke::new(1.0, fg);
                 match kind {
                     "min" => {
                         painter.line_segment([c + vec2(-5.0, 0.0), c + vec2(5.0, 0.0)], s);
@@ -826,14 +997,14 @@ impl EnifApp {
                     "max" => {
                         painter.rect_stroke(
                             Rect::from_center_size(c, vec2(10.0, 10.0)),
-                            CornerRadius::same(1),
+                            CornerRadius::same(2),
                             s,
                             StrokeKind::Inside,
                         );
                     }
                     _ => {
-                        painter.line_segment([c + vec2(-4.5, -4.5), c + vec2(4.5, 4.5)], s);
-                        painter.line_segment([c + vec2(4.5, -4.5), c + vec2(-4.5, 4.5)], s);
+                        painter.line_segment([c + vec2(-5.0, -5.0), c + vec2(5.0, 5.0)], s);
+                        painter.line_segment([c + vec2(5.0, -5.0), c + vec2(-5.0, 5.0)], s);
                     }
                 }
             }
@@ -849,236 +1020,396 @@ impl EnifApp {
         }
     }
 
-    fn draw_nav_rail(&mut self, ui: &mut Ui) {
-        ui.set_width(ui.available_width());
-
-        let ready_slots = self
-            .slots
-            .iter()
-            .filter(|s| s.status == SlotStatus::Ready)
-            .count();
-        let active_dl = self
-            .downloads
-            .iter()
-            .filter(|d| {
-                matches!(
-                    d.status,
-                    DownloadStatus::Queued
-                        | DownloadStatus::Downloading
-                        | DownloadStatus::Verifying
-                )
-            })
-            .count();
-
-        ui.label(semibold("HOSTING", 10.0, Palette::TEXT_MUTED));
-        ui.add_space(5.0);
-
-        nav_item(
-            ui,
-            IconKind::Server,
-            "Local Server",
-            (ready_slots > 0).then(|| (ready_slots.to_string(), Palette::GREEN)),
-            self.nav == NavTab::Server,
-            || self.nav = NavTab::Server,
+    fn draw_nav_rail(&mut self, ui: &mut Ui, compact: bool) {
+        let pal = p();
+        let full = ui.max_rect();
+        let pad = if compact { 10.0 } else { 14.0 };
+        let inner = Rect::from_min_max(
+            pos2(full.left() + pad, full.top() + 12.0),
+            pos2(full.right() - pad, full.bottom() - 14.0),
         );
-        nav_item(
-            ui,
-            IconKind::Models,
-            "Models & Hub",
-            if active_dl > 0 {
-                Some((format!("{active_dl}↓"), Palette::ACCENT))
-            } else if !self.local_models.is_empty() {
-                Some((self.local_models.len().to_string(), Palette::TEXT_SECONDARY))
+
+        let ready_slots = self.ready_slot_count();
+        let active_dl = self.active_download_count();
+        let mut y = inner.top();
+
+        let section = |ui: &mut Ui, y: &mut f32, label: &str| {
+            if compact {
+                *y += 8.0;
             } else {
-                None
-            },
-            self.nav == NavTab::Models,
-            || self.nav = NavTab::Models,
-        );
-        nav_item(
-            ui,
-            IconKind::Hardware,
-            "Hardware & Runtime",
-            if self.runtime_binary.is_none() {
-                Some(("!".to_string(), Palette::AMBER))
-            } else {
-                None
-            },
-            self.nav == NavTab::Hardware,
-            || self.nav = NavTab::Hardware,
-        );
+                ui.painter().text(
+                    pos2(inner.left() + 10.0, *y + 8.0),
+                    Align2::LEFT_CENTER,
+                    label,
+                    semibold_font(type_scale::OVERLINE),
+                    pal.text_3,
+                );
+                *y += 24.0;
+            }
+        };
 
-        ui.add_space(14.0);
-        ui.separator();
-        ui.add_space(10.0);
-        ui.label(semibold("UTILITY", 10.0, Palette::TEXT_MUTED));
-        ui.add_space(5.0);
+        section(ui, &mut y, "HOSTING");
+        let items: [(NavTab, IconKind, &str, Pill); 3] = [
+            (
+                NavTab::Server,
+                IconKind::Server,
+                "Local Server",
+                (ready_slots > 0).then(|| (ready_slots.to_string(), pal.green)),
+            ),
+            (
+                NavTab::Models,
+                IconKind::Models,
+                "Models",
+                if active_dl > 0 {
+                    Some((format!("{active_dl}"), pal.accent))
+                } else {
+                    (!self.local_models.is_empty())
+                        .then(|| (self.local_models.len().to_string(), pal.text_3))
+                },
+            ),
+            (
+                NavTab::Hardware,
+                IconKind::Hardware,
+                "Hardware & Runtime",
+                self.runtime_binary
+                    .is_none()
+                    .then(|| ("!".to_string(), pal.amber)),
+            ),
+        ];
+        for (tab, icon, label, pill) in items {
+            if nav_item(
+                ui,
+                &mut y,
+                inner,
+                compact,
+                icon,
+                label,
+                pill,
+                self.nav == tab,
+            ) {
+                self.nav = tab;
+            }
+        }
 
-        nav_item(
+        y += 14.0;
+        ui.painter().line_segment(
+            [pos2(inner.left() + 6.0, y), pos2(inner.right() - 6.0, y)],
+            Stroke::new(1.0, pal.line_soft),
+        );
+        y += 12.0;
+        section(ui, &mut y, "UTILITY");
+        if nav_item(
             ui,
+            &mut y,
+            inner,
+            compact,
             IconKind::Playground,
-            "Quick Playground",
+            "Playground",
             None,
             self.nav == NavTab::Playground,
-            || self.nav = NavTab::Playground,
-        );
+        ) {
+            self.nav = NavTab::Playground;
+        }
 
-        // Bottom hardware & runtime status card
-        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            egui::Frame::NONE
-                .fill(Palette::BG_SURFACE)
-                .stroke(Stroke::new(1.0, Palette::BORDER_SUBTLE))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(10, 9))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    let backend = self
-                        .runtime_binary
-                        .as_ref()
-                        .map(|b| b.backend)
-                        .unwrap_or_else(|| {
-                            self.hardware.resolve_backend(self.config.backend_preference)
-                        });
-                    let gpu_name = self
-                        .hardware
-                        .primary_gpu()
-                        .map(|g| g.name.as_str())
-                        .unwrap_or("CPU Only");
-                    ui.label(
-                        RichText::new(gpu_name)
-                            .color(Palette::TEXT_PRIMARY)
-                            .size(11.5),
-                    );
-                    ui.add_space(2.0);
-                    ui.horizontal(|ui| {
-                        let dot_col = if self.runtime_binary.is_some() {
-                            Palette::GREEN
-                        } else {
-                            Palette::AMBER
-                        };
-                        let (dr, _) = ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
-                        ui.painter().circle_filled(dr.center(), 3.2, dot_col);
-                        ui.label(mono(
-                            format!(
-                                "{} · {}",
-                                backend.short_name().to_uppercase(),
-                                if self.runtime_binary.is_some() {
-                                    "Ready"
-                                } else {
-                                    "Not installed"
-                                }
-                            ),
-                            10.5,
-                            if self.runtime_binary.is_some() {
-                                Palette::ACCENT
+        // Footer: runtime + primary accelerator.
+        let backend = self
+            .runtime_binary
+            .as_ref()
+            .map(|b| b.backend)
+            .unwrap_or_else(|| {
+                self.hardware
+                    .resolve_backend(self.config.backend_preference)
+            });
+        let ready = self.runtime_binary.is_some();
+        let dot_col = if ready { pal.green } else { pal.amber };
+        let gpu_name = self
+            .hardware
+            .primary_gpu()
+            .map(|g| g.name.clone())
+            .unwrap_or_else(|| "CPU only".into());
+        let version = self
+            .runtime_binary
+            .as_ref()
+            .and_then(|b| b.version.clone())
+            .unwrap_or_default();
+        let painter = ui.painter();
+        if compact {
+            let c = pos2(full.center().x, inner.bottom() - 10.0);
+            status_dot(painter, c, dot_col, None);
+            ui.interact(
+                Rect::from_center_size(c, vec2(28.0, 28.0)),
+                Id::unique("enif_rail_footer"),
+                Sense::hover(),
+            )
+            .on_hover_text(format!(
+                "{} runtime · {}",
+                backend.short_name().to_uppercase(),
+                if ready { "ready" } else { "not installed" }
+            ));
+        } else {
+            let top = inner.bottom() - 58.0;
+            painter.line_segment(
+                [
+                    pos2(inner.left() + 6.0, top),
+                    pos2(inner.right() - 6.0, top),
+                ],
+                Stroke::new(1.0, pal.line_soft),
+            );
+            painter.text(
+                pos2(inner.left() + 10.0, top + 16.0),
+                Align2::LEFT_CENTER,
+                "RUNTIME",
+                semibold_font(type_scale::OVERLINE),
+                pal.text_3,
+            );
+            let status = if ready {
+                if version.is_empty() {
+                    format!("{} · ready", backend.short_name().to_uppercase())
+                } else {
+                    format!("{} · {version}", backend.short_name().to_uppercase())
+                }
+            } else {
+                format!("{} · not installed", backend.short_name().to_uppercase())
+            };
+            status_dot(
+                painter,
+                pos2(inner.right() - 14.0, top + 16.0),
+                dot_col,
+                None,
+            );
+            paint_text_fit(
+                painter,
+                pos2(inner.left() + 10.0, top + 34.0),
+                Align2::LEFT_CENTER,
+                &status,
+                semibold_font(type_scale::LABEL),
+                if ready { pal.text } else { pal.amber },
+                inner.width() - 20.0,
+            );
+            paint_text_fit(
+                painter,
+                pos2(inner.left() + 10.0, top + 50.0),
+                Align2::LEFT_CENTER,
+                &gpu_name,
+                regular_font(type_scale::CAPTION),
+                pal.text_3,
+                inner.width() - 20.0,
+            );
+        }
+    }
+
+    fn draw_toast(&mut self, ctx: &egui::Context) {
+        let Some(toast) = self.toast.clone() else {
+            return;
+        };
+        let pal = p();
+        let mut dismiss = false;
+        egui::Area::new(Id::unique("enif_toast"))
+            .order(Order::Foreground)
+            .anchor(Align2::RIGHT_BOTTOM, vec2(-20.0, -20.0))
+            .interactable(true)
+            .show(ctx, |ui| {
+                Frame::NONE
+                    .fill(pal.raised)
+                    .stroke(Stroke::new(1.0, pal.line))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin {
+                        left: 14,
+                        right: 8,
+                        top: 10,
+                        bottom: 10,
+                    })
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 10],
+                        blur: 30,
+                        spread: 0,
+                        color: pal.shadow,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_max_width(TOAST_MAX_W);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            let (col, ic) = if toast.is_error {
+                                (pal.red, IconKind::Warning)
                             } else {
-                                Palette::AMBER
-                            },
-                        ));
+                                (pal.green, IconKind::Check)
+                            };
+                            let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+                            ui.painter()
+                                .circle_filled(r.center(), 11.0, alpha(col, 0.16));
+                            draw_icon(ui.painter(), r.center(), 12.0, ic, col);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&toast.message)
+                                        .font(regular_font(type_scale::BODY))
+                                        .color(pal.text),
+                                )
+                                .wrap(),
+                            );
+                            if icon_button(ui, IconKind::Close, "", 24.0).clicked() {
+                                dismiss = true;
+                            }
+                        });
                     });
-                });
-        });
+            });
+        if dismiss {
+            self.toast = None;
+        }
     }
 }
 
-fn format_gib_short(bytes: u64) -> String {
+/// Height of the first-run runtime banner.
+pub const BANNER_H: f32 = 76.0;
+
+fn gib(bytes: u64) -> String {
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
-    let b = bytes as f64;
-    if b >= GIB {
-        format!("{:.1}G", b / GIB)
-    } else {
-        format!("{:.0}M", b / MIB)
-    }
+    format!("{:.1}", bytes as f64 / GIB)
 }
 
+fn titlebar_meter(ui: &mut Ui, label: &str, value: &str, ratio: f32, width: f32) {
+    let pal = p();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
+    let painter = ui.painter();
+    painter.text(
+        pos2(rect.left(), rect.top() + 7.0),
+        Align2::LEFT_CENTER,
+        label,
+        semibold_font(type_scale::OVERLINE),
+        pal.text_3,
+    );
+    painter.text(
+        pos2(rect.right(), rect.top() + 7.0),
+        Align2::RIGHT_CENTER,
+        format!("{value} GiB"),
+        mono_font(type_scale::CAPTION - 0.5),
+        pal.text_2,
+    );
+    let bar = Rect::from_min_size(pos2(rect.left(), rect.bottom() - 6.0), vec2(width, 3.0));
+    painter.rect_filled(bar, CornerRadius::same(2), pal.line);
+    let r = ratio.clamp(0.0, 1.0);
+    let col = if r > 0.9 {
+        pal.red
+    } else if r > 0.8 {
+        pal.amber
+    } else {
+        pal.text_2
+    };
+    painter.rect_filled(
+        Rect::from_min_size(bar.min, vec2((width * r).max(2.0), 3.0)),
+        CornerRadius::same(2),
+        col,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn nav_item(
     ui: &mut Ui,
+    y: &mut f32,
+    inner: Rect,
+    compact: bool,
     icon: IconKind,
     label: &str,
-    pill: Option<(String, Color32)>,
+    pill: Pill,
     active: bool,
-    mut on_click: impl FnMut(),
-) {
+) -> bool {
+    let pal = p();
+    let h = 36.0;
+    let rect = Rect::from_min_size(pos2(inner.left(), *y), vec2(inner.width(), h));
+    *y += h + 2.0;
+    let resp = ui
+        .interact(rect, Id::unique(("enif_nav", label)), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let resp = if compact {
+        resp.on_hover_text(label)
+    } else {
+        resp
+    };
+    let painter = ui.painter();
     let fill = if active {
-        Palette::BG_ELEVATED
+        if pal.dark { pal.raised } else { pal.surface }
+    } else if resp.hovered() {
+        alpha(pal.hover, 0.7)
     } else {
         Color32::TRANSPARENT
     };
-    let stroke = if active {
-        Stroke::new(1.0, Palette::BORDER)
-    } else {
-        Stroke::NONE
-    };
-
-    let inner_resp = egui::Frame::NONE
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(CornerRadius::same(7))
-        .inner_margin(Margin::symmetric(10, 8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let (icon_rect, _) = ui.allocate_exact_size(vec2(15.0, 15.0), Sense::hover());
-                draw_icon(
-                    ui.painter(),
-                    icon_rect.center(),
-                    14.0,
-                    icon,
-                    if active {
-                        Palette::ACCENT
-                    } else {
-                        Palette::TEXT_MUTED
-                    },
-                );
-                ui.label(semibold(
-                    label,
-                    12.5,
-                    if active {
-                        Palette::TEXT_PRIMARY
-                    } else {
-                        Palette::TEXT_SECONDARY
-                    },
-                ));
-
-                if let Some((text, col)) = pill {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        egui::Frame::NONE
-                            .fill(Color32::from_rgba_unmultiplied(
-                                col.r(),
-                                col.g(),
-                                col.b(),
-                                32,
-                            ))
-                            .stroke(Stroke::new(1.0, col.linear_multiply(0.45)))
-                            .corner_radius(CornerRadius::same(9))
-                            .inner_margin(Margin::symmetric(6, 1))
-                            .show(ui, |ui| {
-                                ui.label(semibold(text, 10.0, col));
-                            });
-                    });
-                }
-            });
-        });
-
-    let rect = inner_resp.response.rect;
+    painter.rect_filled(rect, CornerRadius::same(7), fill);
     if active {
-        // Crisp 3px accent bar on left edge of active nav item.
-        ui.painter().rect_filled(
-            Rect::from_min_max(
-                pos2(rect.left() + 1.0, rect.top() + 7.0),
-                pos2(rect.left() + 4.0, rect.bottom() - 7.0),
-            ),
+        if !pal.dark {
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(7),
+                Stroke::new(1.0, pal.line),
+                StrokeKind::Inside,
+            );
+        }
+        painter.rect_filled(
+            Rect::from_min_size(pos2(rect.left(), rect.center().y - 8.0), vec2(3.0, 16.0)),
             CornerRadius::same(2),
-            Palette::ACCENT,
+            pal.accent,
         );
     }
-
-    if inner_resp.response.interact(Sense::click()).clicked() {
-        on_click();
+    let icon_col = if active {
+        pal.accent
+    } else if resp.hovered() {
+        pal.text
+    } else {
+        pal.text_2
+    };
+    if compact {
+        draw_icon(painter, rect.center(), 16.0, icon, icon_col);
+        if let Some((_, col)) = pill {
+            painter.circle_filled(rect.right_top() + vec2(-10.0, 9.0), 3.5, col);
+        }
+    } else {
+        draw_icon(
+            painter,
+            pos2(rect.left() + 20.0, rect.center().y),
+            15.0,
+            icon,
+            icon_col,
+        );
+        // Trailing indicator: count pill, or a plain attention dot for warnings ("!").
+        let mut trailing_w = 0.0;
+        if let Some((text, col)) = pill {
+            if text == "!" {
+                status_dot(
+                    painter,
+                    pos2(rect.right() - 10.0, rect.center().y),
+                    col,
+                    None,
+                );
+                trailing_w = 14.0;
+            } else {
+                let g = painter.layout_no_wrap(text, semibold_font(type_scale::CAPTION - 0.5), col);
+                let pw = (g.size().x + 12.0).max(20.0);
+                let pr = Rect::from_center_size(
+                    pos2(rect.right() - 10.0 - pw / 2.0, rect.center().y),
+                    vec2(pw, 18.0),
+                );
+                painter.rect_filled(pr, CornerRadius::same(9), alpha(col, 0.16));
+                painter.galley(pr.center() - g.size() / 2.0, g, col);
+                trailing_w = pw + 14.0;
+            }
+        }
+        paint_text_fit(
+            painter,
+            pos2(rect.left() + 38.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            if active {
+                semibold_font(type_scale::BODY)
+            } else {
+                regular_font(type_scale::BODY)
+            },
+            if active || resp.hovered() {
+                pal.text
+            } else {
+                pal.text_2
+            },
+            rect.width() - 38.0 - trailing_w - 4.0,
+        );
     }
-    ui.add_space(3.0);
+    resp.clicked()
 }
 
 impl eframe::App for EnifApp {
@@ -1087,9 +1418,9 @@ impl eframe::App for EnifApp {
         self.draw_ui(ui);
         ui.ctx()
             .request_repaint_after(Duration::from_millis(if self.playground_streaming {
-                33
+                REPAINT_STREAM_MS
             } else {
-                400
+                REPAINT_IDLE_MS
             }));
     }
 }

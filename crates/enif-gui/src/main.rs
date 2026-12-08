@@ -2,6 +2,7 @@
 
 mod app;
 mod backend;
+mod code;
 mod frame;
 #[cfg(all(test, feature = "screenshots"))]
 mod screenshots;

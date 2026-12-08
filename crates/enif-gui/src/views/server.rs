@@ -1,944 +1,913 @@
+//! Local Server: the flagship control center (status, memory slots, throughput, API gateway,
+//! live request inspector).
+
 use eframe::egui::{
-    self, Align, Button, Color32, CornerRadius, Layout, Margin, Rect, RichText, ScrollArea, Sense,
-    Stroke, Ui, pos2, vec2,
+    Align, Align2, Color32, CornerRadius, Layout, Rect, RichText, ScrollArea, Sense, Stroke,
+    StrokeKind, Ui, pos2, vec2,
 };
 use enif_core::format_bytes;
 use enif_runtime::SlotStatus;
+use enif_server::RequestLogEntry;
 
+use super::{format_ms, short_model_name, slot_index};
 use crate::app::{EnifApp, NavTab, SnippetLang};
 use crate::backend::BackendCommand;
-use crate::theme::{Palette, badge, mono, semibold, subcard_frame};
-use crate::widgets::{
-    IconKind, kpi_tile, pill_toggle, primary_button, section_card, segmented_control,
-    segmented_memory_bar, sparkline, subtle_button,
+use crate::code::{Lang, highlight};
+use crate::theme::{
+    alpha, metrics, mono, mono_font, overline, p, regular, regular_font, semibold, semibold_font,
+    slot_color, type_scale,
 };
+use crate::widgets::{
+    Btn, ChartData, FieldOpts, IconKind, MemSeg, area_chart, button, button_sm, copy_button,
+    draw_icon, dropdown, icon_button, menu_item, paint_mem_bar, paint_text_fit, panel_at,
+    panel_header, place, ring, scroll_fade, segmented_h, stat, status_dot, stepper_u16, tag,
+    text_field, text_galley, toggle, vline,
+};
+
+const HERO_H: f32 = 64.0;
+const ROW_A_H: f32 = 440.0;
+const THROUGHPUT_H: f32 = 160.0;
+const INSPECTOR_MIN_H: f32 = 244.0;
+const INSPECTOR_EMPTY_MIN_H: f32 = 150.0;
+const GATEWAY_FRAC: f32 = 0.39;
+const GATEWAY_MIN_W: f32 = 360.0;
+const GATEWAY_MAX_W: f32 = 450.0;
+/// Below this canvas width the columns stack vertically (page scrolls).
+const STACK_BREAKPOINT: f32 = 1000.0;
+const SLOT_ROW_H: f32 = 52.0;
+const VISIBLE_SLOT_ROWS: f32 = 2.0;
+const DETAIL_MIN_TOTAL_W: f32 = 980.0;
+const DETAIL_FRAC: f32 = 0.31;
+const CODE_LINE_H: f32 = 16.5;
 
 pub fn draw(app: &mut EnifApp, ui: &mut Ui) {
     let total_w = ui.available_width();
-    let gap = 10.0;
+    let gap = metrics::GAP;
+    let origin = ui.cursor().min;
 
-    // 1. KPI Hero Strip (4 metric cards for instant 1-second situational awareness)
-    draw_kpi_strip(app, ui, total_w, gap);
-    ui.add_space(10.0);
+    draw_hero(app, ui, total_w);
 
-    // 2. Main Control Row: Loaded Model Slots (left 54%) + API Server & Snippets (right 46%)
-    let left_w = ((total_w - gap) * 0.54).max(320.0);
-    let right_w = (total_w - gap - left_w).max(320.0);
-    let top_h = 286.0;
+    let stacked = total_w < STACK_BREAKPOINT;
+    let gw = if stacked {
+        total_w
+    } else {
+        (total_w * GATEWAY_FRAC).clamp(GATEWAY_MIN_W, GATEWAY_MAX_W)
+    };
+    let lw = if stacked { total_w } else { total_w - gw - gap };
+    let row_a_top = origin.y + HERO_H + gap;
+    let models_h = ROW_A_H - THROUGHPUT_H - gap;
+    let models_rect = Rect::from_min_size(pos2(origin.x, row_a_top), vec2(lw, models_h));
+    let tput_rect = Rect::from_min_size(
+        pos2(origin.x, models_rect.bottom() + gap),
+        vec2(lw, THROUGHPUT_H),
+    );
+    let gateway_rect = if stacked {
+        Rect::from_min_size(pos2(origin.x, tput_rect.bottom() + gap), vec2(gw, ROW_A_H))
+    } else {
+        Rect::from_min_size(pos2(origin.x + lw + gap, row_a_top), vec2(gw, ROW_A_H))
+    };
 
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = gap;
+    panel_at(ui, models_rect, |ui| draw_models_panel(app, ui));
+    panel_at(ui, tput_rect, |ui| draw_throughput_panel(app, ui));
+    panel_at(ui, gateway_rect, |ui| draw_gateway_panel(app, ui));
 
-        ui.allocate_ui_with_layout(
-            vec2(left_w, top_h),
-            Layout::top_down(Align::Min),
-            |ui| {
-                draw_loaded_slots_card(app, ui, top_h);
-            },
-        );
-
-        ui.allocate_ui_with_layout(
-            vec2(right_w, top_h),
-            Layout::top_down(Align::Min),
-            |ui| {
-                draw_server_config_card(app, ui, top_h);
-            },
-        );
+    let insp_top = gateway_rect.bottom().max(tput_rect.bottom()) + gap;
+    let used = insp_top - origin.y;
+    let avail = app.canvas_size.y - app.banner_height() - used;
+    let insp_h = avail.max(if app.request_logs.is_empty() {
+        INSPECTOR_EMPTY_MIN_H
+    } else {
+        INSPECTOR_MIN_H
     });
-
-    ui.add_space(10.0);
-
-    // 3. Full-width Live Request Inspector + Timing Breakdown Drawer
-    draw_request_inspector(app, ui);
+    let insp_rect = Rect::from_min_size(pos2(origin.x, insp_top), vec2(total_w, insp_h));
+    panel_at(ui, insp_rect, |ui| draw_inspector(app, ui));
 }
 
-fn draw_kpi_strip(app: &EnifApp, ui: &mut Ui, total_w: f32, gap: f32) {
-    let tile_w = ((total_w - gap * 3.0) / 4.0).max(160.0);
+// ─────────────────────────────────────────────────────────────────────────────
+// Hero
+// ─────────────────────────────────────────────────────────────────────────────
 
-    let ready_count = app
+fn draw_hero(app: &mut EnifApp, ui: &mut Ui, total_w: f32) {
+    let pal = p();
+    let (rect, _) = ui.allocate_exact_size(vec2(total_w, HERO_H), Sense::hover());
+    let time = ui.input(|i| i.time);
+
+    // Left: overline + status headline + endpoint bar.
+    let painter = ui.painter().clone();
+    painter.text(
+        rect.left_top() + vec2(0.0, 6.0),
+        Align2::LEFT_CENTER,
+        "LOCAL SERVER  ·  OPENAI-COMPATIBLE API",
+        semibold_font(type_scale::OVERLINE),
+        pal.text_3,
+    );
+    let (headline, col) = if app.server_running {
+        ("Serving", pal.green)
+    } else if app.server_error.is_some() {
+        ("Error", pal.red)
+    } else {
+        ("Stopped", pal.text_2)
+    };
+    let line_y = rect.top() + 40.0;
+    status_dot(
+        &painter,
+        pos2(rect.left() + 5.0, line_y),
+        col,
+        app.server_running.then_some(time),
+    );
+    let hg = painter.layout_no_wrap(
+        headline.to_string(),
+        semibold_font(type_scale::DISPLAY),
+        pal.text,
+    );
+    let hx = rect.left() + 18.0;
+    painter.galley(pos2(hx, line_y - hg.size().y / 2.0), hg.clone(), pal.text);
+
+    let bar_left = hx + hg.size().x + 16.0;
+    let endpoint = app.active_endpoint_v1();
+    let left_end = place(
+        ui,
+        Rect::from_min_max(
+            pos2(bar_left, line_y - 15.0),
+            pos2(rect.right(), line_y + 15.0),
+        ),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if app.server_running {
+                let g = text_galley(ui, &endpoint, mono_font(type_scale::LABEL), pal.text);
+                let w = g.size().x + 20.0;
+                let (r, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
+                ui.painter().rect(
+                    r,
+                    CornerRadius::same(metrics::CONTROL_RADIUS),
+                    pal.input,
+                    Stroke::new(1.0, pal.line),
+                    StrokeKind::Inside,
+                );
+                ui.painter().galley(
+                    pos2(r.left() + 10.0, r.center().y - g.size().y / 2.0),
+                    g,
+                    pal.text,
+                );
+                copy_button(ui, "hero_endpoint", &endpoint, "Copy", Btn::Secondary);
+            } else {
+                if button(ui, Btn::Primary, Some(IconKind::Play), "Start server").clicked() {
+                    app.server_error = None;
+                    app.send(BackendCommand::StartServer(app.config.clone()));
+                }
+                if let Some(err) = &app.server_error {
+                    ui.label(regular(err, type_scale::LABEL, pal.red));
+                }
+            }
+            ui.min_rect().right()
+        },
+    );
+
+    // Right: stats separated by hairlines; drop lowest priority ones if space is short.
+    let ready = app.ready_slot_count();
+    let tps: Vec<f64> = app
+        .request_logs
+        .iter()
+        .filter_map(|l| l.tokens_per_sec)
+        .collect();
+    let avg_tps = (!tps.is_empty()).then(|| tps.iter().sum::<f64>() / tps.len() as f64);
+    let ttft = app.request_logs.iter().find_map(|l| l.ttft_ms);
+    let served: u64 = app.slots.iter().map(|s| s.requests_served).sum();
+    let stats: Vec<(&str, String, &str)> = vec![
+        (
+            "Models loaded",
+            format!("{ready} / {}", app.config.server.max_loaded_models),
+            "",
+        ),
+        (
+            "Throughput",
+            avg_tps.map_or("—".into(), |t| format!("{t:.1}")),
+            if avg_tps.is_some() { "tok/s" } else { "" },
+        ),
+        (
+            "First token",
+            ttft.map_or("—".into(), |t| t.to_string()),
+            if ttft.is_some() { "ms" } else { "" },
+        ),
+        ("Requests", served.to_string(), "served"),
+    ];
+    let sep = 28.0;
+    let widths: Vec<f32> = stats
+        .iter()
+        .map(|(l, v, u)| {
+            let lw = text_galley(
+                ui,
+                &l.to_uppercase(),
+                semibold_font(type_scale::OVERLINE),
+                pal.text,
+            )
+            .size()
+            .x;
+            let vw = text_galley(ui, v, semibold_font(type_scale::STAT), pal.text)
+                .size()
+                .x;
+            let uw = if u.is_empty() {
+                0.0
+            } else {
+                text_galley(ui, u, regular_font(type_scale::LABEL), pal.text)
+                    .size()
+                    .x
+                    + 4.0
+            };
+            lw.max(vw + uw)
+        })
+        .collect();
+    let room = rect.right() - left_end - 32.0;
+    let mut count = stats.len();
+    while count > 0 && widths[..count].iter().sum::<f32>() + sep * 2.0 * (count as f32 - 1.0) > room
+    {
+        count -= 1;
+    }
+    let mut x = rect.right();
+    for i in (0..count).rev() {
+        let w = widths[i];
+        let r = Rect::from_min_size(pos2(x - w, rect.top() + 12.0), vec2(w, 46.0));
+        let (label, value, unit) = &stats[i];
+        place(ui, r, Layout::top_down(Align::Min), |ui| {
+            stat(ui, label, value, unit, pal.text);
+        });
+        x -= w;
+        if i > 0 {
+            x -= sep;
+            vline(&painter, x, rect.top() + 14.0, rect.bottom() - 4.0);
+            x -= sep;
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Models in memory (VRAM map + slots + quick load)
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn draw_models_panel(app: &mut EnifApp, ui: &mut Ui) {
+    let pal = p();
+    let max_slots = app.config.server.max_loaded_models;
+    let has_slots = !app.slots.is_empty();
+    panel_header(
+        ui,
+        "Models in memory",
+        Some(&format!("{} of {max_slots} slots", app.slots.len())),
+        |ui| {
+            if has_slots && button_sm(ui, Btn::Ghost, Some(IconKind::Eject), "Unload all").clicked()
+            {
+                app.send(BackendCommand::UnloadAll);
+            }
+        },
+    );
+    ui.add_space(10.0);
+
+    // GPU memory map.
+    let total = app.hardware.total_vram_bytes();
+    let used = app.hardware.used_vram_bytes();
+    let w = ui.available_width();
+    let (bar, _) = ui.allocate_exact_size(vec2(w, 14.0), Sense::hover());
+    let mut segs: Vec<MemSeg> = app
         .slots
         .iter()
-        .filter(|s| s.status == SlotStatus::Ready)
-        .count();
-    let tps_series: Vec<f64> = app
+        .enumerate()
+        .map(|(i, s)| MemSeg {
+            bytes: s.estimated_vram_bytes,
+            color: slot_color(i),
+        })
+        .collect();
+    let slot_sum: u64 = app.slots.iter().map(|s| s.estimated_vram_bytes).sum();
+    let other = used.saturating_sub(slot_sum);
+    if other > 0 {
+        segs.push(MemSeg {
+            bytes: other,
+            color: pal.text_4,
+        });
+    }
+    paint_mem_bar(ui.painter(), bar, &segs, total);
+    ui.add_space(7.0);
+    let free = total.saturating_sub(used.max(slot_sum));
+    let (cap, _) = ui.allocate_exact_size(vec2(w, 14.0), Sense::hover());
+    let painter = ui.painter();
+    if total > 0 {
+        let left = format!(
+            "GPU memory  {} of {}",
+            format_bytes(used.max(slot_sum)),
+            format_bytes(total)
+        );
+        painter.text(
+            cap.left_center(),
+            Align2::LEFT_CENTER,
+            left,
+            regular_font(type_scale::CAPTION),
+            pal.text_2,
+        );
+        let mut rx = cap.right();
+        let free_txt = format!("{} free", format_bytes(free));
+        let fg = painter.layout_no_wrap(free_txt, mono_font(type_scale::CAPTION), pal.text_2);
+        rx -= fg.size().x;
+        painter.galley(pos2(rx, cap.center().y - fg.size().y / 2.0), fg, pal.text_2);
+        // hatched legend swatch for free headroom
+        let sw = Rect::from_center_size(pos2(rx - 10.0, cap.center().y), vec2(9.0, 9.0));
+        painter.rect(
+            sw,
+            CornerRadius::same(2),
+            pal.input,
+            Stroke::new(1.0, pal.line_strong),
+            StrokeKind::Inside,
+        );
+        if other > 0 {
+            rx = sw.left() - 14.0;
+            let og = painter.layout_no_wrap(
+                format!("{} other", format_bytes(other)),
+                mono_font(type_scale::CAPTION),
+                pal.text_3,
+            );
+            rx -= og.size().x;
+            painter.galley(pos2(rx, cap.center().y - og.size().y / 2.0), og, pal.text_3);
+            let sw2 = Rect::from_center_size(pos2(rx - 10.0, cap.center().y), vec2(9.0, 9.0));
+            painter.rect_filled(sw2, CornerRadius::same(2), pal.text_4);
+        }
+    } else {
+        painter.text(
+            cap.left_center(),
+            Align2::LEFT_CENTER,
+            "No discrete GPU detected — models run on CPU",
+            regular_font(type_scale::CAPTION),
+            pal.text_2,
+        );
+    }
+    ui.add_space(10.0);
+
+    // Slot rows.
+    let list_h = SLOT_ROW_H * VISIBLE_SLOT_ROWS;
+    let mut unload: Option<String> = None;
+    let mut preset: Option<String> = None;
+    let row_w = ui.available_width();
+    let (list_rect, _) = ui.allocate_exact_size(vec2(row_w, list_h), Sense::hover());
+    place(ui, list_rect, Layout::top_down(Align::Min), |ui| {
+        if app.slots.is_empty() {
+            let r = ui.max_rect();
+            let painter = ui.painter();
+            painter.rect_stroke(
+                r.shrink(1.0),
+                CornerRadius::same(8),
+                Stroke::new(1.0, pal.line),
+                StrokeKind::Inside,
+            );
+            let title = "No models in memory";
+            let hint = if app.runtime_binary.is_none() {
+                "Pick a model below — Enif installs the runtime, then loads it."
+            } else if app.config.server.jit_load {
+                "Load one below, or call the API with a local model id to load it on demand."
+            } else {
+                "Load a local model below, or get one from Models."
+            };
+            painter.text(
+                pos2(r.center().x, r.center().y - 9.0),
+                Align2::CENTER_CENTER,
+                title,
+                semibold_font(type_scale::BODY),
+                pal.text,
+            );
+            paint_text_fit(
+                painter,
+                pos2(r.center().x, r.center().y + 11.0),
+                Align2::CENTER_CENTER,
+                hint,
+                regular_font(type_scale::LABEL),
+                pal.text_3,
+                r.width() - 24.0,
+            );
+            return;
+        }
+        ScrollArea::vertical()
+            .id_salt("slot_rows")
+            .max_height(list_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (i, slot) in app.slots.iter().enumerate() {
+                    let (r, resp) = ui.allocate_exact_size(
+                        vec2(ui.available_width(), SLOT_ROW_H),
+                        Sense::hover(),
+                    );
+                    let painter = ui.painter();
+                    if resp.hovered() {
+                        painter.rect_filled(r, CornerRadius::same(6), alpha(pal.hover, 0.5));
+                    }
+                    if i > 0 {
+                        painter.line_segment(
+                            [r.left_top(), r.right_top()],
+                            Stroke::new(1.0, pal.line_soft),
+                        );
+                    }
+                    let col = slot_color(i);
+                    // Memory ring: slot share of total VRAM.
+                    let frac = if total > 0 {
+                        slot.estimated_vram_bytes as f32 / total as f32
+                    } else {
+                        0.0
+                    };
+                    let rc = pos2(r.left() + 20.0, r.center().y);
+                    ring(painter, rc, 14.0, 3.5, frac, col);
+                    painter.text(
+                        rc,
+                        Align2::CENTER_CENTER,
+                        format!("{:.0}%", frac * 100.0),
+                        semibold_font(type_scale::CAPTION - 1.5),
+                        pal.text_2,
+                    );
+
+                    let actions_w = 92.0;
+                    let tx = r.left() + 46.0;
+                    let text_w = r.right() - actions_w - tx - 8.0;
+                    let (status_col, status_txt) = match &slot.status {
+                        SlotStatus::Ready => (pal.green, "Ready"),
+                        SlotStatus::Loading => (pal.amber, "Loading"),
+                        SlotStatus::Unloading => (pal.text_3, "Unloading"),
+                        SlotStatus::Error(_) => (pal.red, "Error"),
+                    };
+                    // Drop lower-priority meta (port, backend) before eliding the name.
+                    let name_font = semibold_font(type_scale::BODY);
+                    let natural = painter
+                        .layout_no_wrap(
+                            short_model_name(&slot.model_id).to_string(),
+                            name_font.clone(),
+                            pal.text,
+                        )
+                        .size()
+                        .x;
+                    let size_txt = format_bytes(slot.estimated_vram_bytes);
+                    let backend_txt = slot.backend.short_name().to_uppercase();
+                    let candidates = [
+                        format!("{size_txt}  ·  {backend_txt}  ·  :{}", slot.port),
+                        format!("{size_txt}  ·  {backend_txt}"),
+                        size_txt.clone(),
+                    ];
+                    let mut mg = painter.layout_no_wrap(
+                        candidates[2].clone(),
+                        mono_font(type_scale::CAPTION),
+                        pal.text_3,
+                    );
+                    for cand in &candidates {
+                        let g = painter.layout_no_wrap(
+                            cand.clone(),
+                            mono_font(type_scale::CAPTION),
+                            pal.text_3,
+                        );
+                        if text_w - g.size().x - 16.0 >= natural {
+                            mg = g;
+                            break;
+                        }
+                    }
+                    let name_w = (text_w - mg.size().x - 16.0).max(80.0);
+                    paint_text_fit(
+                        painter,
+                        pos2(tx, r.center().y - 9.0),
+                        Align2::LEFT_CENTER,
+                        short_model_name(&slot.model_id),
+                        semibold_font(type_scale::BODY),
+                        pal.text,
+                        name_w,
+                    );
+                    painter.galley(
+                        pos2(
+                            r.right() - actions_w - 8.0 - mg.size().x,
+                            r.center().y - 9.0 - mg.size().y / 2.0,
+                        ),
+                        mg,
+                        pal.text_3,
+                    );
+                    // Second line: status + preset pills.
+                    let y2 = r.center().y + 10.0;
+                    status_dot(painter, pos2(tx + 3.5, y2), status_col, None);
+                    let sg = painter.layout_no_wrap(
+                        status_txt.into(),
+                        semibold_font(type_scale::CAPTION),
+                        status_col,
+                    );
+                    let mut px = tx + 12.0;
+                    painter.galley(pos2(px, y2 - sg.size().y / 2.0), sg.clone(), status_col);
+                    px += sg.size().x + 10.0;
+                    let pills = preset_pills(&slot.preset);
+                    for pill in pills {
+                        let g = painter.layout_no_wrap(
+                            pill,
+                            mono_font(type_scale::CAPTION - 1.0),
+                            pal.text_2,
+                        );
+                        let pw = g.size().x + 10.0;
+                        if px + pw > r.right() - actions_w - 8.0 {
+                            break;
+                        }
+                        let pr = Rect::from_min_size(pos2(px, y2 - 8.0), vec2(pw, 16.0));
+                        painter.rect_filled(pr, CornerRadius::same(4), pal.raised);
+                        painter.galley(
+                            pos2(pr.left() + 5.0, pr.center().y - g.size().y / 2.0),
+                            g,
+                            pal.text_2,
+                        );
+                        px += pw + 5.0;
+                    }
+
+                    let ar = Rect::from_min_max(
+                        pos2(r.right() - actions_w, r.top()),
+                        pos2(r.right() - 4.0, r.bottom()),
+                    );
+                    let mut child = ui.new_child(
+                        eframe::egui::UiBuilder::new()
+                            .max_rect(ar)
+                            .layout(Layout::right_to_left(Align::Center)),
+                    );
+                    child.spacing_mut().item_spacing.x = 4.0;
+                    child.push_id(i, |ui| {
+                        if icon_button(ui, IconKind::Eject, "Unload from memory", 28.0).clicked() {
+                            unload = Some(slot.model_id.clone());
+                        }
+                        if icon_button(ui, IconKind::Sliders, "Edit load preset", 28.0).clicked() {
+                            preset = Some(slot.model_id.clone());
+                        }
+                    });
+                }
+            });
+    });
+    if let Some(id) = unload {
+        app.send(BackendCommand::UnloadModel(id));
+    }
+    if let Some(id) = preset {
+        app.selected_preset_target = Some(id);
+        app.nav = NavTab::Hardware;
+    }
+
+    ui.add_space(10.0);
+
+    // Quick load bar.
+    let load_label = if app.runtime_binary.is_none() {
+        "Install & load"
+    } else {
+        "Load"
+    };
+    let btn_w = if app.runtime_binary.is_none() {
+        136.0
+    } else {
+        86.0
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let dd_w = ui.available_width() - btn_w - 8.0;
+        let selected = app
+            .quick_load_model_id
+            .as_deref()
+            .map(short_model_name)
+            .unwrap_or("Choose a local model…")
+            .to_string();
+        let mut pick: Option<String> = None;
+        dropdown(ui, &selected, dd_w, |ui| {
+            if app.local_models.is_empty() {
+                ui.label(regular(
+                    "No local models yet — open Models to get one.",
+                    type_scale::LABEL,
+                    pal.text_3,
+                ));
+            }
+            for m in &app.local_models {
+                let meta = format!("{} · {}", m.quant_display(), format_bytes(m.total_bytes));
+                if menu_item(
+                    ui,
+                    short_model_name(&m.id),
+                    &meta,
+                    app.quick_load_model_id.as_deref() == Some(m.id.as_str()),
+                )
+                .clicked()
+                {
+                    pick = Some(m.id.clone());
+                }
+            }
+        });
+        if let Some(id) = pick {
+            app.quick_load_model_id = Some(id);
+        }
+        let enabled = app.quick_load_model_id.is_some();
+        let resp = ui
+            .add_enabled_ui(enabled, |ui| {
+                crate::widgets::button_h(
+                    ui,
+                    Btn::Primary,
+                    Some(if app.runtime_binary.is_none() {
+                        IconKind::Download
+                    } else {
+                        IconKind::Play
+                    }),
+                    load_label,
+                    metrics::CONTROL_H,
+                    btn_w,
+                )
+            })
+            .inner;
+        if resp.clicked()
+            && let Some(id) = app.quick_load_model_id.clone()
+        {
+            app.load_model_by_id(&id);
+        }
+    });
+}
+
+fn preset_pills(preset: &enif_core::LoadPreset) -> Vec<String> {
+    let mut v = Vec::new();
+    v.push(match preset.gpu_layers {
+        None => "GPU all".to_string(),
+        Some(0) => "CPU".to_string(),
+        Some(n) => format!("GPU {n}L"),
+    });
+    v.push(format!("ctx {}K", preset.context_length / 1024));
+    if preset.flash_attention {
+        v.push("FA".into());
+    }
+    v.push(if preset.kv_cache_k == preset.kv_cache_v {
+        format!("KV {}", preset.kv_cache_k.cli_value())
+    } else {
+        format!(
+            "KV {}/{}",
+            preset.kv_cache_k.cli_value(),
+            preset.kv_cache_v.cli_value()
+        )
+    });
+    v
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Throughput chart
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn draw_throughput_panel(app: &EnifApp, ui: &mut Ui) {
+    let pal = p();
+    let series: Vec<&RequestLogEntry> = app
         .request_logs
         .iter()
         .rev()
-        .filter_map(|l| l.tokens_per_sec)
+        .filter(|l| l.tokens_per_sec.is_some())
         .collect();
-    let avg_tps = if tps_series.is_empty() {
-        None
-    } else {
-        Some(tps_series.iter().sum::<f64>() / tps_series.len() as f64)
-    };
-    let latest_ttft = app.request_logs.iter().find_map(|l| l.ttft_ms);
+    let values: Vec<f64> = series.iter().filter_map(|l| l.tokens_per_sec).collect();
+    let bars: Vec<f64> = series
+        .iter()
+        .map(|l| l.completion_tokens.unwrap_or(0) as f64)
+        .collect();
 
-    let vram_total = app.hardware.total_vram_bytes();
-    let vram_used = app.hardware.used_vram_bytes();
-    let vram_pct = if vram_total > 0 {
-        (vram_used as f64 / vram_total as f64) * 100.0
-    } else {
-        0.0
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), 22.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(semibold("Throughput", type_scale::TITLE - 1.0, pal.text));
+            ui.label(regular(
+                "generation speed per request",
+                type_scale::LABEL,
+                pal.text_3,
+            ));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                legend(ui, "completion tokens", alpha(pal.text_2, 0.45), true);
+                ui.add_space(8.0);
+                legend(ui, "tok/s", pal.accent, false);
+            });
+        },
+    );
+    ui.add_space(8.0);
+    let fmt_time = |l: Option<&&RequestLogEntry>| {
+        l.map(|e| {
+            e.timestamp
+                .with_timezone(&chrono::Local)
+                .format("%H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_default()
     };
+    let first = fmt_time(series.first());
+    let last = fmt_time(series.last());
+    let size = vec2(ui.available_width(), ui.available_height());
+    area_chart(
+        ui,
+        size,
+        &ChartData {
+            values: &values,
+            bars: &bars,
+            color: pal.accent,
+            bar_color: pal.text_2,
+            unit: "tok/s",
+            x_labels: (&first, &last),
+        },
+    );
+}
 
+fn legend(ui: &mut Ui, label: &str, color: Color32, block: bool) {
+    let pal = p();
+    ui.label(regular(label, type_scale::CAPTION, pal.text_3));
+    let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+    if block {
+        ui.painter().rect_filled(
+            Rect::from_center_size(r.center(), vec2(6.0, 10.0)),
+            CornerRadius::same(1),
+            color,
+        );
+    } else {
+        ui.painter()
+            .line_segment([r.left_center(), r.right_center()], Stroke::new(2.0, color));
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// API gateway
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn draw_gateway_panel(app: &mut EnifApp, ui: &mut Ui) {
+    let pal = p();
+    panel_header(ui, "API gateway", None, |ui| {
+        if button_sm(
+            ui,
+            Btn::Secondary,
+            Some(IconKind::Refresh),
+            "Apply & restart",
+        )
+        .on_hover_text("Save network settings and restart the server")
+        .clicked()
+        {
+            app.save_and_restart_server();
+        }
+    });
+    ui.add_space(12.0);
+    ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
+
+    // Row 1: bind + port.
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = gap;
-
-        // Tile 1: Server Status
-        kpi_tile(
+        let mut is_lan = app.config.server.host == "0.0.0.0";
+        if segmented_h(
             ui,
-            tile_w,
-            IconKind::Server,
-            "API SERVER",
-            if app.server_running { "ONLINE" } else { "STOPPED" },
-            &format!(
-                "{}:{} · {}",
-                app.config.server.host,
-                app.config.server.port,
-                if app.config.server.jit_load {
-                    "JIT On"
-                } else {
-                    "JIT Off"
-                }
-            ),
-            if app.server_running {
-                Palette::GREEN
-            } else {
-                Palette::TEXT_MUTED
-            },
-            |ui| {
-                let auth = app
-                    .config
-                    .server
-                    .api_key
-                    .as_deref()
-                    .is_some_and(|k| !k.trim().is_empty());
-                badge(
-                    ui,
-                    if auth { "KEY AUTH" } else { "OPEN" },
-                    if auth {
-                        Palette::AMBER
-                    } else {
-                        Palette::ACCENT
-                    },
-                    if auth {
-                        Palette::AMBER_BG
-                    } else {
-                        Palette::ACCENT_DIM
-                    },
-                );
-            },
-        );
-
-        // Tile 2: Loaded Slots
-        let total_reqs: u64 = app.slots.iter().map(|s| s.requests_served).sum();
-        kpi_tile(
-            ui,
-            tile_w,
-            IconKind::Layers,
-            "MODEL SLOTS",
-            &format!("{ready_count} / {}", app.config.server.max_loaded_models),
-            &format!(
-                "{} local models · {total_reqs} reqs served",
-                app.local_models.len()
-            ),
-            if ready_count > 0 {
-                Palette::PURPLE
-            } else {
-                Palette::TEXT_SECONDARY
-            },
-            |ui| {
-                // Slot indicator dots
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    for i in 0..app.config.server.max_loaded_models.min(6) {
-                        let col = if i < app.slots.len() {
-                            Palette::SLOT_COLORS[i % Palette::SLOT_COLORS.len()]
-                        } else {
-                            Palette::BORDER
-                        };
-                        let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-                        ui.painter().circle_filled(r.center(), 3.6, col);
-                    }
-                });
-            },
-        );
-
-        // Tile 3: Live Throughput + Sparkline
-        let tps_big = avg_tps
-            .map(|t| format!("{t:.1} t/s"))
-            .unwrap_or_else(|| "—".into());
-        let ttft_sub = latest_ttft
-            .map(|ms| format!("Last TTFT {ms}ms · {} requests", app.request_logs.len()))
-            .unwrap_or_else(|| format!("{} requests logged", app.request_logs.len()));
-        kpi_tile(
-            ui,
-            tile_w,
-            IconKind::Zap,
-            "THROUGHPUT",
-            &tps_big,
-            &ttft_sub,
-            Palette::ACCENT,
-            |ui| {
-                if tps_series.len() >= 2 {
-                    sparkline(ui, &tps_series, Palette::ACCENT, vec2(74.0, 22.0));
-                }
-            },
-        );
-
-        // Tile 4: GPU VRAM Allocation + Segmented Bar
-        let vram_big = if vram_total > 0 {
-            format!("{vram_pct:.0}%")
-        } else {
-            "CPU".into()
-        };
-        let vram_sub = if vram_total > 0 {
-            format!("{} / {}", format_bytes(vram_used), format_bytes(vram_total))
-        } else {
-            "No discrete GPU detected".into()
-        };
-        kpi_tile(
-            ui,
-            tile_w,
-            IconKind::Gauge,
-            "GPU VRAM",
-            &vram_big,
-            &vram_sub,
-            if vram_pct > 85.0 {
-                Palette::AMBER
-            } else {
-                Palette::GREEN
-            },
-            |ui| {
-                if vram_total > 0 {
-                    let mut segs: Vec<(u64, Color32, &str)> = app
-                        .slots
-                        .iter()
-                        .enumerate()
-                        .map(|(i, s)| {
-                            (
-                                s.estimated_vram_bytes,
-                                Palette::SLOT_COLORS[i % Palette::SLOT_COLORS.len()],
-                                s.model_id.as_str(),
-                            )
-                        })
-                        .collect();
-                    if segs.is_empty() && vram_used > 0 {
-                        segs.push((vram_used, Palette::GREEN, "System"));
-                    }
-                    ui.allocate_ui(vec2(78.0, 12.0), |ui| {
-                        segmented_memory_bar(ui, &segs, vram_total, 8.0);
-                    });
-                }
-            },
-        );
-    });
-}
-
-fn draw_loaded_slots_card(app: &mut EnifApp, ui: &mut Ui, height: f32) {
-    section_card(ui, Some(height), |ui| {
-        ui.horizontal(|ui| {
-            ui.label(semibold("Loaded Model Slots", 14.0, Palette::TEXT_PRIMARY));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if !app.slots.is_empty()
-                    && ui
-                        .add(
-                            Button::new(RichText::new("Unload All").color(Palette::RED).size(11.5))
-                                .fill(Palette::RED_BG)
-                                .stroke(Stroke::new(1.0, Palette::RED.linear_multiply(0.4)))
-                                .corner_radius(CornerRadius::same(6)),
-                        )
-                        .clicked()
-                {
-                    app.send(BackendCommand::UnloadAll);
-                }
-
-                if subtle_button(ui, "Models & Hub").clicked() {
-                    app.nav = NavTab::Models;
-                }
-            });
-        });
-
-        ui.add_space(8.0);
-
-        // Quick-load model bar
-        ui.horizontal(|ui| {
-            let selected_label = app
-                .quick_load_model_id
-                .as_deref()
-                .unwrap_or("Select a local GGUF model to load…");
-            let load_btn_w = if app.runtime_binary.is_none() {
-                118.0
-            } else {
-                82.0
-            };
-            let combo_w = (ui.available_width() - load_btn_w - 8.0).max(150.0);
-
-            egui::ComboBox::from_id_salt("quick_load_combo")
-                .width(combo_w)
-                .selected_text(truncate_str(selected_label, 48))
-                .show_ui(ui, |ui| {
-                    if app.local_models.is_empty() {
-                        ui.label(
-                            RichText::new("No local .gguf files found — open Models & Hub to pull or import.")
-                                .color(Palette::TEXT_MUTED),
-                        );
-                    } else {
-                        for m in &app.local_models {
-                            let label = format!(
-                                "{}  [{} · {}]",
-                                m.id,
-                                m.quant_display(),
-                                format_bytes(m.total_bytes)
-                            );
-                            if ui
-                                .selectable_label(
-                                    app.quick_load_model_id.as_deref() == Some(m.id.as_str()),
-                                    label,
-                                )
-                                .clicked()
-                            {
-                                app.quick_load_model_id = Some(m.id.clone());
-                            }
-                        }
-                    }
-                });
-
-            let can_load = app.quick_load_model_id.is_some();
-            let btn_text = if app.runtime_binary.is_none() {
-                "Install & Load"
-            } else {
-                "Load"
-            };
-            if ui
-                .add_enabled(
-                    can_load,
-                    Button::new(semibold(btn_text, 12.0, Color32::WHITE))
-                        .fill(Palette::ACCENT_SOLID)
-                        .stroke(Stroke::new(1.0, Palette::ACCENT))
-                        .corner_radius(CornerRadius::same(7))
-                        .min_size(vec2(load_btn_w, 27.0)),
-                )
-                .clicked()
-                && let Some(id) = app.quick_load_model_id.clone()
-            {
-                app.load_model_by_id(&id);
-            }
-        });
-
-        ui.add_space(8.0);
-
-        let mut unload_target: Option<String> = None;
-        let mut edit_preset_for: Option<String> = None;
-
-        ScrollArea::vertical()
-            .id_salt("loaded_slots_scroll")
-            .max_height((height - 108.0).max(110.0))
-            .show(ui, |ui| {
-                if app.slots.is_empty() {
-                    subcard_frame().show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(22.0);
-                            ui.label(semibold("No models loaded in VRAM", 13.5, Palette::TEXT_PRIMARY));
-                            ui.add_space(4.0);
-                            let hint = if app.runtime_binary.is_none() {
-                                "Click Install & Load above — Enif will auto-install llama.cpp and spin up the model."
-                            } else if app.config.server.jit_load {
-                                "Pick a model above, or send an OpenAI API request with a local model ID to JIT auto-load."
-                            } else {
-                                "Pick a local GGUF model above or visit Models & Hub to pull one from Hugging Face."
-                            };
-                            ui.label(RichText::new(hint).color(Palette::TEXT_SECONDARY).size(12.0));
-                            ui.add_space(22.0);
-                        });
-                    });
-                } else {
-                    for (idx, slot) in app.slots.iter().enumerate() {
-                        let slot_accent = Palette::SLOT_COLORS[idx % Palette::SLOT_COLORS.len()];
-                        let resp = subcard_frame().show(ui, |ui| {
-                            let card_w = ui.available_width();
-                            ui.set_width(card_w);
-                            let actions_w = 122.0;
-                            let info_w = (card_w - actions_w - 8.0).max(160.0);
-                            let max_id_chars = ((info_w - 140.0) / 7.2).max(14.0) as usize;
-
-                            ui.horizontal(|ui| {
-                                ui.allocate_ui_with_layout(
-                                    vec2(info_w, 22.0),
-                                    Layout::left_to_right(Align::Center),
-                                    |ui| {
-                                        let (dot_col, status_txt) = match &slot.status {
-                                            SlotStatus::Ready => (Palette::GREEN_BRIGHT, "READY"),
-                                            SlotStatus::Loading => (Palette::AMBER, "LOADING"),
-                                            SlotStatus::Unloading => {
-                                                (Palette::TEXT_MUTED, "UNLOADING")
-                                            }
-                                            SlotStatus::Error(_) => (Palette::RED, "ERROR"),
-                                        };
-                                        badge(
-                                            ui,
-                                            status_txt,
-                                            dot_col,
-                                            match &slot.status {
-                                                SlotStatus::Ready => Palette::GREEN_BG,
-                                                SlotStatus::Loading => Palette::AMBER_BG,
-                                                SlotStatus::Error(_) => Palette::RED_BG,
-                                                SlotStatus::Unloading => Palette::BG_INPUT,
-                                            },
-                                        );
-                                        ui.label(semibold(
-                                            truncate_str(&slot.model_id, max_id_chars),
-                                            13.0,
-                                            Palette::TEXT_PRIMARY,
-                                        ))
-                                        .on_hover_text(&slot.model_id);
-                                        badge(
-                                            ui,
-                                            &slot.backend.short_name().to_uppercase(),
-                                            Palette::ACCENT,
-                                            Palette::ACCENT_DIM,
-                                        );
-                                    },
-                                );
-
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui
-                                        .add(
-                                            Button::new(
-                                                RichText::new("Unload")
-                                                    .color(Palette::RED)
-                                                    .size(11.5),
-                                            )
-                                            .fill(Palette::RED_BG)
-                                            .corner_radius(CornerRadius::same(6)),
-                                        )
-                                        .clicked()
-                                    {
-                                        unload_target = Some(slot.model_id.clone());
-                                    }
-                                    if subtle_button(ui, "Preset").clicked() {
-                                        edit_preset_for = Some(slot.model_id.clone());
-                                    }
-                                });
-                            });
-
-                            ui.add_space(5.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(mono(slot.preset.summary(), 11.0, Palette::TEXT_SECONDARY));
-                                ui.label(RichText::new("·").color(Palette::TEXT_MUTED));
-                                ui.label(mono(
-                                    format!("Est. {}", format_bytes(slot.estimated_vram_bytes)),
-                                    11.0,
-                                    Palette::TEXT_PRIMARY,
-                                ));
-                                ui.label(RichText::new("·").color(Palette::TEXT_MUTED));
-                                ui.label(mono(
-                                    format!("{} reqs", slot.requests_served),
-                                    11.0,
-                                    Palette::TEXT_SECONDARY,
-                                ));
-                                ui.label(RichText::new("·").color(Palette::TEXT_MUTED));
-                                ui.label(mono(
-                                    format!(":{}", slot.port),
-                                    11.0,
-                                    Palette::TEXT_MUTED,
-                                ));
-                            });
-                        });
-
-                        // Color-coded left slot stripe matching the GPU VRAM bar!
-                        let r = resp.response.rect;
-                        ui.painter().rect_filled(
-                            Rect::from_min_max(
-                                pos2(r.left() + 1.0, r.top() + 6.0),
-                                pos2(r.left() + 4.0, r.bottom() - 6.0),
-                            ),
-                            CornerRadius::same(2),
-                            slot_accent,
-                        );
-                        ui.add_space(6.0);
-                    }
-                }
-            });
-
-        if let Some(id) = unload_target {
-            app.send(BackendCommand::UnloadModel(id));
+            "bind",
+            &mut is_lan,
+            &[(false, "Localhost"), (true, "LAN  0.0.0.0")],
+            metrics::CONTROL_H,
+        ) {
+            app.config.server.host = if is_lan { "0.0.0.0" } else { "127.0.0.1" }.to_string();
         }
-        if let Some(id) = edit_preset_for {
-            app.selected_preset_target = Some(id);
-            app.nav = NavTab::Hardware;
-        }
-    });
-}
-
-fn draw_server_config_card(app: &mut EnifApp, ui: &mut Ui, height: f32) {
-    section_card(ui, Some(height), |ui| {
-        ui.horizontal(|ui| {
-            ui.label(semibold("API Gateway & Snippets", 14.0, Palette::TEXT_PRIMARY));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if subtle_button(ui, "Apply & Restart").clicked() {
-                    app.save_and_restart_server();
-                }
-            });
-        });
-
-        ui.add_space(8.0);
-
-        // Bind segmented control + Port
-        ui.horizontal(|ui| {
-            let mut is_lan = app.config.server.host == "0.0.0.0";
-            if segmented_control(ui, &mut is_lan, &[(false, "Localhost"), (true, "LAN 0.0.0.0")]) {
-                app.config.server.host = if is_lan {
-                    "0.0.0.0".to_string()
-                } else {
-                    "127.0.0.1".to_string()
-                };
-            }
-
-            ui.add_space(6.0);
-            ui.label(RichText::new("Port").color(Palette::TEXT_MUTED).size(11.5));
-            ui.add(
-                egui::DragValue::new(&mut app.config.server.port)
-                    .range(1024..=65535)
-                    .speed(1),
-            );
-        });
-
-        ui.add_space(6.0);
-
-        // Pill switches + Idle TTL (wraps cleanly on compact widths)
-        let compact_card = ui.available_width() < 400.0;
-        ui.horizontal(|ui| {
-            if pill_toggle(ui, &mut app.config.server.cors_enabled, "CORS").changed() {
-                app.save_config();
-            }
-            ui.add_space(6.0);
-            if pill_toggle(ui, &mut app.config.server.jit_load, "JIT Load").changed() {
-                app.save_config();
-            }
-            if !compact_card {
-                ui.add_space(6.0);
-                ui.label(RichText::new("TTL").color(Palette::TEXT_MUTED).size(11.0));
-                let mut ttl = app.config.server.idle_ttl_secs;
-                if segmented_control(
-                    ui,
-                    &mut ttl,
-                    &[(0, "Off"), (300, "5m"), (1800, "30m"), (3600, "1h")],
-                ) {
-                    app.config.server.idle_ttl_secs = ttl;
-                    app.save_config();
-                }
-            }
-        });
-        if compact_card {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Idle TTL").color(Palette::TEXT_MUTED).size(11.0));
-                let mut ttl = app.config.server.idle_ttl_secs;
-                if segmented_control(
-                    ui,
-                    &mut ttl,
-                    &[(0, "Off"), (300, "5m"), (1800, "30m"), (3600, "1h")],
-                ) {
-                    app.config.server.idle_ttl_secs = ttl;
-                    app.save_config();
-                }
-            });
-        }
-
-        ui.add_space(6.0);
-
-        // Optional Bearer API Key
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("API Key").color(Palette::TEXT_MUTED).size(11.5));
-            let key_buf = app.config.server.api_key.get_or_insert_with(String::new);
-            let te = egui::TextEdit::singleline(key_buf)
-                .password(!app.show_api_key)
-                .hint_text("Optional Bearer key (off when empty)")
-                .desired_width((ui.available_width() - 62.0).max(120.0));
-            if ui.add(te).changed() {
-                app.save_config();
-            }
-            if subtle_button(ui, if app.show_api_key { "Hide" } else { "Show" }).clicked() {
-                app.show_api_key = !app.show_api_key;
-            }
-        });
-
-        ui.add_space(8.0);
-
-        // Client Snippet selector + Copy button
-        ui.horizontal(|ui| {
-            segmented_control(
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            stepper_u16(
                 ui,
+                "port",
+                &mut app.config.server.port,
+                (1024, 65535),
+                ":",
+                112.0,
+            );
+            ui.label(overline("Port"));
+        });
+    });
+
+    // Row 2: CORS + JIT.
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 18.0;
+        if toggle(ui, &mut app.config.server.cors_enabled, "CORS")
+            .on_hover_text("Allow browser clients from any origin")
+            .changed()
+        {
+            app.save_config();
+        }
+        if toggle(ui, &mut app.config.server.jit_load, "Load on request")
+            .on_hover_text("Load a local model automatically when the API asks for it")
+            .changed()
+        {
+            app.save_config();
+        }
+    });
+
+    // Row 3: idle unload.
+    ui.horizontal(|ui| {
+        ui.label(regular(
+            "Unload when idle",
+            type_scale::LABEL + 0.5,
+            pal.text_2,
+        ));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let mut ttl = app.config.server.idle_ttl_secs;
+            if segmented_h(
+                ui,
+                "ttl",
+                &mut ttl,
+                &[(0, "Never"), (300, "5m"), (1800, "30m"), (3600, "1h")],
+                metrics::CONTROL_H_SM,
+            ) {
+                app.config.server.idle_ttl_secs = ttl;
+                app.save_config();
+            }
+        });
+    });
+
+    // Row 4: API key.
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let w = ui.available_width() - 36.0;
+        let key = app.config.server.api_key.get_or_insert_with(String::new);
+        if text_field(
+            ui,
+            key,
+            "Bearer key (open access when empty)",
+            w,
+            FieldOpts {
+                password: !app.show_api_key,
+                mono: true,
+                icon: Some(IconKind::Key),
+                height: None,
+            },
+        )
+        .changed()
+        {
+            app.save_config();
+        }
+        let (ic, tip) = if app.show_api_key {
+            (IconKind::EyeOff, "Hide key")
+        } else {
+            (IconKind::Eye, "Show key")
+        };
+        if icon_button(ui, ic, tip, 30.0).clicked() {
+            app.show_api_key = !app.show_api_key;
+        }
+    });
+
+    ui.add_space(6.0);
+    let code_rect = Rect::from_min_max(ui.cursor().min, ui.max_rect().max);
+    ui.advance_cursor_after_rect(code_rect);
+    draw_code_block(app, ui, code_rect);
+}
+
+fn draw_code_block(app: &mut EnifApp, ui: &mut Ui, rect: Rect) {
+    let pal = p();
+    let painter = ui.painter().clone();
+    painter.rect(
+        rect,
+        CornerRadius::same(8),
+        pal.input,
+        Stroke::new(1.0, pal.line_soft),
+        StrokeKind::Inside,
+    );
+    let strip_h = 38.0;
+    let strip = Rect::from_min_size(rect.min, vec2(rect.width(), strip_h));
+    painter.line_segment(
+        [strip.left_bottom(), strip.right_bottom()],
+        Stroke::new(1.0, pal.line_soft),
+    );
+    let snippet = build_client_snippet(app);
+    place(
+        ui,
+        strip.shrink2(vec2(6.0, 5.0)),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            segmented_h(
+                ui,
+                "snippet_lang",
                 &mut app.snippet_lang,
                 &[
                     (SnippetLang::Curl, "curl"),
                     (SnippetLang::Python, "Python"),
-                    (SnippetLang::JavaScript, "JS / TS"),
+                    (SnippetLang::JavaScript, "TypeScript"),
                 ],
+                metrics::CONTROL_H_SM,
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let snippet = build_client_snippet(app);
-                if primary_button(ui, "Copy", vec2(54.0, 22.0)).clicked() {
-                    ui.ctx().copy_text(snippet);
-                    app.push_toast("Copied API snippet to clipboard", false);
-                }
+                copy_button(ui, "snippet", &snippet, "Copy", Btn::Ghost);
             });
-        });
+        },
+    );
 
-        ui.add_space(4.0);
-        let snippet = build_client_snippet(app);
-        egui::Frame::NONE
-            .fill(Palette::BG_INPUT)
-            .stroke(Stroke::new(1.0, Palette::BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(7))
-            .inner_margin(Margin::symmetric(10, 7))
+    let body = Rect::from_min_max(
+        pos2(rect.left() + 12.0, strip.bottom() + 10.0),
+        pos2(rect.right() - 6.0, rect.bottom() - 8.0),
+    );
+    let lang = match app.snippet_lang {
+        SnippetLang::Curl => Lang::Shell,
+        SnippetLang::Python => Lang::Python,
+        SnippetLang::JavaScript => Lang::TypeScript,
+    };
+    place(ui, body, Layout::top_down(Align::Min), |ui| {
+        let out = ScrollArea::vertical()
+            .id_salt(("snippet_scroll", lang as u8))
+            .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ScrollArea::horizontal()
-                    .id_salt("snippet_scroll")
-                    .max_height(68.0)
-                    .show(ui, |ui| {
-                        ui.label(mono(snippet, 11.0, Palette::TEXT_SECONDARY));
-                    });
+                let job = highlight(
+                    &snippet,
+                    lang,
+                    mono_font(type_scale::CAPTION),
+                    CODE_LINE_H,
+                    body.width() - 4.0,
+                );
+                let galley = ui.painter().layout_job(job);
+                let (r, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
+                ui.painter().galley(r.min, galley, pal.text);
             });
+        scroll_fade(ui, &out, pal.input);
     });
 }
 
-fn draw_request_inspector(app: &mut EnifApp, ui: &mut Ui) {
-    let avail_h = ui.available_height().max(210.0);
-    section_card(ui, Some(avail_h), |ui| {
-        ui.horizontal(|ui| {
-            ui.label(semibold("Live Request Inspector", 14.0, Palette::TEXT_PRIMARY));
-            badge(
-                ui,
-                &format!("{} logged", app.request_logs.len()),
-                Palette::TEXT_SECONDARY,
-                Palette::BG_ELEVATED,
-            );
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if subtle_button(ui, "Clear").clicked() {
-                    app.selected_log_id = None;
-                    app.send(BackendCommand::ClearRequestLogs);
-                }
-                ui.add(
-                    egui::TextEdit::singleline(&mut app.log_filter)
-                        .hint_text("Filter by model or endpoint…")
-                        .desired_width(220.0),
-                );
-            });
-        });
-
-        ui.add_space(8.0);
-
-        let filter_lower = app.log_filter.trim().to_ascii_lowercase();
-        let filtered: Vec<_> = app
-            .request_logs
-            .iter()
-            .filter(|e| {
-                filter_lower.is_empty()
-                    || e.model.to_ascii_lowercase().contains(&filter_lower)
-                    || e.path.to_ascii_lowercase().contains(&filter_lower)
-            })
-            .cloned()
-            .collect();
-
-        let selected = app
-            .selected_log_id
-            .and_then(|id| filtered.iter().find(|e| e.id == id))
-            .or_else(|| filtered.first())
-            .cloned();
-
-        let body_w = ui.available_width();
-        let show_detail = selected.is_some() && body_w >= 920.0;
-        let table_w = if show_detail {
-            (body_w - 10.0) * 0.63
-        } else {
-            body_w
-        };
-        let detail_w = (body_w - 10.0 - table_w).max(250.0);
-        let list_h = (avail_h - 68.0).max(140.0);
-
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-
-            // Left: Request table
-            ui.allocate_ui_with_layout(
-                vec2(table_w, list_h),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    egui::Frame::NONE
-                        .fill(Palette::BG_ELEVATED)
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(10, 5))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.add_sized(
-                                    vec2(62.0, 14.0),
-                                    egui::Label::new(semibold("TIME", 10.0, Palette::TEXT_MUTED)),
-                                );
-                                ui.add_sized(
-                                    vec2(48.0, 14.0),
-                                    egui::Label::new(semibold("STATUS", 10.0, Palette::TEXT_MUTED)),
-                                );
-                                ui.add_sized(
-                                    vec2(146.0, 14.0),
-                                    egui::Label::new(semibold("ENDPOINT", 10.0, Palette::TEXT_MUTED)),
-                                );
-                                ui.add_sized(
-                                    vec2(148.0, 14.0),
-                                    egui::Label::new(semibold("MODEL", 10.0, Palette::TEXT_MUTED)),
-                                );
-                                ui.add_sized(
-                                    vec2(60.0, 14.0),
-                                    egui::Label::new(semibold("TTFT", 10.0, Palette::TEXT_MUTED)),
-                                );
-                                ui.add_sized(
-                                    vec2(78.0, 14.0),
-                                    egui::Label::new(semibold("SPEED", 10.0, Palette::TEXT_MUTED)),
-                                );
-                                ui.label(semibold("TOKENS", 10.0, Palette::TEXT_MUTED));
-                            });
-                        });
-
-                    ui.add_space(4.0);
-
-                    ScrollArea::vertical()
-                        .id_salt("req_log_table_scroll")
-                        .max_height((list_h - 32.0).max(100.0))
-                        .show(ui, |ui| {
-                            if filtered.is_empty() {
-                                ui.add_space(28.0);
-                                ui.vertical_centered(|ui| {
-                                    ui.label(semibold(
-                                        "Listening for incoming OpenAI-compatible API traffic",
-                                        13.0,
-                                        Palette::TEXT_SECONDARY,
-                                    ));
-                                    ui.add_space(4.0);
-                                    ui.label(mono(
-                                        format!(
-                                            "POST {}/chat/completions  ·  POST {}/embeddings  ·  POST {}/messages",
-                                            app.active_endpoint_v1(),
-                                            app.active_endpoint_v1(),
-                                            app.active_endpoint_v1()
-                                        ),
-                                        11.0,
-                                        Palette::TEXT_MUTED,
-                                    ));
-                                });
-                            } else {
-                                for entry in &filtered {
-                                    let is_selected =
-                                        selected.as_ref().is_some_and(|s| s.id == entry.id);
-                                    let row_bg = if is_selected {
-                                        Palette::ACCENT_DIM.linear_multiply(0.6)
-                                    } else {
-                                        Palette::BG_INPUT
-                                    };
-
-                                    let resp = egui::Frame::NONE
-                                        .fill(row_bg)
-                                        .stroke(Stroke::new(
-                                            1.0,
-                                            if is_selected {
-                                                Palette::ACCENT
-                                            } else {
-                                                Palette::BORDER_SUBTLE
-                                            },
-                                        ))
-                                        .corner_radius(CornerRadius::same(6))
-                                        .inner_margin(Margin::symmetric(10, 6))
-                                        .show(ui, |ui| {
-                                            ui.set_width(ui.available_width());
-                                            ui.horizontal(|ui| {
-                                                ui.add_sized(
-                                                    vec2(62.0, 16.0),
-                                                    egui::Label::new(mono(
-                                                        entry.timestamp.format("%H:%M:%S").to_string(),
-                                                        11.5,
-                                                        Palette::TEXT_SECONDARY,
-                                                    )),
-                                                );
-
-                                                let status_col = if entry.status < 300 {
-                                                    Palette::GREEN_BRIGHT
-                                                } else if entry.status < 500 {
-                                                    Palette::AMBER
-                                                } else {
-                                                    Palette::RED
-                                                };
-                                                ui.add_sized(
-                                                    vec2(48.0, 16.0),
-                                                    egui::Label::new(mono(
-                                                        format!("● {}", entry.status),
-                                                        11.5,
-                                                        status_col,
-                                                    )),
-                                                );
-
-                                                ui.add_sized(
-                                                    vec2(146.0, 16.0),
-                                                    egui::Label::new(mono(
-                                                        truncate_str(&entry.path, 20),
-                                                        11.5,
-                                                        Palette::TEXT_PRIMARY,
-                                                    )),
-                                                );
-
-                                                ui.add_sized(
-                                                    vec2(148.0, 16.0),
-                                                    egui::Label::new(mono(
-                                                        truncate_str(&entry.model, 20),
-                                                        11.5,
-                                                        Palette::ACCENT,
-                                                    )),
-                                                );
-
-                                                let ttft = entry
-                                                    .ttft_ms
-                                                    .map(|ms| format!("{ms}ms"))
-                                                    .unwrap_or_else(|| "—".into());
-                                                ui.add_sized(
-                                                    vec2(60.0, 16.0),
-                                                    egui::Label::new(mono(
-                                                        ttft,
-                                                        11.5,
-                                                        Palette::TEXT_SECONDARY,
-                                                    )),
-                                                );
-
-                                                let tps = entry
-                                                    .tokens_per_sec
-                                                    .map(|t| format!("{t:.1} t/s"))
-                                                    .unwrap_or_else(|| "—".into());
-                                                ui.add_sized(
-                                                    vec2(78.0, 16.0),
-                                                    egui::Label::new(mono(
-                                                        tps,
-                                                        11.5,
-                                                        Palette::GREEN_BRIGHT,
-                                                    )),
-                                                );
-
-                                                let toks = match (
-                                                    entry.prompt_tokens,
-                                                    entry.completion_tokens,
-                                                ) {
-                                                    (Some(p), Some(c)) => format!("{p} → {c}"),
-                                                    (None, Some(c)) => format!("{c}"),
-                                                    _ => format!("{}ms", entry.duration_ms),
-                                                };
-                                                ui.label(mono(toks, 11.5, Palette::TEXT_SECONDARY));
-                                            });
-                                        })
-                                        .response
-                                        .interact(Sense::click());
-
-                                    if resp.clicked() {
-                                        app.selected_log_id = Some(entry.id);
-                                    }
-                                    ui.add_space(4.0);
-                                }
-                            }
-                        });
-                },
-            );
-
-            // Right: Selected Request Detail & Latency Breakdown Drawer
-            if show_detail && let Some(entry) = selected {
-                ui.allocate_ui_with_layout(
-                    vec2(detail_w, list_h),
-                    Layout::top_down(Align::Min),
-                    |ui| {
-                        subcard_frame().show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.set_min_height((list_h - 18.0).max(110.0));
-
-                            ui.horizontal(|ui| {
-                                ui.label(semibold("Request Inspector", 12.5, Palette::TEXT_PRIMARY));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if entry.streaming {
-                                        badge(ui, "SSE STREAM", Palette::ACCENT, Palette::ACCENT_DIM);
-                                    }
-                                    ui.label(mono(
-                                        format!("{}ms", entry.duration_ms),
-                                        11.0,
-                                        Palette::TEXT_SECONDARY,
-                                    ));
-                                });
-                            });
-
-                            // Visual Prefill (TTFT) vs Decode latency bar
-                            if let Some(ttft) = entry.ttft_ms
-                                && entry.duration_ms > 0
-                            {
-                                ui.add_space(4.0);
-                                let decode = entry.duration_ms.saturating_sub(ttft);
-                                segmented_memory_bar(
-                                    ui,
-                                    &[
-                                        (ttft, Palette::AMBER, "TTFT"),
-                                        (decode, Palette::GREEN, "Decode"),
-                                    ],
-                                    entry.duration_ms,
-                                    6.0,
-                                );
-                                ui.label(mono(
-                                    format!("Prefill {ttft}ms · Decode {decode}ms"),
-                                    10.0,
-                                    Palette::TEXT_MUTED,
-                                ));
-                            }
-
-                            ui.add_space(4.0);
-                            ui.separator();
-
-                            ScrollArea::vertical()
-                                .id_salt("req_detail_scroll")
-                                .max_height((list_h - 86.0).max(80.0))
-                                .show(ui, |ui| {
-                                    ui.label(semibold("PROMPT", 10.0, Palette::TEXT_MUTED));
-                                    ui.label(mono(
-                                        if entry.request_preview.is_empty() {
-                                            "(empty)"
-                                        } else {
-                                            &entry.request_preview
-                                        },
-                                        11.0,
-                                        Palette::TEXT_PRIMARY,
-                                    ));
-
-                                    ui.add_space(8.0);
-                                    ui.label(semibold("RESPONSE", 10.0, Palette::TEXT_MUTED));
-                                    ui.label(mono(
-                                        if entry.response_preview.is_empty() {
-                                            "(no text output)"
-                                        } else {
-                                            &entry.response_preview
-                                        },
-                                        11.0,
-                                        Palette::TEXT_SECONDARY,
-                                    ));
-
-                                    if let Some(err) = &entry.error {
-                                        ui.add_space(8.0);
-                                        ui.label(semibold("ERROR", 10.0, Palette::RED));
-                                        ui.label(mono(err, 11.0, Palette::RED));
-                                    }
-                                });
-                        });
-                    },
-                );
-            }
-        });
-    });
-}
-
-fn build_client_snippet(app: &EnifApp) -> String {
+pub fn build_client_snippet(app: &EnifApp) -> String {
     let endpoint = app.active_endpoint_v1();
     let model = app
         .slots
@@ -957,35 +926,564 @@ fn build_client_snippet(app: &EnifApp) -> String {
     match app.snippet_lang {
         SnippetLang::Curl => {
             let auth = key
-                .map(|k| format!(" \\\n  -H \"Authorization: Bearer {k}\""))
+                .map(|k| format!("  -H \"Authorization: Bearer {k}\" \\\n"))
                 .unwrap_or_default();
             format!(
-                "curl {endpoint}/chat/completions \\\n  -H \"Content-Type: application/json\"{auth} \\\n  -d '{{\"model\":\"{model}\",\"messages\":[{{\"role\":\"user\",\"content\":\"Hello\"}}]}}'"
+                "curl {endpoint}/chat/completions \\\n  -H \"Content-Type: application/json\" \\\n{auth}  -d '{{\n  \"model\": \"{model}\",\n  \"messages\": [\n    {{\"role\": \"user\", \"content\": \"Hello\"}}\n  ]\n}}'"
             )
         }
         SnippetLang::Python => {
             let api_key = key.unwrap_or("enif-local");
             format!(
-                "from openai import OpenAI\nclient = OpenAI(base_url=\"{endpoint}\", api_key=\"{api_key}\")\nresp = client.chat.completions.create(model=\"{model}\", messages=[{{\"role\":\"user\",\"content\":\"Hello\"}}])"
+                "from openai import OpenAI\n\nclient = OpenAI(\n    base_url=\"{endpoint}\",\n    api_key=\"{api_key}\",\n)\nresp = client.chat.completions.create(\n    model=\"{model}\",\n    messages=[{{\"role\": \"user\", \"content\": \"Hello\"}}],\n)\nprint(resp.choices[0].message.content)"
             )
         }
         SnippetLang::JavaScript => {
             let auth_hdr = key
-                .map(|k| format!(",\n    \"Authorization\": \"Bearer {k}\""))
+                .map(|k| format!("\n    \"Authorization\": \"Bearer {k}\","))
                 .unwrap_or_default();
             format!(
-                "const res = await fetch(\"{endpoint}/chat/completions\", {{\n  method: \"POST\",\n  headers: {{ \"Content-Type\": \"application/json\"{auth_hdr} }},\n  body: JSON.stringify({{ model: \"{model}\", messages: [{{ role: \"user\", content: \"Hello\" }}] }})\n}});"
+                "const res = await fetch(\n  \"{endpoint}/chat/completions\",\n  {{\n    method: \"POST\",\n    headers: {{\n      \"Content-Type\": \"application/json\",{auth_hdr}\n    }},\n    body: JSON.stringify({{\n      model: \"{model}\",\n      messages: [{{ role: \"user\", content: \"Hello\" }}],\n    }}),\n  }},\n);\nconst data = await res.json();"
             )
         }
     }
 }
 
-fn truncate_str(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-        out.push('…');
-        out
+// ─────────────────────────────────────────────────────────────────────────────
+// Live request inspector
+// ─────────────────────────────────────────────────────────────────────────────
+
+struct Col {
+    title: &'static str,
+    width: f32,
+    right: bool,
+}
+
+const COLS: [Col; 7] = [
+    Col {
+        title: "Time",
+        width: 68.0,
+        right: false,
+    },
+    Col {
+        title: "Status",
+        width: 56.0,
+        right: false,
+    },
+    Col {
+        title: "Endpoint",
+        width: 156.0,
+        right: false,
+    },
+    Col {
+        title: "Model",
+        width: 0.0,
+        right: false,
+    },
+    Col {
+        title: "TTFT",
+        width: 62.0,
+        right: true,
+    },
+    Col {
+        title: "Speed",
+        width: 98.0,
+        right: true,
+    },
+    Col {
+        title: "Tokens",
+        width: 86.0,
+        right: true,
+    },
+];
+const CELL_PAD: f32 = 10.0;
+
+fn draw_inspector(app: &mut EnifApp, ui: &mut Ui) {
+    let pal = p();
+    let count = app.request_logs.len();
+    let time = ui.input(|i| i.time);
+    let mut clear = false;
+    let filter_w = 230.0;
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), metrics::HEADER_H),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(semibold("Live requests", type_scale::TITLE - 1.0, pal.text));
+            let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+            status_dot(
+                ui.painter(),
+                r.center(),
+                if app.server_running {
+                    pal.green
+                } else {
+                    pal.text_4
+                },
+                app.server_running.then_some(time),
+            );
+            ui.label(regular(
+                format!("{count} logged"),
+                type_scale::LABEL,
+                pal.text_3,
+            ));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if button_sm(ui, Btn::Ghost, Some(IconKind::Trash), "Clear").clicked() {
+                    clear = true;
+                }
+                text_field(
+                    ui,
+                    &mut app.log_filter,
+                    "Filter by model or endpoint",
+                    filter_w,
+                    FieldOpts {
+                        icon: Some(IconKind::Search),
+                        height: Some(metrics::CONTROL_H_SM + 2.0),
+                        ..Default::default()
+                    },
+                );
+            });
+        },
+    );
+    if clear {
+        app.selected_log_id = None;
+        app.send(BackendCommand::ClearRequestLogs);
     }
+    ui.add_space(10.0);
+
+    let filter = app.log_filter.trim().to_ascii_lowercase();
+    let filtered: Vec<RequestLogEntry> = app
+        .request_logs
+        .iter()
+        .filter(|e| {
+            filter.is_empty()
+                || e.model.to_ascii_lowercase().contains(&filter)
+                || e.path.to_ascii_lowercase().contains(&filter)
+        })
+        .cloned()
+        .collect();
+    let selected = app
+        .selected_log_id
+        .and_then(|id| filtered.iter().find(|e| e.id == id))
+        .or_else(|| filtered.first())
+        .cloned();
+
+    let body = Rect::from_min_max(ui.cursor().min, ui.max_rect().max);
+    ui.advance_cursor_after_rect(body);
+
+    if filtered.is_empty() {
+        draw_inspector_empty(app, ui, body);
+        return;
+    }
+
+    let show_detail = body.width() >= DETAIL_MIN_TOTAL_W && selected.is_some();
+    let detail_w = if show_detail {
+        body.width() * DETAIL_FRAC
+    } else {
+        0.0
+    };
+    let table = Rect::from_min_max(
+        body.min,
+        pos2(
+            body.right() - if show_detail { detail_w + 18.0 } else { 0.0 },
+            body.bottom(),
+        ),
+    );
+    let max_tps = filtered
+        .iter()
+        .filter_map(|e| e.tokens_per_sec)
+        .fold(0.0_f64, f64::max)
+        .max(1.0);
+
+    // Column geometry.
+    let fixed: f32 = COLS.iter().map(|c| c.width).sum();
+    let flex = (table.width() - fixed).max(90.0);
+    let mut xs = Vec::with_capacity(COLS.len());
+    let mut x = table.left();
+    for c in &COLS {
+        let w = if c.width == 0.0 { flex } else { c.width };
+        xs.push((x, w));
+        x += w;
+    }
+
+    // Header.
+    let head = Rect::from_min_size(table.min, vec2(table.width(), 26.0));
+    let painter = ui.painter().clone();
+    painter.rect_filled(head, CornerRadius::same(5), pal.raised);
+    for (c, &(cx, cw)) in COLS.iter().zip(&xs) {
+        let (pos, align) = if c.right {
+            (
+                pos2(cx + cw - CELL_PAD, head.center().y),
+                Align2::RIGHT_CENTER,
+            )
+        } else {
+            (pos2(cx + CELL_PAD, head.center().y), Align2::LEFT_CENTER)
+        };
+        painter.text(
+            pos,
+            align,
+            c.title.to_uppercase(),
+            semibold_font(type_scale::OVERLINE),
+            pal.text_3,
+        );
+    }
+
+    let rows = Rect::from_min_max(pos2(table.left(), head.bottom() + 2.0), table.max);
+    let mut clicked: Option<uuid::Uuid> = None;
+    place(ui, rows, Layout::top_down(Align::Min), |ui| {
+        let out = ScrollArea::vertical()
+            .id_salt("req_rows")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for entry in &filtered {
+                    let is_sel = selected.as_ref().is_some_and(|s| s.id == entry.id);
+                    let (r, resp) =
+                        ui.allocate_exact_size(vec2(table.width(), metrics::ROW_H), Sense::click());
+                    if resp.clicked() {
+                        clicked = Some(entry.id);
+                    }
+                    let painter = ui.painter();
+                    if is_sel {
+                        painter.rect_filled(
+                            r.shrink2(vec2(0.0, 1.0)),
+                            CornerRadius::same(5),
+                            alpha(pal.accent, 0.10),
+                        );
+                        painter.rect_filled(
+                            Rect::from_min_size(
+                                pos2(r.left(), r.center().y - 8.0),
+                                vec2(2.5, 16.0),
+                            ),
+                            CornerRadius::same(1),
+                            pal.accent,
+                        );
+                    } else if resp.hovered() {
+                        painter.rect_filled(
+                            r.shrink2(vec2(0.0, 1.0)),
+                            CornerRadius::same(5),
+                            alpha(pal.hover, 0.6),
+                        );
+                    }
+                    painter.line_segment(
+                        [
+                            r.left_bottom() + vec2(6.0, -0.5),
+                            r.right_bottom() + vec2(-6.0, -0.5),
+                        ],
+                        Stroke::new(1.0, pal.line_soft),
+                    );
+                    draw_row(app, ui, r, &xs, entry, max_tps);
+                }
+            });
+        scroll_fade(ui, &out, pal.surface);
+    });
+    if let Some(id) = clicked {
+        app.selected_log_id = Some(id);
+    }
+
+    if show_detail && let Some(entry) = selected {
+        let sep_x = table.right() + 9.0;
+        vline(&painter, sep_x, body.top(), body.bottom());
+        let detail = Rect::from_min_max(pos2(sep_x + 10.0, body.top()), body.max);
+        place(ui, detail, Layout::top_down(Align::Min), |ui| {
+            draw_detail(ui, &entry);
+        });
+    }
+}
+
+fn draw_row(app: &EnifApp, ui: &Ui, r: Rect, xs: &[(f32, f32)], e: &RequestLogEntry, max_tps: f64) {
+    let pal = p();
+    let painter = ui.painter();
+    let cy = r.center().y;
+    let font = mono_font(type_scale::LABEL - 0.5);
+    let left = |i: usize| pos2(xs[i].0 + CELL_PAD, cy);
+    let right = |i: usize| pos2(xs[i].0 + xs[i].1 - CELL_PAD, cy);
+
+    painter.text(
+        left(0),
+        Align2::LEFT_CENTER,
+        e.timestamp
+            .with_timezone(&chrono::Local)
+            .format("%H:%M:%S")
+            .to_string(),
+        font.clone(),
+        pal.text_3,
+    );
+    let status_col = if e.status < 300 {
+        pal.green
+    } else if e.status < 500 {
+        pal.amber
+    } else {
+        pal.red
+    };
+    painter.circle_filled(left(1) + vec2(3.0, 0.0), 3.0, status_col);
+    painter.text(
+        left(1) + vec2(11.0, 0.0),
+        Align2::LEFT_CENTER,
+        e.status.to_string(),
+        font.clone(),
+        pal.text,
+    );
+    paint_text_fit(
+        painter,
+        left(2),
+        Align2::LEFT_CENTER,
+        &e.path,
+        font.clone(),
+        pal.text,
+        xs[2].1 - CELL_PAD * 2.0,
+    );
+    // Model with slot swatch.
+    let mut mx = left(3);
+    if let Some(i) = slot_index(app, &e.model) {
+        painter.rect_filled(
+            Rect::from_center_size(mx + vec2(3.0, 0.0), vec2(6.0, 6.0)),
+            CornerRadius::same(2),
+            slot_color(i),
+        );
+        mx.x += 13.0;
+    }
+    let display = app
+        .local_models
+        .iter()
+        .find(|m| m.id == e.model)
+        .map_or_else(
+            || short_model_name(&e.model).to_string(),
+            |m| m.display_name.clone(),
+        );
+    paint_text_fit(
+        painter,
+        mx,
+        Align2::LEFT_CENTER,
+        &display,
+        regular_font(type_scale::LABEL),
+        pal.text_2,
+        xs[3].0 + xs[3].1 - CELL_PAD - mx.x,
+    );
+    painter.text(
+        right(4),
+        Align2::RIGHT_CENTER,
+        e.ttft_ms.map_or("—".into(), |t| format!("{t} ms")),
+        font.clone(),
+        pal.text_2,
+    );
+    match e.tokens_per_sec {
+        Some(t) => {
+            let bar_w = 28.0;
+            let rp = right(5);
+            let g = painter.layout_no_wrap(format!("{t:.1}"), font.clone(), pal.text);
+            painter.galley(
+                pos2(rp.x - g.size().x, cy - g.size().y / 2.0),
+                g.clone(),
+                pal.text,
+            );
+            let br = Rect::from_min_size(
+                pos2(rp.x - g.size().x - 8.0 - bar_w, cy - 2.0),
+                vec2(bar_w, 4.0),
+            );
+            painter.rect_filled(br, CornerRadius::same(2), pal.line);
+            painter.rect_filled(
+                Rect::from_min_size(br.min, vec2(bar_w * (t / max_tps) as f32, 4.0)),
+                CornerRadius::same(2),
+                pal.accent,
+            );
+        }
+        None => {
+            painter.text(
+                right(5),
+                Align2::RIGHT_CENTER,
+                "—",
+                font.clone(),
+                pal.text_3,
+            );
+        }
+    }
+    let toks = match (e.prompt_tokens, e.completion_tokens) {
+        (Some(p_), Some(c)) => format!("{p_} → {c}"),
+        (Some(p_), None) => format!("{p_} in"),
+        (None, Some(c)) => format!("{c} out"),
+        _ => format_ms(e.duration_ms),
+    };
+    painter.text(right(6), Align2::RIGHT_CENTER, toks, font, pal.text_2);
+}
+
+fn draw_detail(ui: &mut Ui, e: &RequestLogEntry) {
+    let pal = p();
+    ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+    ui.horizontal(|ui| {
+        tag(ui, &e.method, pal.accent, pal.accent_soft);
+        ui.label(mono(&e.path, type_scale::LABEL, pal.text));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let (fg, bg) = if e.status < 300 {
+                (pal.green, pal.green_soft)
+            } else if e.status < 500 {
+                (pal.amber, pal.amber_soft)
+            } else {
+                (pal.red, pal.red_soft)
+            };
+            tag(ui, &e.status.to_string(), fg, bg);
+            if e.streaming {
+                tag(ui, "SSE", pal.violet, pal.violet_soft);
+            }
+        });
+    });
+    ui.add_space(12.0);
+
+    // Prefill vs decode latency bar.
+    let w = ui.available_width();
+    let (r, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
+    let painter = ui.painter();
+    let total = e.duration_ms.max(1);
+    let (prefill, decode) = match e.ttft_ms {
+        Some(t) => (t.min(total), total.saturating_sub(t)),
+        None => (total, 0),
+    };
+    let bar = Rect::from_min_size(r.min, vec2(r.width(), 8.0));
+    painter.rect_filled(bar, CornerRadius::same(4), pal.line_soft);
+    let pw = (bar.width() * prefill as f32 / total as f32).max(4.0);
+    painter.rect_filled(
+        Rect::from_min_size(bar.min, vec2(pw, bar.height())),
+        CornerRadius::same(4),
+        pal.amber,
+    );
+    if decode > 0 {
+        painter.rect_filled(
+            Rect::from_min_max(pos2(bar.left() + pw + 2.0, bar.top()), bar.max),
+            CornerRadius::same(4),
+            pal.accent,
+        );
+    }
+    let ly = bar.bottom() + 13.0;
+    let lab = |x: f32, col: Color32, text: String, align: Align2| {
+        if align == Align2::LEFT_CENTER {
+            painter.rect_filled(
+                Rect::from_center_size(pos2(x + 3.0, ly), vec2(6.0, 6.0)),
+                CornerRadius::same(2),
+                col,
+            );
+            painter.text(
+                pos2(x + 11.0, ly),
+                align,
+                text,
+                mono_font(type_scale::CAPTION),
+                pal.text_2,
+            );
+        } else {
+            painter.text(
+                pos2(x, ly),
+                align,
+                text,
+                mono_font(type_scale::CAPTION),
+                pal.text,
+            );
+        }
+    };
+    lab(
+        bar.left(),
+        pal.amber,
+        format!("Prefill {}", format_ms(prefill)),
+        Align2::LEFT_CENTER,
+    );
+    if decode > 0 {
+        lab(
+            bar.left() + 128.0,
+            pal.accent,
+            format!("Decode {}", format_ms(decode)),
+            Align2::LEFT_CENTER,
+        );
+    }
+    lab(
+        bar.right(),
+        pal.text,
+        format_ms(total),
+        Align2::RIGHT_CENTER,
+    );
+
+    ui.add_space(10.0);
+    let out = ScrollArea::vertical()
+        .id_salt("req_detail")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            preview_block(ui, "Prompt", &e.request_preview, "(empty)");
+            ui.add_space(8.0);
+            preview_block(ui, "Response", &e.response_preview, "(no text output)");
+            if let Some(err) = &e.error {
+                ui.add_space(8.0);
+                ui.label(semibold("ERROR", type_scale::OVERLINE, pal.red));
+                ui.label(mono(err, type_scale::CAPTION, pal.red));
+            }
+        });
+    scroll_fade(ui, &out, pal.surface);
+}
+
+fn preview_block(ui: &mut Ui, title: &str, text: &str, empty: &str) {
+    let pal = p();
+    ui.label(overline(title));
+    let body = if text.is_empty() { empty } else { text };
+    ui.add(
+        eframe::egui::Label::new(
+            RichText::new(body)
+                .font(regular_font(type_scale::LABEL))
+                .color(if text.is_empty() {
+                    pal.text_3
+                } else {
+                    pal.text
+                }),
+        )
+        .wrap(),
+    );
+}
+
+fn draw_inspector_empty(app: &EnifApp, ui: &mut Ui, body: Rect) {
+    let pal = p();
+    let painter = ui.painter();
+    painter.rect_stroke(
+        body,
+        CornerRadius::same(8),
+        Stroke::new(1.0, pal.line),
+        StrokeKind::Inside,
+    );
+    // The icon tile only appears when there is room for it.
+    let with_tile = body.height() >= 120.0;
+    let c = if with_tile {
+        body.center()
+    } else {
+        body.center() - vec2(0.0, 12.0)
+    };
+    if with_tile {
+        let tile = Rect::from_center_size(pos2(c.x, c.y - 34.0), vec2(36.0, 36.0));
+        painter.rect_filled(tile, CornerRadius::same(9), pal.raised);
+        draw_icon(painter, tile.center(), 16.0, IconKind::Activity, pal.text_2);
+    }
+    painter.text(
+        pos2(c.x, c.y + 2.0),
+        Align2::CENTER_CENTER,
+        if app.server_running {
+            "Listening for API traffic"
+        } else {
+            "Start the server to inspect API traffic"
+        },
+        semibold_font(type_scale::BODY),
+        pal.text,
+    );
+    let endpoint = app.active_endpoint_v1();
+    let routes = [
+        ("POST", "/chat/completions"),
+        ("POST", "/completions"),
+        ("POST", "/embeddings"),
+        ("GET", "/models"),
+    ];
+    let font = mono_font(type_scale::CAPTION);
+    let parts: Vec<String> = routes.iter().map(|(m, r)| format!("{m} {r}")).collect();
+    let line = parts.join("   ·   ");
+    paint_text_fit(
+        painter,
+        pos2(c.x, c.y + 24.0),
+        Align2::CENTER_CENTER,
+        &format!("{endpoint}   {line}"),
+        font,
+        pal.text_3,
+        body.width() - 32.0,
+    );
 }

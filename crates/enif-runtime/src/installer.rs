@@ -10,7 +10,7 @@ use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 
 const LLAMA_CPP_RELEASES_API: &str =
-    "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest";
+    "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15";
 
 #[derive(Debug, Error)]
 pub enum InstallError {
@@ -187,7 +187,7 @@ where
         .connect_timeout(Duration::from_secs(15))
         .build()?;
 
-    on_progress(0, 0, "Fetching latest llama.cpp release metadata...");
+    on_progress(0, 0, "Fetching latest llama.cpp releases from GitHub...");
     let resp = http
         .get(LLAMA_CPP_RELEASES_API)
         .header("Accept", "application/vnd.github+json")
@@ -199,20 +199,28 @@ where
         return Err(InstallError::ApiStatus(code, body));
     }
 
-    let release: GhRelease = resp.json().await?;
-    let asset = select_release_asset(&release.assets, backend).ok_or(
-        InstallError::NoMatchingAsset {
+    let releases: Vec<GhRelease> = resp.json().await?;
+    let (release, asset) = releases
+        .iter()
+        .find_map(|rel| {
+            select_release_asset(&rel.assets, std::env::consts::OS, std::env::consts::ARCH, backend)
+                .map(|a| (rel, a))
+        })
+        .ok_or(InstallError::NoMatchingAsset {
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
             backend,
-        },
-    )?;
+        })?;
 
     let install_dir = runtime_dir.join(backend.short_name());
     tokio::fs::create_dir_all(&install_dir).await?;
     let archive_path = install_dir.join(&asset.name);
 
-    on_progress(0, asset.size, &format!("Downloading {}...", asset.name));
+    on_progress(
+        0,
+        asset.size,
+        &format!("Downloading {} ({})...", asset.name, release.tag_name),
+    );
     let dl_resp = http.get(&asset.browser_download_url).send().await?;
     if !dl_resp.status().is_success() {
         let code = dl_resp.status().as_u16();
@@ -229,7 +237,11 @@ where
         let chunk = chunk?;
         file.write_all(&chunk).await?;
         downloaded = downloaded.saturating_add(chunk.len() as u64);
-        on_progress(downloaded, total, &format!("Downloading {}...", asset.name));
+        on_progress(
+            downloaded,
+            total,
+            &format!("Downloading {} ({})...", asset.name, release.tag_name),
+        );
     }
     file.flush().await?;
     drop(file);
@@ -242,6 +254,39 @@ where
         .map_err(|e| InstallError::Archive(e.to_string()))??;
 
     let _ = tokio::fs::remove_file(&archive_path).await;
+
+    // For CUDA builds, also grab the companion cudart runtime DLLs/libs if published in the same release.
+    if backend == BackendPreference::Cuda
+        && let Some(cudart) = select_cudart_companion(&release.assets, &asset.name)
+    {
+        let cudart_path = install_dir.join(&cudart.name);
+        on_progress(0, cudart.size, &format!("Downloading CUDA runtime {}...", cudart.name));
+        if let Ok(c_resp) = http.get(&cudart.browser_download_url).send().await
+            && c_resp.status().is_success()
+        {
+            let c_total = c_resp.content_length().unwrap_or(cudart.size);
+            let mut c_file = tokio::fs::File::create(&cudart_path).await?;
+            let mut c_stream = c_resp.bytes_stream();
+            let mut c_done = 0u64;
+            while let Some(chunk) = c_stream.next().await {
+                let chunk = chunk?;
+                c_file.write_all(&chunk).await?;
+                c_done = c_done.saturating_add(chunk.len() as u64);
+                on_progress(
+                    c_done,
+                    c_total,
+                    &format!("Downloading CUDA runtime {}...", cudart.name),
+                );
+            }
+            c_file.flush().await?;
+            drop(c_file);
+            on_progress(c_total, c_total, "Extracting CUDA runtime libraries...");
+            let c_clone = cudart_path.clone();
+            let d_clone = install_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || extract_archive(&c_clone, &d_clone)).await;
+            let _ = tokio::fs::remove_file(&cudart_path).await;
+        }
+    }
 
     let exe = find_binary_recursive(&install_dir, server_binary_name(), 4).ok_or_else(|| {
         InstallError::Archive(format!(
@@ -275,30 +320,52 @@ where
     Ok(RuntimeBinary {
         path: exe,
         backend,
-        version: Some(release.tag_name),
+        version: Some(release.tag_name.clone()),
         source: RuntimeSource::Managed,
     })
 }
 
-fn select_release_asset(assets: &[GhAsset], backend: BackendPreference) -> Option<&GhAsset> {
-    let os = std::env::consts::OS;
-    let arch = std::env::consts::ARCH;
+fn select_cudart_companion<'a>(assets: &'a [GhAsset], main_name: &str) -> Option<&'a GhAsset> {
+    // Match `llama-bXXXX-bin-win-cuda-12.4-x64.zip` -> `cudart-llama-bin-win-cuda-12.4-x64.zip`
+    let suffix = main_name.split_once("-bin-")?.1;
+    let needle = format!("-bin-{suffix}").to_ascii_lowercase();
+    assets.iter().find(|a| {
+        let lower = a.name.to_ascii_lowercase();
+        lower.starts_with("cudart-") && lower.ends_with(&needle)
+    })
+}
 
+fn select_release_asset<'a>(
+    assets: &'a [GhAsset],
+    os: &str,
+    arch: &str,
+    backend: BackendPreference,
+) -> Option<&'a GhAsset> {
     let patterns: Vec<&[&str]> = match (os, arch, backend) {
         ("windows", "x86_64", BackendPreference::Cuda) => vec![
             &["bin-win-cuda-12", "x64", ".zip"],
+            &["bin-win-cuda-13", "x64", ".zip"],
             &["bin-win-cuda", "x64", ".zip"],
         ],
         ("windows", "x86_64", BackendPreference::Vulkan) => {
-            vec![&["bin-win-vulkan-x64", ".zip"], &["win-vulkan", ".zip"]]
+            vec![&["bin-win-vulkan-x64", ".zip"], &["win-vulkan", "x64", ".zip"]]
         }
-        ("windows", "x86_64", BackendPreference::Rocm) => {
-            vec![&["bin-win-hip", "x64", ".zip"], &["win-rocm", ".zip"]]
-        }
+        ("windows", "x86_64", BackendPreference::Rocm) => vec![
+            &["bin-win-rocm", "x64", ".zip"],
+            &["bin-win-hip", "x64", ".zip"],
+            &["win-rocm", ".zip"],
+        ],
         ("windows", "x86_64", _) => vec![
             &["bin-win-cpu-x64", ".zip"],
             &["bin-win-avx2-x64", ".zip"],
         ],
+        ("windows", "aarch64", BackendPreference::Vulkan) => {
+            vec![&["bin-win-vulkan-arm64", ".zip"]]
+        }
+        ("windows", "aarch64", BackendPreference::Cuda) => {
+            vec![&["bin-win-cuda", "arm64", ".zip"]]
+        }
+        ("windows", "aarch64", _) => vec![&["bin-win-cpu-arm64", ".zip"]],
         ("linux", "x86_64", BackendPreference::Vulkan) => vec![
             &["bin-ubuntu-vulkan-x64", ".tar.gz"],
             &["bin-ubuntu-vulkan-x64", ".zip"],
@@ -308,14 +375,22 @@ fn select_release_asset(assets: &[GhAsset], backend: BackendPreference) -> Optio
             &["bin-ubuntu-rocm", "x64", ".zip"],
         ],
         ("linux", "x86_64", BackendPreference::Cuda) => vec![
+            &["bin-ubuntu-cuda-12", "x64", ".tar.gz"],
+            &["bin-ubuntu-cuda-13", "x64", ".tar.gz"],
             &["bin-ubuntu-cuda", "x64", ".tar.gz"],
             &["bin-ubuntu-vulkan-x64", ".tar.gz"],
-            &["bin-ubuntu-x64", ".tar.gz"],
         ],
         ("linux", "x86_64", _) => vec![
             &["bin-ubuntu-x64", ".tar.gz"],
             &["bin-ubuntu-x64", ".zip"],
         ],
+        ("linux", "aarch64", BackendPreference::Vulkan) => {
+            vec![&["bin-ubuntu-vulkan-arm64", ".tar.gz"]]
+        }
+        ("linux", "aarch64", BackendPreference::Cuda) => {
+            vec![&["bin-ubuntu-cuda", "arm64", ".tar.gz"]]
+        }
+        ("linux", "aarch64", _) => vec![&["bin-ubuntu-arm64", ".tar.gz"]],
         ("macos", "aarch64", _) => vec![
             &["bin-macos-arm64", ".tar.gz"],
             &["bin-macos-arm64", ".zip"],
@@ -330,7 +405,7 @@ fn select_release_asset(assets: &[GhAsset], backend: BackendPreference) -> Optio
     for required in patterns {
         if let Some(found) = assets.iter().find(|a| {
             let lower = a.name.to_ascii_lowercase();
-            // Skip cudart-only companion zips when picking main binary archive.
+            // Skip cudart-only companion archives when picking the primary binary archive.
             !lower.starts_with("cudart-")
                 && required.iter().all(|needle| lower.contains(needle))
         }) {
@@ -402,5 +477,64 @@ fn extract_archive(archive_path: &Path, dest_dir: &Path) -> Result<(), InstallEr
         Err(InstallError::Archive(format!(
             "Unsupported archive format: {name}"
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_assets() -> Vec<GhAsset> {
+        [
+            "cudart-llama-bin-win-cuda-12.4-x64.zip",
+            "llama-b13068-bin-macos-arm64.tar.gz",
+            "llama-b13068-bin-ubuntu-cuda-12.8-x64.tar.gz",
+            "llama-b13068-bin-ubuntu-rocm-10.0-x64.tar.gz",
+            "llama-b13068-bin-ubuntu-vulkan-x64.tar.gz",
+            "llama-b13068-bin-ubuntu-x64.tar.gz",
+            "llama-b13068-bin-win-cpu-x64.zip",
+            "llama-b13068-bin-win-cuda-12.4-x64.zip",
+            "llama-b13068-bin-win-rocm-10.0-x64.zip",
+            "llama-b13068-bin-win-vulkan-x64.zip",
+        ]
+        .into_iter()
+        .map(|name| GhAsset {
+            name: name.to_string(),
+            browser_download_url: format!("https://example.invalid/{name}"),
+            size: 1000,
+        })
+        .collect()
+    }
+
+    #[test]
+    fn selects_exact_2026_llama_cpp_release_assets() {
+        let assets = sample_assets();
+        assert_eq!(
+            select_release_asset(&assets, "windows", "x86_64", BackendPreference::Vulkan)
+                .map(|a| a.name.as_str()),
+            Some("llama-b13068-bin-win-vulkan-x64.zip")
+        );
+        assert_eq!(
+            select_release_asset(&assets, "windows", "x86_64", BackendPreference::Rocm)
+                .map(|a| a.name.as_str()),
+            Some("llama-b13068-bin-win-rocm-10.0-x64.zip")
+        );
+        let cuda = select_release_asset(&assets, "windows", "x86_64", BackendPreference::Cuda)
+            .expect("win cuda");
+        assert_eq!(cuda.name, "llama-b13068-bin-win-cuda-12.4-x64.zip");
+        assert_eq!(
+            select_cudart_companion(&assets, &cuda.name).map(|a| a.name.as_str()),
+            Some("cudart-llama-bin-win-cuda-12.4-x64.zip")
+        );
+        assert_eq!(
+            select_release_asset(&assets, "macos", "aarch64", BackendPreference::Metal)
+                .map(|a| a.name.as_str()),
+            Some("llama-b13068-bin-macos-arm64.tar.gz")
+        );
+        assert_eq!(
+            select_release_asset(&assets, "linux", "x86_64", BackendPreference::Rocm)
+                .map(|a| a.name.as_str()),
+            Some("llama-b13068-bin-ubuntu-rocm-10.0-x64.tar.gz")
+        );
     }
 }

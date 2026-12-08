@@ -1,169 +1,272 @@
-use eframe::egui::{self, Align, Layout, ProgressBar, RichText, ScrollArea, Ui, vec2};
+//! Hardware & Runtime: accelerator telemetry, runtime backend manager and the load preset studio
+//! with a live VRAM budget visualizer.
+
+use eframe::egui::{
+    Align, Align2, CornerRadius, Layout, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
+};
 use enif_core::{
-    BackendPreference, KvCacheQuant, LoadPreset, RopeScaling, SplitMode, estimate_vram_fit,
-    format_bytes,
+    BackendPreference, KvCacheQuant, LoadPreset, RopeScaling, SplitMode, VramEstimate,
+    estimate_vram_fit, format_bytes,
 };
 
+use super::{fit_color, fit_soft, short_model_name};
 use crate::app::EnifApp;
-use crate::theme::{Palette, badge, fit_badge, mono, semibold, subcard_frame};
-use crate::widgets::{
-    pill_toggle, primary_button, section_card, segmented_control, segmented_memory_bar,
-    subtle_button,
+use crate::theme::{
+    alpha, metrics, mono_font, overline, p, regular, regular_font, semibold_font, type_scale,
 };
+use crate::widgets::{
+    Btn, FieldOpts, IconKind, PAGE_HEADER_H, button, dropdown, menu_item, page_header,
+    paint_progress, paint_text_fit, panel_at, panel_header, place, segmented_h, slider,
+    stepper_u32, tag, tag_outline, text_field, toggle, vline,
+};
+
+const DEVICES_H: f32 = 136.0;
+const RUNTIME_H: f32 = 118.0;
+const PROP_ROW_H: f32 = 42.0;
+const PROP_ROWS: usize = 5;
+const BUDGET_H: f32 = 112.0;
+const STUDIO_MIN_H: f32 = 430.0;
+const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+const BUDGET_SCALE_PAD: f64 = 1.08;
 
 pub fn draw(app: &mut EnifApp, ui: &mut Ui) {
-    ScrollArea::vertical()
-        .id_salt("hardware_page_scroll")
-        .show(ui, |ui| {
-            let total_w = ui.available_width();
-            let gap = 10.0;
-            let left_w = ((total_w - gap) * 0.52).max(320.0);
-            let right_w = (total_w - gap - left_w).max(300.0);
-            let row_h = 274.0;
+    let hw = &app.hardware;
+    let subtitle = format!(
+        "{} / {}  ·  {} accelerator{}  ·  recommended backend: {}",
+        hw.os,
+        hw.arch,
+        hw.gpus.len(),
+        if hw.gpus.len() == 1 { "" } else { "s" },
+        hw.recommended_backend.short_name().to_uppercase()
+    );
+    page_header(ui, "Hardware & Runtime", &subtitle, |_| {});
+    ui.add_space(8.0);
 
-            // Row 1: Detected Hardware (left) + llama.cpp Runtime Manager (right)
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-
-                ui.allocate_ui_with_layout(
-                    vec2(left_w, row_h),
-                    Layout::top_down(Align::Min),
-                    |ui| {
-                        draw_hardware_card(app, ui, row_h);
-                    },
-                );
-
-                ui.allocate_ui_with_layout(
-                    vec2(right_w, row_h),
-                    Layout::top_down(Align::Min),
-                    |ui| {
-                        draw_runtime_card(app, ui, row_h);
-                    },
-                );
-            });
-
-            ui.add_space(10.0);
-
-            // Row 2: Model Load Preset Studio with live Stacked VRAM Budget Bar
-            draw_preset_editor(app, ui);
-        });
+    let w = ui.available_width();
+    let origin = ui.cursor().min;
+    let dev = Rect::from_min_size(origin, vec2(w, DEVICES_H));
+    panel_at(ui, dev, |ui| draw_devices(app, ui));
+    let rt = Rect::from_min_size(
+        pos2(origin.x, dev.bottom() + metrics::GAP),
+        vec2(w, RUNTIME_H),
+    );
+    panel_at(ui, rt, |ui| draw_runtime(app, ui));
+    let used = PAGE_HEADER_H + 8.0 + DEVICES_H + RUNTIME_H + metrics::GAP * 2.0;
+    let studio_h = (app.canvas_size.y - used).max(STUDIO_MIN_H);
+    let st = Rect::from_min_size(
+        pos2(origin.x, rt.bottom() + metrics::GAP),
+        vec2(w, studio_h),
+    );
+    panel_at(ui, st, |ui| draw_studio(app, ui));
 }
 
-fn draw_hardware_card(app: &EnifApp, ui: &mut Ui, height: f32) {
-    section_card(ui, Some(height), |ui| {
-        ui.horizontal(|ui| {
-            ui.label(semibold("Detected Hardware", 14.0, Palette::TEXT_PRIMARY));
-            badge(
-                ui,
-                &format!("{}/{}", app.hardware.os, app.hardware.arch),
-                Palette::TEXT_SECONDARY,
-                Palette::BG_ELEVATED,
-            );
-            badge(
-                ui,
-                &format!(
-                    "Recommended: {}",
-                    app.hardware.recommended_backend.short_name().to_uppercase()
-                ),
-                Palette::ACCENT,
-                Palette::ACCENT_DIM,
-            );
-        });
+fn draw_devices(app: &EnifApp, ui: &mut Ui) {
+    let pal = p();
+    let rect = ui.max_rect();
+    let n = app.hardware.gpus.len() + 1;
+    let gap = 36.0;
+    let col_w = (rect.width() - gap * (n as f32 - 1.0)) / n as f32;
+    let painter = ui.painter().clone();
 
-        ui.add_space(8.0);
-
-        if app.hardware.gpus.is_empty() {
-            subcard_frame().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(semibold(
-                    "No GPU detected — CPU inference fallback",
-                    12.5,
-                    Palette::AMBER,
-                ));
-            });
-        } else {
-            for gpu in &app.hardware.gpus {
-                subcard_frame().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(semibold(&gpu.name, 13.0, Palette::TEXT_PRIMARY));
-                        badge(ui, gpu.vendor.label(), Palette::ACCENT, Palette::ACCENT_DIM);
-                        if gpu.is_integrated {
-                            badge(ui, "iGPU", Palette::TEXT_SECONDARY, Palette::BG_INPUT);
-                        } else if gpu.is_unified_memory {
-                            badge(ui, "UNIFIED", Palette::PURPLE, Palette::PURPLE_BG);
-                        } else {
-                            badge(ui, "DISCRETE", Palette::GREEN_BRIGHT, Palette::GREEN_BG);
-                        }
-                    });
-                    ui.add_space(5.0);
-                    let ratio = if gpu.vram_total_bytes > 0 {
-                        (gpu.vram_used_bytes as f32 / gpu.vram_total_bytes as f32).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    ui.add(
-                        ProgressBar::new(ratio)
-                            .desired_height(6.0)
-                            .fill(if ratio > 0.85 {
-                                Palette::AMBER
-                            } else {
-                                Palette::GREEN
-                            }),
-                    );
-                    ui.add_space(3.0);
-                    ui.label(mono(
-                        format!(
-                            "VRAM: {} used / {} total ({} free)",
-                            format_bytes(gpu.vram_used_bytes),
-                            format_bytes(gpu.vram_total_bytes),
-                            format_bytes(gpu.vram_free_bytes)
-                        ),
-                        11.0,
-                        Palette::TEXT_SECONDARY,
-                    ));
-                });
-                ui.add_space(6.0);
-            }
+    for (i, gpu) in app.hardware.gpus.iter().enumerate() {
+        let x = rect.left() + i as f32 * (col_w + gap);
+        let c = Rect::from_min_size(pos2(x, rect.top()), vec2(col_w, rect.height()));
+        if i > 0 {
+            vline(&painter, x - gap / 2.0, c.top() + 4.0, c.bottom() - 4.0);
         }
+        let kind = if gpu.is_integrated {
+            "INTEGRATED"
+        } else if gpu.is_unified_memory {
+            "UNIFIED MEMORY"
+        } else {
+            "DISCRETE"
+        };
+        painter.text(
+            c.left_top() + vec2(0.0, 6.0),
+            Align2::LEFT_CENTER,
+            format!(
+                "GPU {}  ·  {kind}  ·  {}",
+                gpu.index,
+                gpu.vendor.label().to_uppercase()
+            ),
+            semibold_font(type_scale::OVERLINE),
+            pal.text_3,
+        );
+        paint_text_fit(
+            &painter,
+            c.left_top() + vec2(0.0, 28.0),
+            Align2::LEFT_CENTER,
+            &gpu.name,
+            semibold_font(type_scale::TITLE),
+            pal.text,
+            col_w,
+        );
+        let ratio = if gpu.vram_total_bytes > 0 {
+            gpu.vram_used_bytes as f32 / gpu.vram_total_bytes as f32
+        } else {
+            0.0
+        };
+        big_value(
+            &painter,
+            c.left_top() + vec2(0.0, 62.0),
+            &format!("{:.1}", gpu.vram_used_bytes as f64 / GIB),
+            &format!("/ {:.1} GiB VRAM", gpu.vram_total_bytes as f64 / GIB),
+        );
+        painter.text(
+            pos2(c.right(), c.top() + 62.0),
+            Align2::RIGHT_CENTER,
+            format!("{:.0}%", ratio * 100.0),
+            semibold_font(type_scale::TITLE),
+            meter_color(ratio),
+        );
+        let bar = Rect::from_min_size(pos2(c.left(), c.top() + 82.0), vec2(col_w, 6.0));
+        paint_progress(ui, bar, Some(ratio), meter_color(ratio), pal.line_soft);
+        painter.text(
+            pos2(c.left(), c.top() + 102.0),
+            Align2::LEFT_CENTER,
+            format!("{} free", format_bytes(gpu.vram_free_bytes)),
+            mono_font(type_scale::CAPTION),
+            pal.text_2,
+        );
+    }
 
-        subcard_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(semibold(&app.hardware.cpu_brand, 12.5, Palette::TEXT_PRIMARY));
-            ui.add_space(2.0);
-            ui.label(mono(
-                format!(
-                    "{}P / {}L cores · CPU {:.0}% · RAM {} / {}",
-                    app.hardware.cpu_physical_cores,
-                    app.hardware.cpu_logical_cores,
-                    app.hardware.cpu_usage_percent,
-                    format_bytes(app.hardware.ram_used_bytes),
-                    format_bytes(app.hardware.ram_total_bytes)
-                ),
-                11.0,
-                Palette::TEXT_SECONDARY,
-            ));
-        });
-    });
+    // CPU column.
+    let hw = &app.hardware;
+    let x = rect.left() + (n - 1) as f32 * (col_w + gap);
+    let c = Rect::from_min_size(pos2(x, rect.top()), vec2(col_w, rect.height()));
+    if n > 1 {
+        vline(&painter, x - gap / 2.0, c.top() + 4.0, c.bottom() - 4.0);
+    }
+    painter.text(
+        c.left_top() + vec2(0.0, 6.0),
+        Align2::LEFT_CENTER,
+        format!(
+            "CPU  ·  {} CORES  ·  {} THREADS",
+            hw.cpu_physical_cores, hw.cpu_logical_cores
+        ),
+        semibold_font(type_scale::OVERLINE),
+        pal.text_3,
+    );
+    paint_text_fit(
+        &painter,
+        c.left_top() + vec2(0.0, 28.0),
+        Align2::LEFT_CENTER,
+        &hw.cpu_brand,
+        semibold_font(type_scale::TITLE),
+        pal.text,
+        col_w,
+    );
+    let ram_ratio = if hw.ram_total_bytes > 0 {
+        hw.ram_used_bytes as f32 / hw.ram_total_bytes as f32
+    } else {
+        0.0
+    };
+    big_value(
+        &painter,
+        c.left_top() + vec2(0.0, 62.0),
+        &format!("{:.1}", hw.ram_used_bytes as f64 / GIB),
+        &format!("/ {:.1} GiB RAM", hw.ram_total_bytes as f64 / GIB),
+    );
+    painter.text(
+        pos2(c.right(), c.top() + 62.0),
+        Align2::RIGHT_CENTER,
+        format!("{:.0}% CPU", hw.cpu_usage_percent),
+        semibold_font(type_scale::TITLE),
+        pal.text_2,
+    );
+    let bar = Rect::from_min_size(pos2(c.left(), c.top() + 82.0), vec2(col_w, 6.0));
+    paint_progress(
+        ui,
+        bar,
+        Some(ram_ratio),
+        meter_color(ram_ratio),
+        pal.line_soft,
+    );
+    painter.text(
+        pos2(c.left(), c.top() + 102.0),
+        Align2::LEFT_CENTER,
+        format!("{} available", format_bytes(hw.ram_available_bytes)),
+        mono_font(type_scale::CAPTION),
+        pal.text_2,
+    );
 }
 
-fn draw_runtime_card(app: &mut EnifApp, ui: &mut Ui, height: f32) {
-    section_card(ui, Some(height), |ui| {
+fn meter_color(ratio: f32) -> eframe::egui::Color32 {
+    let pal = p();
+    if ratio > 0.9 {
+        pal.red
+    } else if ratio > 0.8 {
+        pal.amber
+    } else {
+        pal.accent
+    }
+}
+
+fn big_value(
+    painter: &eframe::egui::Painter,
+    left_center: eframe::egui::Pos2,
+    value: &str,
+    unit: &str,
+) {
+    let pal = p();
+    let vg = painter.layout_no_wrap(value.to_string(), semibold_font(type_scale::STAT), pal.text);
+    let vs = vg.size();
+    painter.galley(
+        pos2(left_center.x, left_center.y - vs.y / 2.0),
+        vg,
+        pal.text,
+    );
+    let ug = painter.layout_no_wrap(
+        unit.to_string(),
+        regular_font(type_scale::LABEL),
+        pal.text_3,
+    );
+    painter.galley(
+        pos2(
+            left_center.x + vs.x + 6.0,
+            left_center.y + vs.y / 2.0 - ug.size().y - 3.0,
+        ),
+        ug,
+        pal.text_3,
+    );
+}
+
+fn draw_runtime(app: &mut EnifApp, ui: &mut Ui) {
+    let pal = p();
+    let rect = ui.max_rect();
+    let left_w = (rect.width() * 0.5).min(560.0);
+    let left = Rect::from_min_size(rect.min, vec2(left_w, rect.height()));
+    let right = Rect::from_min_max(pos2(left.right() + 36.0, rect.top()), rect.max);
+    vline(
+        ui.painter(),
+        left.right() + 18.0,
+        rect.top() + 4.0,
+        rect.bottom() - 4.0,
+    );
+
+    place(ui, left, Layout::top_down(Align::Min), |ui| {
         ui.horizontal(|ui| {
-            ui.label(semibold("Inference Runtime (llama.cpp)", 14.0, Palette::TEXT_PRIMARY));
-            if app.runtime_binary.is_some() {
-                badge(ui, "READY", Palette::GREEN_BRIGHT, Palette::GREEN_BG);
-            } else {
-                badge(ui, "NOT INSTALLED", Palette::AMBER, Palette::AMBER_BG);
-            }
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(
+                eframe::egui::RichText::new("Inference runtime")
+                    .font(semibold_font(type_scale::TITLE - 1.0))
+                    .color(pal.text),
+            );
+            ui.label(regular("llama.cpp server", type_scale::LABEL, pal.text_3));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if app.runtime_binary.is_some() {
+                    tag(ui, "READY", pal.green, pal.green_soft);
+                } else {
+                    tag(ui, "NOT INSTALLED", pal.amber, pal.amber_soft);
+                }
+            });
         });
-
-        ui.add_space(8.0);
-
-        ui.label(RichText::new("Accelerator Backend").color(Palette::TEXT_MUTED).size(11.5));
-        ui.add_space(3.0);
-        if segmented_control(
+        ui.add_space(14.0);
+        ui.label(overline("Accelerator backend"));
+        ui.add_space(6.0);
+        if segmented_h(
             ui,
+            "backend",
             &mut app.config.backend_preference,
             &[
                 (BackendPreference::Auto, "Auto"),
@@ -173,304 +276,439 @@ fn draw_runtime_card(app: &mut EnifApp, ui: &mut Ui, height: f32) {
                 (BackendPreference::Metal, "Metal"),
                 (BackendPreference::Cpu, "CPU"),
             ],
+            metrics::CONTROL_H,
         ) {
             app.save_config();
         }
+    });
 
-        ui.add_space(8.0);
-
-        subcard_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
+    place(ui, right, Layout::top_down(Align::Min), |ui| {
+        let resolved = app.hardware.resolve_backend(app.config.backend_preference);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(overline("Active binary"));
             if let Some(bin) = &app.runtime_binary {
-                ui.horizontal(|ui| {
-                    ui.label(semibold("Active binary:", 12.0, Palette::TEXT_SECONDARY));
-                    badge(
-                        ui,
-                        &bin.backend.short_name().to_uppercase(),
-                        Palette::ACCENT,
-                        Palette::ACCENT_DIM,
-                    );
-                    if let Some(ver) = &bin.version {
-                        badge(ui, ver, Palette::TEXT_SECONDARY, Palette::BG_INPUT);
-                    }
-                });
-                ui.add_space(3.0);
-                ui.label(mono(
-                    bin.path.display().to_string(),
-                    11.0,
-                    Palette::TEXT_PRIMARY,
-                ));
-            } else {
-                ui.label(semibold(
-                    "No llama-server executable found",
-                    12.5,
-                    Palette::AMBER,
-                ));
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new("One click fetches the official prebuilt llama.cpp binary for your OS and GPU — zero local CUDA/ROCm compilation needed.")
-                        .color(Palette::TEXT_SECONDARY)
-                        .size(11.5),
+                ui.add_space(4.0);
+                tag(
+                    ui,
+                    &bin.backend.short_name().to_uppercase(),
+                    pal.accent,
+                    pal.accent_soft,
                 );
+                if let Some(ver) = &bin.version {
+                    tag_outline(ui, ver);
+                }
             }
         });
-
-        ui.add_space(10.0);
-
-        if let Some((done, total, msg)) = &app.runtime_install_progress {
-            let pct = if *total > 0 {
-                (*done as f32 / *total as f32).clamp(0.0, 1.0)
+        ui.add_space(6.0);
+        let path_text = app
+            .runtime_binary
+            .as_ref()
+            .map(|b| b.path.display().to_string())
+            .unwrap_or_else(|| {
+                "Not installed — Enif fetches the official prebuilt binary for your OS and GPU."
+                    .into()
+            });
+        let (pr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+        paint_text_fit(
+            ui.painter(),
+            pr.left_center(),
+            Align2::LEFT_CENTER,
+            &path_text,
+            if app.runtime_binary.is_some() {
+                mono_font(type_scale::LABEL)
             } else {
-                0.08
-            };
-            ui.label(RichText::new(msg).color(Palette::ACCENT).size(12.0));
-            ui.add_space(3.0);
-            ui.add(ProgressBar::new(pct).desired_height(7.0).fill(Palette::ACCENT));
+                regular_font(type_scale::LABEL)
+            },
+            if app.runtime_binary.is_some() {
+                pal.text
+            } else {
+                pal.text_2
+            },
+            pr.width(),
+        );
+        ui.add_space(12.0);
+        if let Some((done, total, msg)) = app.runtime_install_progress.clone() {
+            ui.label(regular(msg, type_scale::LABEL, pal.accent));
+            ui.add_space(6.0);
+            let frac = (total > 0).then(|| (done as f32 / total as f32).clamp(0.0, 1.0));
+            let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+            paint_progress(ui, bar, frac, pal.accent, pal.line_soft);
         } else {
             ui.horizontal(|ui| {
-                let resolved = app.hardware.resolve_backend(app.config.backend_preference);
-                if primary_button(
-                    ui,
-                    &format!("Install / Update ({})", resolved.short_name().to_uppercase()),
-                    vec2(170.0, 28.0),
-                )
-                .clicked()
-                {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let label = if app.runtime_binary.is_some() {
+                    format!("Update {} runtime", resolved.short_name().to_uppercase())
+                } else {
+                    format!("Install {} runtime", resolved.short_name().to_uppercase())
+                };
+                if button(ui, Btn::Primary, Some(IconKind::Download), &label).clicked() {
                     app.start_auto_install_runtime();
                 }
-
-                if subtle_button(ui, "Pick Custom Binary…").clicked()
+                if button(ui, Btn::Ghost, Some(IconKind::Folder), "Use custom binary…").clicked()
                     && let Some(path) = rfd::FileDialog::new().pick_file()
                 {
                     app.config.custom_llama_server_path = Some(path);
                     app.save_config();
-                    app.push_toast("Updated custom llama-server path", false);
+                    app.push_toast("Using custom llama-server binary", false);
                 }
             });
         }
     });
 }
 
-fn draw_preset_editor(app: &mut EnifApp, ui: &mut Ui) {
-    section_card(ui, None, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(semibold("Model Load Preset Studio", 14.0, Palette::TEXT_PRIMARY));
+// ─────────────────────────────────────────────────────────────────────────────
+// Preset studio
+// ─────────────────────────────────────────────────────────────────────────────
 
-            let selected_label = app
-                .selected_preset_target
-                .as_deref()
-                .unwrap_or("Global Default Preset");
-
-            egui::ComboBox::from_id_salt("preset_target_combo")
-                .width(300.0)
-                .selected_text(selected_label)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut app.selected_preset_target,
-                        None,
-                        "Global Default Preset",
-                    );
-                    for m in &app.local_models {
-                        let has_override = app.config.model_presets.contains_key(&m.id);
-                        let label = if has_override {
-                            format!("{}  (custom)", m.id)
-                        } else {
-                            m.id.clone()
-                        };
-                        ui.selectable_value(
-                            &mut app.selected_preset_target,
-                            Some(m.id.clone()),
-                            label,
-                        );
-                    }
-                });
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if primary_button(ui, "Save Preset", vec2(96.0, 27.0)).clicked() {
-                    app.save_config();
-                    app.push_toast("Saved load preset to config.toml", false);
+fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
+    let pal = p();
+    let target_label = app
+        .selected_preset_target
+        .as_deref()
+        .map(short_model_name)
+        .unwrap_or("Global default preset")
+        .to_string();
+    let mut pick: Option<Option<String>> = None;
+    let mut save = false;
+    let mut reset = false;
+    let models: Vec<(String, bool)> = app
+        .local_models
+        .iter()
+        .map(|m| (m.id.clone(), app.config.model_presets.contains_key(&m.id)))
+        .collect();
+    let current = app.selected_preset_target.clone();
+    panel_header(
+        ui,
+        "Load preset studio",
+        Some("llama-server launch parameters"),
+        |ui| {
+            if button(ui, Btn::Primary, Some(IconKind::Check), "Save preset").clicked() {
+                save = true;
+            }
+            if button(ui, Btn::Ghost, Some(IconKind::Refresh), "Reset").clicked() {
+                reset = true;
+            }
+            ui.add_space(6.0);
+            dropdown(ui, &target_label, 300.0, |ui| {
+                if menu_item(ui, "Global default preset", "", current.is_none()).clicked() {
+                    pick = Some(None);
                 }
-                if subtle_button(ui, "Reset to Defaults").clicked() {
-                    if let Some(id) = &app.selected_preset_target {
-                        app.config.model_presets.remove(id);
-                    } else {
-                        app.config.default_preset = LoadPreset::default();
+                for (id, custom) in &models {
+                    if menu_item(
+                        ui,
+                        short_model_name(id),
+                        if *custom { "custom" } else { "" },
+                        current.as_deref() == Some(id.as_str()),
+                    )
+                    .clicked()
+                    {
+                        pick = Some(Some(id.clone()));
                     }
-                    app.save_config();
                 }
             });
-        });
+            ui.label(regular("Applies to", type_scale::LABEL, pal.text_3));
+        },
+    );
+    if let Some(t) = pick {
+        app.selected_preset_target = t;
+    }
+    if save {
+        app.save_config();
+        app.push_toast("Saved load preset", false);
+    }
+    if reset {
+        if let Some(id) = &app.selected_preset_target {
+            app.config.model_presets.remove(id);
+        } else {
+            app.config.default_preset = LoadPreset::default();
+        }
+        app.save_config();
+    }
+    ui.add_space(10.0);
 
-        ui.add_space(12.0);
+    let target_model = app
+        .selected_preset_target
+        .as_ref()
+        .and_then(|id| app.local_models.iter().find(|m| &m.id == id))
+        .cloned();
+    let max_layers = target_model
+        .as_ref()
+        .and_then(|m| m.block_count())
+        .unwrap_or(80);
+    let physical = app.hardware.cpu_physical_cores.max(1) as u32;
+    let preset: &mut LoadPreset = match &app.selected_preset_target {
+        Some(id) => {
+            let default_copy = app.config.default_preset.clone();
+            app.config
+                .model_presets
+                .entry(id.clone())
+                .or_insert(default_copy)
+        }
+        None => &mut app.config.default_preset,
+    };
 
-        let target_model = app
-            .selected_preset_target
-            .as_ref()
-            .and_then(|id| app.local_models.iter().find(|m| &m.id == id))
-            .cloned();
+    let area = Rect::from_min_size(
+        ui.cursor().min,
+        vec2(ui.available_width(), PROP_ROW_H * PROP_ROWS as f32),
+    );
+    ui.advance_cursor_after_rect(area);
+    let col_gap = 40.0;
+    let col_w = (area.width() - col_gap) / 2.0;
+    let label_w = (col_w * 0.3).clamp(120.0, 160.0);
+    let painter = ui.painter().clone();
+    vline(
+        &painter,
+        area.left() + col_w + col_gap / 2.0,
+        area.top() + 6.0,
+        area.bottom() - 6.0,
+    );
 
-        let preset: &mut LoadPreset = match &app.selected_preset_target {
-            Some(id) => {
-                let default_copy = app.config.default_preset.clone();
-                app.config
-                    .model_presets
-                    .entry(id.clone())
-                    .or_insert(default_copy)
-            }
-            None => &mut app.config.default_preset,
-        };
-
-        let max_layers = target_model
-            .as_ref()
-            .and_then(|m| m.block_count())
-            .unwrap_or(80);
-
-        egui::Grid::new("preset_editor_grid")
-            .num_columns(4)
-            .spacing(vec2(20.0, 11.0))
-            .show(ui, |ui| {
-                // Row 1: GPU Offload Layers + Context Length
-                ui.label(RichText::new("GPU Offload Layers").color(Palette::TEXT_SECONDARY));
-                ui.horizontal(|ui| {
-                    let mut auto_all = preset.gpu_layers.is_none();
-                    if pill_toggle(ui, &mut auto_all, "All").changed() {
-                        preset.gpu_layers = if auto_all { None } else { Some(max_layers) };
-                    }
-                    if let Some(ref mut ngl) = preset.gpu_layers {
-                        ui.add(egui::Slider::new(ngl, 0..=max_layers));
-                    } else {
-                        ui.label(mono("Auto (-ngl 999)", 11.5, Palette::ACCENT));
-                    }
-                });
-
-                ui.label(RichText::new("Context Length (n_ctx)").color(Palette::TEXT_SECONDARY));
-                ui.horizontal(|ui| {
-                    segmented_control(
+    type RowFn<'a> = Box<dyn FnOnce(&mut Ui, &mut LoadPreset) + 'a>;
+    let left_rows: Vec<(&str, RowFn)> = vec![
+        (
+            "GPU offload",
+            Box::new(move |ui: &mut Ui, preset: &mut LoadPreset| {
+                let mut all = preset.gpu_layers.is_none();
+                if toggle(ui, &mut all, "All").changed() {
+                    preset.gpu_layers = if all { None } else { Some(max_layers) };
+                }
+                ui.add_enabled_ui(!all, |ui| {
+                    let mut v = f64::from(preset.gpu_layers.unwrap_or(max_layers));
+                    if slider(
                         ui,
-                        &mut preset.context_length,
-                        &[
-                            (4096, "4K"),
-                            (8192, "8K"),
-                            (16384, "16K"),
-                            (32768, "32K"),
-                        ],
-                    );
-                    ui.add(
-                        egui::DragValue::new(&mut preset.context_length)
-                            .range(512..=262_144)
-                            .speed(256),
-                    );
-                });
-                ui.end_row();
-
-                // Row 2: Flash Attention + KV Cache Quantization
-                ui.label(RichText::new("Flash Attention").color(Palette::TEXT_SECONDARY));
-                pill_toggle(ui, &mut preset.flash_attention, "Enable Flash Attention (-fa)");
-
-                ui.label(RichText::new("KV Cache Quant (K / V)").color(Palette::TEXT_SECONDARY));
-                ui.horizontal(|ui| {
-                    segmented_control(
-                        ui,
-                        &mut preset.kv_cache_k,
-                        &[
-                            (KvCacheQuant::F16, "f16"),
-                            (KvCacheQuant::Q8_0, "q8_0"),
-                            (KvCacheQuant::Q4_0, "q4_0"),
-                        ],
-                    );
-                    ui.label(RichText::new("/").color(Palette::TEXT_MUTED));
-                    segmented_control(
-                        ui,
-                        &mut preset.kv_cache_v,
-                        &[
-                            (KvCacheQuant::F16, "f16"),
-                            (KvCacheQuant::Q8_0, "q8_0"),
-                            (KvCacheQuant::Q4_0, "q4_0"),
-                        ],
-                    );
-                });
-                ui.end_row();
-
-                // Row 3: Batch / uBatch + CPU Threads
-                ui.label(RichText::new("Batch / uBatch Size").color(Palette::TEXT_SECONDARY));
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::DragValue::new(&mut preset.batch_size)
-                            .range(64..=16384)
-                            .speed(64)
-                            .prefix("b="),
-                    );
-                    ui.add(
-                        egui::DragValue::new(&mut preset.ubatch_size)
-                            .range(32..=8192)
-                            .speed(32)
-                            .prefix("ub="),
-                    );
-                });
-
-                ui.label(RichText::new("CPU Threads").color(Palette::TEXT_SECONDARY));
-                ui.horizontal(|ui| {
-                    let mut auto_threads = preset.threads.is_none();
-                    if pill_toggle(ui, &mut auto_threads, "Auto").changed() {
-                        preset.threads = if auto_threads {
-                            None
-                        } else {
-                            Some(app.hardware.cpu_physical_cores.max(1) as u32)
-                        };
-                    }
-                    if let Some(ref mut t) = preset.threads {
-                        ui.add(egui::DragValue::new(t).range(1..=256));
+                        "ngl",
+                        &mut v,
+                        0.0,
+                        f64::from(max_layers),
+                        1.0,
+                        (ui.available_width() - 70.0).max(80.0),
+                    ) {
+                        preset.gpu_layers = Some(v as u32);
                     }
                 });
-                ui.end_row();
-
-                // Row 4: Memory flags + RoPE Scaling
-                ui.label(RichText::new("Memory & Mode").color(Palette::TEXT_SECONDARY));
-                ui.horizontal(|ui| {
-                    pill_toggle(ui, &mut preset.mmap, "mmap");
-                    pill_toggle(ui, &mut preset.mlock, "mlock");
-                    pill_toggle(ui, &mut preset.embeddings, "Embeddings");
-                });
-
-                ui.label(RichText::new("RoPE Scaling").color(Palette::TEXT_SECONDARY));
-                segmented_control(
+                ui.label(
+                    eframe::egui::RichText::new(format!(
+                        "{} / {max_layers}",
+                        preset.gpu_layers.unwrap_or(max_layers)
+                    ))
+                    .font(mono_font(type_scale::LABEL))
+                    .color(pal.text_2),
+                );
+            }),
+        ),
+        (
+            "Context length",
+            Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                segmented_h(
                     ui,
+                    "ctx",
+                    &mut preset.context_length,
+                    &[(4096, "4K"), (8192, "8K"), (16384, "16K"), (32768, "32K")],
+                    metrics::CONTROL_H_SM,
+                );
+                stepper_u32(
+                    ui,
+                    "ctx_n",
+                    &mut preset.context_length,
+                    (512, 262_144),
+                    512,
+                    "",
+                    112.0,
+                );
+            }),
+        ),
+        (
+            "Flash attention",
+            Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                toggle(
+                    ui,
+                    &mut preset.flash_attention,
+                    "Faster attention, lower memory (-fa)",
+                );
+            }),
+        ),
+        (
+            "Batch / micro-batch",
+            Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                stepper_u32(
+                    ui,
+                    "batch",
+                    &mut preset.batch_size,
+                    (64, 16384),
+                    64,
+                    "b ",
+                    112.0,
+                );
+                stepper_u32(
+                    ui,
+                    "ubatch",
+                    &mut preset.ubatch_size,
+                    (32, 8192),
+                    32,
+                    "ub ",
+                    112.0,
+                );
+            }),
+        ),
+        (
+            "Memory",
+            Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                toggle(ui, &mut preset.mmap, "mmap");
+                toggle(ui, &mut preset.mlock, "mlock");
+                toggle(ui, &mut preset.embeddings, "Embeddings");
+            }),
+        ),
+    ];
+    let kv_opts = [
+        (KvCacheQuant::F16, "f16"),
+        (KvCacheQuant::Q8_0, "q8_0"),
+        (KvCacheQuant::Q4_0, "q4_0"),
+    ];
+    let right_rows: Vec<(&str, RowFn)> = vec![
+        (
+            "KV cache  K / V",
+            Box::new(move |ui: &mut Ui, preset: &mut LoadPreset| {
+                segmented_h(
+                    ui,
+                    "kvk",
+                    &mut preset.kv_cache_k,
+                    &kv_opts,
+                    metrics::CONTROL_H_SM,
+                );
+                segmented_h(
+                    ui,
+                    "kvv",
+                    &mut preset.kv_cache_v,
+                    &kv_opts,
+                    metrics::CONTROL_H_SM,
+                );
+            }),
+        ),
+        (
+            "CPU threads",
+            Box::new(move |ui: &mut Ui, preset: &mut LoadPreset| {
+                let mut auto = preset.threads.is_none();
+                if toggle(ui, &mut auto, "Auto").changed() {
+                    preset.threads = if auto { None } else { Some(physical) };
+                }
+                if let Some(t) = preset.threads.as_mut() {
+                    stepper_u32(ui, "threads", t, (1, 256), 1, "", 104.0);
+                } else {
+                    ui.label(
+                        eframe::egui::RichText::new(format!("{physical} physical cores"))
+                            .font(regular_font(type_scale::LABEL))
+                            .color(pal.text_3),
+                    );
+                }
+            }),
+        ),
+        (
+            "RoPE scaling",
+            Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                segmented_h(
+                    ui,
+                    "rope",
                     &mut preset.rope_scaling,
                     &[
-                        (RopeScaling::None, "Model Default"),
+                        (RopeScaling::None, "Model default"),
                         (RopeScaling::Linear, "Linear"),
                         (RopeScaling::Yarn, "YaRN"),
                     ],
+                    metrics::CONTROL_H_SM,
                 );
-                ui.end_row();
+            }),
+        ),
+        (
+            "Multi-GPU split",
+            Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                segmented_h(
+                    ui,
+                    "split",
+                    &mut preset.split_mode,
+                    &[
+                        (SplitMode::Layer, "Layer"),
+                        (SplitMode::Row, "Row"),
+                        (SplitMode::None, "Single"),
+                    ],
+                    metrics::CONTROL_H_SM,
+                );
+                let ts = preset.tensor_split.get_or_insert_with(String::new);
+                text_field(
+                    ui,
+                    ts,
+                    "50,50",
+                    92.0,
+                    FieldOpts {
+                        mono: true,
+                        height: Some(metrics::CONTROL_H_SM + 2.0),
+                        ..Default::default()
+                    },
+                );
+            }),
+        ),
+        (
+            "Parallel slots",
+            Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                stepper_u32(
+                    ui,
+                    "parallel",
+                    &mut preset.parallel_slots,
+                    (1, 16),
+                    1,
+                    "",
+                    104.0,
+                );
+                ui.label(
+                    eframe::egui::RichText::new("concurrent requests per model")
+                        .font(regular_font(type_scale::LABEL))
+                        .color(pal.text_3),
+                );
+            }),
+        ),
+    ];
 
-                // Row 5: Multi-GPU Split + Parallel Slots
-                ui.label(RichText::new("Multi-GPU Split").color(Palette::TEXT_SECONDARY));
-                ui.horizontal(|ui| {
-                    segmented_control(
-                        ui,
-                        &mut preset.split_mode,
-                        &[
-                            (SplitMode::Layer, "Layer"),
-                            (SplitMode::Row, "Row"),
-                            (SplitMode::None, "Single"),
-                        ],
-                    );
-                    let ts = preset.tensor_split.get_or_insert_with(String::new);
-                    ui.add(
-                        egui::TextEdit::singleline(ts)
-                            .hint_text("50,50")
-                            .desired_width(72.0),
-                    );
-                });
-
-                ui.label(RichText::new("Parallel Request Slots").color(Palette::TEXT_SECONDARY));
-                ui.add(egui::DragValue::new(&mut preset.parallel_slots).range(1..=16));
-                ui.end_row();
+    for (col, rows) in [(0, left_rows), (1, right_rows)] {
+        let x = area.left() + col as f32 * (col_w + col_gap);
+        for (i, (label, f)) in rows.into_iter().enumerate() {
+            let r = Rect::from_min_size(
+                pos2(x, area.top() + i as f32 * PROP_ROW_H),
+                vec2(col_w, PROP_ROW_H),
+            );
+            if i > 0 {
+                painter.line_segment(
+                    [r.left_top(), r.right_top()],
+                    Stroke::new(1.0, pal.line_soft),
+                );
+            }
+            painter.text(
+                pos2(r.left(), r.center().y),
+                Align2::LEFT_CENTER,
+                label,
+                regular_font(type_scale::BODY),
+                pal.text_2,
+            );
+            let cr = Rect::from_min_max(pos2(r.left() + label_w, r.top()), r.max);
+            place(ui, cr, Layout::left_to_right(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.push_id((col, i), |ui| f(ui, preset));
             });
+        }
+    }
 
-        // Stacked Memory Budget Visualization (Weights + KV Cache + Runtime vs GPU VRAM!)
-        if let Some(model) = target_model {
+    ui.add_space(14.0);
+    let budget = Rect::from_min_size(
+        ui.cursor().min,
+        vec2(ui.available_width(), BUDGET_H.min(ui.available_height())),
+    );
+    painter.line_segment(
+        [budget.left_top(), budget.right_top()],
+        Stroke::new(1.0, pal.line_soft),
+    );
+    let budget = budget.shrink2(vec2(0.0, 0.0)).translate(vec2(0.0, 14.0));
+    match target_model {
+        Some(model) => {
             let total_vram = app.hardware.total_vram_bytes();
             let est = estimate_vram_fit(
                 model.total_bytes,
@@ -479,39 +717,173 @@ fn draw_preset_editor(app: &mut EnifApp, ui: &mut Ui) {
                 total_vram,
                 app.hardware.ram_total_bytes,
             );
-            ui.add_space(12.0);
-            subcard_frame().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(semibold("VRAM Footprint Breakdown", 12.0, Palette::TEXT_PRIMARY));
-                    fit_badge(ui, est.fit);
-                    ui.label(mono(
-                        format!(
-                            "Weights {}  +  KV Cache {}  +  Runtime {}  =  Total {}  (GPU {})",
-                            format_bytes(est.weights_bytes),
-                            format_bytes(est.kv_cache_bytes),
-                            format_bytes(est.compute_overhead_bytes),
-                            format_bytes(est.total_required_bytes),
-                            format_bytes(total_vram)
-                        ),
-                        11.0,
-                        Palette::TEXT_SECONDARY,
-                    ));
-                });
-                if total_vram > 0 {
-                    ui.add_space(6.0);
-                    segmented_memory_bar(
-                        ui,
-                        &[
-                            (est.weights_bytes, Palette::GREEN, "Weights"),
-                            (est.kv_cache_bytes, Palette::ACCENT, "KV Cache"),
-                            (est.compute_overhead_bytes, Palette::PURPLE, "Compute"),
-                        ],
-                        total_vram.max(est.total_required_bytes),
-                        8.0,
-                    );
-                }
-            });
+            draw_budget(ui, budget, &est, total_vram, short_model_name(&model.id));
         }
-    });
+        None => {
+            painter.text(
+                pos2(budget.left(), budget.top() + 14.0),
+                Align2::LEFT_CENTER,
+                "VRAM BUDGET",
+                semibold_font(type_scale::OVERLINE),
+                pal.text_3,
+            );
+            painter.text(
+                pos2(budget.left(), budget.top() + 40.0),
+                Align2::LEFT_CENTER,
+                "Choose a model in “Applies to” to see its weights, KV cache and compute budget against your GPU.",
+                regular_font(type_scale::LABEL),
+                pal.text_2,
+            );
+        }
+    }
+}
+
+/// Stacked VRAM budget: weights + KV cache + compute reserve vs the GPU ceiling.
+fn draw_budget(ui: &Ui, rect: Rect, est: &VramEstimate, total_vram: u64, model: &str) {
+    let pal = p();
+    let painter = ui.painter();
+    let col_w = pal.slots[0];
+    let col_kv = pal.violet;
+    let col_c = pal.slots[2];
+
+    painter.text(
+        pos2(rect.left(), rect.top() + 6.0),
+        Align2::LEFT_CENTER,
+        "VRAM BUDGET",
+        semibold_font(type_scale::OVERLINE),
+        pal.text_3,
+    );
+    let og = painter.layout_no_wrap(
+        "VRAM BUDGET".into(),
+        semibold_font(type_scale::OVERLINE),
+        pal.text_3,
+    );
+    painter.text(
+        pos2(rect.left() + og.size().x + 10.0, rect.top() + 6.0),
+        Align2::LEFT_CENTER,
+        model,
+        regular_font(type_scale::LABEL),
+        pal.text_2,
+    );
+    // Right: total + fit tag.
+    let fit_col = fit_color(est.fit);
+    let fit_lbl = est.fit.label().to_uppercase();
+    let fg = painter.layout_no_wrap(fit_lbl, semibold_font(type_scale::CAPTION - 1.0), fit_col);
+    let tr = Rect::from_min_size(
+        pos2(rect.right() - fg.size().x - 10.0, rect.top() - 3.0),
+        vec2(fg.size().x + 10.0, 18.0),
+    );
+    painter.rect_filled(tr, CornerRadius::same(4), fit_soft(est.fit));
+    painter.galley(
+        pos2(tr.left() + 5.0, tr.center().y - fg.size().y / 2.0),
+        fg,
+        fit_col,
+    );
+    painter.text(
+        pos2(tr.left() - 10.0, rect.top() + 6.0),
+        Align2::RIGHT_CENTER,
+        format!(
+            "{} of {} GPU",
+            format_bytes(est.total_required_bytes),
+            format_bytes(total_vram)
+        ),
+        mono_font(type_scale::LABEL),
+        pal.text,
+    );
+
+    // Bar.
+    let bar = Rect::from_min_size(
+        pos2(rect.left(), rect.top() + 44.0),
+        vec2(rect.width(), 22.0),
+    );
+    let scale = (est.total_required_bytes.max(total_vram) as f64 * BUDGET_SCALE_PAD).max(1.0);
+    let px = |b: u64| (b as f64 / scale) as f32 * bar.width();
+    painter.rect(
+        bar,
+        CornerRadius::same(5),
+        pal.input,
+        Stroke::new(1.0, pal.line_soft),
+        StrokeKind::Inside,
+    );
+    let inner = bar.shrink(2.0);
+    let mut x = inner.left();
+    for (bytes, col) in [
+        (est.weights_bytes, col_w),
+        (est.kv_cache_bytes, col_kv),
+        (est.compute_overhead_bytes, col_c),
+    ] {
+        let w = px(bytes).max(3.0).min(inner.right() - x);
+        if w <= 0.0 {
+            continue;
+        }
+        let r = Rect::from_min_size(pos2(x, inner.top()), vec2(w, inner.height()));
+        painter.rect_filled(r, CornerRadius::same(3), col);
+        x += w + 2.0;
+    }
+    if total_vram > 0 {
+        let cx = bar.left() + px(total_vram);
+        if est.total_required_bytes > total_vram {
+            let over =
+                Rect::from_min_max(pos2(cx, bar.top()), pos2(x.min(bar.right()), bar.bottom()));
+            painter.rect_filled(over, CornerRadius::ZERO, alpha(pal.red, 0.35));
+        }
+        painter.line_segment(
+            [pos2(cx, bar.top() - 6.0), pos2(cx, bar.bottom() + 6.0)],
+            Stroke::new(2.0, pal.text),
+        );
+        painter.text(
+            pos2(cx - 6.0, bar.top() - 10.0),
+            Align2::RIGHT_CENTER,
+            format!("GPU ceiling {}", format_bytes(total_vram)),
+            mono_font(type_scale::CAPTION - 0.5),
+            pal.text_2,
+        );
+    }
+
+    // Legend.
+    let ly = bar.bottom() + 20.0;
+    let mut lx = rect.left();
+    for (label, bytes, col) in [
+        ("Weights", est.weights_bytes, col_w),
+        ("KV cache", est.kv_cache_bytes, col_kv),
+        ("Compute reserve", est.compute_overhead_bytes, col_c),
+    ] {
+        painter.rect_filled(
+            Rect::from_center_size(pos2(lx + 4.0, ly), vec2(8.0, 8.0)),
+            CornerRadius::same(2),
+            col,
+        );
+        let lg = painter.layout_no_wrap(label.into(), regular_font(type_scale::LABEL), pal.text_2);
+        let lw = lg.size().x;
+        painter.galley(pos2(lx + 14.0, ly - lg.size().y / 2.0), lg, pal.text_2);
+        let vg =
+            painter.layout_no_wrap(format_bytes(bytes), mono_font(type_scale::LABEL), pal.text);
+        let vw = vg.size().x;
+        painter.galley(pos2(lx + 20.0 + lw, ly - vg.size().y / 2.0), vg, pal.text);
+        lx += 20.0 + lw + vw + 28.0;
+    }
+    let headroom = total_vram as i128 - est.total_required_bytes as i128;
+    let (txt, col) = if headroom >= 0 {
+        (
+            format!("{} headroom", format_bytes(headroom as u64)),
+            pal.green,
+        )
+    } else {
+        let layers = est
+            .recommended_gpu_layers
+            .zip(est.total_layers)
+            .map(|(r, t)| format!(" · offload {r}/{t} layers"))
+            .unwrap_or_default();
+        (
+            format!("{} over GPU{layers}", format_bytes((-headroom) as u64)),
+            pal.amber,
+        )
+    };
+    painter.text(
+        pos2(rect.right(), ly),
+        Align2::RIGHT_CENTER,
+        txt,
+        mono_font(type_scale::LABEL),
+        col,
+    );
 }
