@@ -483,6 +483,10 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
         playground_streaming: false,
         playground_last_metrics: Some((Some(112), Some(66.1))),
         toast: None,
+        available_update: None,
+        update_checking: false,
+        update_installing: false,
+        update_ready_to_close: false,
         canvas_size: eframe::egui::Vec2::ZERO,
     }
 }

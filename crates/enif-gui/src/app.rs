@@ -123,6 +123,12 @@ pub struct EnifApp {
     // Toast notification
     pub toast: Option<Toast>,
 
+    // In-app updater state
+    pub available_update: Option<enif_update::Candidate>,
+    pub update_checking: bool,
+    pub update_installing: bool,
+    pub update_ready_to_close: bool,
+
     /// Visible size of the workspace canvas (excluding padding), updated every frame.
     pub canvas_size: Vec2,
 }
@@ -184,6 +190,10 @@ impl EnifApp {
             playground_streaming: false,
             playground_last_metrics: None,
             toast: None,
+            available_update: None,
+            update_checking: false,
+            update_installing: false,
+            update_ready_to_close: false,
             canvas_size: Vec2::ZERO,
         }
     }
@@ -459,6 +469,52 @@ impl EnifApp {
                 BackendEvent::Toast { message, is_error } => {
                     self.push_toast(message, is_error);
                 }
+                BackendEvent::AppUpdateChecked { force, result } => {
+                    self.update_checking = false;
+                    match result {
+                        Ok(crate::update::UpdateCheckOutcome::Available(c)) => {
+                            let ver = c.version.to_string();
+                            self.available_update = Some(c);
+                            if force {
+                                self.push_toast(format!("Enif {ver} is available"), false);
+                            }
+                        }
+                        Ok(crate::update::UpdateCheckOutcome::UpToDate) => {
+                            if force {
+                                self.push_toast(
+                                    format!(
+                                        "Enif {} is up to date ({} channel)",
+                                        env!("CARGO_PKG_VERSION"),
+                                        crate::update::effective_channel().label()
+                                    ),
+                                    false,
+                                );
+                            }
+                        }
+                        Ok(crate::update::UpdateCheckOutcome::Disabled(why)) => {
+                            if force {
+                                self.push_toast(why, false);
+                            }
+                        }
+                        Ok(crate::update::UpdateCheckOutcome::Skipped) => {}
+                        Err(err) => {
+                            if force {
+                                self.push_toast(format!("Update check failed: {err}"), true);
+                            }
+                        }
+                    }
+                }
+                BackendEvent::AppUpdateInstallFinished(res) => {
+                    self.update_installing = false;
+                    match res {
+                        Ok(()) => {
+                            self.update_ready_to_close = true;
+                        }
+                        Err(err) => {
+                            self.push_toast(err, true);
+                        }
+                    }
+                }
             }
         }
 
@@ -522,6 +578,10 @@ impl EnifApp {
                             .show(ui, |ui| {
                                 ui.set_width(self.canvas_size.x);
                                 ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                                if self.available_update.is_some() {
+                                    self.draw_app_update_banner(ui);
+                                    ui.add_space(metrics::GAP);
+                                }
                                 if self.runtime_binary.is_none() && self.nav != NavTab::Hardware {
                                     self.draw_runtime_onboarding_banner(ui);
                                     ui.add_space(metrics::GAP);
@@ -539,12 +599,105 @@ impl EnifApp {
         self.draw_toast(ui.ctx());
     }
 
-    /// Height consumed by the onboarding banner (incl. gap) on the current page.
+    /// Height consumed by top banners (incl. gap) on the current page.
     pub fn banner_height(&self) -> f32 {
+        let mut h = 0.0;
+        if self.available_update.is_some() {
+            h += 54.0 + metrics::GAP;
+        }
         if self.runtime_binary.is_none() && self.nav != NavTab::Hardware {
-            BANNER_H + metrics::GAP
+            h += BANNER_H + metrics::GAP;
+        }
+        h
+    }
+
+    fn draw_app_update_banner(&mut self, ui: &mut Ui) {
+        let Some(candidate) = self.available_update.clone() else {
+            return;
+        };
+        let pal = p();
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 54.0), Sense::hover());
+        let painter = ui.painter().clone();
+        painter.rect(
+            rect,
+            CornerRadius::same(metrics::PANEL_RADIUS),
+            pal.surface,
+            Stroke::new(1.0, alpha(pal.green, 0.42)),
+            StrokeKind::Inside,
+        );
+        draw_icon(
+            &painter,
+            pos2(rect.left() + 26.0, rect.center().y),
+            16.0,
+            IconKind::Download,
+            pal.green,
+        );
+        let installed = crate::update::is_installed_copy();
+        let title = if self.update_installing {
+            format!("Downloading & verifying Enif {}…", candidate.version)
         } else {
-            0.0
+            format!("Enif {} is available", candidate.version)
+        };
+        let subtitle = if self.update_installing {
+            "Checking SHA256SUMS.txt before launching the silent installer."
+        } else if installed {
+            "Verified against SHA256SUMS.txt · installs silently and restarts Enif."
+        } else {
+            "Download the latest release package from GitHub."
+        };
+        painter.text(
+            pos2(rect.left() + 48.0, rect.center().y - 8.0),
+            Align2::LEFT_CENTER,
+            title,
+            semibold_font(type_scale::BODY),
+            pal.text,
+        );
+        painter.text(
+            pos2(rect.left() + 48.0, rect.center().y + 10.0),
+            Align2::LEFT_CENTER,
+            subtitle,
+            regular_font(type_scale::CAPTION),
+            pal.text_2,
+        );
+
+        let act_rect = Rect::from_min_max(
+            pos2(rect.right() - 280.0, rect.top()),
+            pos2(rect.right() - 12.0, rect.bottom()),
+        );
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(act_rect)
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        child.spacing_mut().item_spacing.x = 6.0;
+        if icon_button(&mut child, IconKind::Close, "Dismiss update notice", 26.0).clicked()
+            && !self.update_installing
+        {
+            self.available_update = None;
+        }
+        if !self.update_installing {
+            if installed {
+                if button(
+                    &mut child,
+                    Btn::Primary,
+                    Some(IconKind::Download),
+                    "Install & restart",
+                )
+                .clicked()
+                {
+                    self.update_installing = true;
+                    self.send(BackendCommand::InstallAppUpdate(candidate.clone()));
+                }
+            } else if button(
+                &mut child,
+                Btn::Primary,
+                Some(IconKind::Download),
+                "Open release",
+            )
+            .clicked()
+            {
+                crate::update::open_release_url(&candidate.release_url);
+            }
         }
     }
 
@@ -1147,7 +1300,7 @@ impl EnifApp {
                 if ready { "ready" } else { "not installed" }
             ));
         } else {
-            let top = inner.bottom() - 58.0;
+            let top = inner.bottom() - 80.0;
             painter.line_segment(
                 [
                     pos2(inner.left() + 6.0, top),
@@ -1195,6 +1348,49 @@ impl EnifApp {
                 pal.text_3,
                 inner.width() - 20.0,
             );
+
+            // Version + clickable "Check updates" micro-action
+            let ver_y = top + 70.0;
+            painter.text(
+                pos2(inner.left() + 10.0, ver_y),
+                Align2::LEFT_CENTER,
+                concat!("v", env!("CARGO_PKG_VERSION")),
+                mono_font(type_scale::CAPTION - 1.0),
+                pal.text_3,
+            );
+            let check_rect = Rect::from_min_max(
+                pos2(inner.right() - 82.0, ver_y - 9.0),
+                pos2(inner.right() - 6.0, ver_y + 9.0),
+            );
+            let check_resp = ui.interact(
+                check_rect,
+                Id::unique("enif_check_updates"),
+                Sense::click(),
+            );
+            let check_label = if self.update_checking {
+                "Checking…"
+            } else {
+                "Check updates"
+            };
+            let check_col = if check_resp.hovered() {
+                pal.accent
+            } else {
+                pal.text_2
+            };
+            ui.painter().text(
+                pos2(check_rect.right(), ver_y),
+                Align2::RIGHT_CENTER,
+                check_label,
+                regular_font(type_scale::CAPTION - 0.5),
+                check_col,
+            );
+            if check_resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if check_resp.clicked() && !self.update_checking {
+                self.update_checking = true;
+                self.send(BackendCommand::CheckAppUpdate { force: true });
+            }
         }
     }
 
@@ -1415,6 +1611,11 @@ fn nav_item(
 impl eframe::App for EnifApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_backend();
+        if self.update_ready_to_close {
+            self.update_ready_to_close = false;
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         self.draw_ui(ui);
         ui.ctx()
             .request_repaint_after(Duration::from_millis(if self.playground_streaming {

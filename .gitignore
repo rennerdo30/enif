@@ -4,6 +4,7 @@
 /models/
 /fixtures/
 /dist/
+/artifacts/
 *.log
 .DS_Store
 Thumbs.db

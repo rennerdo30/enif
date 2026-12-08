@@ -6,12 +6,13 @@ members = [
     "crates/enif-hf",
     "crates/enif-runtime",
     "crates/enif-server",
+    "crates/enif-update",
     "crates/enif-cli",
     "crates/enif-gui",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.0-beta.1"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -24,6 +25,7 @@ enif-hw = { path = "crates/enif-hw" }
 enif-hf = { path = "crates/enif-hf" }
 enif-runtime = { path = "crates/enif-runtime" }
 enif-server = { path = "crates/enif-server" }
+enif-update = { path = "crates/enif-update" }
 
 axum = { version = "0.8", features = ["json", "tokio", "http1"] }
 bytes = "1"

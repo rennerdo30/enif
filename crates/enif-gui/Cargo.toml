@@ -21,7 +21,9 @@ enif-hf.workspace = true
 enif-hw.workspace = true
 enif-runtime.workspace = true
 enif-server.workspace = true
+enif-update.workspace = true
 futures-util.workspace = true
+png = "0.18"
 raw-window-handle = "0.6"
 reqwest.workspace = true
 rfd.workspace = true
@@ -42,6 +44,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[build-dependencies]
+embed-resource = "3"
 
 [features]
 # Headless screenshot harness (dev/QA only, never enabled in release).

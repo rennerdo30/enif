@@ -53,6 +53,11 @@ pub enum BackendEvent {
         message: String,
         is_error: bool,
     },
+    AppUpdateChecked {
+        force: bool,
+        result: Result<crate::update::UpdateCheckOutcome, String>,
+    },
+    AppUpdateInstallFinished(Result<(), String>),
 }
 
 #[derive(Debug)]
@@ -94,6 +99,10 @@ pub enum BackendCommand {
         backend: BackendPreference,
         runtime_dir: PathBuf,
     },
+    CheckAppUpdate {
+        force: bool,
+    },
+    InstallAppUpdate(enif_update::Candidate),
     PlaygroundSend {
         endpoint_v1: String,
         api_key: Option<String>,
@@ -166,6 +175,19 @@ impl BackendBridge {
                                 let _ = event_tx.send(BackendEvent::ServerError(err.to_string()));
                             }
                         }
+                    }
+
+                    // Trigger one non-forced daily update check shortly after launch.
+                    {
+                        let event_tx = event_tx.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                            let result = crate::update::check_for_updates(false).await;
+                            let _ = event_tx.send(BackendEvent::AppUpdateChecked {
+                                force: false,
+                                result,
+                            });
+                        });
                     }
 
                     // Periodic telemetry + slot + download + log sync loop.
@@ -428,6 +450,26 @@ impl BackendBridge {
                                     .await
                                     .map_err(|e| e.to_string());
                                     let _ = event_tx.send(BackendEvent::RuntimeInstalled(res));
+                                });
+                            }
+                            BackendCommand::CheckAppUpdate { force } => {
+                                let event_tx = event_tx.clone();
+                                tokio::spawn(async move {
+                                    let result = crate::update::check_for_updates(force).await;
+                                    let _ = event_tx.send(BackendEvent::AppUpdateChecked {
+                                        force,
+                                        result,
+                                    });
+                                });
+                            }
+                            BackendCommand::InstallAppUpdate(candidate) => {
+                                let event_tx = event_tx.clone();
+                                tokio::spawn(async move {
+                                    let res =
+                                        crate::update::download_and_launch_installer(&candidate)
+                                            .await;
+                                    let _ =
+                                        event_tx.send(BackendEvent::AppUpdateInstallFinished(res));
                                 });
                             }
                             BackendCommand::PlaygroundSend {
