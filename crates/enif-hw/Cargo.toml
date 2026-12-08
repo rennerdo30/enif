@@ -1,0 +1,18 @@
+[package]
+name = "enif-hw"
+description = "Cross-platform GPU, VRAM, RAM, and CPU detection and live telemetry for Enif."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+enif-core.workspace = true
+serde.workspace = true
+sysinfo.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }

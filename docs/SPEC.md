@@ -1,0 +1,119 @@
+# Enif — Technical Specification
+
+**Enif** is a cross-platform (Windows, Linux, macOS), server-first desktop UI and CLI in Rust for hosting and managing local AI models. Its primary purpose is clean, dependable local OpenAI-compatible model serving with live hardware/request telemetry, GGUF library management, and Hugging Face Hub discovery — bringing back the focused hosting experience of classic local inference servers without chat-first bloat.
+
+---
+
+## 1. Design Principles
+
+1. **Server-first, not chat-first:** The home view is the Local Server & Loaded Models control center. A compact Playground tab exists strictly as a secondary sanity-check utility.
+2. **Zero lock-in:** Models live as standard `.gguf` files in any user-configured directory (plus manual import and recursive folder scanning). Configs are plain TOML/JSON in standard OS config paths.
+3. **Cross-platform native hardware support:** NVIDIA (CUDA), AMD (Vulkan & ROCm), Apple Silicon (Metal), and CPU fallback across Windows, Linux, and macOS without requiring users to compile C++/CUDA toolchains locally.
+4. **1-second information hierarchy:** Server status, endpoint URL, live GPU VRAM / system RAM utilization, loaded model slots, and live request metrics (TTFT, tok/s, status) are readable at a glance with zero truncation.
+5. **Public-ready & permissively licensed:** MIT license, permissive dependencies only (enforced via `deny.toml`), no bundled proprietary fonts, no third-party brand strings or assets.
+
+---
+
+## 2. Crate Architecture
+
+```
+enif/
+├── crates/
+│   ├── enif-core      # Config, load presets, pure-Rust GGUF v2/v3 parser, local scanner, VRAM fit estimator
+│   ├── enif-hw        # Cross-platform GPU/VRAM/RAM/CPU detection & live telemetry
+│   ├── enif-hf        # Hugging Face Hub search, GGUF file listing, resumable SHA256 downloader
+│   ├── enif-runtime   # InferenceBackend trait, llama.cpp backend installer & multi-slot supervisor, idle TTL
+│   ├── enif-server    # Axum OpenAI-compatible HTTP gateway, SSE streaming, JIT load, live request telemetry
+│   ├── enif-cli       # `enif` CLI (serve, load, unload, ps, ls, pull, hw, runtime)
+│   └── enif-gui       # Cross-platform desktop UI (eframe/egui) + headless screenshot harness
+└── docs/
+    └── SPEC.md
+```
+
+### Dependency Flow
+- `enif-core`: zero runtime/UI dependencies (`serde`, `toml`, `thiserror`, `chrono`, `walkdir`, `directories`).
+- `enif-hw`: depends on `enif-core`, `sysinfo`, and OS-native APIs (Windows DXGI via `windows`, Linux sysfs/`nvidia-smi`, macOS `sysctl`).
+- `enif-hf`: depends on `enif-core`, `reqwest` (rustls), `tokio`, `sha2`, `futures-util`.
+- `enif-runtime`: depends on `enif-core`, `enif-hw`, `tokio`, `reqwest`, `zip`/`flate2`/`tar` (for official runtime archives).
+- `enif-server`: depends on `enif-core`, `enif-hw`, `enif-runtime`, `axum`, `tower-http`, `reqwest`, `tokio`, `tokio-stream`, `bytes`.
+- `enif-cli`: depends on `enif-core`, `enif-hw`, `enif-hf`, `enif-runtime`, `enif-server`, `clap`.
+- `enif-gui`: depends on `enif-core`, `enif-hw`, `enif-hf`, `enif-runtime`, `enif-server`, `eframe` (0.37, `default-features = false`, OS fonts).
+
+---
+
+## 3. Runtime & Hardware Strategy
+
+### Managed `llama.cpp` Runtime behind `InferenceBackend`
+Rather than statically linking a single GPU SDK (which breaks cross-vendor portability and forces massive CUDA/ROCm build toolchains), Enif defines a clean async `InferenceBackend` trait implemented by `LlamaServerBackend`:
+
+- **Why `llama-server` per slot?**
+  - **Fault & VRAM isolation:** Each loaded model runs in its own supervised `llama-server` process on a loopback ephemeral port. Unloading a model terminates the process and guarantees 100% VRAM reclamation immediately across CUDA, Vulkan, ROCm, and Metal.
+  - **Multi-model slots:** Multiple models (e.g., an LLM + an embedding model) can remain loaded simultaneously with independent `LoadPreset` settings (`n_gpu_layers`, `n_ctx`, Flash Attention, KV cache quantization `f16`/`q8_0`/`q4_0`, batch/ubatch, threads, `mmap`/`mlock`, RoPE scaling, multi-GPU split).
+  - **Prebuilt official binaries:** `enif-runtime` discovers existing `llama-server` binaries (managed directory, `PATH`, or user override) and can download official `ggml-org/llama.cpp` release builds matching the detected OS + accelerator:
+    - Windows: CUDA 12.x (`cuda`), Vulkan (`vulkan` — works on AMD RDNA, Intel Arc, NVIDIA), CPU (`avx2`)
+    - Linux: CUDA, Vulkan, ROCm (`hip`/`rocm`), CPU
+    - macOS: Metal (`arm64` Apple Silicon), CPU (`x86_64`)
+
+### Hardware Detection & Live Telemetry (`enif-hw`)
+- **Windows:** DXGI (`IDXGIFactory4` / `IDXGIAdapter3::QueryVideoMemoryInfo`) returns true 64-bit dedicated VRAM capacity and live usage/budget across AMD, NVIDIA, and Intel (avoiding the 4 GiB `uint32` overflow of WMI `Win32_VideoController`). Optionally augments NVIDIA cards with `nvidia-smi` utilization/temperature.
+- **Linux:** Reads `/sys/class/drm/card*/device/mem_info_vram_{total,used}` for AMD/DRM GPUs and `nvidia-smi` for NVIDIA GPUs.
+- **macOS:** Queries `sysctl` (`hw.memsize`, `machdep.cpu.brand_string`) and computes Apple Silicon unified memory GPU budget (~75% of RAM).
+
+### Pure-Rust GGUF Metadata & VRAM Fit (`enif-core`)
+- Parses GGUF v2 and v3 headers directly in pure Rust without loading tensor weights: extracts `general.architecture`, `general.name`, `general.file_type`, parameter count (or estimates from tensor metadata), block/layer count (`*.block_count`), attention heads (`*.attention.head_count`, `head_count_kv`), embedding length (`*.embedding_length`), context length (`*.context_length`), and multimodal projector/vision hints.
+- Computes pre-download and pre-load VRAM estimates:
+  - `weights_bytes` (file size or split-shard total)
+  - `kv_cache_bytes = 2 * n_layers * n_ctx * n_kv_heads * head_dim * kv_dtype_bytes`
+  - `overhead_bytes` (compute buffer + CUDA/Vulkan runtime reserve)
+  - Classifies fit against detected GPU free/total VRAM: **Full GPU**, **Partial Offload** (with recommended GPU layers), or **Too Large**.
+
+---
+
+## 4. OpenAI-Compatible API Gateway (`enif-server`)
+
+The `axum` server is the single entry point for all local/LAN clients (`http://127.0.0.1:1234/v1` by default):
+
+| Endpoint | Behavior |
+|---|---|
+| `GET /v1/models` | Lists loaded models (plus JIT-loadable local models when JIT is enabled) |
+| `POST /v1/chat/completions` | Routes by `model` field; supports SSE streaming, tool/function calls, JSON schema `response_format`, multimodal content; extracts TTFT, tok/s, and token counts |
+| `POST /v1/completions` | Legacy text completions (streaming & non-streaming) |
+| `POST /v1/embeddings` | Dense vector embeddings |
+| `POST /v1/responses` | OpenAI Responses API compatibility shim mapped to chat completions |
+| `POST /v1/messages` | Anthropic Messages API compatibility shim mapped to chat completions |
+| `GET /health`, `GET /enif/status` | Server health, hardware snapshot, active slots, runtime info |
+| `POST /enif/models/load`, `POST /enif/models/unload` | Control plane endpoints for `enif` CLI |
+
+- **JIT Auto-Load:** Incoming inference requests referencing an unloaded local model ID trigger an automatic load using that model's saved `LoadPreset` (or default preset) when `jit_load = true`.
+- **Idle TTL Auto-Unload:** A background reaper checks `last_used_at` per slot and unloads models idle longer than `idle_ttl_secs` (configurable; disabled when `0`) to release VRAM automatically.
+- **Security & Ergonomics:** Configurable bind host (`127.0.0.1` default, opt-in `0.0.0.0` LAN), CORS toggle, optional `Authorization: Bearer <key>` enforcement, and live request/response ring buffer streamed to the GUI inspector.
+
+---
+
+## 5. Desktop UI Choice & Structure (`enif-gui`)
+
+### UI Framework Rationale
+Enif uses **`eframe` / `egui` (0.37)** with `default-features = false` (loading native OS fonts + system monospace font):
+- Single fast-compiling native Rust binary across Windows, Linux, and macOS with zero WebView/Electron memory overhead (critical when users want maximum RAM/VRAM free for local LLMs).
+- Proven across sibling repos (`ferrow`) with fast incremental builds via `sccache` and deterministic offscreen screenshot testing via `egui_kittest`.
+- Immediate-mode rendering excels at live telemetry gauges (VRAM/RAM bars, tok/s stream, live request log table) with crisp custom dark-mode styling.
+
+### Views
+1. **Server (Home):** Top status strip (Start/Stop, endpoint + Copy, VRAM/RAM gauges), Server Config bar (host/port/CORS/API key/JIT/TTL + Copy `curl`/Python snippets), Loaded Model Slots panel (quick Load picker, preset badge, VRAM footprint, Unload), and Live Request Inspector (table + expandable payload/timing drawer).
+2. **Models:** Local Library (scan/import `.gguf`, metadata columns, VRAM fit badge, Load / Preset buttons) + Discover on Hugging Face (search, GGUF file list with pre-download VRAM fit badge, resumable download queue with progress/pause/resume/cancel).
+3. **Hardware & Runtime:** Live GPU cards + CPU/RAM metrics, `llama.cpp` runtime selector/installer (CUDA, Vulkan, ROCm, Metal, CPU), and Per-Model / Default Load Preset editor.
+4. **Playground (Secondary):** Compact sanity-check scratchpad targeting any loaded slot with streaming output and tok/s readout.
+
+---
+
+## 6. CLI Parity (`enif-cli`)
+
+`enif` shares the core crates and provides both direct server control and standalone execution:
+- `enif serve [--host 127.0.0.1] [--port 1234] [--cors] [--api-key ...]` — run the OpenAI-compatible API server in the foreground.
+- `enif ls` — list local GGUF models with size, quant, architecture, and VRAM fit.
+- `enif ps` — list currently loaded model slots from the running Enif server.
+- `enif load <model> [--gpu-layers N] [--ctx N]` — load a model into a slot on the running server.
+- `enif unload <model|--all>` — unload a model slot and release VRAM.
+- `enif pull <org/repo> [--quant Q4_K_M]` — search/download a GGUF file from Hugging Face Hub with progress and SHA256 verification.
+- `enif hw` — display detected GPUs, VRAM, system RAM, and recommended inference backend.
+- `enif runtime status | install [--backend auto|cuda|vulkan|rocm|metal|cpu]` — inspect or install managed `llama-server` binaries.

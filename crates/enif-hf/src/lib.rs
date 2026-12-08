@@ -1,0 +1,870 @@
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use enif_core::{LoadPreset, VramEstimate, estimate_vram_fit, infer_quant_from_filename};
+use futures_util::StreamExt;
+use reqwest::header::{AUTHORIZATION, RANGE};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use tokio::fs::OpenOptions;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::watch;
+use uuid::Uuid;
+
+const HF_API_BASE: &str = "https://huggingface.co";
+
+#[derive(Debug, Error)]
+pub enum HfError {
+    #[error("HTTP error: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("Hugging Face API returned status {0}: {1}")]
+    ApiStatus(u16, String),
+    #[error("SHA256 mismatch for {file}: expected {expected}, got {actual}")]
+    Sha256Mismatch {
+        file: String,
+        expected: String,
+        actual: String,
+    },
+    #[error("Download cancelled")]
+    Cancelled,
+    #[error("Download paused")]
+    Paused,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HfRepoSummary {
+    pub id: String,
+    pub author: String,
+    pub downloads: u64,
+    pub likes: u64,
+    pub last_modified: Option<String>,
+    pub tags: Vec<String>,
+    pub gated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HfFilePart {
+    pub rfilename: String,
+    pub size: u64,
+    pub sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HfGgufOption {
+    pub repo_id: String,
+    pub display_name: String,
+    pub quant: Option<String>,
+    pub total_bytes: u64,
+    pub parts: Vec<HfFilePart>,
+    pub is_mmproj: bool,
+}
+
+impl HfGgufOption {
+    pub fn estimate_fit(
+        &self,
+        preset: &LoadPreset,
+        available_vram_bytes: u64,
+        available_ram_bytes: u64,
+    ) -> VramEstimate {
+        estimate_vram_fit(
+            self.total_bytes,
+            None,
+            preset,
+            available_vram_bytes,
+            available_ram_bytes,
+        )
+    }
+
+    pub fn download_url(&self, part: &HfFilePart) -> String {
+        format!(
+            "{HF_API_BASE}/{}/resolve/main/{}",
+            self.repo_id, part.rfilename
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HfClient {
+    http: reqwest::Client,
+    token: Option<String>,
+}
+
+impl HfClient {
+    pub fn new(token: Option<String>) -> Self {
+        let http = reqwest::Client::builder()
+            .user_agent("enif/0.1.0")
+            .connect_timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            http,
+            token: token.filter(|t| !t.trim().is_empty()),
+        }
+    }
+
+    pub fn with_token(&self, token: Option<String>) -> Self {
+        Self::new(token)
+    }
+
+    fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if let Some(tok) = &self.token {
+            req.header(AUTHORIZATION, format!("Bearer {tok}"))
+        } else {
+            req
+        }
+    }
+
+    /// Searches Hugging Face Hub for GGUF model repositories.
+    /// If `query` is an exact `org/repo` path, queries that repository directly first.
+    pub async fn search_gguf_models(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<HfRepoSummary>, HfError> {
+        let trimmed = query.trim();
+        let mut results = Vec::new();
+
+        if trimmed.contains('/')
+            && !trimmed.contains(' ')
+            && let Ok(Some(direct)) = self.fetch_repo_info(trimmed).await
+        {
+            results.push(direct);
+        }
+
+        let url = format!("{HF_API_BASE}/api/models");
+        let limit_str = limit.clamp(1, 50).to_string();
+        let mut params = vec![
+            ("filter", "gguf".to_string()),
+            ("sort", "downloads".to_string()),
+            ("direction", "-1".to_string()),
+            ("limit", limit_str),
+        ];
+        if !trimmed.is_empty() {
+            params.push(("search", trimmed.to_string()));
+        }
+
+        let resp = self.apply_auth(self.http.get(&url).query(&params)).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(HfError::ApiStatus(status.as_u16(), body));
+        }
+
+        let raw: Vec<RawHfModel> = resp.json().await?;
+        for item in raw {
+            if results.iter().any(|r| r.id == item.id) {
+                continue;
+            }
+            results.push(item.into_summary());
+        }
+
+        Ok(results)
+    }
+
+    pub async fn fetch_repo_info(&self, repo_id: &str) -> Result<Option<HfRepoSummary>, HfError> {
+        let url = format!("{HF_API_BASE}/api/models/{repo_id}");
+        let resp = self.apply_auth(self.http.get(&url)).send().await?;
+        if resp.status().as_u16() == 404 {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            let code = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(HfError::ApiStatus(code, body));
+        }
+        let raw: RawHfModel = resp.json().await?;
+        Ok(Some(raw.into_summary()))
+    }
+
+    /// Lists all GGUF quantizations (grouping multi-part shards) in a Hugging Face repo.
+    pub async fn list_gguf_files(&self, repo_id: &str) -> Result<Vec<HfGgufOption>, HfError> {
+        let url = format!("{HF_API_BASE}/api/models/{repo_id}/tree/main");
+        let resp = self
+            .apply_auth(self.http.get(&url).query(&[("recursive", "true")]))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(HfError::ApiStatus(status.as_u16(), body));
+        }
+
+        let entries: Vec<RawTreeEntry> = resp.json().await?;
+        let mut grouped: BTreeMap<String, Vec<HfFilePart>> = BTreeMap::new();
+
+        for e in entries {
+            if e.entry_type != "file" {
+                continue;
+            }
+            if !e.path.to_ascii_lowercase().ends_with(".gguf") {
+                continue;
+            }
+            let size = e.lfs.as_ref().map_or(e.size, |l| l.size);
+            let sha256 = e.lfs.and_then(|l| l.oid);
+            let key = group_key_for_hf_path(&e.path);
+            grouped.entry(key).or_default().push(HfFilePart {
+                rfilename: e.path,
+                size,
+                sha256,
+            });
+        }
+
+        let mut options = Vec::with_capacity(grouped.len());
+        for (display_name, mut parts) in grouped {
+            parts.sort_by(|a, b| a.rfilename.cmp(&b.rfilename));
+            let total_bytes: u64 = parts.iter().map(|p| p.size).sum();
+            let is_mmproj = display_name.to_ascii_lowercase().contains("mmproj");
+            let quant = infer_quant_from_filename(&display_name);
+            options.push(HfGgufOption {
+                repo_id: repo_id.to_string(),
+                display_name,
+                quant,
+                total_bytes,
+                parts,
+                is_mmproj,
+            });
+        }
+
+        // Put main model weights first sorted by size ascending, mmproj at the bottom.
+        options.sort_by(|a, b| {
+            a.is_mmproj
+                .cmp(&b.is_mmproj)
+                .then_with(|| a.total_bytes.cmp(&b.total_bytes))
+        });
+
+        Ok(options)
+    }
+}
+
+fn group_key_for_hf_path(rfilename: &str) -> String {
+    let fname = rfilename.rsplit('/').next().unwrap_or(rfilename);
+    let stem = fname
+        .strip_suffix(".gguf")
+        .or_else(|| fname.strip_suffix(".GGUF"))
+        .unwrap_or(fname);
+    if let Some(of_pos) = stem.rfind("-of-") {
+        let total = &stem[of_pos + 4..];
+        if total.len() == 5 && total.bytes().all(|b| b.is_ascii_digit()) {
+            let prefix = &stem[..of_pos];
+            if let Some(dash) = prefix.rfind('-') {
+                let idx = &prefix[dash + 1..];
+                if idx.len() == 5 && idx.bytes().all(|b| b.is_ascii_digit()) {
+                    return format!("{}.gguf", &prefix[..dash]);
+                }
+            }
+        }
+    }
+    fname.to_string()
+}
+
+#[derive(Debug, Deserialize)]
+struct RawHfModel {
+    id: String,
+    #[serde(default)]
+    author: Option<String>,
+    #[serde(default)]
+    downloads: u64,
+    #[serde(default)]
+    likes: u64,
+    #[serde(rename = "lastModified", default)]
+    last_modified: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    gated: serde_json::Value,
+}
+
+impl RawHfModel {
+    fn into_summary(self) -> HfRepoSummary {
+        let author = self.author.unwrap_or_else(|| {
+            self.id
+                .split('/')
+                .next()
+                .unwrap_or("unknown")
+                .to_string()
+        });
+        let gated = match self.gated {
+            serde_json::Value::Bool(b) => b,
+            serde_json::Value::String(s) => !s.is_empty() && s != "false",
+            _ => false,
+        };
+        HfRepoSummary {
+            id: self.id,
+            author,
+            downloads: self.downloads,
+            likes: self.likes,
+            last_modified: self.last_modified,
+            tags: self.tags,
+            gated,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawTreeEntry {
+    #[serde(rename = "type")]
+    entry_type: String,
+    path: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    lfs: Option<RawLfsInfo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawLfsInfo {
+    oid: Option<String>,
+    size: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Resumable Multi-Part Download Manager
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadStatus {
+    Queued,
+    Downloading,
+    Paused,
+    Verifying,
+    Completed,
+    Cancelled,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadTaskInfo {
+    pub id: Uuid,
+    pub repo_id: String,
+    pub display_name: String,
+    pub quant: Option<String>,
+    pub dest_dir: PathBuf,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub speed_bytes_per_sec: u64,
+    pub status: DownloadStatus,
+    pub started_at: DateTime<Utc>,
+    pub completed_files: Vec<PathBuf>,
+}
+
+impl DownloadTaskInfo {
+    pub fn progress(&self) -> f32 {
+        if self.total_bytes == 0 {
+            0.0
+        } else {
+            (self.downloaded_bytes as f64 / self.total_bytes as f64).clamp(0.0, 1.0) as f32
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlSignal {
+    Run,
+    Pause,
+    Cancel,
+}
+
+struct ManagedTask {
+    info: DownloadTaskInfo,
+    option: HfGgufOption,
+    models_dir: PathBuf,
+    ctrl_tx: watch::Sender<ControlSignal>,
+}
+
+#[derive(Clone)]
+pub struct DownloadManager {
+    client: Arc<Mutex<HfClient>>,
+    tasks: Arc<Mutex<HashMap<Uuid, ManagedTask>>>,
+}
+
+impl DownloadManager {
+    pub fn new(client: HfClient) -> Self {
+        Self {
+            client: Arc::new(Mutex::new(client)),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn set_token(&self, token: Option<String>) {
+        if let Ok(mut guard) = self.client.lock() {
+            *guard = HfClient::new(token);
+        }
+    }
+
+    pub fn snapshot(&self) -> Vec<DownloadTaskInfo> {
+        let mut list: Vec<DownloadTaskInfo> = self
+            .tasks
+            .lock()
+            .map(|m| m.values().map(|t| t.info.clone()).collect())
+            .unwrap_or_default();
+        list.sort_by_key(|a| std::cmp::Reverse(a.started_at));
+        list
+    }
+
+    pub fn start_download(&self, option: HfGgufOption, models_dir: PathBuf) -> Uuid {
+        let id = Uuid::new_v4();
+        let dest_dir = repo_dest_dir(&models_dir, &option.repo_id);
+        let (ctrl_tx, ctrl_rx) = watch::channel(ControlSignal::Run);
+
+        let info = DownloadTaskInfo {
+            id,
+            repo_id: option.repo_id.clone(),
+            display_name: option.display_name.clone(),
+            quant: option.quant.clone(),
+            dest_dir: dest_dir.clone(),
+            downloaded_bytes: 0,
+            total_bytes: option.total_bytes,
+            speed_bytes_per_sec: 0,
+            status: DownloadStatus::Queued,
+            started_at: Utc::now(),
+            completed_files: Vec::new(),
+        };
+
+        if let Ok(mut guard) = self.tasks.lock() {
+            guard.insert(
+                id,
+                ManagedTask {
+                    info,
+                    option: option.clone(),
+                    models_dir: models_dir.clone(),
+                    ctrl_tx,
+                },
+            );
+        }
+
+        self.spawn_worker(id, option, dest_dir, ctrl_rx);
+        id
+    }
+
+    pub fn pause(&self, id: Uuid) {
+        if let Ok(mut guard) = self.tasks.lock()
+            && let Some(task) = guard.get_mut(&id)
+        {
+            let _ = task.ctrl_tx.send(ControlSignal::Pause);
+            task.info.status = DownloadStatus::Paused;
+            task.info.speed_bytes_per_sec = 0;
+        }
+    }
+
+    pub fn resume(&self, id: Uuid) {
+        let maybe = {
+            let Ok(mut guard) = self.tasks.lock() else {
+                return;
+            };
+            let Some(task) = guard.get_mut(&id) else {
+                return;
+            };
+            if !matches!(
+                task.info.status,
+                DownloadStatus::Paused | DownloadStatus::Failed(_)
+            ) {
+                return;
+            }
+            let (ctrl_tx, ctrl_rx) = watch::channel(ControlSignal::Run);
+            task.ctrl_tx = ctrl_tx;
+            task.info.status = DownloadStatus::Downloading;
+            let dest_dir = repo_dest_dir(&task.models_dir, &task.option.repo_id);
+            Some((task.option.clone(), dest_dir, ctrl_rx))
+        };
+
+        if let Some((option, dest_dir, ctrl_rx)) = maybe {
+            self.spawn_worker(id, option, dest_dir, ctrl_rx);
+        }
+    }
+
+    pub fn cancel(&self, id: Uuid) {
+        if let Ok(mut guard) = self.tasks.lock()
+            && let Some(task) = guard.get_mut(&id)
+        {
+            let _ = task.ctrl_tx.send(ControlSignal::Cancel);
+            task.info.status = DownloadStatus::Cancelled;
+            task.info.speed_bytes_per_sec = 0;
+        }
+    }
+
+    pub fn clear_finished(&self) {
+        if let Ok(mut guard) = self.tasks.lock() {
+            guard.retain(|_, t| {
+                !matches!(
+                    t.info.status,
+                    DownloadStatus::Completed
+                        | DownloadStatus::Cancelled
+                        | DownloadStatus::Failed(_)
+                )
+            });
+        }
+    }
+
+    fn spawn_worker(
+        &self,
+        id: Uuid,
+        option: HfGgufOption,
+        dest_dir: PathBuf,
+        ctrl_rx: watch::Receiver<ControlSignal>,
+    ) {
+        let tasks = Arc::clone(&self.tasks);
+        let client = self
+            .client
+            .lock()
+            .map(|c| c.clone())
+            .unwrap_or_else(|_| HfClient::new(None));
+
+        tokio::spawn(async move {
+            let res = run_download_job(&client, id, &option, &dest_dir, &tasks, ctrl_rx).await;
+            if let Ok(mut guard) = tasks.lock()
+                && let Some(task) = guard.get_mut(&id)
+            {
+                task.info.speed_bytes_per_sec = 0;
+                match res {
+                    Ok(files) => {
+                        task.info.completed_files = files;
+                        task.info.downloaded_bytes = task.info.total_bytes;
+                        task.info.status = DownloadStatus::Completed;
+                    }
+                    Err(HfError::Paused) => {
+                        task.info.status = DownloadStatus::Paused;
+                    }
+                    Err(HfError::Cancelled) => {
+                        task.info.status = DownloadStatus::Cancelled;
+                    }
+                    Err(err) => {
+                        task.info.status = DownloadStatus::Failed(err.to_string());
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// Standalone helper for CLI `enif pull` to download a GGUF option synchronously with a progress callback.
+pub async fn download_option_blocking<F>(
+    client: &HfClient,
+    option: &HfGgufOption,
+    models_dir: &Path,
+    mut on_progress: F,
+) -> Result<Vec<PathBuf>, HfError>
+where
+    F: FnMut(u64, u64, u64),
+{
+    let dest_dir = repo_dest_dir(models_dir, &option.repo_id);
+    tokio::fs::create_dir_all(&dest_dir).await?;
+
+    let mut completed = Vec::with_capacity(option.parts.len());
+    let mut base_done = 0u64;
+
+    for part in &option.parts {
+        let file_name = part
+            .rfilename
+            .rsplit('/')
+            .next()
+            .unwrap_or(&part.rfilename);
+        let final_path = dest_dir.join(file_name);
+        let part_path = dest_dir.join(format!("{file_name}.part"));
+
+        if final_path.exists()
+            && tokio::fs::metadata(&final_path)
+                .await
+                .is_ok_and(|m| m.len() == part.size)
+        {
+            base_done = base_done.saturating_add(part.size);
+            on_progress(base_done, option.total_bytes, 0);
+            completed.push(final_path);
+            continue;
+        }
+
+        let existing = tokio::fs::metadata(&part_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+
+        let url = option.download_url(part);
+        let mut req = client.apply_auth(client.http.get(&url));
+        if existing > 0 {
+            req = req.header(RANGE, format!("bytes={existing}-"));
+        }
+
+        let resp = req.send().await?;
+        let status = resp.status();
+        if !status.is_success() && status.as_u16() != 206 {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(HfError::ApiStatus(status.as_u16(), body));
+        }
+
+        let resumed = status.as_u16() == 206 && existing > 0;
+        let mut file = if resumed {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&part_path)
+                .await?
+        } else {
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&part_path)
+                .await?
+        };
+
+        let mut part_done = if resumed { existing } else { 0 };
+        let mut stream = resp.bytes_stream();
+        let mut last_tick = Instant::now();
+        let mut bytes_since_tick = 0u64;
+        let mut speed = 0u64;
+
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            file.write_all(&chunk).await?;
+            let n = chunk.len() as u64;
+            part_done = part_done.saturating_add(n);
+            bytes_since_tick = bytes_since_tick.saturating_add(n);
+            let elapsed = last_tick.elapsed();
+            if elapsed >= Duration::from_millis(250) {
+                speed = ((bytes_since_tick as f64) / elapsed.as_secs_f64()) as u64;
+                last_tick = Instant::now();
+                bytes_since_tick = 0;
+                on_progress(
+                    base_done.saturating_add(part_done),
+                    option.total_bytes,
+                    speed,
+                );
+            }
+        }
+        file.flush().await?;
+        drop(file);
+
+        if let Some(expected) = &part.sha256 {
+            verify_sha256(&part_path, expected, file_name).await?;
+        }
+        tokio::fs::rename(&part_path, &final_path).await?;
+        base_done = base_done.saturating_add(part.size.max(part_done));
+        on_progress(base_done, option.total_bytes, speed);
+        completed.push(final_path);
+    }
+
+    Ok(completed)
+}
+
+async fn run_download_job(
+    client: &HfClient,
+    id: Uuid,
+    option: &HfGgufOption,
+    dest_dir: &Path,
+    tasks: &Arc<Mutex<HashMap<Uuid, ManagedTask>>>,
+    ctrl_rx: watch::Receiver<ControlSignal>,
+) -> Result<Vec<PathBuf>, HfError> {
+    tokio::fs::create_dir_all(dest_dir).await?;
+    set_task_status(tasks, id, DownloadStatus::Downloading);
+
+    let mut completed = Vec::with_capacity(option.parts.len());
+    let mut base_done = 0u64;
+
+    for part in &option.parts {
+        check_ctrl(&ctrl_rx)?;
+
+        let file_name = part
+            .rfilename
+            .rsplit('/')
+            .next()
+            .unwrap_or(&part.rfilename);
+        let final_path = dest_dir.join(file_name);
+        let part_path = dest_dir.join(format!("{file_name}.part"));
+
+        if final_path.exists()
+            && tokio::fs::metadata(&final_path)
+                .await
+                .is_ok_and(|m| m.len() == part.size)
+        {
+            base_done = base_done.saturating_add(part.size);
+            update_task_progress(tasks, id, base_done, 0);
+            completed.push(final_path);
+            continue;
+        }
+
+        let existing = tokio::fs::metadata(&part_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+
+        let url = option.download_url(part);
+        let mut req = client.apply_auth(client.http.get(&url));
+        if existing > 0 {
+            req = req.header(RANGE, format!("bytes={existing}-"));
+        }
+
+        let resp = req.send().await?;
+        let status = resp.status();
+        if !status.is_success() && status.as_u16() != 206 {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(HfError::ApiStatus(status.as_u16(), body));
+        }
+
+        let resumed = status.as_u16() == 206 && existing > 0;
+        let mut file = if resumed {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&part_path)
+                .await?
+        } else {
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&part_path)
+                .await?
+        };
+
+        let mut part_done = if resumed { existing } else { 0 };
+        update_task_progress(tasks, id, base_done.saturating_add(part_done), 0);
+
+        let mut stream = resp.bytes_stream();
+        let mut last_tick = Instant::now();
+        let mut bytes_since_tick = 0u64;
+
+        while let Some(chunk) = stream.next().await {
+            if let Err(err) = check_ctrl(&ctrl_rx) {
+                file.flush().await.ok();
+                if matches!(err, HfError::Cancelled) {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                }
+                return Err(err);
+            }
+
+            let chunk = chunk?;
+            file.write_all(&chunk).await?;
+            let n = chunk.len() as u64;
+            part_done = part_done.saturating_add(n);
+            bytes_since_tick = bytes_since_tick.saturating_add(n);
+
+            let elapsed = last_tick.elapsed();
+            if elapsed >= Duration::from_millis(250) {
+                let speed = ((bytes_since_tick as f64) / elapsed.as_secs_f64()) as u64;
+                last_tick = Instant::now();
+                bytes_since_tick = 0;
+                update_task_progress(tasks, id, base_done.saturating_add(part_done), speed);
+            }
+        }
+        file.flush().await?;
+        drop(file);
+
+        if let Some(expected) = &part.sha256 {
+            set_task_status(tasks, id, DownloadStatus::Verifying);
+            verify_sha256(&part_path, expected, file_name).await?;
+            set_task_status(tasks, id, DownloadStatus::Downloading);
+        }
+
+        tokio::fs::rename(&part_path, &final_path).await?;
+        base_done = base_done.saturating_add(part.size.max(part_done));
+        update_task_progress(tasks, id, base_done, 0);
+        completed.push(final_path);
+    }
+
+    Ok(completed)
+}
+
+fn check_ctrl(ctrl_rx: &watch::Receiver<ControlSignal>) -> Result<(), HfError> {
+    match *ctrl_rx.borrow() {
+        ControlSignal::Run => Ok(()),
+        ControlSignal::Pause => Err(HfError::Paused),
+        ControlSignal::Cancel => Err(HfError::Cancelled),
+    }
+}
+
+fn set_task_status(
+    tasks: &Arc<Mutex<HashMap<Uuid, ManagedTask>>>,
+    id: Uuid,
+    status: DownloadStatus,
+) {
+    if let Ok(mut guard) = tasks.lock()
+        && let Some(task) = guard.get_mut(&id)
+    {
+        task.info.status = status;
+    }
+}
+
+fn update_task_progress(
+    tasks: &Arc<Mutex<HashMap<Uuid, ManagedTask>>>,
+    id: Uuid,
+    downloaded_bytes: u64,
+    speed: u64,
+) {
+    if let Ok(mut guard) = tasks.lock()
+        && let Some(task) = guard.get_mut(&id)
+    {
+        task.info.downloaded_bytes = downloaded_bytes;
+        task.info.speed_bytes_per_sec = speed;
+    }
+}
+
+async fn verify_sha256(path: &Path, expected: &str, file_name: &str) -> Result<(), HfError> {
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut actual = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut actual, "{b:02x}");
+    }
+    if !actual.eq_ignore_ascii_case(expected.trim()) {
+        return Err(HfError::Sha256Mismatch {
+            file: file_name.to_string(),
+            expected: expected.to_string(),
+            actual,
+        });
+    }
+    Ok(())
+}
+
+pub fn repo_dest_dir(models_dir: &Path, repo_id: &str) -> PathBuf {
+    let mut dir = models_dir.to_path_buf();
+    for segment in repo_id.split('/') {
+        let safe: String = segment
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        if !safe.is_empty() {
+            dir.push(safe);
+        }
+    }
+    dir
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn groups_hf_split_paths() {
+        assert_eq!(
+            group_key_for_hf_path("Q4_K_M/Llama-3.3-70B-Q4_K_M-00001-of-00004.gguf"),
+            "Llama-3.3-70B-Q4_K_M.gguf"
+        );
+        assert_eq!(
+            group_key_for_hf_path("Qwen2.5-7B-Instruct-Q6_K.gguf"),
+            "Qwen2.5-7B-Instruct-Q6_K.gguf"
+        );
+    }
+}

@@ -1,0 +1,27 @@
+[package]
+name = "enif-server"
+description = "OpenAI-compatible HTTP API gateway with SSE streaming, JIT model loading, and live telemetry for Enif."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+axum.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+enif-core.workspace = true
+enif-hw.workspace = true
+enif-runtime.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+uuid.workspace = true

@@ -1,0 +1,66 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/enif-core",
+    "crates/enif-hw",
+    "crates/enif-hf",
+    "crates/enif-runtime",
+    "crates/enif-server",
+    "crates/enif-cli",
+    "crates/enif-gui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+repository = "https://github.com/rennerdo30/enif"
+authors = ["rennerdo30"]
+
+[workspace.dependencies]
+enif-core = { path = "crates/enif-core" }
+enif-hw = { path = "crates/enif-hw" }
+enif-hf = { path = "crates/enif-hf" }
+enif-runtime = { path = "crates/enif-runtime" }
+enif-server = { path = "crates/enif-server" }
+
+axum = { version = "0.8", features = ["json", "tokio", "http1"] }
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+clap = { version = "4", features = ["derive", "env"] }
+directories = "6"
+eframe = { version = "0.37.0", default-features = false, features = ["glow", "accesskit", "wayland", "x11"] }
+egui_kittest = { version = "0.37.0", default-features = false, features = ["eframe", "wgpu"] }
+flate2 = "1.1"
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rfd = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+tar = "0.4"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+toml = "0.8"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+walkdir = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+strip = true

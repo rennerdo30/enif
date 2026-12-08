@@ -1,0 +1,467 @@
+//! Headless offscreen screenshot harness using `egui_kittest` (wgpu).
+//!
+//! Renders every screen of `EnifApp` with realistic populated fixtures to PNG files so the
+//! visual layout, information hierarchy, contrast, and spacing can be inspected directly
+//! without opening any window on the desktop.
+//!
+//! Run:
+//! `cargo test -p enif-gui --features screenshots render_all_screenshots -- --ignored --nocapture`
+
+use std::path::PathBuf;
+
+use chrono::{Duration, Utc};
+use eframe::egui::vec2;
+use egui_kittest::Harness;
+use enif_core::{AppConfig, BackendPreference, GgufMetadata, KvCacheQuant, LoadPreset, LocalModel};
+use enif_hf::{DownloadStatus, DownloadTaskInfo, HfFilePart, HfGgufOption, HfRepoSummary};
+use enif_hw::{GpuInfo, GpuVendor, HardwareSnapshot};
+use enif_runtime::{LoadedSlotInfo, RuntimeBinary, RuntimeSource, SlotStatus};
+use enif_server::RequestLogEntry;
+use uuid::Uuid;
+
+use crate::app::{EnifApp, ModelsSubTab, NavTab, PlaygroundMessage, SnippetLang};
+use crate::theme::install_theme;
+
+const GIB: u64 = 1024 * 1024 * 1024;
+
+fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab) -> EnifApp {
+    let mut config = AppConfig::default();
+    config.models_dir = PathBuf::from("models");
+    config.runtime_dir = PathBuf::from("runtime");
+    config.backend_preference = BackendPreference::Auto;
+    config.server.host = "127.0.0.1".into();
+    config.server.port = 1234;
+    config.server.cors_enabled = true;
+    config.server.jit_load = true;
+    config.server.idle_ttl_secs = 1800;
+
+    let hw = HardwareSnapshot {
+        os: "windows".into(),
+        arch: "x86_64".into(),
+        cpu_brand: "AMD Ryzen 9 9950X3D2 16-Core Processor".into(),
+        cpu_physical_cores: 16,
+        cpu_logical_cores: 32,
+        cpu_usage_percent: 14.0,
+        ram_total_bytes: 64 * GIB,
+        ram_used_bytes: 21 * GIB,
+        ram_available_bytes: 43 * GIB,
+        gpus: vec![
+            GpuInfo {
+                index: 0,
+                name: "AMD Radeon RX 9070 XT".into(),
+                vendor: GpuVendor::Amd,
+                vram_total_bytes: 16 * GIB,
+                vram_used_bytes: 10 * GIB + 300 * 1024 * 1024,
+                vram_free_bytes: 5 * GIB + 724 * 1024 * 1024,
+                vram_budget_bytes: 16 * GIB,
+                is_integrated: false,
+                is_unified_memory: false,
+                supported_backends: vec![
+                    BackendPreference::Vulkan,
+                    BackendPreference::Rocm,
+                    BackendPreference::Cpu,
+                ],
+            },
+            GpuInfo {
+                index: 1,
+                name: "AMD Radeon(TM) Graphics".into(),
+                vendor: GpuVendor::Amd,
+                vram_total_bytes: 2 * GIB,
+                vram_used_bytes: 240 * 1024 * 1024,
+                vram_free_bytes: 1808 * 1024 * 1024,
+                vram_budget_bytes: 2 * GIB,
+                is_integrated: true,
+                is_unified_memory: false,
+                supported_backends: vec![BackendPreference::Vulkan, BackendPreference::Cpu],
+            },
+        ],
+        recommended_backend: BackendPreference::Vulkan,
+    };
+
+    let now = Utc::now();
+    let local_models = vec![
+        LocalModel {
+            id: "bartowski/Qwen2.5-Coder-14B-Instruct-Q4_K_M".into(),
+            display_name: "Qwen2.5-Coder-14B-Instruct".into(),
+            path: PathBuf::from("models/bartowski/Qwen2.5-Coder-14B-Instruct-Q4_K_M.gguf"),
+            shard_paths: vec![PathBuf::from(
+                "models/bartowski/Qwen2.5-Coder-14B-Instruct-Q4_K_M.gguf",
+            )],
+            total_bytes: 8_980_000_000,
+            modified_at: Some(now - Duration::hours(6)),
+            quant: Some("Q4_K_M".into()),
+            metadata: Some(GgufMetadata {
+                version: 3,
+                tensor_count: 579,
+                kv_count: 34,
+                architecture: Some("qwen2".into()),
+                name: Some("Qwen2.5-Coder-14B-Instruct".into()),
+                author: Some("Qwen".into()),
+                file_type: Some(15),
+                quant_label: Some("Q4_K_M".into()),
+                block_count: Some(48),
+                context_length: Some(131_072),
+                embedding_length: Some(5120),
+                attention_head_count: Some(40),
+                attention_head_count_kv: Some(8),
+                feed_forward_length: Some(13824),
+                vocab_size: Some(152_064),
+                parameter_count: Some(14_700_000_000),
+                is_embedding_model: false,
+                supports_vision: false,
+                has_chat_template: true,
+                split_count: None,
+                split_index: None,
+            }),
+            mmproj_path: None,
+            source_repo: Some("bartowski/Qwen2.5-Coder-14B-Instruct-GGUF".into()),
+        },
+        LocalModel {
+            id: "nomic-ai/nomic-embed-text-v1.5-Q8_0".into(),
+            display_name: "nomic-embed-text-v1.5".into(),
+            path: PathBuf::from("models/nomic-ai/nomic-embed-text-v1.5-Q8_0.gguf"),
+            shard_paths: vec![PathBuf::from(
+                "models/nomic-ai/nomic-embed-text-v1.5-Q8_0.gguf",
+            )],
+            total_bytes: 146_000_000,
+            modified_at: Some(now - Duration::days(2)),
+            quant: Some("Q8_0".into()),
+            metadata: Some(GgufMetadata {
+                version: 3,
+                tensor_count: 112,
+                kv_count: 22,
+                architecture: Some("nomic-bert".into()),
+                name: Some("nomic-embed-text-v1.5".into()),
+                author: Some("Nomic".into()),
+                file_type: Some(7),
+                quant_label: Some("Q8_0".into()),
+                block_count: Some(12),
+                context_length: Some(8192),
+                embedding_length: Some(768),
+                attention_head_count: Some(12),
+                attention_head_count_kv: Some(12),
+                feed_forward_length: Some(3072),
+                vocab_size: Some(30522),
+                parameter_count: Some(137_000_000),
+                is_embedding_model: true,
+                supports_vision: false,
+                has_chat_template: false,
+                split_count: None,
+                split_index: None,
+            }),
+            mmproj_path: None,
+            source_repo: Some("nomic-ai/nomic-embed-text-v1.5-GGUF".into()),
+        },
+        LocalModel {
+            id: "bartowski/Llama-3.3-70B-Instruct-Q4_K_M".into(),
+            display_name: "Llama-3.3-70B-Instruct".into(),
+            path: PathBuf::from("models/bartowski/Llama-3.3-70B-Instruct-Q4_K_M-00001-of-00002.gguf"),
+            shard_paths: vec![
+                PathBuf::from("models/bartowski/Llama-3.3-70B-Instruct-Q4_K_M-00001-of-00002.gguf"),
+                PathBuf::from("models/bartowski/Llama-3.3-70B-Instruct-Q4_K_M-00002-of-00002.gguf"),
+            ],
+            total_bytes: 42_500_000_000,
+            modified_at: Some(now - Duration::days(5)),
+            quant: Some("Q4_K_M".into()),
+            metadata: Some(GgufMetadata {
+                version: 3,
+                tensor_count: 723,
+                kv_count: 30,
+                architecture: Some("llama".into()),
+                name: Some("Llama-3.3-70B-Instruct".into()),
+                author: Some("Meta".into()),
+                file_type: Some(15),
+                quant_label: Some("Q4_K_M".into()),
+                block_count: Some(80),
+                context_length: Some(131_072),
+                embedding_length: Some(8192),
+                attention_head_count: Some(64),
+                attention_head_count_kv: Some(8),
+                feed_forward_length: Some(28672),
+                vocab_size: Some(128_256),
+                parameter_count: Some(70_600_000_000),
+                is_embedding_model: false,
+                supports_vision: false,
+                has_chat_template: true,
+                split_count: Some(2),
+                split_index: Some(0),
+            }),
+            mmproj_path: None,
+            source_repo: Some("bartowski/Llama-3.3-70B-Instruct-GGUF".into()),
+        },
+    ];
+
+    let mut qwen_preset = LoadPreset::default();
+    qwen_preset.context_length = 16384;
+    qwen_preset.kv_cache_k = KvCacheQuant::Q8_0;
+    qwen_preset.kv_cache_v = KvCacheQuant::Q8_0;
+
+    let mut embed_preset = LoadPreset::default();
+    embed_preset.context_length = 8192;
+    embed_preset.embeddings = true;
+
+    let slots = vec![
+        LoadedSlotInfo {
+            slot_id: Uuid::new_v4(),
+            model_id: "bartowski/Qwen2.5-Coder-14B-Instruct-Q4_K_M".into(),
+            display_name: "Qwen2.5-Coder-14B-Instruct".into(),
+            model_path: local_models[0].path.clone(),
+            port: 51204,
+            pid: Some(18420),
+            backend: BackendPreference::Vulkan,
+            preset: qwen_preset,
+            estimated_vram_bytes: 9_920_000_000,
+            status: SlotStatus::Ready,
+            loaded_at: now - Duration::minutes(18),
+            last_used_at: now - Duration::seconds(14),
+            requests_served: 42,
+            recent_logs: Vec::new(),
+        },
+        LoadedSlotInfo {
+            slot_id: Uuid::new_v4(),
+            model_id: "nomic-ai/nomic-embed-text-v1.5-Q8_0".into(),
+            display_name: "nomic-embed-text-v1.5".into(),
+            model_path: local_models[1].path.clone(),
+            port: 51209,
+            pid: Some(18495),
+            backend: BackendPreference::Vulkan,
+            preset: embed_preset,
+            estimated_vram_bytes: 340_000_000,
+            status: SlotStatus::Ready,
+            loaded_at: now - Duration::minutes(12),
+            last_used_at: now - Duration::seconds(48),
+            requests_served: 128,
+            recent_logs: Vec::new(),
+        },
+    ];
+
+    let first_log_id = Uuid::new_v4();
+    let request_logs = vec![
+        RequestLogEntry {
+            id: first_log_id,
+            timestamp: now - Duration::seconds(14),
+            method: "POST".into(),
+            path: "/v1/chat/completions".into(),
+            model: "bartowski/Qwen2.5-Coder-14B-Instruct-Q4_K_M".into(),
+            status: 200,
+            streaming: true,
+            duration_ms: 2140,
+            ttft_ms: Some(112),
+            prompt_tokens: Some(418),
+            completion_tokens: Some(134),
+            tokens_per_sec: Some(66.1),
+            request_preview: "Write a clean Rust function using tokio::select! to race a graceful shutdown signal against an axum server.".into(),
+            response_preview: "Here is a concise pattern using `tokio::sync::oneshot` and `axum::serve(...).with_graceful_shutdown(...)` so connections drain cleanly...".into(),
+            error: None,
+        },
+        RequestLogEntry {
+            id: Uuid::new_v4(),
+            timestamp: now - Duration::seconds(48),
+            method: "POST".into(),
+            path: "/v1/embeddings".into(),
+            model: "nomic-ai/nomic-embed-text-v1.5-Q8_0".into(),
+            status: 200,
+            streaming: false,
+            duration_ms: 26,
+            ttft_ms: None,
+            prompt_tokens: Some(92),
+            completion_tokens: None,
+            tokens_per_sec: None,
+            request_preview: "Local OpenAI-compatible GGUF model hosting server telemetry".into(),
+            response_preview: "[0.0142, -0.0391, 0.0884, ... (768 dims)]".into(),
+            error: None,
+        },
+        RequestLogEntry {
+            id: Uuid::new_v4(),
+            timestamp: now - Duration::minutes(2),
+            method: "POST".into(),
+            path: "/v1/chat/completions".into(),
+            model: "bartowski/Qwen2.5-Coder-14B-Instruct-Q4_K_M".into(),
+            status: 200,
+            streaming: true,
+            duration_ms: 3890,
+            ttft_ms: Some(128),
+            prompt_tokens: Some(1024),
+            completion_tokens: Some(241),
+            tokens_per_sec: Some(64.0),
+            request_preview: "Summarize the GGUF v3 binary header layout and metadata value type tags.".into(),
+            response_preview: "GGUF v3 begins with magic bytes `GGUF`, a u32 version (3), u64 tensor_count, and u64 metadata_kv_count...".into(),
+            error: None,
+        },
+    ];
+
+    let hf_results = vec![
+        HfRepoSummary {
+            id: "bartowski/Qwen2.5-Coder-14B-Instruct-GGUF".into(),
+            author: "bartowski".into(),
+            downloads: 412_300,
+            likes: 648,
+            last_modified: Some("2026-11-12".into()),
+            tags: vec!["gguf".into()],
+            gated: false,
+        },
+        HfRepoSummary {
+            id: "unsloth/DeepSeek-R1-Distill-Qwen-14B-GGUF".into(),
+            author: "unsloth".into(),
+            downloads: 298_400,
+            likes: 512,
+            last_modified: Some("2026-11-28".into()),
+            tags: vec!["gguf".into()],
+            gated: false,
+        },
+        HfRepoSummary {
+            id: "bartowski/gemma-3-12b-it-GGUF".into(),
+            author: "bartowski".into(),
+            downloads: 184_900,
+            likes: 329,
+            last_modified: Some("2026-12-01".into()),
+            tags: vec!["gguf".into()],
+            gated: false,
+        },
+    ];
+
+    let hf_selected_files = vec![
+        HfGgufOption {
+            repo_id: "bartowski/Qwen2.5-Coder-14B-Instruct-GGUF".into(),
+            display_name: "Qwen2.5-Coder-14B-Instruct-Q4_K_M.gguf".into(),
+            quant: Some("Q4_K_M".into()),
+            total_bytes: 8_980_000_000,
+            parts: vec![HfFilePart {
+                rfilename: "Qwen2.5-Coder-14B-Instruct-Q4_K_M.gguf".into(),
+                size: 8_980_000_000,
+                sha256: None,
+            }],
+            is_mmproj: false,
+        },
+        HfGgufOption {
+            repo_id: "bartowski/Qwen2.5-Coder-14B-Instruct-GGUF".into(),
+            display_name: "Qwen2.5-Coder-14B-Instruct-Q5_K_M.gguf".into(),
+            quant: Some("Q5_K_M".into()),
+            total_bytes: 10_510_000_000,
+            parts: vec![HfFilePart {
+                rfilename: "Qwen2.5-Coder-14B-Instruct-Q5_K_M.gguf".into(),
+                size: 10_510_000_000,
+                sha256: None,
+            }],
+            is_mmproj: false,
+        },
+        HfGgufOption {
+            repo_id: "bartowski/Qwen2.5-Coder-14B-Instruct-GGUF".into(),
+            display_name: "Qwen2.5-Coder-14B-Instruct-Q8_0.gguf".into(),
+            quant: Some("Q8_0".into()),
+            total_bytes: 15_700_000_000,
+            parts: vec![HfFilePart {
+                rfilename: "Qwen2.5-Coder-14B-Instruct-Q8_0.gguf".into(),
+                size: 15_700_000_000,
+                sha256: None,
+            }],
+            is_mmproj: false,
+        },
+    ];
+
+    let downloads = vec![DownloadTaskInfo {
+        id: Uuid::new_v4(),
+        repo_id: "bartowski/gemma-3-12b-it-GGUF".into(),
+        display_name: "gemma-3-12b-it-Q4_K_M.gguf".into(),
+        quant: Some("Q4_K_M".into()),
+        dest_dir: PathBuf::from("models/bartowski/gemma-3-12b-it-GGUF"),
+        downloaded_bytes: 4_820_000_000,
+        total_bytes: 7_300_000_000,
+        speed_bytes_per_sec: 84_500_000,
+        status: DownloadStatus::Downloading,
+        started_at: now - Duration::seconds(55),
+        completed_files: Vec::new(),
+    }];
+
+    EnifApp {
+        bridge: None,
+        config,
+        nav,
+        models_subtab,
+        server_running: true,
+        server_endpoint: "http://127.0.0.1:1234/v1".into(),
+        server_error: None,
+        hardware: hw,
+        runtime_binary: Some(RuntimeBinary {
+            path: PathBuf::from("runtime/vulkan/llama-server.exe"),
+            backend: BackendPreference::Vulkan,
+            version: Some("b5412".into()),
+            source: RuntimeSource::Managed,
+        }),
+        runtime_install_progress: None,
+        local_models,
+        slots,
+        request_logs,
+        quick_load_model_id: Some("bartowski/Qwen2.5-Coder-14B-Instruct-Q4_K_M".into()),
+        show_api_key: false,
+        snippet_lang: SnippetLang::Curl,
+        log_filter: String::new(),
+        selected_log_id: Some(first_log_id),
+        local_model_filter: String::new(),
+        selected_preset_target: Some("bartowski/Qwen2.5-Coder-14B-Instruct-Q4_K_M".into()),
+        hf_query: "Qwen2.5-Coder".into(),
+        hf_searching: false,
+        hf_error: None,
+        hf_results,
+        hf_selected_repo: Some("bartowski/Qwen2.5-Coder-14B-Instruct-GGUF".into()),
+        hf_loading_files: false,
+        hf_selected_files,
+        downloads,
+        playground_model: Some("bartowski/Qwen2.5-Coder-14B-Instruct-Q4_K_M".into()),
+        playground_system_prompt: "You are a concise, accurate systems engineering assistant.".into(),
+        playground_temperature: 0.2,
+        playground_max_tokens: 512,
+        playground_input: String::new(),
+        playground_messages: vec![
+            PlaygroundMessage {
+                role: "user".into(),
+                content: "Sanity-check: return the exact OpenAI chat completions endpoint path and confirm JSON mode works.".into(),
+            },
+            PlaygroundMessage {
+                role: "assistant".into(),
+                content: "Endpoint: `POST /v1/chat/completions` — streaming SSE, tool calling, and structured JSON schema outputs are active on this slot.".into(),
+            },
+        ],
+        playground_streaming: false,
+        playground_last_metrics: Some((Some(112), Some(66.1))),
+        toast: None,
+    }
+}
+
+#[test]
+#[ignore]
+fn render_all_screenshots() {
+    let out_dir = std::env::var_os("ENIF_SCREENSHOT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("enif-screenshots"));
+    std::fs::create_dir_all(&out_dir).expect("create screenshot output dir");
+
+    let cases = [
+        ("01_server_home.png", NavTab::Server, ModelsSubTab::Local, vec2(1360.0, 840.0)),
+        ("02_models_local.png", NavTab::Models, ModelsSubTab::Local, vec2(1360.0, 840.0)),
+        ("03_models_discover_hf.png", NavTab::Models, ModelsSubTab::Discover, vec2(1360.0, 840.0)),
+        ("04_models_downloads.png", NavTab::Models, ModelsSubTab::Downloads, vec2(1360.0, 840.0)),
+        ("05_hardware_presets.png", NavTab::Hardware, ModelsSubTab::Local, vec2(1360.0, 840.0)),
+        ("06_playground.png", NavTab::Playground, ModelsSubTab::Local, vec2(1360.0, 840.0)),
+        ("07_server_compact.png", NavTab::Server, ModelsSubTab::Local, vec2(1040.0, 680.0)),
+    ];
+
+    for (file_name, nav, subtab, size) in cases {
+        let mut harness = Harness::builder()
+            .with_size(size)
+            .with_pixels_per_point(1.0)
+            .allow_missing_glyphs()
+            .with_accessibility_check(false)
+            .with_render_cursor(false)
+            .wgpu()
+            .build_eframe(move |cc| {
+                install_theme(&cc.egui_ctx);
+                fixture_app(nav, subtab)
+            });
+        harness.run_steps(3);
+        let image = harness.render().expect("render offscreen screenshot");
+        let path = out_dir.join(file_name);
+        image.save(&path).expect("save screenshot png");
+        println!("Saved screenshot: {}", path.display());
+    }
+}

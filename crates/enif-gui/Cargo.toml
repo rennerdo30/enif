@@ -1,0 +1,36 @@
+[package]
+name = "enif-gui"
+description = "Server-first cross-platform desktop UI for Enif."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "enif-gui"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+eframe.workspace = true
+egui_kittest = { workspace = true, optional = true }
+enif-core.workspace = true
+enif-hf.workspace = true
+enif-hw.workspace = true
+enif-runtime.workspace = true
+enif-server.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[features]
+# Headless screenshot harness (dev/QA only, never enabled in release).
+screenshots = ["dep:egui_kittest"]
