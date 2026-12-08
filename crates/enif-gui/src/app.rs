@@ -128,6 +128,8 @@ pub struct EnifApp {
     pub update_checking: bool,
     pub update_installing: bool,
     pub update_ready_to_close: bool,
+    /// egui's in-process clipboard holds the paste primer (see `clipboard`).
+    clipboard_primed: bool,
 
     /// Visible size of the workspace canvas (excluding padding), updated every frame.
     pub canvas_size: Vec2,
@@ -194,6 +196,7 @@ impl EnifApp {
             update_checking: false,
             update_installing: false,
             update_ready_to_close: false,
+            clipboard_primed: false,
             canvas_size: Vec2::ZERO,
         }
     }
@@ -1609,6 +1612,10 @@ fn nav_item(
 }
 
 impl eframe::App for EnifApp {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        crate::clipboard::on_raw_input(raw_input);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_backend();
         if self.update_ready_to_close {
@@ -1617,6 +1624,7 @@ impl eframe::App for EnifApp {
             return;
         }
         self.draw_ui(ui);
+        crate::clipboard::forward_copies(ui.ctx(), &mut self.clipboard_primed);
         ui.ctx()
             .request_repaint_after(Duration::from_millis(if self.playground_streaming {
                 REPAINT_STREAM_MS

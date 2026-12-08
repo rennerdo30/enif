@@ -2,6 +2,7 @@
 
 mod app;
 mod backend;
+mod clipboard;
 mod code;
 mod frame;
 #[cfg(all(test, feature = "screenshots"))]
