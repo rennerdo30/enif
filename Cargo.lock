@@ -1180,7 +1180,7 @@ checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
 
 [[package]]
 name = "enif-cli"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "clap",
  "enif-core",
@@ -1198,7 +1198,7 @@ dependencies = [
 
 [[package]]
 name = "enif-core"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "chrono",
  "directories",
@@ -1213,7 +1213,7 @@ dependencies = [
 
 [[package]]
 name = "enif-gui"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "chrono",
  "eframe",
@@ -1241,7 +1241,7 @@ dependencies = [
 
 [[package]]
 name = "enif-hf"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "chrono",
  "enif-core",
@@ -1258,7 +1258,7 @@ dependencies = [
 
 [[package]]
 name = "enif-hw"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "enif-core",
  "serde",
@@ -1269,7 +1269,7 @@ dependencies = [
 
 [[package]]
 name = "enif-runtime"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "chrono",
  "enif-core",
@@ -1289,7 +1289,7 @@ dependencies = [
 
 [[package]]
 name = "enif-server"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "axum",
  "bytes",
@@ -1311,7 +1311,7 @@ dependencies = [
 
 [[package]]
 name = "enif-update"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "reqwest",
  "serde",
