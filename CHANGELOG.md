@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.0-beta.2
+
+- **Fixed: copy and paste in text fields.** Text copied in Enif (Ctrl+C, Ctrl+X, the Copy buttons) now reaches the system clipboard, and Ctrl+V / Shift+Insert paste text copied in any other program. Before, both only worked inside Enif.
+
 ## 0.1.0-beta.1
 
 First public beta of **Enif** — a fast, server-first, cross-platform desktop UI and CLI in Rust for hosting and managing local AI models.
