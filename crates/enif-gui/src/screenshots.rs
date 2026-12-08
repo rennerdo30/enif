@@ -380,6 +380,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
                 sha256: None,
             }],
             is_mmproj: false,
+            is_auxiliary: false,
         },
         HfGgufOption {
             repo_id: "bartowski/Qwen2.5-Coder-14B-Instruct-GGUF".into(),
@@ -392,6 +393,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
                 sha256: None,
             }],
             is_mmproj: false,
+            is_auxiliary: false,
         },
         HfGgufOption {
             repo_id: "bartowski/Qwen2.5-Coder-14B-Instruct-GGUF".into(),
@@ -404,6 +406,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
                 sha256: None,
             }],
             is_mmproj: false,
+            is_auxiliary: false,
         },
     ];
 

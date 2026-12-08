@@ -12,6 +12,7 @@ pub use gguf::{
     parse_gguf_file, parse_gguf_reader,
 };
 pub use models::{
-    LocalModel, ModelError, format_bytes, format_params, import_local_gguf, scan_model_directories,
+    LocalModel, ModelError, format_bytes, format_params, import_local_gguf,
+    is_auxiliary_gguf_filename, scan_model_directories,
 };
 pub use vram::{VramEstimate, VramFitLevel, estimate_vram_fit};

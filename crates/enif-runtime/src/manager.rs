@@ -205,6 +205,7 @@ impl RuntimeManager {
 
         let mut cmd = Command::new(&runtime.path);
         cmd.args(&args)
+            .env("NO_COLOR", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -225,11 +226,15 @@ impl RuntimeManager {
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
+                    let clean = strip_ansi(&line);
+                    if clean.trim().is_empty() {
+                        continue;
+                    }
                     if let Ok(mut q) = logs_clone.lock() {
                         if q.len() >= MAX_SLOT_LOGS {
                             q.pop_front();
                         }
-                        q.push_back(line);
+                        q.push_back(clean);
                     }
                 }
             });
@@ -284,25 +289,27 @@ impl RuntimeManager {
             }
 
             // Check if process crashed early.
-            {
+            let exited_status = {
                 let mut guard = self.slots.write().await;
-                if let Some(slot) = guard.get_mut(&model.id)
-                    && let Some(child) = slot.child.as_mut()
-                    && let Ok(Some(exit)) = child.try_wait()
-                {
-                    let detail = slot
-                        .logs
-                        .lock()
-                        .ok()
-                        .and_then(|q| q.iter().rev().take(6).cloned().collect::<Vec<_>>().into_iter().rev().reduce(|a, b| format!("{a}\n{b}")))
-                        .unwrap_or_else(|| "no stderr captured".to_string());
-                    slot.info.status = SlotStatus::Error(format!("Exited: {exit}"));
-                    guard.remove(&model.id);
-                    return Err(RuntimeError::ProcessExited {
-                        status: exit.to_string(),
-                        detail,
-                    });
-                }
+                guard
+                    .get_mut(&model.id)
+                    .and_then(|slot| slot.child.as_mut())
+                    .and_then(|child| child.try_wait().ok().flatten())
+            };
+            if let Some(exit) = exited_status {
+                // Allow the stderr reader task a brief moment to flush final crash/error lines.
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                let mut guard = self.slots.write().await;
+                let detail = guard
+                    .remove(&model.id)
+                    .and_then(|slot| {
+                        slot.logs.lock().ok().map(|q| summarize_exit_logs(&q))
+                    })
+                    .unwrap_or_else(|| "no stderr captured".to_string());
+                return Err(RuntimeError::ProcessExited {
+                    status: exit.to_string(),
+                    detail,
+                });
             }
 
             if let Ok(resp) = self.http.get(&health_url).send().await
@@ -394,4 +401,91 @@ fn allocate_loopback_port() -> Result<u16, RuntimeError> {
         .port();
     drop(listener);
     Ok(port)
+}
+
+fn summarize_exit_logs(logs: &VecDeque<String>) -> String {
+    let error_lines: Vec<String> = logs
+        .iter()
+        .filter(|l| {
+            let low = l.to_ascii_lowercase();
+            low.contains("error")
+                || low.contains("failed")
+                || low.contains("fatal")
+                || low.contains("out of memory")
+                || low.contains("unable to")
+                || low.contains("invalid")
+                || low.contains("unsupported")
+        })
+        .cloned()
+        .collect();
+    let chosen: Vec<String> = if !error_lines.is_empty() {
+        error_lines
+            .into_iter()
+            .rev()
+            .take(5)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect()
+    } else {
+        logs.iter()
+            .rev()
+            .take(5)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect()
+    };
+    if chosen.is_empty() {
+        "no stderr captured".to_string()
+    } else {
+        chosen.join("\n")
+    }
+}
+
+/// Strips ANSI CSI/OSC terminal escape codes so captured `llama-server` stderr displays cleanly.
+pub fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for ch in chars.by_ref() {
+                        if ('@'..='~').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(ch) = chars.next() {
+                        if ch == '\x07' || (ch == '\x1b' && chars.peek() == Some(&'\\')) {
+                            if ch == '\x1b' {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if !c.is_control() || c == '\t' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_ansi_color_codes_from_llama_logs() {
+        let raw = "\x1b[34m0.00.127.294\x1b[0m \x1b[32mI \x1b[0msrv llama_server: initializing";
+        assert_eq!(strip_ansi(raw), "0.00.127.294 I srv llama_server: initializing");
+    }
 }

@@ -774,12 +774,15 @@ fn draw_discover(app: &mut EnifApp, ui: &mut Ui, h: f32) {
                         Stroke::new(1.0, pal.line_soft),
                     );
                     let fit = opt.estimate_fit(&app.config.default_preset, total_vram, total_ram);
-                    let q = opt.quant.as_deref().unwrap_or(if opt.is_mmproj {
+                    let is_aux = opt.is_mmproj || opt.is_auxiliary;
+                    let q = if opt.is_mmproj {
                         "MMPROJ"
+                    } else if opt.is_auxiliary {
+                        "AUX"
                     } else {
-                        "GGUF"
-                    });
-                    let (qfg, qbg) = if opt.is_mmproj {
+                        opt.quant.as_deref().unwrap_or("GGUF")
+                    };
+                    let (qfg, qbg) = if is_aux {
                         (pal.violet, pal.violet_soft)
                     } else {
                         (pal.accent, pal.accent_soft)
@@ -821,7 +824,7 @@ fn draw_discover(app: &mut EnifApp, ui: &mut Ui, h: f32) {
                         mono_font(type_scale::CAPTION - 0.5),
                         pal.text_3,
                     );
-                    if !opt.is_mmproj {
+                    if !is_aux {
                         draw_fit_gauge(
                             ui,
                             pos2(r.left() + quant_w + file_w + 12.0, r.center().y),
@@ -829,6 +832,14 @@ fn draw_discover(app: &mut EnifApp, ui: &mut Ui, h: f32) {
                             fit.total_required_bytes,
                             total_vram,
                             fit.fit,
+                        );
+                    } else {
+                        painter.text(
+                            pos2(r.left() + quant_w + file_w + 12.0, r.center().y),
+                            Align2::LEFT_CENTER,
+                            "Auxiliary weight · not standalone",
+                            regular_font(type_scale::CAPTION),
+                            pal.text_3,
                         );
                     }
                     let ar = Rect::from_min_max(

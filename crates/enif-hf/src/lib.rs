@@ -4,7 +4,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use enif_core::{LoadPreset, VramEstimate, estimate_vram_fit, infer_quant_from_filename};
+use enif_core::{
+    LoadPreset, VramEstimate, estimate_vram_fit, infer_quant_from_filename,
+    is_auxiliary_gguf_filename,
+};
 use futures_util::StreamExt;
 use reqwest::header::{AUTHORIZATION, RANGE};
 use serde::{Deserialize, Serialize};
@@ -63,6 +66,8 @@ pub struct HfGgufOption {
     pub total_bytes: u64,
     pub parts: Vec<HfFilePart>,
     pub is_mmproj: bool,
+    #[serde(default)]
+    pub is_auxiliary: bool,
 }
 
 impl HfGgufOption {
@@ -220,6 +225,7 @@ impl HfClient {
             parts.sort_by(|a, b| a.rfilename.cmp(&b.rfilename));
             let total_bytes: u64 = parts.iter().map(|p| p.size).sum();
             let is_mmproj = display_name.to_ascii_lowercase().contains("mmproj");
+            let is_auxiliary = is_mmproj || is_auxiliary_gguf_filename(&display_name);
             let quant = infer_quant_from_filename(&display_name);
             options.push(HfGgufOption {
                 repo_id: repo_id.to_string(),
@@ -228,13 +234,15 @@ impl HfClient {
                 total_bytes,
                 parts,
                 is_mmproj,
+                is_auxiliary,
             });
         }
 
-        // Put main model weights first sorted by size ascending, mmproj at the bottom.
+        // Put main standalone model weights first (sorted by size ascending); auxiliary files
+        // (`mmproj`, `mtp-*`, `imatrix`, `vocab`) go at the bottom.
         options.sort_by(|a, b| {
-            a.is_mmproj
-                .cmp(&b.is_mmproj)
+            a.is_auxiliary
+                .cmp(&b.is_auxiliary)
                 .then_with(|| a.total_bytes.cmp(&b.total_bytes))
         });
 

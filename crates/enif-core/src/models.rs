@@ -81,6 +81,26 @@ impl LocalModel {
     }
 }
 
+/// Returns true when a `.gguf` filename is a non-standalone auxiliary weight file
+/// (vision `mmproj`, speculative/multi-token-prediction `mtp`, `imatrix`, or `vocab`).
+pub fn is_auxiliary_gguf_filename(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".gguf").unwrap_or(&lower);
+    lower.contains("mmproj")
+        || lower.contains("imatrix")
+        || stem == "mtp"
+        || stem.starts_with("mtp-")
+        || stem.starts_with("mtp_")
+        || stem.ends_with("-mtp")
+        || stem.ends_with("_mtp")
+        || stem.contains("-mtp-")
+        || stem.contains("_mtp_")
+        || stem.starts_with("vocab-")
+        || stem.starts_with("vocab_")
+        || stem.ends_with("-vocab")
+        || stem.ends_with("_vocab")
+}
+
 /// Scans one or more directories recursively for `.gguf` models, grouping multi-part shards
 /// (`*-00001-of-00003.gguf`) and linking sibling `mmproj*.gguf` projectors automatically.
 pub fn scan_model_directories(dirs: &[PathBuf]) -> Vec<LocalModel> {
@@ -117,6 +137,9 @@ pub fn scan_model_directories(dirs: &[PathBuf]) -> Vec<LocalModel> {
                 if let Some(parent) = path.parent() {
                     mmproj_by_dir.insert(parent.to_path_buf(), path);
                 }
+                continue;
+            }
+            if is_auxiliary_gguf_filename(&file_name) {
                 continue;
             }
             gguf_files.push((root.clone(), path));
@@ -349,9 +372,12 @@ mod tests {
         std::fs::write(repo_dir.join("Demo-7B-Q4_K_M-00001-of-00002.gguf"), b"not-gguf").unwrap();
         std::fs::write(repo_dir.join("Demo-7B-Q4_K_M-00002-of-00002.gguf"), b"part2").unwrap();
         std::fs::write(repo_dir.join("mmproj-model-f16.gguf"), b"proj").unwrap();
+        std::fs::write(repo_dir.join("mtp-Qwen4-35B-A3B-BF16.gguf"), b"mtp").unwrap();
 
         let models = scan_model_directories(&[tmp.path().to_path_buf()]);
         assert_eq!(models.len(), 1);
+        assert!(is_auxiliary_gguf_filename("mtp-Qwen4-35B-A3B-BF16.gguf"));
+        assert!(!is_auxiliary_gguf_filename("Qwen4-35B-A3B-Q4_K_M.gguf"));
         assert_eq!(models[0].shard_paths.len(), 2);
         assert_eq!(models[0].total_bytes, 13);
         assert_eq!(models[0].quant.as_deref(), Some("Q4_K_M"));

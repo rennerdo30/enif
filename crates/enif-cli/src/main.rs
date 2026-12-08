@@ -466,7 +466,10 @@ async fn run(
             let hw = detect_hardware();
             println!("Inspecting GGUF files in '{repo}'...");
             let options = client.list_gguf_files(&repo).await?;
-            let candidates: Vec<_> = options.into_iter().filter(|o| !o.is_mmproj).collect();
+            let candidates: Vec<_> = options
+                .into_iter()
+                .filter(|o| !o.is_mmproj && !o.is_auxiliary)
+                .collect();
             if candidates.is_empty() {
                 return Err(format!("No .gguf files found in repository '{repo}'").into());
             }
