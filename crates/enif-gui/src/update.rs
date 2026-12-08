@@ -5,6 +5,7 @@
 //! and `SHA256SUMS.txt`, verifies the SHA-256 digest in memory and again on disk, launches the
 //! silent `/S /UPDATE` installer detached, and signals the UI to close cleanly.
 
+#[cfg(windows)]
 use std::path::PathBuf;
 use std::time::SystemTime;
 
