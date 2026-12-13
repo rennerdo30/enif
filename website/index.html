@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Enif: server-first local AI model host</title>
+  <meta name="description" content="Enif is a free, open-source, cross-platform desktop UI and CLI in Rust for hosting and managing local GGUF AI models on llama.cpp. OpenAI-compatible API, multi-model VRAM slots, Hugging Face GGUF manager, and oversized MoE offloading.">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0a0c10" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f5f7fa" media="(prefers-color-scheme: light)">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self'; style-src 'self'; script-src 'self'; connect-src https://api.github.com; base-uri 'none'; form-action 'none'">
+  <link rel="canonical" href="https://rennerdo30.github.io/enif/">
+  <link rel="icon" href="favicon.ico" sizes="any">
+  <link rel="icon" href="assets/logo.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="assets/icon-180.png">
+  <link rel="manifest" href="site.webmanifest">
+  <meta property="og:title" content="Enif — Server-first local AI model host">
+  <meta property="og:description" content="Cross-platform Rust desktop UI and CLI for hosting local GGUF models over an OpenAI-compatible API with live VRAM telemetry and oversized MoE offloading.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://rennerdo30.github.io/enif/">
+  <meta property="og:image" content="https://rennerdo30.github.io/enif/assets/og.jpg">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="stylesheet" href="style.css">
+  <script src="releases.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="top">
+    <a class="brand" href="#top" aria-label="Enif home">
+      <img src="assets/logo.svg" width="30" height="30" alt="">
+      <span>Enif</span>
+    </a>
+    <nav aria-label="Sections">
+      <a href="#features">Features</a>
+      <a href="#benchmarks">MoE Benchmarks</a>
+      <a href="#api">CLI &amp; API</a>
+      <a href="#download">Download</a>
+      <a class="nav-gh" href="https://github.com/rennerdo30/enif">GitHub</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="hero" id="top" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <p class="kicker"><span class="pill" data-release="pill">Beta</span> Open-source Rust desktop app &amp; CLI for Windows, macOS and Linux</p>
+        <h1 id="hero-title">Host local AI models. <em>Server-first, zero bloat.</em></h1>
+        <p class="lede">Enif turns your GPU into a clean, observable OpenAI-compatible model host powered by <code>llama.cpp</code>—with multi-model VRAM slots, live request telemetry, GGUF discovery and smart oversized MoE offloading.</p>
+        <div class="cta">
+          <a class="btn btn-primary" href="#download" data-release="primary">Download Enif</a>
+          <a class="btn btn-ghost" href="https://github.com/rennerdo30/enif">View on GitHub</a>
+        </div>
+        <ul class="facts" aria-label="At a glance">
+          <li>No account or telemetry</li>
+          <li>OpenAI-compatible /v1 API</li>
+          <li>CUDA · Vulkan · ROCm · Metal</li>
+          <li>MIT licensed</li>
+        </ul>
+      </div>
+      <figure class="shot shot-hero">
+        <picture>
+          <source media="(prefers-color-scheme: light)" srcset="assets/shots/server-light.webp">
+          <img src="assets/shots/server.webp" width="1380" height="860" alt="Enif Local Server view showing GPU memory map, two loaded model slots, throughput sparkline, API gateway snippets and the live request inspector.">
+        </picture>
+      </figure>
+      <p class="caption">Real screenshot of Enif's Local Server control center (rendered with sample slots and request telemetry).</p>
+    </section>
+
+    <section class="band" id="features" aria-labelledby="models-title">
+      <div class="split">
+        <div class="prose">
+          <p class="eyebrow"><span class="dot dot-blue"></span>Model Library</p>
+          <h2 id="models-title">Your GGUFs, zero lock-in</h2>
+          <p>Point Enif at any existing folder of <code>.gguf</code> files or import individual weights—multi-part shards and <code>mmproj</code> vision projectors are grouped automatically without copying files around.</p>
+          <p>Enif reads GGUF v2/v3 headers directly to display accurate parameter counts, context limits, Mixture-of-Experts layouts (such as <code>MOE 256×8</code>), and real-time GPU fit gauges before you click Load.</p>
+        </div>
+        <figure class="shot">
+          <img src="assets/shots/models.webp" width="1380" height="860" loading="lazy" alt="Enif Models Library showing local GGUF models with quantization tags, MOE 256x8 badge, on-disk size, GPU fit gauges and load controls.">
+        </figure>
+      </div>
+    </section>
+
+    <section class="band" aria-labelledby="hub-title">
+      <div class="band-head">
+        <p class="eyebrow"><span class="dot dot-violet"></span>Hugging Face Hub</p>
+        <h2 id="hub-title">Compare quantizations before you download</h2>
+        <p class="intro">Search Hugging Face GGUF repositories right inside Enif, inspect every quantization's estimated VRAM footprint against your hardware, and pull multi-shard models with resumable downloads and SHA-256 verification.</p>
+      </div>
+      <div class="pair">
+        <figure class="shot">
+          <img src="assets/shots/discover.webp" width="1380" height="860" loading="lazy" alt="Enif Discover view searching Hugging Face Hub repositories and comparing Q4_K_M, Q5_K_M and Q8_0 quantizations against GPU VRAM.">
+          <figcaption>Pre-download GPU fit estimates for every quantization.</figcaption>
+        </figure>
+        <figure class="shot">
+          <img src="assets/shots/downloads.webp" width="1380" height="860" loading="lazy" alt="Enif Downloads queue showing live throughput, progress bar, ETA and pause or cancel controls.">
+          <figcaption>Resumable downloads with live throughput and ETA.</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section class="band" aria-labelledby="hw-title">
+      <div class="split split-rev">
+        <figure class="shot">
+          <img src="assets/shots/hardware.webp" width="1380" height="860" loading="lazy" alt="Enif Hardware and Runtime view showing RX 9070 XT VRAM telemetry, CPU/RAM meters, one-click Vulkan runtime installer and Load Preset Studio with MoE offload controls and live VRAM budget bar.">
+        </figure>
+        <div class="prose">
+          <p class="eyebrow"><span class="dot dot-gold"></span>Hardware &amp; Preset Studio</p>
+          <h2 id="hw-title">One-click runtimes, live VRAM budgets</h2>
+          <p>Enif detects your discrete GPUs, unified memory and CPU cores, then fetches the matching official <code>llama.cpp</code> binary (CUDA, Vulkan, ROCm, Metal or CPU)—or lets you point to any custom <code>llama-server</code> build.</p>
+          <p>Tune context length, Flash Attention, K/V cache quantization, parallel slots and MoE offload policy per model while watching weights, KV cache and compute reserves update live against your GPU ceiling.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="band" id="benchmarks" aria-labelledby="bench-title">
+      <div class="band-head">
+        <p class="eyebrow"><span class="dot dot-green"></span>Oversized MoE Hosting</p>
+        <h2 id="bench-title">Run 35B to 120B MoE models on a 16 GiB GPU</h2>
+        <p class="intro">When a Mixture-of-Experts model exceeds VRAM or host RAM, Enif inspects its GGUF expert layout and automatically configures <code>-ncmoe</code> / <code>-cmoe</code>, <code>--moe-cache-mib</code> and <code>LLAMA_MOE_CACHE_DIRECT_IO</code>. Every number below was measured on a single AMD Radeon RX 9070 XT (16 GiB Vulkan) + Ryzen 9 9950X3D2 + 64 GiB DDR5 with <code>llama.cpp b13070</code>.</p>
+      </div>
+      <figure class="shot shot-chart">
+        <img src="assets/benchmarks/moe-oversized-comparison.svg" width="1040" height="752" loading="lazy" alt="Benchmark chart comparing decode and prefill throughput across Qwen4-35B-A3B (19.8 GiB), Qwen3-Coder-Next (45.2 GiB) and gpt-oss-120b (58.5 GiB) on a 16 GiB RX 9070 XT.">
+      </figure>
+      <figure class="shot shot-chart shot-chart-sub">
+        <img src="assets/benchmarks/moe-ncmoe-scaling.svg" width="960" height="390" loading="lazy" alt="Layer pinning scaling chart on Qwen4-35B-A3B showing decode climbing from 33.1 to 65.2 tok/s and prefill from 47.4 to 126.9 tok/s as more MoE layers stay in VRAM.">
+      </figure>
+      <ul class="grid3">
+        <li>
+          <h3>Static layer pinning wins in RAM</h3>
+          <p>Pinning 25–27 layers of <code>Qwen4-35B-A3B</code> (19.8 GiB) in 16 GiB VRAM reaches <strong>65.2 tok/s</strong> decode (+57% over naive <code>-ngl 26</code>). On 45.2 GiB <code>Qwen3-Coder-Next</code>, <code>-ncmoe 36</code> hits <strong>8.44 tok/s</strong> (+34%).</p>
+        </li>
+        <li>
+          <h3>No small-cache thrashing</h3>
+          <p>On 512-expert models, tiny 1–4 GiB VRAM caches miss &gt;95% of lookups and stall decode from 8.44 down to 1.21 tok/s. Enif's <code>Auto</code> planner avoids that cliff by pinning layers statically and running offloaded experts natively on CPU.</p>
+        </li>
+        <li>
+          <h3>NVMe Direct I/O when &gt;RAM</h3>
+          <p>On 58.5 GiB <code>gpt-oss-120b</code> (exceeding free RAM), <code>LLAMA_MOE_CACHE_DIRECT_IO=1</code> boosts parallel prefill by <strong>+67%</strong>, while <code>mmap</code> yields <strong>+45%</strong> faster decode. Switch modes in one click.</p>
+        </li>
+      </ul>
+    </section>
+
+    <section class="band" id="api" aria-labelledby="api-title">
+      <div class="split">
+        <div class="prose">
+          <p class="eyebrow"><span class="dot dot-teal"></span>API Gateway, CLI &amp; Playground</p>
+          <h2 id="api-title">Built for your tools, editors and agents</h2>
+          <p>Point any OpenAI-compatible client at <code>http://127.0.0.1:1234/v1</code> (or bind <code>0.0.0.0</code> for your LAN with an optional Bearer key). Enif handles JIT auto-loading on incoming requests, multi-model slots and automatic idle VRAM eviction.</p>
+          <ul class="ticks">
+            <li><strong>Endpoints:</strong> <code>/v1/chat/completions</code>, <code>/v1/completions</code>, <code>/v1/embeddings</code>, <code>/v1/models</code>, plus <code>/v1/responses</code> and <code>/v1/messages</code> shims</li>
+            <li><strong>Full CLI:</strong> <code>enif serve</code>, <code>ls</code>, <code>ps</code>, <code>load</code>, <code>unload</code>, <code>search</code>, <code>pull</code>, <code>hw</code>, <code>runtime</code></li>
+            <li><strong>Test Playground:</strong> Built-in scratchpad to measure TTFT and tok/s against the live endpoint</li>
+          </ul>
+        </div>
+        <figure class="shot">
+          <img src="assets/shots/playground.webp" width="1380" height="860" loading="lazy" alt="Enif Playground tab showing a quick sanity-check prompt against Qwen2.5-Coder-14B with live first-token latency (112 ms) and speed (66.1 tok/s).">
+        </figure>
+      </div>
+    </section>
+
+    <section class="band" aria-labelledby="themes-title">
+      <div class="band-head">
+        <p class="eyebrow"><span class="dot dot-blue"></span>Themes</p>
+        <h2 id="themes-title">Dark and light, native to your desktop</h2>
+        <p class="intro">Custom graphite dark and crisp paper light themes with high-contrast telemetry, monospace metrics and zero visual clutter.</p>
+      </div>
+      <div class="pair themes">
+        <figure class="shot">
+          <img src="assets/shots/server.webp" width="1380" height="860" loading="lazy" alt="Enif Local Server view in dark theme.">
+          <figcaption>Dark</figcaption>
+        </figure>
+        <figure class="shot">
+          <img src="assets/shots/server-light.webp" width="1380" height="860" loading="lazy" alt="Enif Local Server view in light theme.">
+          <figcaption>Light</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section class="band download" id="download" aria-labelledby="download-title">
+      <div class="band-head">
+        <h2 id="download-title">Get Enif</h2>
+        <p class="intro">Free and open source under the MIT license. <span data-release="found" hidden>Latest release: <strong data-release="version"></strong> (<span data-release="date"></span>).</span></p>
+      </div>
+      <div class="dl-grid">
+        <div class="dl">
+          <h3>Windows <span class="tag">recommended</span></h3>
+          <p>Per-user NSIS installer—no admin rights required, installs both <code>enif-gui</code> and <code>enif</code> CLI, and checks GitHub Releases daily against <code>SHA256SUMS.txt</code>.</p>
+          <p class="cta">
+            <a class="btn btn-primary" href="https://github.com/rennerdo30/enif/releases" data-release="setup">Download Setup (.exe)</a>
+            <a class="btn" href="https://github.com/rennerdo30/enif/releases" data-release="win-zip">Portable .zip</a>
+          </p>
+        </div>
+        <div class="dl">
+          <h3>macOS &amp; Linux</h3>
+          <p>Prebuilt archives containing both <code>enif-gui</code> and the headless <code>enif</code> CLI—with Metal support on Apple Silicon and CUDA/Vulkan/ROCm on Linux.</p>
+          <p class="cta">
+            <a class="btn" href="https://github.com/rennerdo30/enif/releases" data-release="macos">macOS (arm64)</a>
+            <a class="btn" href="https://github.com/rennerdo30/enif/releases" data-release="linux">Linux (x64)</a>
+          </p>
+        </div>
+        <div class="dl">
+          <h3>Build from Source</h3>
+          <p>Requires the Rust toolchain in <code>rust-toolchain.toml</code>. Works on Windows, macOS and Linux with zero proprietary dependencies.</p>
+          <p class="cmd"><code>git clone https://github.com/rennerdo30/enif&#10;cargo run -p enif-gui --release</code></p>
+        </div>
+      </div>
+      <p class="fine">Every release asset is listed with its SHA-256 checksum in <a href="https://github.com/rennerdo30/enif/releases" data-release="sums">SHA256SUMS.txt</a>. Windows binaries are not code-signed yet, so SmartScreen may prompt on first run—choose <em>More info</em>, then <em>Run anyway</em>.</p>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <p><img src="assets/logo.svg" width="20" height="20" alt=""> Enif, an open-source project by <a href="https://github.com/rennerdo30">rennerdo30</a>. Licensed under MIT.</p>
+    <p>
+      <a href="https://github.com/rennerdo30/enif">GitHub</a>
+      <a href="https://github.com/rennerdo30/enif/releases">Releases</a>
+      <a href="https://github.com/rennerdo30/enif/blob/main/CHANGELOG.md">Changelog</a>
+      <a href="privacy.html">Privacy</a>
+      <a href="https://github.com/rennerdo30/enif/issues">Report an issue</a>
+    </p>
+    <p class="legal">Enif is an independent open-source project powered by llama.cpp and is not affiliated with OpenAI, Hugging Face, NVIDIA, AMD or Apple. UI screenshots show sample hardware and models rendered by Enif's offscreen test harness.</p>
+  </footer>
+</body>
+</html>

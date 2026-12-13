@@ -1,12 +1,67 @@
+<p align="center"><img src="assets/logo.svg" width="96" height="96" alt="Enif logo"></p>
+
 # Enif
 
-A fast, server-first, cross-platform desktop UI and CLI in Rust for hosting and managing local AI models.
+A fast, server-first, cross-platform desktop UI and CLI in Rust for hosting and managing local AI models on top of `llama.cpp`.
 
-- **Server-first:** One-click local OpenAI-compatible HTTP API (`/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, plus `/v1/responses` and `/v1/messages` shims) with live request/token telemetry, multi-model slots, JIT auto-load, and idle VRAM eviction.
-- **Hardware-native:** Cross-platform support for Windows, Linux, and macOS with NVIDIA (CUDA), AMD (Vulkan/ROCm), Apple Silicon (Metal), and CPU inference backends.
-- **Oversized MoE hosting:** Parses GGUF Mixture-of-Experts metadata (`expert_count`, `expert_used_count`, `expert_feed_forward_length`, `leading_dense_block_count`) to automatically configure `-ncmoe` / `-cmoe`, `--moe-cache-mib`, `--moe-cache-cpu-share`, and `LLAMA_MOE_CACHE_DIRECT_IO` NVMe streaming when models exceed VRAM or RAM.
-- **Model management:** Integrated Hugging Face Hub GGUF discovery with pre-download VRAM fit estimates, resumable downloads with SHA256 verification, and manual local `.gguf` import.
-- **Lightweight test playground:** Secondary scratchpad tab for sanity-checking loaded models without cluttering the hosting workflow.
+Enif focuses on **local OpenAI-compatible model hosting**—multi-model VRAM slots, live request/token telemetry, JIT auto-loading, idle VRAM eviction, GGUF management, and oversized Mixture-of-Experts (MoE) offloading—without turning into a bloated chat wrapper. Website: **[rennerdo30.github.io/enif](https://rennerdo30.github.io/enif/)**.
+
+![Enif Local Server: VRAM memory map, loaded slots, throughput graph, API gateway and live request inspector](docs/images/server.webp)
+
+> **Status: public beta ([Releases](https://github.com/rennerdo30/enif/releases)).**
+> Ships prebuilt Windows installer & portable zip plus macOS (`aarch64`) and Linux (`x86_64`) archives. Zero accounts, zero telemetry, MIT licensed.
+
+## What Enif does
+
+| | |
+|---|---|
+| ![Models Library: installed GGUFs with MoE badges, VRAM fit gauges and one-click load/unload](docs/images/models.webp) | ![Hardware & Runtime: GPU/CPU telemetry, one-click llama.cpp backend install and Load Preset Studio with MoE offload and VRAM budget](docs/images/hardware.webp) |
+| **Models Library** scans your local GGUF folders (grouping multi-part shards and `mmproj` vision projectors automatically), detects MoE expert layouts, and shows live GPU fit before you load. | **Hardware & Preset Studio** detects NVIDIA CUDA, AMD Vulkan/ROCm, Apple Metal and CPU hardware, installs official `llama.cpp` binaries in one click, and tunes context, KV quant and MoE offloading with a live VRAM budget bar. |
+| ![Discover: Hugging Face Hub GGUF search with per-quantization GPU fit estimates](docs/images/discover.webp) | ![Light theme: Local Server view in light mode](docs/images/server-light.webp) |
+| **Hugging Face Hub** discovery compares quantizations against your GPU VRAM before downloading, with resumable transfers and SHA-256 verification. | **Dark & Light themes** with native window chrome, a lightweight **Playground** tab for quick endpoint sanity checks, and full CLI parity via `enif`. |
+
+Also: OpenAI-compatible `/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings` plus `/v1/responses` and `/v1/messages` compatibility shims; optional Bearer API key auth; CORS toggle; LAN (`0.0.0.0`) or localhost binding; curl / Python / TypeScript snippets ready to copy; and verified in-app updates against `SHA256SUMS.txt` on Windows.
+
+## Install
+
+- **Windows:** download `enif-<version>-setup.exe` (per-user install, no admin rights required, keeps itself up to date) or `enif-<version>-windows-x64.zip` (portable) from [Releases](https://github.com/rennerdo30/enif/releases).
+- **macOS (Apple Silicon) & Linux (x64):** download the matching `.tar.gz` archive from [Releases](https://github.com/rennerdo30/enif/releases) (contains both `enif-gui` and the `enif` CLI).
+- Every release ships with `SHA256SUMS.txt` covering every binary archive.
+
+## Features
+
+- **Server-first gateway:** One-click OpenAI-compatible HTTP server (`http://127.0.0.1:1234/v1` by default) with live TTFT, completion token/s throughput sparkline, request/response inspector, JIT model loading on incoming API requests, LRU slot eviction, and configurable idle VRAM unload.
+- **Hardware-native runtimes:** Auto-detects discrete & integrated GPUs, live VRAM/RAM usage, and installs the matching official `llama.cpp` prebuilt binary (CUDA, Vulkan, ROCm, Metal, CPU) or lets you point to any custom `llama-server` executable.
+- **Oversized MoE hosting:** Parses GGUF Mixture-of-Experts metadata (`expert_count`, `expert_used_count`, `expert_feed_forward_length`, `leading_dense_block_count`, `attention.{key,value}_length`) to automatically configure `-ncmoe` / `-cmoe`, `--moe-cache-mib`, `--moe-cache-cpu-share`, and `LLAMA_MOE_CACHE_DIRECT_IO` NVMe streaming when a model exceeds VRAM or host RAM.
+- **Zero lock-in GGUF library:** Link any existing folder of `.gguf` files, import individual files, or pull straight from Hugging Face Hub with pre-download VRAM fit estimates and SHA-256 verification.
+- **CLI parity:** Run headless servers, inspect hardware, search/pull models, and manage loaded slots from any terminal with `enif`.
+
+## CLI Quick Reference
+
+```bash
+# Inspect GPUs, VRAM, RAM and recommended backend
+enif hw
+
+# Install or check the managed llama.cpp runtime
+enif runtime install
+enif runtime status
+
+# Search and download GGUF models from Hugging Face Hub
+enif search "Qwen3-Coder"
+enif pull bartowski/Qwen2.5-Coder-14B-Instruct-GGUF --quant Q4_K_M
+
+# List local GGUFs with parsed parameter counts and GPU fit
+enif ls
+
+# Start the OpenAI-compatible HTTP server
+enif serve --host 127.0.0.1 --port 1234
+
+# Load / unload models against a running Enif server (with optional MoE flags)
+enif load unsloth/Qwen4-35B-A3B-UD-IQ1_S --ctx 16384 --moe-offload auto
+enif load gpt-oss-120b-Q4_K_M --moe-offload all-cpu --moe-cache-mib 4096 --moe-direct-io on
+enif ps
+enif unload --all
+```
 
 ## Benchmarks: Oversized MoE Models on a 16 GiB GPU
 
@@ -16,7 +71,8 @@ All three models below **exceed 16 GiB VRAM** (spanning **1.24× to 3.65× VRAM*
 
 ![Static Layer Pinning (-ncmoe) Scaling on Qwen4-35B-A3B](docs/benchmarks/moe-ncmoe-scaling.svg)
 
-### Summary Results
+<details>
+<summary>Full benchmark tables</summary>
 
 #### 1. `Qwen4-35B-A3B` (`UD-IQ1_S` · **19.8 GiB** · 1.24× VRAM · 41L · 256×8 MoE)
 
@@ -50,38 +106,45 @@ All three models below **exceed 16 GiB VRAM** (spanning **1.24× to 3.65× VRAM*
 | `-cmoe` (cache `0`) | 81.2 s | 0.74 tok/s | 1.45 tok/s |
 | `-cmoe` + `--moe-cache-mib 4096` (`DIRECT_IO=1`, NVMe) | **80.9 s** | **1.32 tok/s** | 1.21 tok/s |
 
+</details>
+
 ### Key Takeaways (Why Enif's `Auto` Planner Works This Way)
 
 - **Pinning whole MoE layers statically (`-ncmoe`) dominates when experts fit in RAM:** Keeping 25–27 layers of `Qwen4-35B-A3B` in 16 GiB VRAM reaches **65.2 tok/s** (**+57% decode / +40% prefill** over naive `-ngl 26`). On 45.2 GiB `Qwen3-Coder-Next`, `-ncmoe 36` hits **8.44 tok/s** (**+34%** over naive `-ngl 12`).
 - **Avoid tiny VRAM expert caches on 256–512 expert models:** On `Qwen3-Coder-Next` (512×10 experts), a 1–4 GiB GPU cache holds too small a slice of active experts—decode drops from **8.44 → 1.21 tok/s** due to per-token cache-miss uploads, whereas evaluating offloaded layers directly on the CPU (`--moe-cache-mib 0`) avoids thrashing. Enif's `Auto` mode defaults to static `-ncmoe` (`cache 0`) for RAM-resident MoEs and reserves `--moe-cache-mib` for explicit tuning or full `-cmoe` NVMe streaming.
 - **Direct I/O vs mmap when models spill past RAM:** On 58.5 GiB `gpt-oss-120b` (>free RAM), `LLAMA_MOE_CACHE_DIRECT_IO=1` speeds up parallel prefill by **+67%** (`1.32` vs `0.79 tok/s`), while `mmap` (`DIRECT_IO=0`) keeps hot pages in OS RAM for **+45%** faster decode (`1.76` vs `1.21 tok/s`). Both modes are one click away in Enif's Load Preset Studio and `enif load --moe-direct-io`.
 
-## Quick Start
+## Workspace Layout
 
-- **Windows (batch — double-click or run from terminal):**
-  ```bat
-  scripts\run.bat
-  scripts\run.bat --release
-  scripts\run.bat cli serve
-  scripts\run.bat cli hw
-  ```
-- **Windows (PowerShell):**
-  ```powershell
-  .\scripts\run.ps1
-  .\scripts\run.ps1 -Release
-  .\scripts\run.ps1 cli serve
-  ```
-- **Linux / macOS:**
-  ```bash
-  ./scripts/run.sh
-  ./scripts/run.sh --release
-  ./scripts/run.sh cli serve
-  ```
+| Crate | Purpose |
+|---|---|
+| [`crates/enif-core`](crates/enif-core) | Config persistence, GGUF v2/v3 header & MoE metadata parser, local model scanner, VRAM fit & MoE auto-planner. |
+| [`crates/enif-hw`](crates/enif-hw) | Cross-platform CPU, RAM and GPU/VRAM hardware telemetry and backend recommendation. |
+| [`crates/enif-hf`](crates/enif-hf) | Hugging Face Hub GGUF repository search, shard grouping, and resumable SHA-256 verified downloads. |
+| [`crates/enif-runtime`](crates/enif-runtime) | `llama-server` process manager, slot lifecycle, idle TTL reaper, launch arg/env builder, and official release installer. |
+| [`crates/enif-server`](crates/enif-server) | Axum OpenAI-compatible HTTP gateway (`/v1/*`), SSE streaming proxy, JIT model loading, and live request telemetry. |
+| [`crates/enif-update`](crates/enif-update) | GitHub Releases discovery, SemVer channel selection, and `SHA256SUMS.txt` verification. |
+| [`crates/enif-cli`](crates/enif-cli) | Headless `enif` CLI (`serve`, `ls`, `ps`, `load`, `unload`, `search`, `pull`, `hw`, `runtime`). |
+| [`crates/enif-gui`](crates/enif-gui) | Native desktop UI (`eframe`/`egui`) with custom dark/light design system, telemetry widgets, and offscreen screenshot harness. |
 
-## Local Development
+## Build and Run
 
-Copy `.cargo/config.example.toml` to `.cargo/config.toml` (gitignored) to customize local target directories or build caches.
+Requires the Rust toolchain pinned in [`rust-toolchain.toml`](rust-toolchain.toml).
+
+```bash
+# Desktop GUI
+cargo run -p enif-gui --release
+
+# Headless CLI server
+cargo run -p enif-cli --release -- serve
+```
+
+Or use the included helper scripts:
+- **Windows:** `scripts\run.bat --release` or `.\scripts\run.ps1 -Release`
+- **Linux / macOS:** `./scripts/run.sh --release`
+
+Copy `.cargo/config.example.toml` to `.cargo/config.toml` (gitignored) to customize local target directories or shared `sccache`.
 
 ## License
 
-MIT
+Licensed under the [MIT License](LICENSE).
