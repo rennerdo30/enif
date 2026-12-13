@@ -490,7 +490,7 @@ fn draw_models_panel(app: &mut EnifApp, ui: &mut Ui) {
                     let mut px = tx + 12.0;
                     painter.galley(pos2(px, y2 - sg.size().y / 2.0), sg.clone(), status_col);
                     px += sg.size().x + 10.0;
-                    let pills = preset_pills(&slot.preset);
+                    let pills = preset_pills(&slot.preset, slot.moe_plan.as_ref());
                     for pill in pills {
                         let g = painter.layout_no_wrap(
                             pill,
@@ -613,7 +613,10 @@ fn draw_models_panel(app: &mut EnifApp, ui: &mut Ui) {
     });
 }
 
-fn preset_pills(preset: &enif_core::LoadPreset) -> Vec<String> {
+fn preset_pills(
+    preset: &enif_core::LoadPreset,
+    moe_plan: Option<&enif_core::MoePlan>,
+) -> Vec<String> {
     let mut v = Vec::new();
     v.push(match preset.gpu_layers {
         None => "GPU all".to_string(),
@@ -633,6 +636,20 @@ fn preset_pills(preset: &enif_core::LoadPreset) -> Vec<String> {
             preset.kv_cache_v.cli_value()
         )
     });
+    if let Some(plan) = moe_plan.filter(|p| p.action.is_offloading()) {
+        let mut moe = match plan.action {
+            enif_core::MoeOffloadAction::AllCpu => "cmoe".to_string(),
+            enif_core::MoeOffloadAction::FirstNLayers(n) => format!("ncmoe {n}"),
+            enif_core::MoeOffloadAction::None => String::new(),
+        };
+        if plan.cache_mib > 0 {
+            moe.push_str(&format!(" {}M", plan.cache_mib));
+        }
+        v.push(moe);
+        if plan.expected_direct_io {
+            v.push("DirectIO".into());
+        }
+    }
     v
 }
 

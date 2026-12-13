@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use enif_core::{AppConfig, BackendPreference, LoadPreset, LocalModel, estimate_vram_fit};
+use enif_core::{
+    AppConfig, BackendPreference, LoadPreset, LocalModel, MoePlan, estimate_vram_fit,
+};
 use enif_hw::HardwareSnapshot;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -56,6 +58,8 @@ pub struct LoadedSlotInfo {
     pub pid: Option<u32>,
     pub backend: BackendPreference,
     pub preset: LoadPreset,
+    #[serde(default)]
+    pub moe_plan: Option<MoePlan>,
     pub estimated_vram_bytes: u64,
     pub status: SlotStatus,
     pub loaded_at: DateTime<Utc>,
@@ -195,21 +199,39 @@ impl RuntimeManager {
         }
 
         let port = allocate_loopback_port()?;
-        let args = backend_impl.build_server_args(model, &preset, port);
-        tracing::info!(
-            "Spawning {} for '{}' on 127.0.0.1:{port} ({:?})",
-            runtime.path.display(),
-            model.id,
-            runtime.backend
+        let spec = backend_impl.build_launch_spec(
+            model,
+            &preset,
+            port,
+            hw.available_vram_bytes(),
+            hw.ram_available_bytes,
         );
+        if let Some(summary) = spec.moe_plan.as_ref().and_then(MoePlan::short_summary) {
+            tracing::info!(
+                "Spawning {} for '{}' on 127.0.0.1:{port} ({:?}, MoE: {summary})",
+                runtime.path.display(),
+                model.id,
+                runtime.backend
+            );
+        } else {
+            tracing::info!(
+                "Spawning {} for '{}' on 127.0.0.1:{port} ({:?})",
+                runtime.path.display(),
+                model.id,
+                runtime.backend
+            );
+        }
 
         let mut cmd = Command::new(&runtime.path);
-        cmd.args(&args)
+        cmd.args(&spec.args)
             .env("NO_COLOR", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        for (k, v) in &spec.env {
+            cmd.env(k, v);
+        }
 
         #[cfg(windows)]
         {
@@ -248,6 +270,12 @@ impl RuntimeManager {
             hw.ram_available_bytes,
         );
 
+        let estimated_vram_bytes = spec
+            .moe_plan
+            .as_ref()
+            .filter(|p| p.action.is_offloading())
+            .map_or(estimate.total_required_bytes, |p| p.estimated_vram_bytes);
+
         let now = Utc::now();
         let info = LoadedSlotInfo {
             slot_id: Uuid::new_v4(),
@@ -258,7 +286,8 @@ impl RuntimeManager {
             pid,
             backend: runtime.backend,
             preset: preset.clone(),
-            estimated_vram_bytes: estimate.total_required_bytes,
+            moe_plan: spec.moe_plan,
+            estimated_vram_bytes,
             status: SlotStatus::Loading,
             loaded_at: now,
             last_used_at: now,

@@ -129,7 +129,7 @@ pub struct EnifApp {
     pub update_installing: bool,
     pub update_ready_to_close: bool,
     /// egui's in-process clipboard holds the paste primer (see `clipboard`).
-    clipboard_primed: bool,
+    pub(crate) clipboard_primed: bool,
 
     /// Visible size of the workspace canvas (excluding padding), updated every frame.
     pub canvas_size: Vec2,

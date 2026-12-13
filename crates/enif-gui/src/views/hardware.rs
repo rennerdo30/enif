@@ -5,8 +5,8 @@ use eframe::egui::{
     Align, Align2, CornerRadius, Layout, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
 };
 use enif_core::{
-    BackendPreference, KvCacheQuant, LoadPreset, RopeScaling, SplitMode, VramEstimate,
-    estimate_vram_fit, format_bytes,
+    BackendPreference, KvCacheQuant, LoadPreset, MoeDirectIoMode, MoeOffloadMode, RopeScaling,
+    SplitMode, VramEstimate, estimate_vram_fit, format_bytes,
 };
 
 use super::{fit_color, fit_soft, short_model_name};
@@ -20,12 +20,12 @@ use crate::widgets::{
     stepper_u32, tag, tag_outline, text_field, toggle, vline,
 };
 
-const DEVICES_H: f32 = 136.0;
-const RUNTIME_H: f32 = 118.0;
-const PROP_ROW_H: f32 = 42.0;
-const PROP_ROWS: usize = 5;
-const BUDGET_H: f32 = 112.0;
-const STUDIO_MIN_H: f32 = 430.0;
+const DEVICES_H: f32 = 128.0;
+const RUNTIME_H: f32 = 112.0;
+const PROP_ROW_H: f32 = 38.0;
+const PROP_ROWS: usize = 7;
+const BUDGET_H: f32 = 108.0;
+const STUDIO_MIN_H: f32 = 476.0;
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const BUDGET_SCALE_PAD: f64 = 1.08;
 
@@ -436,7 +436,26 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
         .as_ref()
         .and_then(|m| m.block_count())
         .unwrap_or(80);
+    let max_moe_layers = target_model
+        .as_ref()
+        .and_then(|m| m.metadata.as_ref())
+        .map(|m| m.moe_layer_count())
+        .filter(|&n| n > 0)
+        .unwrap_or(max_layers);
     let physical = app.hardware.cpu_physical_cores.max(1) as u32;
+    let total_vram_for_auto = app.hardware.total_vram_bytes();
+    let total_ram_for_auto = app.hardware.ram_total_bytes;
+    let auto_cache_preview = target_model.as_ref().and_then(|m| {
+        let preview_preset = app.config.preset_for(&m.id);
+        let est = estimate_vram_fit(
+            m.total_bytes,
+            m.metadata.as_ref(),
+            &preview_preset,
+            total_vram_for_auto,
+            total_ram_for_auto,
+        );
+        est.moe_plan.map(|p| (p.action.is_offloading(), p.cache_mib))
+    });
     let preset: &mut LoadPreset = match &app.selected_preset_target {
         Some(id) => {
             let default_copy = app.config.default_preset.clone();
@@ -560,6 +579,62 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
                 toggle(ui, &mut preset.embeddings, "Embeddings");
             }),
         ),
+        (
+            "MoE offload",
+            Box::new(move |ui: &mut Ui, preset: &mut LoadPreset| {
+                if segmented_h(
+                    ui,
+                    "moe_offload",
+                    &mut preset.moe_offload,
+                    &[
+                        (MoeOffloadMode::Auto, "Auto"),
+                        (MoeOffloadMode::Off, "Off"),
+                        (MoeOffloadMode::AllCpu, "All CPU"),
+                        (MoeOffloadMode::FirstNLayers, "First N"),
+                    ],
+                    metrics::CONTROL_H_SM,
+                ) && preset.moe_offload == MoeOffloadMode::FirstNLayers
+                    && preset.moe_cpu_layers.is_none()
+                {
+                    preset.moe_cpu_layers = Some(max_moe_layers);
+                }
+                if preset.moe_offload == MoeOffloadMode::FirstNLayers {
+                    let n = preset.moe_cpu_layers.get_or_insert(max_moe_layers);
+                    stepper_u32(
+                        ui,
+                        "moe_cpu_layers",
+                        n,
+                        (1, max_moe_layers.max(1)),
+                        1,
+                        "L ",
+                        90.0,
+                    );
+                }
+            }),
+        ),
+        (
+            "MoE CPU share",
+            Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                let mut pct = f64::from((preset.moe_cache_cpu_share.unwrap_or(0.0) * 100.0).round());
+                if slider(
+                    ui,
+                    "moe_cpu_share",
+                    &mut pct,
+                    0.0,
+                    100.0,
+                    5.0,
+                    (ui.available_width() - 62.0).max(80.0),
+                ) {
+                    let frac = (pct as f32 / 100.0).clamp(0.0, 1.0);
+                    preset.moe_cache_cpu_share = if frac <= 0.001 { None } else { Some(frac) };
+                }
+                ui.label(
+                    eframe::egui::RichText::new(format!("{:.0}%", pct))
+                        .font(mono_font(type_scale::LABEL))
+                        .color(pal.text_2),
+                );
+            }),
+        ),
     ];
     let kv_opts = [
         (KvCacheQuant::F16, "f16"),
@@ -667,6 +742,60 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
                 );
             }),
         ),
+        (
+            "MoE VRAM cache",
+            Box::new(move |ui: &mut Ui, preset: &mut LoadPreset| {
+                let mut auto = preset.moe_cache_mib.is_none();
+                if toggle(ui, &mut auto, "Auto").changed() {
+                    preset.moe_cache_mib = if auto {
+                        None
+                    } else {
+                        Some(auto_cache_preview.map_or(4096, |(_, mib)| mib.max(256)))
+                    };
+                }
+                if let Some(mib) = preset.moe_cache_mib.as_mut() {
+                    stepper_u32(ui, "moe_cache_mib", mib, (0, 65536), 256, "", 116.0);
+                    ui.label(
+                        eframe::egui::RichText::new(if *mib == 0 { "disabled" } else { "MiB" })
+                            .font(regular_font(type_scale::LABEL))
+                            .color(pal.text_3),
+                    );
+                } else {
+                    let hint = match auto_cache_preview {
+                        Some((true, mib)) if mib > 0 => format!("auto: {mib} MiB"),
+                        Some((true, _)) => "auto: off (low VRAM)".to_string(),
+                        Some((false, _)) => "auto: fits on GPU".to_string(),
+                        None => "auto-sized from VRAM".to_string(),
+                    };
+                    ui.label(
+                        eframe::egui::RichText::new(hint)
+                            .font(mono_font(type_scale::LABEL))
+                            .color(pal.text_3),
+                    );
+                }
+            }),
+        ),
+        (
+            "MoE Direct I/O",
+            Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                segmented_h(
+                    ui,
+                    "moe_direct_io",
+                    &mut preset.moe_direct_io,
+                    &[
+                        (MoeDirectIoMode::Auto, "Auto"),
+                        (MoeDirectIoMode::ForceOn, "Force On"),
+                        (MoeDirectIoMode::ForceOff, "Force Off"),
+                    ],
+                    metrics::CONTROL_H_SM,
+                );
+                ui.label(
+                    eframe::egui::RichText::new("NVMe streaming")
+                        .font(regular_font(type_scale::LABEL))
+                        .color(pal.text_3),
+                );
+            }),
+        ),
     ];
 
     for (col, rows) in [(0, left_rows), (1, right_rows)] {
@@ -765,9 +894,21 @@ fn draw_budget(ui: &Ui, rect: Rect, est: &VramEstimate, total_vram: u64, model: 
         regular_font(type_scale::LABEL),
         pal.text_2,
     );
+    let active_moe = est.moe_plan.as_ref().filter(|p| p.action.is_offloading());
+    let effective_vram = active_moe.map_or(est.total_required_bytes, |p| p.estimated_vram_bytes);
+    let effective_weights = active_moe.map_or(est.weights_bytes, |p| {
+        p.estimated_vram_bytes
+            .saturating_sub(est.kv_cache_bytes)
+            .saturating_sub(est.compute_overhead_bytes)
+    });
+
     // Right: total + fit tag.
     let fit_col = fit_color(est.fit);
-    let fit_lbl = est.fit.label().to_uppercase();
+    let fit_lbl = if active_moe.is_some() && est.fit == enif_core::VramFitLevel::PartialOffload {
+        "MOE CACHE".to_string()
+    } else {
+        est.fit.label().to_uppercase()
+    };
     let fg = painter.layout_no_wrap(fit_lbl, semibold_font(type_scale::CAPTION - 1.0), fit_col);
     let tr = Rect::from_min_size(
         pos2(rect.right() - fg.size().x - 10.0, rect.top() - 3.0),
@@ -784,7 +925,7 @@ fn draw_budget(ui: &Ui, rect: Rect, est: &VramEstimate, total_vram: u64, model: 
         Align2::RIGHT_CENTER,
         format!(
             "{} of {} GPU",
-            format_bytes(est.total_required_bytes),
+            format_bytes(effective_vram),
             format_bytes(total_vram)
         ),
         mono_font(type_scale::LABEL),
@@ -796,7 +937,7 @@ fn draw_budget(ui: &Ui, rect: Rect, est: &VramEstimate, total_vram: u64, model: 
         pos2(rect.left(), rect.top() + 44.0),
         vec2(rect.width(), 22.0),
     );
-    let scale = (est.total_required_bytes.max(total_vram) as f64 * BUDGET_SCALE_PAD).max(1.0);
+    let scale = (effective_vram.max(total_vram) as f64 * BUDGET_SCALE_PAD).max(1.0);
     let px = |b: u64| (b as f64 / scale) as f32 * bar.width();
     painter.rect(
         bar,
@@ -808,7 +949,7 @@ fn draw_budget(ui: &Ui, rect: Rect, est: &VramEstimate, total_vram: u64, model: 
     let inner = bar.shrink(2.0);
     let mut x = inner.left();
     for (bytes, col) in [
-        (est.weights_bytes, col_w),
+        (effective_weights, col_w),
         (est.kv_cache_bytes, col_kv),
         (est.compute_overhead_bytes, col_c),
     ] {
@@ -822,7 +963,7 @@ fn draw_budget(ui: &Ui, rect: Rect, est: &VramEstimate, total_vram: u64, model: 
     }
     if total_vram > 0 {
         let cx = bar.left() + px(total_vram);
-        if est.total_required_bytes > total_vram {
+        if effective_vram > total_vram {
             let over =
                 Rect::from_min_max(pos2(cx, bar.top()), pos2(x.min(bar.right()), bar.bottom()));
             painter.rect_filled(over, CornerRadius::ZERO, alpha(pal.red, 0.35));
@@ -843,8 +984,13 @@ fn draw_budget(ui: &Ui, rect: Rect, est: &VramEstimate, total_vram: u64, model: 
     // Legend.
     let ly = bar.bottom() + 20.0;
     let mut lx = rect.left();
+    let weights_lbl = if active_moe.is_some() {
+        "GPU trunk + cache"
+    } else {
+        "Weights"
+    };
     for (label, bytes, col) in [
-        ("Weights", est.weights_bytes, col_w),
+        (weights_lbl, effective_weights, col_w),
         ("KV cache", est.kv_cache_bytes, col_kv),
         ("Compute reserve", est.compute_overhead_bytes, col_c),
     ] {
@@ -862,8 +1008,18 @@ fn draw_budget(ui: &Ui, rect: Rect, est: &VramEstimate, total_vram: u64, model: 
         painter.galley(pos2(lx + 20.0 + lw, ly - vg.size().y / 2.0), vg, pal.text);
         lx += 20.0 + lw + vw + 28.0;
     }
-    let headroom = total_vram as i128 - est.total_required_bytes as i128;
-    let (txt, col) = if headroom >= 0 {
+    let headroom = total_vram as i128 - effective_vram as i128;
+    let (txt, col) = if let Some(plan) = active_moe {
+        let summary = plan.short_summary().unwrap_or_default();
+        (
+            format!("{summary} · {} on host", format_bytes(plan.host_expert_bytes)),
+            if plan.expected_direct_io {
+                pal.violet
+            } else {
+                pal.amber
+            },
+        )
+    } else if headroom >= 0 {
         (
             format!("{} headroom", format_bytes(headroom as u64)),
             pal.green,

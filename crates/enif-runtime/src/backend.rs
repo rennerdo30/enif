@@ -1,9 +1,27 @@
-use enif_core::{BackendPreference, KvCacheQuant, LoadPreset, LocalModel};
+use enif_core::{
+    BackendPreference, KvCacheQuant, LoadPreset, LocalModel, MoeOffloadAction, MoePlan,
+    resolve_moe_plan,
+};
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LaunchSpec {
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub moe_plan: Option<MoePlan>,
+}
 
 /// Abstraction over a local inference runtime backend so future engines can be swapped cleanly.
 pub trait InferenceBackend: Send + Sync {
     fn kind(&self) -> BackendPreference;
     fn build_server_args(&self, model: &LocalModel, preset: &LoadPreset, port: u16) -> Vec<String>;
+    fn build_launch_spec(
+        &self,
+        model: &LocalModel,
+        preset: &LoadPreset,
+        port: u16,
+        available_vram_bytes: u64,
+        available_ram_bytes: u64,
+    ) -> LaunchSpec;
 }
 
 #[derive(Debug, Clone)]
@@ -23,6 +41,17 @@ impl InferenceBackend for LlamaServerBackend {
     }
 
     fn build_server_args(&self, model: &LocalModel, preset: &LoadPreset, port: u16) -> Vec<String> {
+        self.build_launch_spec(model, preset, port, 0, 0).args
+    }
+
+    fn build_launch_spec(
+        &self,
+        model: &LocalModel,
+        preset: &LoadPreset,
+        port: u16,
+        available_vram_bytes: u64,
+        available_ram_bytes: u64,
+    ) -> LaunchSpec {
         let mut args = vec![
             "-m".to_string(),
             model.path.to_string_lossy().to_string(),
@@ -117,13 +146,49 @@ impl InferenceBackend for LlamaServerBackend {
             args.push(mmproj.to_string_lossy().to_string());
         }
 
+        let plan = resolve_moe_plan(
+            model.total_bytes,
+            model.metadata.as_ref(),
+            preset,
+            available_vram_bytes,
+            available_ram_bytes,
+            self.backend,
+        );
+        let mut env = Vec::new();
+        match plan.action {
+            MoeOffloadAction::None => {}
+            MoeOffloadAction::AllCpu => {
+                args.push("-cmoe".to_string());
+            }
+            MoeOffloadAction::FirstNLayers(n) => {
+                args.push("-ncmoe".to_string());
+                args.push(n.to_string());
+            }
+        }
+        if plan.action.is_offloading() && plan.cache_mib > 0 {
+            args.push("--moe-cache-mib".to_string());
+            args.push(plan.cache_mib.to_string());
+            if plan.cpu_share > 0.001 {
+                args.push("--moe-cache-cpu-share".to_string());
+                args.push(format!("{:.2}", plan.cpu_share));
+            }
+        }
+        if let Some(dio_val) = plan.direct_io.env_value() {
+            env.push(("LLAMA_MOE_CACHE_DIRECT_IO".to_string(), dio_val.to_string()));
+        }
+
         for extra in &preset.extra_args {
             if !extra.trim().is_empty() {
                 args.push(extra.clone());
             }
         }
 
-        args
+        let moe_plan = (plan.is_moe || plan.action.is_offloading()).then_some(plan);
+        LaunchSpec {
+            args,
+            env,
+            moe_plan,
+        }
     }
 }
 
@@ -161,5 +226,96 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-c", "16384"]));
         assert!(args.windows(2).any(|w| w == ["--cache-type-k", "q8_0"]));
         assert!(args.contains(&"--no-mmap".to_string()));
+        assert!(!args.contains(&"-cmoe".to_string()));
+    }
+
+    #[test]
+    fn auto_wires_moe_offload_and_cache_for_oversized_moe() {
+        use enif_core::{GgufMetadata, MoeDirectIoMode, MoeOffloadMode};
+
+        let gib = 1024 * 1024 * 1024u64;
+        let model = LocalModel {
+            id: "unsloth/Qwen4-35B-A3B-UD-IQ1_S".into(),
+            display_name: "Qwen4-35B-A3B".into(),
+            path: PathBuf::from("models/qwen4.gguf"),
+            shard_paths: vec![PathBuf::from("models/qwen4.gguf")],
+            total_bytes: 20 * gib,
+            modified_at: None,
+            quant: Some("IQ1_S".into()),
+            metadata: Some(GgufMetadata {
+                version: 3,
+                tensor_count: 911,
+                kv_count: 70,
+                architecture: Some("qwen4exp".into()),
+                name: Some("Qwen4-35B-A3B".into()),
+                author: None,
+                file_type: Some(24),
+                quant_label: Some("IQ1_S".into()),
+                block_count: Some(41),
+                context_length: Some(1_048_576),
+                embedding_length: Some(2048),
+                attention_head_count: Some(16),
+                attention_head_count_kv: Some(2),
+                feed_forward_length: None,
+                attention_key_length: Some(256),
+                attention_value_length: Some(256),
+                expert_count: Some(256),
+                expert_used_count: Some(8),
+                expert_feed_forward_length: Some(512),
+                expert_shared_feed_forward_length: Some(512),
+                leading_dense_block_count: None,
+                vocab_size: Some(248_000),
+                parameter_count: Some(35_000_000_000),
+                is_embedding_model: false,
+                supports_vision: false,
+                has_chat_template: true,
+                split_count: Some(2),
+                split_index: Some(0),
+            }),
+            mmproj_path: None,
+            source_repo: None,
+        };
+
+        let backend = LlamaServerBackend::new(BackendPreference::Vulkan);
+        let auto_spec =
+            backend.build_launch_spec(&model, &LoadPreset::default(), 49152, 16 * gib, 48 * gib);
+        assert!(auto_spec.args.contains(&"-ncmoe".to_string()));
+        assert!(auto_spec.args.contains(&"--moe-cache-mib".to_string()));
+        assert!(auto_spec.env.is_empty());
+
+        // When host experts exceed RAM (NVMe streaming), auto switches to `-cmoe` + full VRAM cache.
+        let nvme_spec =
+            backend.build_launch_spec(&model, &LoadPreset::default(), 49152, 16 * gib, 12 * gib);
+        assert!(nvme_spec.args.contains(&"-cmoe".to_string()));
+        assert!(nvme_spec.args.contains(&"--moe-cache-mib".to_string()));
+
+        let explicit = LoadPreset {
+            moe_offload: MoeOffloadMode::FirstNLayers,
+            moe_cpu_layers: Some(24),
+            moe_cache_mib: Some(4096),
+            moe_cache_cpu_share: Some(0.25),
+            moe_direct_io: MoeDirectIoMode::ForceOn,
+            ..Default::default()
+        };
+        let explicit_spec =
+            backend.build_launch_spec(&model, &explicit, 49152, 16 * gib, 48 * gib);
+        assert!(explicit_spec.args.windows(2).any(|w| w == ["-ncmoe", "24"]));
+        assert!(
+            explicit_spec
+                .args
+                .windows(2)
+                .any(|w| w == ["--moe-cache-mib", "4096"])
+        );
+        assert!(
+            explicit_spec
+                .args
+                .windows(2)
+                .any(|w| w == ["--moe-cache-cpu-share", "0.25"])
+        );
+        assert!(
+            explicit_spec
+                .env
+                .contains(&("LLAMA_MOE_CACHE_DIRECT_IO".to_string(), "1".to_string()))
+        );
     }
 }

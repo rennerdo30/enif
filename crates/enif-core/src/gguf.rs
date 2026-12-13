@@ -42,6 +42,20 @@ pub struct GgufMetadata {
     pub attention_head_count: Option<u32>,
     pub attention_head_count_kv: Option<u32>,
     pub feed_forward_length: Option<u32>,
+    #[serde(default)]
+    pub attention_key_length: Option<u32>,
+    #[serde(default)]
+    pub attention_value_length: Option<u32>,
+    #[serde(default)]
+    pub expert_count: Option<u32>,
+    #[serde(default)]
+    pub expert_used_count: Option<u32>,
+    #[serde(default)]
+    pub expert_feed_forward_length: Option<u32>,
+    #[serde(default)]
+    pub expert_shared_feed_forward_length: Option<u32>,
+    #[serde(default)]
+    pub leading_dense_block_count: Option<u32>,
     pub vocab_size: Option<u32>,
     pub parameter_count: Option<u64>,
     pub is_embedding_model: bool,
@@ -49,6 +63,58 @@ pub struct GgufMetadata {
     pub has_chat_template: bool,
     pub split_count: Option<u32>,
     pub split_index: Option<u32>,
+}
+
+impl GgufMetadata {
+    /// Returns true when the GGUF header advertises a Mixture-of-Experts architecture (`expert_count > 1`).
+    pub fn is_moe(&self) -> bool {
+        self.expert_count.is_some_and(|n| n > 1)
+    }
+
+    /// Number of transformer layers containing routed MoE experts.
+    pub fn moe_layer_count(&self) -> u32 {
+        if !self.is_moe() {
+            return 0;
+        }
+        let blocks = self.block_count.unwrap_or(0);
+        let leading_dense = self.leading_dense_block_count.unwrap_or(0).min(blocks);
+        blocks.saturating_sub(leading_dense)
+    }
+
+    /// Estimates the share (`0.0..=0.96`) of total model weight bytes stored in routed MoE expert tensors.
+    pub fn estimated_moe_weight_fraction(&self) -> f64 {
+        if !self.is_moe() {
+            return 0.0;
+        }
+        let Some(blocks) = self.block_count.filter(|&b| b > 0) else {
+            return 0.85;
+        };
+        let Some(embed) = self.embedding_length.filter(|&d| d > 0) else {
+            return 0.85;
+        };
+        let n_experts = f64::from(self.expert_count.unwrap_or(0));
+        let l = f64::from(blocks);
+        let l_dense = f64::from(self.leading_dense_block_count.unwrap_or(0).min(blocks));
+        let l_moe = (l - l_dense).max(1.0);
+        let d = f64::from(embed);
+        let f_exp = f64::from(
+            self.expert_feed_forward_length
+                .or(self.feed_forward_length)
+                .unwrap_or(embed),
+        );
+        let f_dense = f64::from(self.feed_forward_length.unwrap_or((embed * 8) / 3));
+        let f_shared = f64::from(self.expert_shared_feed_forward_length.unwrap_or(0));
+        let v = f64::from(self.vocab_size.unwrap_or(128_000));
+
+        let moe_params = l_moe * n_experts * 3.0 * d * f_exp;
+        let dense_params =
+            l * (4.0 * d * d) + l_dense * (3.0 * d * f_dense) + l_moe * (3.0 * d * f_shared) + 2.0 * v * d;
+        let total = moe_params + dense_params;
+        if total <= 0.0 {
+            return 0.85;
+        }
+        (moe_params / total).clamp(0.50, 0.96)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -157,6 +223,16 @@ pub fn parse_gguf_reader<R: Read>(reader: &mut R) -> Result<GgufMetadata, GgufEr
         .and_then(ScalarValue::as_u32)
         .or(attention_head_count);
     let feed_forward_length = arch_get("feed_forward_length").and_then(ScalarValue::as_u32);
+    let attention_key_length = arch_get("attention.key_length").and_then(ScalarValue::as_u32);
+    let attention_value_length = arch_get("attention.value_length").and_then(ScalarValue::as_u32);
+    let expert_count = arch_get("expert_count").and_then(ScalarValue::as_u32);
+    let expert_used_count = arch_get("expert_used_count").and_then(ScalarValue::as_u32);
+    let expert_feed_forward_length =
+        arch_get("expert_feed_forward_length").and_then(ScalarValue::as_u32);
+    let expert_shared_feed_forward_length =
+        arch_get("expert_shared_feed_forward_length").and_then(ScalarValue::as_u32);
+    let leading_dense_block_count =
+        arch_get("leading_dense_block_count").and_then(ScalarValue::as_u32);
 
     let vocab_size = arch_get("vocab_size")
         .and_then(ScalarValue::as_u32)
@@ -176,6 +252,10 @@ pub fn parse_gguf_reader<R: Read>(reader: &mut R) -> Result<GgufMetadata, GgufEr
                 embedding_length,
                 feed_forward_length,
                 vocab_size,
+                expert_count,
+                expert_feed_forward_length,
+                expert_shared_feed_forward_length,
+                leading_dense_block_count,
             )
         });
 
@@ -213,6 +293,13 @@ pub fn parse_gguf_reader<R: Read>(reader: &mut R) -> Result<GgufMetadata, GgufEr
         attention_head_count,
         attention_head_count_kv,
         feed_forward_length,
+        attention_key_length,
+        attention_value_length,
+        expert_count,
+        expert_used_count,
+        expert_feed_forward_length,
+        expert_shared_feed_forward_length,
+        leading_dense_block_count,
         vocab_size,
         parameter_count,
         is_embedding_model,
@@ -233,25 +320,50 @@ fn is_interesting_key(key: &str) -> bool {
         || key.ends_with(".embedding_length")
         || key.ends_with(".attention.head_count")
         || key.ends_with(".attention.head_count_kv")
+        || key.ends_with(".attention.key_length")
+        || key.ends_with(".attention.value_length")
         || key.ends_with(".feed_forward_length")
+        || key.ends_with(".expert_count")
+        || key.ends_with(".expert_used_count")
+        || key.ends_with(".expert_feed_forward_length")
+        || key.ends_with(".expert_shared_feed_forward_length")
+        || key.ends_with(".leading_dense_block_count")
         || key.ends_with(".vocab_size")
         || key.ends_with(".pooling_type")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn estimate_parameter_count(
     blocks: Option<u32>,
     embed: Option<u32>,
     ffn: Option<u32>,
     vocab: Option<u32>,
+    expert_count: Option<u32>,
+    expert_ffn: Option<u32>,
+    expert_shared_ffn: Option<u32>,
+    leading_dense_blocks: Option<u32>,
 ) -> Option<u64> {
     let l = u64::from(blocks?);
     let d = u64::from(embed?);
     let f = u64::from(ffn.unwrap_or((embed? * 8) / 3));
     let v = u64::from(vocab.unwrap_or(32_000));
-    // Standard transformer approximation: attention (~4*d^2) + SwiGLU FFN (~3*d*f) per layer + embeddings.
-    let per_layer = 4 * d * d + 3 * d * f;
     let embeddings = 2 * v * d;
-    Some(l * per_layer + embeddings)
+
+    if let Some(n_exp) = expert_count.filter(|&n| n > 1) {
+        let l_dense = u64::from(leading_dense_blocks.unwrap_or(0)).min(l);
+        let l_moe = l.saturating_sub(l_dense);
+        let f_exp = u64::from(expert_ffn.or(ffn).unwrap_or(embed?));
+        let f_shared = u64::from(expert_shared_ffn.unwrap_or(0));
+        let attn = l * 4 * d * d;
+        let dense_ffn = l_dense * 3 * d * f;
+        let routed_ffn = l_moe * u64::from(n_exp) * 3 * d * f_exp;
+        let shared_ffn = l_moe * 3 * d * f_shared;
+        Some(attn + dense_ffn + routed_ffn + shared_ffn + embeddings)
+    } else {
+        // Standard transformer approximation: attention (~4*d^2) + SwiGLU FFN (~3*d*f) per layer + embeddings.
+        let per_layer = 4 * d * d + 3 * d * f;
+        Some(l * per_layer + embeddings)
+    }
 }
 
 fn read_u8<R: Read>(r: &mut R) -> Result<u8, GgufError> {
@@ -521,6 +633,51 @@ mod tests {
         assert_eq!(meta.attention_head_count_kv, Some(8));
         assert!(meta.parameter_count.is_some());
         assert!(!meta.is_embedding_model);
+        assert!(!meta.is_moe());
+        assert_eq!(meta.moe_layer_count(), 0);
+        assert_eq!(meta.estimated_moe_weight_fraction(), 0.0);
+    }
+
+    #[test]
+    fn parses_synthetic_moe_gguf_header() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&911u64.to_le_bytes());
+        buf.extend_from_slice(&10u64.to_le_bytes());
+
+        let push_str = |buf: &mut Vec<u8>, k: &str, v: &str| {
+            write_str(buf, k);
+            buf.extend_from_slice(&8u32.to_le_bytes());
+            write_str(buf, v);
+        };
+        let push_u32 = |buf: &mut Vec<u8>, k: &str, v: u32| {
+            write_str(buf, k);
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        };
+
+        push_str(&mut buf, "general.architecture", "qwen4exp");
+        push_str(&mut buf, "general.name", "Qwen4-35B-A3B");
+        push_u32(&mut buf, "qwen4exp.block_count", 41);
+        push_u32(&mut buf, "qwen4exp.embedding_length", 2048);
+        push_u32(&mut buf, "qwen4exp.attention.head_count", 16);
+        push_u32(&mut buf, "qwen4exp.attention.head_count_kv", 2);
+        push_u32(&mut buf, "qwen4exp.attention.key_length", 256);
+        push_u32(&mut buf, "qwen4exp.expert_count", 256);
+        push_u32(&mut buf, "qwen4exp.expert_used_count", 8);
+        push_u32(&mut buf, "qwen4exp.expert_feed_forward_length", 512);
+
+        let meta = parse_gguf_reader(&mut Cursor::new(buf)).expect("valid moe gguf");
+        assert!(meta.is_moe());
+        assert_eq!(meta.expert_count, Some(256));
+        assert_eq!(meta.expert_used_count, Some(8));
+        assert_eq!(meta.moe_layer_count(), 41);
+        assert_eq!(meta.attention_key_length, Some(256));
+        let frac = meta.estimated_moe_weight_fraction();
+        assert!(frac > 0.85 && frac <= 0.96, "unexpected moe fraction {frac}");
+        let params = meta.parameter_count.expect("estimated moe params");
+        assert!(params > 30_000_000_000 && params < 40_000_000_000, "params={params}");
     }
 
     #[test]

@@ -3,8 +3,8 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use enif_core::{
-    AppConfig, BackendPreference, KvCacheQuant, LoadPreset, estimate_vram_fit, format_bytes,
-    format_params, scan_model_directories,
+    AppConfig, BackendPreference, KvCacheQuant, LoadPreset, MoeDirectIoMode, MoeOffloadMode,
+    estimate_vram_fit, format_bytes, format_params, scan_model_directories,
 };
 use enif_hf::{HfClient, download_option_blocking};
 use enif_hw::detect_hardware;
@@ -65,6 +65,21 @@ enum Commands {
         kv_quant: Option<CliKvQuant>,
         #[arg(long)]
         no_flash_attention: bool,
+        /// MoE expert offload mode (`auto`, `off`, `all-cpu`, `first-n`).
+        #[arg(long, value_enum)]
+        moe_offload: Option<CliMoeOffload>,
+        /// Number of leading MoE layers to offload to CPU when `--moe-offload first-n` (`-ncmoe`).
+        #[arg(long)]
+        moe_cpu_layers: Option<u32>,
+        /// VRAM MoE expert LRU cache budget in MiB (`--moe-cache-mib`; `0` disables).
+        #[arg(long)]
+        moe_cache_mib: Option<u32>,
+        /// Fraction (`0.0..=1.0`) of MoE cache misses computed on CPU (`--moe-cache-cpu-share`).
+        #[arg(long)]
+        moe_cache_cpu_share: Option<f32>,
+        /// Direct I/O NVMe streaming policy (`auto`, `on`, `off`) for `LLAMA_MOE_CACHE_DIRECT_IO`.
+        #[arg(long, value_enum)]
+        moe_direct_io: Option<CliMoeDirectIo>,
     },
     /// Unload a loaded model slot (or all slots) to release VRAM.
     Unload {
@@ -142,6 +157,42 @@ impl From<CliKvQuant> for KvCacheQuant {
             CliKvQuant::F16 => Self::F16,
             CliKvQuant::Q8_0 => Self::Q8_0,
             CliKvQuant::Q4_0 => Self::Q4_0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliMoeOffload {
+    Auto,
+    Off,
+    AllCpu,
+    FirstN,
+}
+
+impl From<CliMoeOffload> for MoeOffloadMode {
+    fn from(value: CliMoeOffload) -> Self {
+        match value {
+            CliMoeOffload::Auto => Self::Auto,
+            CliMoeOffload::Off => Self::Off,
+            CliMoeOffload::AllCpu => Self::AllCpu,
+            CliMoeOffload::FirstN => Self::FirstNLayers,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliMoeDirectIo {
+    Auto,
+    On,
+    Off,
+}
+
+impl From<CliMoeDirectIo> for MoeDirectIoMode {
+    fn from(value: CliMoeDirectIo) -> Self {
+        match value {
+            CliMoeDirectIo::Auto => Self::Auto,
+            CliMoeDirectIo::On => Self::ForceOn,
+            CliMoeDirectIo::Off => Self::ForceOff,
         }
     }
 }
@@ -365,13 +416,17 @@ async fn run(
             );
             println!("{}", "-".repeat(96));
             for slot in status.slots {
+                let mut summary = slot.preset.summary();
+                if let Some(moe) = slot.moe_plan.as_ref().and_then(|p| p.short_summary()) {
+                    summary = format!("{summary} · {moe}");
+                }
                 println!(
                     "{:<40} {:<8} {:<10} {:<8} {:<26}",
                     truncate_col(&slot.model_id, 39),
                     slot.backend.short_name(),
                     format_bytes(slot.estimated_vram_bytes),
                     slot.requests_served,
-                    slot.preset.summary()
+                    summary
                 );
             }
             Ok(())
@@ -383,6 +438,11 @@ async fn run(
             ctx,
             kv_quant,
             no_flash_attention,
+            moe_offload,
+            moe_cpu_layers,
+            moe_cache_mib,
+            moe_cache_cpu_share,
+            moe_direct_io,
         } => {
             let mut preset: LoadPreset = config.preset_for(&model);
             if let Some(ngl) = gpu_layers {
@@ -398,6 +458,21 @@ async fn run(
             }
             if no_flash_attention {
                 preset.flash_attention = false;
+            }
+            if let Some(offload) = moe_offload {
+                preset.moe_offload = MoeOffloadMode::from(offload);
+            }
+            if let Some(n) = moe_cpu_layers {
+                preset.moe_cpu_layers = Some(n);
+            }
+            if let Some(mib) = moe_cache_mib {
+                preset.moe_cache_mib = Some(mib);
+            }
+            if let Some(share) = moe_cache_cpu_share {
+                preset.moe_cache_cpu_share = Some(share.clamp(0.0, 1.0));
+            }
+            if let Some(dio) = moe_direct_io {
+                preset.moe_direct_io = MoeDirectIoMode::from(dio);
             }
 
             let http = reqwest::Client::new();

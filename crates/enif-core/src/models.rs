@@ -79,6 +79,18 @@ impl LocalModel {
         self.mmproj_path.is_some()
             || self.metadata.as_ref().is_some_and(|m| m.supports_vision)
     }
+
+    pub fn is_moe(&self) -> bool {
+        self.metadata.as_ref().is_some_and(GgufMetadata::is_moe)
+    }
+
+    pub fn expert_count(&self) -> Option<u32> {
+        self.metadata.as_ref().and_then(|m| m.expert_count)
+    }
+
+    pub fn expert_used_count(&self) -> Option<u32> {
+        self.metadata.as_ref().and_then(|m| m.expert_used_count)
+    }
 }
 
 /// Returns true when a `.gguf` filename is a non-standalone auxiliary weight file

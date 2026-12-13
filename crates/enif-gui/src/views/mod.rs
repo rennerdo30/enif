@@ -29,6 +29,7 @@ pub fn fit_color(fit: VramFitLevel) -> Color32 {
     match fit {
         VramFitLevel::FullGpu => pal.green,
         VramFitLevel::PartialOffload => pal.amber,
+        VramFitLevel::NvmeStreaming => pal.violet,
         VramFitLevel::TooLarge => pal.red,
         VramFitLevel::Unknown => pal.text_3,
     }
@@ -39,6 +40,7 @@ pub fn fit_soft(fit: VramFitLevel) -> Color32 {
     match fit {
         VramFitLevel::FullGpu => pal.green_soft,
         VramFitLevel::PartialOffload => pal.amber_soft,
+        VramFitLevel::NvmeStreaming => pal.violet_soft,
         VramFitLevel::TooLarge => pal.red_soft,
         VramFitLevel::Unknown => pal.raised,
     }

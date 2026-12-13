@@ -265,6 +265,14 @@ fn draw_library(app: &mut EnifApp, ui: &mut Ui, h: f32) {
                     let mut tx = nr.right() + 10.0;
                     let mut tags: Vec<(String, _, _)> =
                         vec![(m.quant_display().to_string(), pal.accent, pal.accent_soft)];
+                    if m.is_moe() {
+                        let moe_lbl = match (m.expert_count(), m.expert_used_count()) {
+                            (Some(e), Some(a)) => format!("MOE {e}×{a}"),
+                            (Some(e), None) => format!("MOE {e}E"),
+                            _ => "MOE".into(),
+                        };
+                        tags.push((moe_lbl, pal.violet, pal.violet_soft));
+                    }
                     if m.is_embedding() {
                         tags.push(("EMBED".into(), pal.violet, pal.violet_soft));
                     }
@@ -324,13 +332,23 @@ fn draw_library(app: &mut EnifApp, ui: &mut Ui, h: f32) {
                     // Fit gauge.
                     let gx = r.left() + name_w + size_w + 16.0;
                     let gw = fit_w - 40.0;
+                    let active_moe = fit.moe_plan.as_ref().filter(|p| p.action.is_offloading());
+                    let display_vram =
+                        active_moe.map_or(fit.total_required_bytes, |p| p.estimated_vram_bytes);
+                    let fit_lbl = if active_moe.is_some() && fit.fit == VramFitLevel::PartialOffload
+                    {
+                        "MoE cache"
+                    } else {
+                        fit_text(fit.fit)
+                    };
                     draw_fit_gauge(
                         ui,
                         pos2(gx, r.center().y),
                         gw,
-                        fit.total_required_bytes,
+                        display_vram,
                         total_vram,
                         fit.fit,
+                        fit_lbl,
                     );
 
                     // Actions.
@@ -409,6 +427,7 @@ fn draw_fit_gauge(
     required: u64,
     total: u64,
     fit: VramFitLevel,
+    fit_label: &str,
 ) {
     let pal = p();
     let painter = ui.painter();
@@ -425,7 +444,7 @@ fn draw_fit_gauge(
     painter.text(
         pos2(left_center.x + width, top),
         Align2::RIGHT_CENTER,
-        fit_text(fit),
+        fit_label,
         semibold_font(type_scale::CAPTION),
         col,
     );
@@ -471,6 +490,7 @@ fn fit_text(fit: VramFitLevel) -> &'static str {
     match fit {
         VramFitLevel::FullGpu => "Fits on GPU",
         VramFitLevel::PartialOffload => "Partial offload",
+        VramFitLevel::NvmeStreaming => "NVMe stream",
         VramFitLevel::TooLarge => "Too large",
         VramFitLevel::Unknown => "Unknown",
     }
@@ -832,6 +852,7 @@ fn draw_discover(app: &mut EnifApp, ui: &mut Ui, h: f32) {
                             fit.total_required_bytes,
                             total_vram,
                             fit.fit,
+                            fit_text(fit.fit),
                         );
                     } else {
                         painter.text(

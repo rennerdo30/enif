@@ -147,6 +147,74 @@ impl SplitMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MoeOffloadMode {
+    /// Automatically offload MoE routed experts to host + size VRAM LRU cache when an MoE model exceeds VRAM.
+    #[default]
+    Auto,
+    /// Disable MoE-specific expert offloading (keep experts with their layer assignment).
+    Off,
+    /// Keep all routed MoE expert weights in host RAM/disk (`-cmoe`).
+    AllCpu,
+    /// Keep the first `moe_cpu_layers` layers' MoE expert weights in host RAM/disk (`-ncmoe N`).
+    FirstNLayers,
+}
+
+impl MoeOffloadMode {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::Off, Self::AllCpu, Self::FirstNLayers];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Off => "Off",
+            Self::AllCpu => "All CPU (-cmoe)",
+            Self::FirstNLayers => "First N (-ncmoe)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Off => "Off",
+            Self::AllCpu => "All CPU",
+            Self::FirstNLayers => "First N",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MoeDirectIoMode {
+    /// Let llama.cpp switch to Direct I/O automatically when host-mapped experts exceed ~1.2x free RAM.
+    #[default]
+    Auto,
+    /// Force `LLAMA_MOE_CACHE_DIRECT_IO=1` (NVMe Direct I/O streaming).
+    ForceOn,
+    /// Force `LLAMA_MOE_CACHE_DIRECT_IO=0` (standard OS mmap).
+    ForceOff,
+}
+
+impl MoeDirectIoMode {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::ForceOn, Self::ForceOff];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::ForceOn => "Force On",
+            Self::ForceOff => "Force Off",
+        }
+    }
+
+    pub fn env_value(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::ForceOn => Some("1"),
+            Self::ForceOff => Some("0"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LoadPreset {
@@ -184,6 +252,17 @@ pub struct LoadPreset {
     pub embeddings: bool,
     /// Concurrent request slots inside `llama-server` (`-np`).
     pub parallel_slots: u32,
+    /// Mixture-of-Experts routed expert offload policy (`-cmoe` / `-ncmoe`).
+    pub moe_offload: MoeOffloadMode,
+    /// Number of leading MoE layers to offload to host when `moe_offload == FirstNLayers` (`-ncmoe N`).
+    pub moe_cpu_layers: Option<u32>,
+    /// VRAM expert LRU cache budget in MiB (`--moe-cache-mib N`).
+    /// `None` auto-sizes from available VRAM headroom when offloading; `Some(0)` disables caching.
+    pub moe_cache_mib: Option<u32>,
+    /// Fraction (`0.0..=1.0`) of MoE cache misses evaluated on CPU (`--moe-cache-cpu-share F`).
+    pub moe_cache_cpu_share: Option<f32>,
+    /// NVMe Direct I/O policy for MoE cache misses (`LLAMA_MOE_CACHE_DIRECT_IO`).
+    pub moe_direct_io: MoeDirectIoMode,
     /// Extra verbatim CLI arguments appended to `llama-server`.
     pub extra_args: Vec<String>,
 }
@@ -208,6 +287,11 @@ impl Default for LoadPreset {
             tensor_split: None,
             embeddings: false,
             parallel_slots: 1,
+            moe_offload: MoeOffloadMode::Auto,
+            moe_cpu_layers: None,
+            moe_cache_mib: None,
+            moe_cache_cpu_share: None,
+            moe_direct_io: MoeDirectIoMode::Auto,
             extra_args: Vec::new(),
         }
     }
@@ -230,7 +314,27 @@ impl LoadPreset {
                 self.kv_cache_v.cli_value()
             )
         };
-        format!("{ngl} · ctx {} · {fa} · {kv}", self.context_length)
+        let moe = match self.moe_offload {
+            MoeOffloadMode::AllCpu => match self.moe_cache_mib {
+                Some(0) => " · MoE:CPU".to_string(),
+                Some(mib) => format!(" · MoE:CPU+{mib}M"),
+                None => " · MoE:CPU+auto".to_string(),
+            },
+            MoeOffloadMode::FirstNLayers => {
+                let n = self.moe_cpu_layers.unwrap_or(0);
+                match self.moe_cache_mib {
+                    Some(0) => format!(" · MoE:{n}L"),
+                    Some(mib) => format!(" · MoE:{n}L+{mib}M"),
+                    None => format!(" · MoE:{n}L+auto"),
+                }
+            }
+            MoeOffloadMode::Auto => match self.moe_cache_mib {
+                Some(mib) if mib > 0 => format!(" · MoE-cache:{mib}M"),
+                _ => String::new(),
+            },
+            MoeOffloadMode::Off => String::new(),
+        };
+        format!("{ngl} · ctx {} · {fa} · {kv}{moe}", self.context_length)
     }
 }
 
