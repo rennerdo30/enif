@@ -1,0 +1,170 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 959" width="1040" height="959">
+<rect width="1040" height="959" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+<text x="28" y="34" fill="#f0f6fc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="18" font-weight="600">Oversized MoE Inference Benchmarks on a 16 GiB GPU</text>
+<text x="28" y="55" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5">AMD Radeon RX 9070 XT (16 GiB Vulkan0) · Ryzen 9 9950X3D2 · 64 GiB DDR5 · llama.cpp b13070 · -fa on -c 4096</text>
+<rect x="685" y="22" width="10" height="10" rx="2" fill="#58a6ff"/>
+<text x="700" y="31" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">Decode (tg, tok/s)</text>
+<rect x="820" y="22" width="10" height="10" rx="2" fill="#8957e5"/>
+<text x="835" y="31" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">Prefill (pp, tok/s)</text>
+<rect x="938" y="22" width="10" height="10" rx="2" fill="#d29922"/>
+<text x="953" y="31" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">Naive -ngl</text>
+<line x1="28" y1="70" x2="1012" y2="70" stroke="#21262d" stroke-width="1"/>
+<rect x="24" y="84" width="992" height="313" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="44" y="108" fill="#f0f6fc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600">Qwen4-35B-A3B (UD-IQ1_S)</text>
+<text x="44" y="125" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11">19.8 GiB · 1.24× VRAM · 41L · 256×8 MoE · fits in RAM</text>
+<text x="44" y="144" fill="#6e7681" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600">STRATEGY</text>
+<text x="278" y="144" fill="#6e7681" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600">DECODE (tok/s)</text>
+<text x="716" y="144" fill="#6e7681" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600">PREFILL (tok/s)</text>
+<rect x="846.0" y="95" width="154.0" height="20" rx="4" fill="#3fb950" fill-opacity="0.16" stroke="#3fb950" stroke-opacity="0.45" stroke-width="1"/>
+<text x="923.0" y="108.5" text-anchor="middle" fill="#3fb950" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="600">+57% decode vs naive</text>
+<text x="44" y="172.5" fill="#f0f6fc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">-ncmoe 14 + 1 GiB cache</text>
+<rect x="278" y="161.5" width="340" height="14" rx="3" fill="#0d1117"/>
+<rect x="278" y="161.5" width="307.7" height="14" rx="3" fill="#58a6ff" fill-opacity="0.95"/>
+<text x="628" y="172.5" fill="#f0f6fc" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700">65.16</text>
+<rect x="716" y="162.5" width="210" height="12" rx="3" fill="#0d1117"/>
+<rect x="716" y="162.5" width="190.4" height="12" rx="3" fill="#8957e5" fill-opacity="0.8"/>
+<text x="936" y="172.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5">126.94</text>
+<line x1="44" y1="185" x2="1000" y2="185" stroke="#21262d" stroke-width="1"/>
+<text x="44" y="205.5" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400">-ncmoe 16 (cache 0)</text>
+<rect x="278" y="194.5" width="340" height="14" rx="3" fill="#0d1117"/>
+<rect x="278" y="194.5" width="292.8" height="14" rx="3" fill="#58a6ff" fill-opacity="0.78"/>
+<text x="628" y="205.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">62.01</text>
+<rect x="716" y="195.5" width="210" height="12" rx="3" fill="#0d1117"/>
+<rect x="716" y="195.5" width="163.9" height="12" rx="3" fill="#8957e5" fill-opacity="0.8"/>
+<text x="936" y="205.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5">109.26</text>
+<line x1="44" y1="218" x2="1000" y2="218" stroke="#21262d" stroke-width="1"/>
+<text x="44" y="238.5" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400">-ncmoe 20 (cache 0)</text>
+<rect x="278" y="227.5" width="340" height="14" rx="3" fill="#0d1117"/>
+<rect x="278" y="227.5" width="267.4" height="14" rx="3" fill="#58a6ff" fill-opacity="0.78"/>
+<text x="628" y="238.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">56.63</text>
+<rect x="716" y="228.5" width="210" height="12" rx="3" fill="#0d1117"/>
+<rect x="716" y="228.5" width="135.0" height="12" rx="3" fill="#8957e5" fill-opacity="0.8"/>
+<text x="936" y="238.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5">90.03</text>
+<line x1="44" y1="251" x2="1000" y2="251" stroke="#21262d" stroke-width="1"/>
+<text x="44" y="271.5" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400">Naive layer offload (-ngl 26)</text>
+<rect x="278" y="260.5" width="340" height="14" rx="3" fill="#0d1117"/>
+<rect x="278" y="260.5" width="196.1" height="14" rx="3" fill="#d29922" fill-opacity="0.78"/>
+<text x="628" y="271.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">41.53</text>
+<rect x="716" y="261.5" width="210" height="12" rx="3" fill="#0d1117"/>
+<rect x="716" y="261.5" width="136.2" height="12" rx="3" fill="#8957e5" fill-opacity="0.8"/>
+<text x="936" y="271.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5">90.82</text>
+<line x1="44" y1="284" x2="1000" y2="284" stroke="#21262d" stroke-width="1"/>
+<text x="44" y="304.5" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400">-cmoe (cache 0)</text>
+<rect x="278" y="293.5" width="340" height="14" rx="3" fill="#0d1117"/>
+<rect x="278" y="293.5" width="175.7" height="14" rx="3" fill="#3b434b" fill-opacity="0.78"/>
+<text x="628" y="304.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">37.20</text>
+<rect x="716" y="294.5" width="210" height="12" rx="3" fill="#0d1117"/>
+<rect x="716" y="294.5" width="72.6" height="12" rx="3" fill="#8957e5" fill-opacity="0.8"/>
+<text x="936" y="304.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5">48.37</text>
+<line x1="44" y1="317" x2="1000" y2="317" stroke="#21262d" stroke-width="1"/>
+<text x="44" y="337.5" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400">-cmoe + 10 GiB cache</text>
+<rect x="278" y="326.5" width="340" height="14" rx="3" fill="#0d1117"/>
+<rect x="278" y="326.5" width="156.2" height="14" rx="3" fill="#3b434b" fill-opacity="0.78"/>
+<text x="628" y="337.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">33.08</text>
+<rect x="716" y="327.5" width="210" height="12" rx="3" fill="#0d1117"/>
+<rect x="716" y="327.5" width="71.2" height="12" rx="3" fill="#8957e5" fill-opacity="0.8"/>
+<text x="936" y="337.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5">47.44</text>
+<line x1="44" y1="350" x2="1000" y2="350" stroke="#21262d" stroke-width="1"/>
+<text x="44" y="370.5" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400">-cmoe + 10 GiB + Direct I/O</text>
+<rect x="278" y="359.5" width="340" height="14" rx="3" fill="#0d1117"/>
+<rect x="278" y="359.5" width="115.5" height="14" rx="3" fill="#a371f7" fill-opacity="0.78"/>
+<text x="628" y="370.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">24.45</text>
+<rect x="716" y="360.5" width="210" height="12" rx="3" fill="#0d1117"/>
+<rect x="716" y="360.5" width="71.2" height="12" rx="3" fill="#8957e5" fill-opacity="0.8"/>
+<text x="936" y="370.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5">47.50</text>
+<rect x="24" y="413" width="992" height="247" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="44" y="437" fill="#f0f6fc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600">Qwen3-Coder-Next (Q4_K_M)</text>
+<text x="44" y="454" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11">45.2 GiB · 2.82× VRAM · 48L · 512×10 MoE · ~1.05× free RAM</text>
+<text x="44" y="473" fill="#6e7681" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600">STRATEGY</text>
+<text x="278" y="473" fill="#6e7681" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600">DECODE (tok/s)</text>
+<text x="716" y="473" fill="#6e7681" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600">PREFILL (tok/s)</text>
+<rect x="846.0" y="424" width="154.0" height="20" rx="4" fill="#3fb950" fill-opacity="0.16" stroke="#3fb950" stroke-opacity="0.45" stroke-width="1"/>
+<text x="923.0" y="437.5" text-anchor="middle" fill="#3fb950" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="600">+34% decode vs naive</text>
+<text x="44" y="501.5" fill="#f0f6fc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">-ncmoe 36 (cache 0, 12L GPU)</text>
+<rect x="278" y="490.5" width="340" height="14" rx="3" fill="#0d1117"/>
+<rect x="278" y="490.5" width="287.0" height="14" rx="3" fill="#58a6ff" fill-opacity="0.95"/>
+<text x="628" y="501.5" fill="#f0f6fc" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700">8.44</text>
+<rect x="716" y="491.5" width="210" height="12" rx="3" fill="#0d1117"/>
+<rect x="716" y="491.5" width="85.1" height="12" rx="3" fill="#8957e5" fill-opacity="0.8"/>
+<text x="936" y="501.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5">1.62</text>
+<line x1="44" y1="514" x2="1000" y2="514" stroke="#21262d" stroke-width="1"/>
+<text x="44" y="534.5" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400">-cmoe (cache 0)</text>
+<rect x="278" y="523.5" width="340" height="14" rx="3" fill="#0d1117"/>
+<rect x="278" y="523.5" width="273.4" height="14" rx="3" fill="#58a6ff" fill-opacity="0.78"/>
+<text x="628" y="534.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">8.04</text>
+<rect x="716" y="524.5" width="210" height="12" rx="3" fill="#0d1117"/>
+<rect x="716" y="524.5" width="99.2" height="12" rx="3" fill="#8957e5" fill-opacity="0.8"/>
+<text x="936" y="534.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5">1.89</text>
+<line x1="44" y1="547" x2="1000" y2="547" stroke="#21262d" stroke-width="1"/>
+<text x="44" y="567.5" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400">Naive layer offload (-ngl 12)</text>
+<rect x="278" y="556.5" width="340" height="14" rx="3" fill="#0d1117"/>
+<rect x="278" y="556.5" width="213.9" height="14" rx="3" fill="#d29922" fill-opacity="0.78"/>
+<text x="628" y="567.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">6.29</text>
+<rect x="716" y="557.5" width="210" height="12" rx="3" fill="#0d1117"/>
+<rect x="716" y="557.5" width="87.1" height="12" rx="3" fill="#8957e5" fill-opacity="0.8"/>
+<text x="936" y="567.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5">1.66</text>
+<line x1="44" y1="580" x2="1000" y2="580" stroke="#21262d" stroke-width="1"/>
+<text x="44" y="600.5" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400">-cmoe + 4 GiB cache</text>
+<rect x="278" y="589.5" width="340" height="14" rx="3" fill="#0d1117"/>
+<rect x="278" y="589.5" width="54.1" height="14" rx="3" fill="#3b434b" fill-opacity="0.78"/>
+<text x="628" y="600.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">1.59</text>
+<rect x="716" y="590.5" width="210" height="12" rx="3" fill="#0d1117"/>
+<rect x="716" y="590.5" width="138.6" height="12" rx="3" fill="#8957e5" fill-opacity="0.8"/>
+<text x="936" y="600.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5">2.64</text>
+<line x1="44" y1="613" x2="1000" y2="613" stroke="#21262d" stroke-width="1"/>
+<text x="44" y="633.5" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400">-ncmoe 37 + 1 GiB cache</text>
+<rect x="278" y="622.5" width="340" height="14" rx="3" fill="#0d1117"/>
+<rect x="278" y="622.5" width="41.1" height="14" rx="3" fill="#a371f7" fill-opacity="0.78"/>
+<text x="628" y="633.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">1.21</text>
+<rect x="716" y="623.5" width="210" height="12" rx="3" fill="#0d1117"/>
+<rect x="716" y="623.5" width="169.1" height="12" rx="3" fill="#8957e5" fill-opacity="0.8"/>
+<text x="936" y="633.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5">3.22</text>
+<rect x="24" y="676" width="992" height="247" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="44" y="700" fill="#f0f6fc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600">gpt-oss-120b (Q4_K_M)</text>
+<text x="44" y="717" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11">58.5 GiB · 3.65× VRAM · 36L · 128×4 MoE · 1.36× free RAM (NVMe spill)</text>
+<text x="44" y="736" fill="#6e7681" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600">STRATEGY</text>
+<text x="278" y="736" fill="#6e7681" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600">DECODE (tok/s)</text>
+<text x="716" y="736" fill="#6e7681" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600">PREFILL (tok/s)</text>
+<rect x="805.2" y="687" width="194.8" height="20" rx="4" fill="#a371f7" fill-opacity="0.16" stroke="#a371f7" stroke-opacity="0.45" stroke-width="1"/>
+<text x="902.6" y="700.5" text-anchor="middle" fill="#a371f7" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="600">+67% prefill w/ Direct I/O</text>
+<text x="44" y="764.5" fill="#f0f6fc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">Naive layer offload (-ngl 7)</text>
+<rect x="278" y="753.5" width="340" height="14" rx="3" fill="#0d1117"/>
+<rect x="278" y="753.5" width="293.9" height="14" rx="3" fill="#d29922" fill-opacity="0.95"/>
+<text x="628" y="764.5" fill="#f0f6fc" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700">3.89</text>
+<rect x="716" y="754.5" width="210" height="12" rx="3" fill="#0d1117"/>
+<rect x="716" y="754.5" width="115.5" height="12" rx="3" fill="#8957e5" fill-opacity="0.8"/>
+<text x="936" y="764.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5">0.88</text>
+<line x1="44" y1="777" x2="1000" y2="777" stroke="#21262d" stroke-width="1"/>
+<text x="44" y="797.5" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400">-ncmoe 30 (cache 0, 6L GPU)</text>
+<rect x="278" y="786.5" width="340" height="14" rx="3" fill="#0d1117"/>
+<rect x="278" y="786.5" width="167.7" height="14" rx="3" fill="#58a6ff" fill-opacity="0.78"/>
+<text x="628" y="797.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">2.22</text>
+<rect x="716" y="787.5" width="210" height="12" rx="3" fill="#0d1117"/>
+<rect x="716" y="787.5" width="116.8" height="12" rx="3" fill="#8957e5" fill-opacity="0.8"/>
+<text x="936" y="797.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5">0.89</text>
+<line x1="44" y1="810" x2="1000" y2="810" stroke="#21262d" stroke-width="1"/>
+<text x="44" y="830.5" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400">-cmoe + 4 GiB cache (mmap)</text>
+<rect x="278" y="819.5" width="340" height="14" rx="3" fill="#0d1117"/>
+<rect x="278" y="819.5" width="133.0" height="14" rx="3" fill="#3b434b" fill-opacity="0.78"/>
+<text x="628" y="830.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">1.76</text>
+<rect x="716" y="820.5" width="210" height="12" rx="3" fill="#0d1117"/>
+<rect x="716" y="820.5" width="103.7" height="12" rx="3" fill="#8957e5" fill-opacity="0.8"/>
+<text x="936" y="830.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5">0.79</text>
+<line x1="44" y1="843" x2="1000" y2="843" stroke="#21262d" stroke-width="1"/>
+<text x="44" y="863.5" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400">-cmoe (cache 0)</text>
+<rect x="278" y="852.5" width="340" height="14" rx="3" fill="#0d1117"/>
+<rect x="278" y="852.5" width="109.6" height="14" rx="3" fill="#3b434b" fill-opacity="0.78"/>
+<text x="628" y="863.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">1.45</text>
+<rect x="716" y="853.5" width="210" height="12" rx="3" fill="#0d1117"/>
+<rect x="716" y="853.5" width="97.1" height="12" rx="3" fill="#8957e5" fill-opacity="0.8"/>
+<text x="936" y="863.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5">0.74</text>
+<line x1="44" y1="876" x2="1000" y2="876" stroke="#21262d" stroke-width="1"/>
+<text x="44" y="896.5" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400">-cmoe + 4 GiB + Direct I/O</text>
+<rect x="278" y="885.5" width="340" height="14" rx="3" fill="#0d1117"/>
+<rect x="278" y="885.5" width="91.4" height="14" rx="3" fill="#a371f7" fill-opacity="0.78"/>
+<text x="628" y="896.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">1.21</text>
+<rect x="716" y="886.5" width="210" height="12" rx="3" fill="#0d1117"/>
+<rect x="716" y="886.5" width="173.2" height="12" rx="3" fill="#8957e5" fill-opacity="0.8"/>
+<text x="936" y="896.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5">1.32</text>
+<text x="28" y="945" fill="#6e7681" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">Higher is better · Single stream (--temp 0 --seed 42) · Qwen4 &amp; Qwen3-Coder-Next: 128 gen tokens; gpt-oss-120b: 64 gen tokens</text>
+</svg>

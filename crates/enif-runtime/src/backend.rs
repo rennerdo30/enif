@@ -280,10 +280,10 @@ mod tests {
         let auto_spec =
             backend.build_launch_spec(&model, &LoadPreset::default(), 49152, 16 * gib, 48 * gib);
         assert!(auto_spec.args.contains(&"-ncmoe".to_string()));
-        assert!(auto_spec.args.contains(&"--moe-cache-mib".to_string()));
+        assert!(!auto_spec.args.contains(&"--moe-cache-mib".to_string()));
         assert!(auto_spec.env.is_empty());
 
-        // When host experts exceed RAM (NVMe streaming), auto switches to `-cmoe` + full VRAM cache.
+        // When host experts exceed RAM (NVMe streaming), auto switches to `-cmoe` + conservative VRAM cache.
         let nvme_spec =
             backend.build_launch_spec(&model, &LoadPreset::default(), 49152, 16 * gib, 12 * gib);
         assert!(nvme_spec.args.contains(&"-cmoe".to_string()));

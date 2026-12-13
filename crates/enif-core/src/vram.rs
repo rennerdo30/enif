@@ -206,12 +206,12 @@ pub fn resolve_moe_plan(
                 && total_vram_headroom >= per_layer_expert_bytes.saturating_mul(2)
             {
                 // Benchmark-validated strategy: when experts fit in RAM and a meaningful share
-                // (>=20%) of MoE layers fit statically in VRAM, pin whole layers on GPU via
-                // `-ncmoe` and give the leftover VRAM slice to the dynamic LRU cache.
+                // (>=20%) of MoE layers fit statically in VRAM, pin maximum whole layers on GPU
+                // via `-ncmoe` (reserving explicit cache only if the user requested one).
                 let cache_reserve = preset
                     .moe_cache_mib
                     .map(|m| u64::from(m).saturating_mul(MIB))
-                    .unwrap_or_else(|| (total_vram_headroom / 10).min(1024 * MIB));
+                    .unwrap_or(0);
                 let static_budget = total_vram_headroom.saturating_sub(cache_reserve);
                 let resident = (static_budget / per_layer_expert_bytes)
                     .min(u64::from(total_moe_layers.saturating_sub(1))) as u32;
@@ -266,15 +266,22 @@ pub fn resolve_moe_plan(
         0
     } else if let Some(explicit) = preset.moe_cache_mib {
         explicit
+    } else if matches!(action, MoeOffloadAction::FirstNLayers(_)) {
+        // Benchmark-validated on 19.8 GiB..45.2 GiB MoEs: static `-ncmoe` layer pinning with
+        // native CPU evaluation for offloaded layers avoids small-cache miss thrashing on
+        // high-expert-count (256-512E) models. Users can still set an explicit MiB override.
+        0
     } else {
+        // Full `-cmoe` (e.g. NVMe-streaming or very low VRAM ratio): size the LRU cache
+        // conservatively so large vocab/SSM trunks never OOM on 16 GiB GPUs.
         let headroom = safe_vram_cache.saturating_sub(gpu_base);
-        // Never size the cache bigger than ~85% of the offloaded experts themselves.
+        let conservative_cap = (headroom * 3) / 4;
         let useful_cap = if host_expert_bytes > 0 {
             ((host_expert_bytes as f64) * 0.85) as u64
         } else {
-            headroom
+            conservative_cap
         };
-        let target_bytes = headroom.min(useful_cap);
+        let target_bytes = conservative_cap.min(useful_cap);
         let raw_mib = target_bytes / MIB;
         if raw_mib < CACHE_GRANULARITY_MIB {
             0
@@ -468,19 +475,18 @@ mod tests {
         let gib = 1024 * 1024 * 1024u64;
         let meta = synthetic_moe_meta(41, 256);
 
-        // 20 GiB MoE on 16 GiB GPU + 48 GiB RAM: pins whole MoE layers in VRAM (`-ncmoe`)
-        // and uses the leftover headroom for `--moe-cache-mib`.
+        // 20 GiB MoE on 16 GiB GPU + 48 GiB RAM: pins maximum whole MoE layers statically in VRAM
+        // via `-ncmoe` (cache 0 by default to avoid small-cache thrashing on high-expert MoEs).
         let est = estimate_vram_fit(20 * gib, Some(&meta), &preset, 16 * gib, 48 * gib);
         assert_eq!(est.fit, VramFitLevel::PartialOffload);
         let plan = est.moe_plan.expect("moe plan");
         match plan.action {
             MoeOffloadAction::FirstNLayers(n) => {
-                assert!((10..=25).contains(&n), "ncmoe={n}");
+                assert!((10..=22).contains(&n), "ncmoe={n}");
             }
             other => panic!("expected FirstNLayers for RAM-resident partial MoE, got {other:?}"),
         }
-        assert!(plan.cache_mib >= 512 && plan.cache_mib <= 2048, "cache_mib={}", plan.cache_mib);
-        assert_eq!(plan.cache_mib % 256, 0);
+        assert_eq!(plan.cache_mib, 0);
         assert!(!plan.expected_direct_io);
     }
 

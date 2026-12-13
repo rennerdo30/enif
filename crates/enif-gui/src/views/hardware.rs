@@ -454,7 +454,8 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
             total_vram_for_auto,
             total_ram_for_auto,
         );
-        est.moe_plan.map(|p| (p.action.is_offloading(), p.cache_mib))
+        est.moe_plan
+            .map(|p| (p.action, p.cache_mib))
     });
     let preset: &mut LoadPreset = match &app.selected_preset_target {
         Some(id) => {
@@ -762,9 +763,12 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
                     );
                 } else {
                     let hint = match auto_cache_preview {
-                        Some((true, mib)) if mib > 0 => format!("auto: {mib} MiB"),
-                        Some((true, _)) => "auto: off (low VRAM)".to_string(),
-                        Some((false, _)) => "auto: fits on GPU".to_string(),
+                        Some((a, mib)) if a.is_offloading() && mib > 0 => format!("auto: {mib} MiB"),
+                        Some((enif_core::MoeOffloadAction::FirstNLayers(_), _)) => {
+                            "auto: 0 MiB (static -ncmoe)".to_string()
+                        }
+                        Some((a, _)) if a.is_offloading() => "auto: off (low VRAM)".to_string(),
+                        Some((_, _)) => "auto: fits on GPU".to_string(),
                         None => "auto-sized from VRAM".to_string(),
                     };
                     ui.label(
