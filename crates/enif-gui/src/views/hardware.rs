@@ -20,12 +20,12 @@ use crate::widgets::{
     stepper_u32, tag, tag_outline, text_field, toggle, vline,
 };
 
-const DEVICES_H: f32 = 128.0;
-const RUNTIME_H: f32 = 112.0;
-const PROP_ROW_H: f32 = 38.0;
+const DEVICES_H: f32 = 132.0;
+const RUNTIME_H: f32 = 122.0;
+const PROP_ROW_H: f32 = 36.0;
 const PROP_ROWS: usize = 7;
-const BUDGET_H: f32 = 108.0;
-const STUDIO_MIN_H: f32 = 476.0;
+const BUDGET_H: f32 = 104.0;
+const STUDIO_MIN_H: f32 = 454.0;
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const BUDGET_SCALE_PAD: f64 = 1.08;
 
@@ -108,21 +108,21 @@ fn draw_devices(app: &EnifApp, ui: &mut Ui) {
         };
         big_value(
             &painter,
-            c.left_top() + vec2(0.0, 62.0),
+            c.left_top() + vec2(0.0, 58.0),
             &format!("{:.1}", gpu.vram_used_bytes as f64 / GIB),
             &format!("/ {:.1} GiB VRAM", gpu.vram_total_bytes as f64 / GIB),
         );
         painter.text(
-            pos2(c.right(), c.top() + 62.0),
+            pos2(c.right(), c.top() + 58.0),
             Align2::RIGHT_CENTER,
             format!("{:.0}%", ratio * 100.0),
             semibold_font(type_scale::TITLE),
             meter_color(ratio),
         );
-        let bar = Rect::from_min_size(pos2(c.left(), c.top() + 82.0), vec2(col_w, 6.0));
+        let bar = Rect::from_min_size(pos2(c.left(), c.top() + 77.0), vec2(col_w, 6.0));
         paint_progress(ui, bar, Some(ratio), meter_color(ratio), pal.line_soft);
         painter.text(
-            pos2(c.left(), c.top() + 102.0),
+            pos2(c.left(), c.top() + 94.0),
             Align2::LEFT_CENTER,
             format!("{} free", format_bytes(gpu.vram_free_bytes)),
             mono_font(type_scale::CAPTION),
@@ -163,18 +163,18 @@ fn draw_devices(app: &EnifApp, ui: &mut Ui) {
     };
     big_value(
         &painter,
-        c.left_top() + vec2(0.0, 62.0),
+        c.left_top() + vec2(0.0, 58.0),
         &format!("{:.1}", hw.ram_used_bytes as f64 / GIB),
         &format!("/ {:.1} GiB RAM", hw.ram_total_bytes as f64 / GIB),
     );
     painter.text(
-        pos2(c.right(), c.top() + 62.0),
+        pos2(c.right(), c.top() + 58.0),
         Align2::RIGHT_CENTER,
         format!("{:.0}% CPU", hw.cpu_usage_percent),
         semibold_font(type_scale::TITLE),
         pal.text_2,
     );
-    let bar = Rect::from_min_size(pos2(c.left(), c.top() + 82.0), vec2(col_w, 6.0));
+    let bar = Rect::from_min_size(pos2(c.left(), c.top() + 77.0), vec2(col_w, 6.0));
     paint_progress(
         ui,
         bar,
@@ -183,7 +183,7 @@ fn draw_devices(app: &EnifApp, ui: &mut Ui) {
         pal.line_soft,
     );
     painter.text(
-        pos2(c.left(), c.top() + 102.0),
+        pos2(c.left(), c.top() + 94.0),
         Align2::LEFT_CENTER,
         format!("{} available", format_bytes(hw.ram_available_bytes)),
         mono_font(type_scale::CAPTION),
@@ -261,7 +261,7 @@ fn draw_runtime(app: &mut EnifApp, ui: &mut Ui) {
                 }
             });
         });
-        ui.add_space(14.0);
+        ui.add_space(12.0);
         ui.label(overline("Accelerator backend"));
         ui.add_space(6.0);
         if segmented_h(
@@ -327,7 +327,7 @@ fn draw_runtime(app: &mut EnifApp, ui: &mut Ui) {
             },
             pr.width(),
         );
-        ui.add_space(12.0);
+        ui.add_space(10.0);
         if let Some((done, total, msg)) = app.runtime_install_progress.clone() {
             ui.label(regular(msg, type_scale::LABEL, pal.accent));
             ui.add_space(6.0);
