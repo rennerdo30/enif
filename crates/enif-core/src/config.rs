@@ -734,12 +734,25 @@ pub struct ProviderConfig {
     pub headers: BTreeMap<String, String>,
 }
 
+impl ProviderConfig {
+    /// The API address without a trailing slash: `base_url`, or the kind's official address
+    /// when it is empty (hand-written entries may leave it out).
+    pub fn endpoint(&self) -> String {
+        let url = self.base_url.trim().trim_end_matches('/');
+        if url.is_empty() {
+            self.kind.default_base_url().to_string()
+        } else {
+            url.to_string()
+        }
+    }
+}
+
 impl Default for ProviderConfig {
     fn default() -> Self {
         Self {
             name: String::new(),
             kind: ProviderKind::OpenAi,
-            base_url: ProviderKind::OpenAi.default_base_url().to_string(),
+            base_url: String::new(),
             api_key: None,
             enabled: true,
             models: Vec::new(),

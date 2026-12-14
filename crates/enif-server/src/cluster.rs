@@ -468,8 +468,10 @@ impl ClusterManager {
                     },
                     phase,
                     running_on_model,
+                    // The worker's own count includes our forwards once its next poll arrives;
+                    // our count covers the ones sent since. Adding both would count them twice.
                     running_total: running_total
-                        + forwarding.get(&s.view.name).copied().unwrap_or(0),
+                        .max(forwarding.get(&s.view.name).copied().unwrap_or(0)),
                     queued,
                     fits,
                     latency_ms: s.view.latency_ms.unwrap_or(u64::MAX),
@@ -576,7 +578,7 @@ async fn fetch_node(
 pub(crate) fn describe_send_error(e: &reqwest::Error) -> String {
     tracing::debug!("cluster node request failed: {e:?}");
     if e.is_timeout() {
-        format!("No answer within {} s", POLL_TIMEOUT.as_secs())
+        "Timed out waiting for an answer".to_string()
     } else if e.is_connect() {
         "Cannot connect to this address".to_string()
     } else {

@@ -838,7 +838,7 @@ async fn estimate_preset(
         model.metadata.as_ref(),
         &req.preset,
         hw.total_vram_bytes(),
-        hw.ram_total_bytes,
+        hw.ram_available_bytes,
     )))
 }
 
@@ -1353,7 +1353,7 @@ async fn update_node(
         .cluster
         .nodes
         .iter_mut()
-        .find(|n| n.name == name)
+        .find(|n| n.name.eq_ignore_ascii_case(&name))
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Node not found"))?;
     if let Some(url) = req.url {
         let url = url.trim().trim_end_matches('/').to_string();
@@ -1380,7 +1380,9 @@ async fn remove_node(
     p.require(Role::Admin)?;
     let mut cfg = c.config().await;
     let before = cfg.cluster.nodes.len();
-    cfg.cluster.nodes.retain(|n| n.name != name);
+    cfg.cluster
+        .nodes
+        .retain(|n| !n.name.eq_ignore_ascii_case(&name));
     if cfg.cluster.nodes.len() == before {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "Node not found"));
     }
@@ -1444,7 +1446,7 @@ impl From<&enif_core::ProviderConfig> for ProviderView {
         Self {
             name: p.name.clone(),
             kind: p.kind,
-            base_url: p.base_url.clone(),
+            base_url: p.endpoint(),
             has_key: p.api_key.as_deref().is_some_and(|k| !k.trim().is_empty()),
             enabled: p.enabled,
             models: p.models.clone(),
@@ -1574,7 +1576,7 @@ async fn update_provider(
     let provider = cfg
         .providers
         .iter_mut()
-        .find(|x| x.name == name)
+        .find(|x| x.name.eq_ignore_ascii_case(&name))
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Provider not found"))?;
     if let Some(url) = req.base_url {
         let url = url.trim().trim_end_matches('/').to_string();
@@ -1611,7 +1613,8 @@ async fn remove_provider(
     p.require(Role::Admin)?;
     let mut cfg = c.config().await;
     let before = cfg.providers.len();
-    cfg.providers.retain(|x| x.name != name);
+    cfg.providers
+        .retain(|x| !x.name.eq_ignore_ascii_case(&name));
     if cfg.providers.len() == before {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "Provider not found"));
     }
@@ -1649,7 +1652,7 @@ async fn discover_provider_models(
         .base_url
         .map(|u| u.trim().trim_end_matches('/').to_string())
         .filter(|u| !u.is_empty())
-        .or_else(|| stored.map(|s| s.base_url.clone()))
+        .or_else(|| stored.map(enif_core::ProviderConfig::endpoint))
         .unwrap_or_else(|| req.kind.default_base_url().to_string());
     if !crate::providers::valid_base_url(&base_url) {
         return Err(ApiError::bad_request(

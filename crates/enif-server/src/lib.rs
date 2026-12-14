@@ -141,6 +141,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn open_v1_accepts_placeholder_keys_and_protected_v1_does_not() {
+        let mut cfg = AppConfig::default();
+        cfg.server.port = 0;
+        let (auth, dir) = temp_auth();
+        let controller = Controller::new(
+            cfg,
+            auth,
+            ControllerOptions {
+                persist_config: false,
+            },
+        );
+        let endpoint = controller
+            .start_gateway(None)
+            .await
+            .expect("bind ephemeral server");
+        let client = reqwest::Client::new();
+        let placeholder = client
+            .get(format!("{endpoint}/models"))
+            .bearer_auth("not-needed")
+            .send()
+            .await
+            .expect("models");
+        assert_eq!(placeholder.status(), 200, "open /v1 ignores unknown keys");
+
+        let mut protected = controller.config().await;
+        protected.auth.require_api_key = true;
+        controller.update_config(protected).await.expect("config");
+        let rejected = client
+            .get(format!("{endpoint}/models"))
+            .bearer_auth("not-needed")
+            .send()
+            .await
+            .expect("models");
+        assert_eq!(rejected.status(), 401, "protected /v1 rejects unknown keys");
+
+        controller.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn gateway_auth_and_management_api_work_end_to_end() {
         let mut cfg = AppConfig::default();
         cfg.server.api_key = Some("secret-test-key".into());

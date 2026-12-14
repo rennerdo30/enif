@@ -805,10 +805,21 @@ impl AuthService {
             oidc_cfg.default_role,
         );
         let user = self.write(|d| {
+            // An account an admin created for single sign-on (same user name, no password, not
+            // linked yet) is linked on its first sign-in. Accounts with a password are never
+            // taken over this way.
+            let pre_created = || {
+                let id = d
+                    .user_by_name(&identity.username)
+                    .filter(|u| u.oidc_subject.is_none() && u.password_hash.is_none())?
+                    .id;
+                d.users.iter().position(|u| u.id == id)
+            };
             let linked = d
                 .users
                 .iter()
-                .position(|u| u.oidc_subject.as_deref() == Some(identity.subject.as_str()));
+                .position(|u| u.oidc_subject.as_deref() == Some(identity.subject.as_str()))
+                .or_else(pre_created);
             let index = match linked {
                 Some(i) => i,
                 None => {

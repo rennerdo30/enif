@@ -35,7 +35,9 @@ const MAX_REQUEST_LOGS: usize = 250;
 const LOG_CHANNEL_CAPACITY: usize = 128;
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Seconds clients are told to wait after a queue timeout or a full queue.
-const RETRY_AFTER_SECS: &str = "5";
+pub(crate) const RETRY_AFTER_SECS: &str = "5";
+/// Largest `/v1` request body: images and long agent conversations exceed axum's 2 MB default.
+const MAX_INFERENCE_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RequestLogEntry {
@@ -250,6 +252,9 @@ pub fn inference_routes(state: ServerState) -> Router {
             state.clone(),
             inference_auth_middleware,
         ))
+        .layer(axum::extract::DefaultBodyLimit::max(
+            MAX_INFERENCE_BODY_BYTES,
+        ))
         .with_state(state)
 }
 
@@ -295,8 +300,11 @@ async fn inference_auth_middleware(
         };
         match principal {
             Ok(Some(p)) if p.may_infer() => Ok(label(Some(&p))),
+            // An open /v1 serves everyone: clients that must send some key (placeholder values),
+            // unknown keys and viewer sessions are served like anonymous requests.
+            Ok(Some(p)) if !required => Ok(label(Some(&p))),
+            _ if !required => Ok(label(None)),
             Ok(Some(_)) => Err((StatusCode::FORBIDDEN, "This API key may not run inference")),
-            Ok(None) if !required => Ok(label(None)),
             Ok(None) => Err((StatusCode::UNAUTHORIZED, "Invalid or missing API key")),
             Err(AuthError::Csrf) => Err((StatusCode::FORBIDDEN, "Missing or invalid CSRF token")),
             Err(_) => Err((StatusCode::UNAUTHORIZED, "Invalid or missing API key")),

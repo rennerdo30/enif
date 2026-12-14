@@ -36,6 +36,8 @@ const RESPONSE_PREVIEW_CHARS: usize = 360;
 const ERROR_PREVIEW_CHARS: usize = 240;
 /// Rough characters per token for routing decisions (long-context rules).
 const CHARS_PER_TOKEN: usize = 4;
+/// `reasoning_effort` value that turns reasoning off (the reasoning routing rule ignores it).
+const REASONING_OFF: &str = "none";
 const TOKENS_PER_MILLION: f64 = 1_000_000.0;
 const MS_PER_SEC: f64 = 1000.0;
 
@@ -201,7 +203,9 @@ fn condition_matches(cond: &RouteCondition, body: &Value) -> bool {
             .filter_map(|m| m.get("content").and_then(Value::as_array))
             .flatten()
             .any(|p| p.get("type").and_then(Value::as_str) == Some("image_url")),
-        RouteCondition::Reasoning => body.get("reasoning_effort").is_some(),
+        RouteCondition::Reasoning => body
+            .get("reasoning_effort")
+            .is_some_and(|e| !e.is_null() && e.as_str() != Some(REASONING_OFF)),
     }
 }
 
@@ -244,8 +248,10 @@ pub fn find_provider<'a>(
         .iter()
         .find(|p| p.enabled && p.name.eq_ignore_ascii_case(name))?;
     let listed = provider.models.iter().find(|m| m.id == model).cloned();
-    // A local model with exactly this id wins unless the provider lists the model.
-    if listed.is_none() && local_exact {
+    // A local model with exactly this id wins unless the provider lists the model. A provider
+    // with a model list only serves those models (each costs money); one without a list passes
+    // any model through.
+    if listed.is_none() && (local_exact || !provider.models.is_empty()) {
         return None;
     }
     Some((
@@ -316,7 +322,7 @@ async fn try_provider(
     provider: &ProviderConfig,
     model: ProviderModel,
 ) -> Attempt {
-    let base = provider.base_url.trim().trim_end_matches('/');
+    let base = provider.endpoint();
     let key = provider
         .api_key
         .as_deref()
@@ -725,7 +731,18 @@ fn finish_error(
         Some(message.to_string()),
         String::new(),
     );
-    client_error(protocol, status, message)
+    let mut response = client_error(protocol, status, message);
+    // A full queue or a load that took too long clears up on its own; tell clients when to retry.
+    if matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+    ) {
+        response.headers_mut().insert(
+            header::RETRY_AFTER,
+            HeaderValue::from_static(crate::gateway::RETRY_AFTER_SECS),
+        );
+    }
+    response
 }
 
 /// Watches the canonical (OpenAI) chunks of a stream for timing, preview and usage.
@@ -960,12 +977,31 @@ mod tests {
         let (p, m) = find_provider(&cfg, "OpenRouter/meta/llama", false).unwrap();
         assert_eq!(p.name, "openrouter");
         assert_eq!(m.input_price_per_mtok, Some(1.0));
-        assert!(find_provider(&cfg, "openrouter/unlisted", false).is_some());
         assert!(
-            find_provider(&cfg, "openrouter/unlisted", true).is_none(),
-            "an exact local id wins"
+            find_provider(&cfg, "openrouter/unlisted", false).is_none(),
+            "a provider with a model list only serves those models"
         );
         assert!(find_provider(&cfg, "bartowski/model", false).is_none());
+
+        cfg.providers.push(ProviderConfig {
+            name: "ollama".into(),
+            ..ProviderConfig::default()
+        });
+        assert!(
+            find_provider(&cfg, "ollama/anything", false).is_some(),
+            "a provider without a list passes any model through"
+        );
+        assert!(
+            find_provider(&cfg, "ollama/anything", true).is_none(),
+            "an exact local id wins"
+        );
+        assert_eq!(cfg.providers[1].endpoint(), "https://api.openai.com/v1");
+        cfg.providers[1].kind = enif_core::ProviderKind::Anthropic;
+        assert_eq!(
+            cfg.providers[1].endpoint(),
+            "https://api.anthropic.com/v1",
+            "an empty address follows the provider kind"
+        );
     }
 
     #[test]
