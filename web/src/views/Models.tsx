@@ -182,7 +182,7 @@ function Library() {
                           variant="ghost"
                           title={t('models.preset')}
                           icon={<SlidersHorizontal className="size-3.5" />}
-                          onClick={() => navigate(`/hardware?preset=${encodeURIComponent(m.id)}`)}
+                          onClick={() => navigate(`/presets?preset=${encodeURIComponent(m.id)}`)}
                         >
                           <span className="sr-only">{t('models.preset')}</span>
                         </Button>
@@ -486,7 +486,7 @@ function VariantModal({ base, onClose }: { base: LocalModel; onClose: () => void
       await api.post('/api/variants', { id: id.trim(), model: base.id, display_name: name.trim() || null })
       toast(t('models.variantAdded', { name: name.trim() || id.trim() }))
       onClose()
-      navigate(`/hardware?preset=${encodeURIComponent(id.trim())}`)
+      navigate(`/presets?preset=${encodeURIComponent(id.trim())}`)
     } catch (err) {
       setError(errorMessage(err))
     } finally {

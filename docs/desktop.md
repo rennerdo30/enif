@@ -38,7 +38,7 @@ If no llama.cpp runtime is installed yet, a banner at the top of every page exce
 
 **Title bar.** The Enif emblem, a status capsule with **Serving**, **Stopped** or **Error**, the configured `host:port`, and a **Start server** / **Stop** button. On the right: live **VRAM** and **RAM** meters and the theme toggle. On Windows the app draws its own Windows 11 style title bar with the usual minimize, maximize (including Snap Layouts) and close buttons; on macOS and Linux it uses the system's window decorations.
 
-**Navigation rail.** **Hosting**: Local Server, Models, Hardware & Runtime. **Utility**: Playground. Small badges show the number of ready models, active downloads (or the library size), and a **!** on Hardware & Runtime while no runtime is installed. Below 1180 px window width the rail collapses to icons.
+**Navigation rail.** **Hosting**: Local Server, Models, Presets, Hardware & Runtime. **Utility**: Playground. Small badges show the number of ready models, active downloads (or the library size), custom per-model presets, and a **!** on Hardware & Runtime while no runtime is installed. Below 1180 px window width the rail collapses to icons.
 
 The rail footer shows the runtime (backend and build, or *not installed*), your main GPU, the app version and a **Check updates** link.
 
@@ -83,13 +83,16 @@ The *"API key required"* fact in the Connect panel only reflects this shared key
 
 See [Models](models.md) for folders, multi-part files and vision projectors.
 
+### Presets
+
+- **Load preset studio**: pick **Global default preset** or a model under **Applies to**, adjust GPU offload, context length, flash attention, batch sizes, memory options, MoE offload, expert cache and hot-expert pinning, KV cache types, CPU threads, RoPE scaling, multi-GPU split, parallel slots and direct I/O, then **Save preset**. A **VRAM budget** chart shows how weights, KV cache and compute buffers fit your GPU. [Load presets](presets.md) explains each setting.
+
+Some preset settings exist only in the web UI's preset studio: speculative decoding (MTP), prompt cache options, default sampling, the context warning, extra arguments, and auto-tune.
+
 ### Hardware & Runtime
 
-- One card per GPU (integrated, discrete or unified memory) and one for the CPU, with live memory use.
-- **Inference runtime**: the **Accelerator backend** (**Auto**, **CUDA**, **Vulkan**, **ROCm**, **Metal**, **CPU**), the active binary, **Install** or **Update *BACKEND* runtime**, and **Use custom binary…** to point Enif at your own `llama-server`. Installs honour a pinned build (`runtime_build` in `config.toml`, set with `enif runtime install --build` or in the web UI).
-- **Load preset studio**: pick **Global default preset** or a model under **Applies to**, adjust GPU offload, context length, flash attention, batch sizes, memory options, MoE offload and expert cache, KV cache types, CPU threads, RoPE scaling, multi-GPU split, parallel slots and direct I/O, then **Save preset**. A **VRAM budget** chart shows how weights, KV cache and compute buffers fit your GPU. [Load presets](presets.md) explains each setting.
-
-Some preset settings exist only in the web UI's preset studio: speculative decoding (MTP), prompt cache options, default sampling, the context warning, extra arguments, and auto-tune. Runtime pinning and rollback are in the web UI and the CLI.
+- One card per GPU (integrated, discrete or unified memory) and one for the CPU, with live memory use and hover hardware telemetry.
+- **Inference runtime**: the **Accelerator backend** (**Auto**, **CUDA**, **Vulkan**, **ROCm**, **Metal**, **CPU**), **Release channel** (**Official** or **Enif fork**), the active binary, **Install** or **Update *BACKEND* runtime**, and **Use custom binary…** to point Enif at your own `llama-server`. Installs honour a pinned build (`runtime_build` in `config.toml`, set with `enif runtime install --build` or in the web UI). Runtime build pinning and rollback are in the web UI and the CLI.
 
 ### Playground
 

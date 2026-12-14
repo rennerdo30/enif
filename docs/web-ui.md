@@ -15,6 +15,7 @@ The web UI is built into every `enif` binary. Whenever the gateway runs with `we
 - [Routing](#routing)
 - [Providers](#providers)
 - [Models](#models)
+- [Presets](#presets)
 - [Hardware & Runtime](#hardware--runtime)
 - [Playground](#playground)
 - [Settings](#settings)
@@ -59,7 +60,7 @@ The sidebar groups the pages:
 
 | Group | Pages |
 |---|---|
-| **Hosting** | Local Server, Statistics, Cluster, Routing, Providers, Models, Hardware & Runtime |
+| **Hosting** | Local Server, Statistics, Cluster, Routing, Providers, Models, Presets, Hardware & Runtime |
 | **Utility** | Playground |
 | **Administration** (admins only) | Settings, Users & API keys |
 
@@ -74,7 +75,7 @@ The top bar shows:
 - **VRAM** and **RAM** meters (on wide windows; they turn amber above 80 % and red above 92 %),
 - the text-size button and the theme button (see [Theme and text size](#theme-and-text-size)).
 
-Every page is a plain URL (`/stats`, `/models`, `/hardware?preset=<model-id>`, …), so you can bookmark pages and use the browser's back button. The UI updates live through a server-sent event stream; you do not need to reload. Actions report success or failure as short toasts in the corner.
+Every page is a plain URL (`/stats`, `/models`, `/presets?preset=<model-id>`, `/hardware`, …), so you can bookmark pages and use the browser's back button. The UI updates live through a server-sent event stream; you do not need to reload. Actions report success or failure as short toasts in the corner.
 
 ## Roles: who can do what
 
@@ -90,7 +91,7 @@ Detailed permissions per page:
 
 | Page and action | Viewer | Operator | Admin |
 |---|:-:|:-:|:-:|
-| See Local Server, Statistics, Cluster, Routing, Providers, Models library, Downloads, Hardware & Runtime | yes | yes | yes |
+| See Local Server, Statistics, Cluster, Routing, Providers, Models library, Downloads, Presets, Hardware & Runtime | yes | yes | yes |
 | Load and unload models, clear the live request log | | yes | yes |
 | Search Hugging Face (Discover), start, pause, resume, cancel and clear downloads, rescan model folders | | yes | yes |
 | Save or reset load presets, run, stop and apply auto-tune | | yes | yes |
@@ -301,7 +302,7 @@ The table lists every model Enif can serve from the models folder and the additi
 
 Row actions:
 
-- **Edit load preset** (slider icon) opens [Hardware & Runtime](#hardware--runtime) with the preset studio set to this model.
+- **Edit load preset** (slider icon) opens [Presets](#presets) with the preset studio set to this model.
 - **Load** / **Unload** (operators).
 - **Add a variant of this model** (admins, copy icon): a variant is the same file under its own name with its own load settings, for example a long-context or CPU-expert configuration. Enter the **Model name** clients will use (pre-filled with `<model-id>-variant`) and an optional **Display name**, then **Create variant**. The variant starts as a copy of the model's settings, and the preset studio opens for it.
 - **Remove variant** (admins, bin icon on variants). The model file is kept.
@@ -322,7 +323,7 @@ Each download shows its status (**Queued**, **Downloading**, **Paused**, **Verif
 
 ## Hardware & Runtime
 
-`/hardware` shows the machine, manages the llama.cpp runtime, and holds the load preset studio.
+`/hardware` shows the machine and manages the llama.cpp runtime.
 
 ### Hardware
 
@@ -340,6 +341,10 @@ Enif runs models with llama.cpp's `llama-server`. This card shows **Ready** or *
 - **Roll back** (admins, managed runtimes only) switches to the previously installed build. Loaded models keep running on the old binary until they are reloaded.
 
 Without a runtime, models cannot load. [Installation](installation.md) covers backends, drivers and glibc requirements.
+
+## Presets
+
+`/presets` holds the load preset studio and auto-tune (legacy `/hardware?preset=<model-id>` bookmarks redirect here).
 
 ### Load preset studio
 

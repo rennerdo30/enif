@@ -18,7 +18,7 @@ import {
 } from '../components/ui'
 import { formatBytes, formatDuration, formatNumber, formatTime, t } from '../i18n'
 import type { MessageKey } from '../i18n'
-import { contextWarnings } from './Hardware'
+import { contextWarnings } from './Presets'
 import { run, useAppData, useCan } from '../state'
 import type { LaunchNote, ModelPhase, RequestLog, Slot } from '../types'
 

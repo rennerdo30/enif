@@ -37,6 +37,7 @@ const en = {
   'nav.routing': 'Routing',
   'nav.providers': 'Providers',
   'nav.models': 'Models',
+  'nav.presets': 'Presets',
   'nav.hardware': 'Hardware & Runtime',
   'nav.playground': 'Playground',
   'nav.settings': 'Settings',
@@ -529,6 +530,7 @@ const en = {
 
   'preset.title': 'Load preset studio',
   'preset.subtitle': 'llama-server launch parameters',
+  'preset.pageSubtitle': 'Default and per-model llama-server launch settings, VRAM budget, and auto-tune.',
   'preset.appliesTo': 'Applies to',
   'preset.defaultTarget': 'Default preset',
   'preset.inherits': 'This model uses the default preset. Saving creates its own preset.',

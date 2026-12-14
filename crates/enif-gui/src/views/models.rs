@@ -413,7 +413,7 @@ fn draw_library(app: &mut EnifApp, ui: &mut Ui, h: f32) {
         }
         if let Some(id) = preset_id {
             app.selected_preset_target = Some(id);
-            app.nav = NavTab::Hardware;
+            app.nav = NavTab::Presets;
         }
     });
 }

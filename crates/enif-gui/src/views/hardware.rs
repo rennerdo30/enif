@@ -51,12 +51,22 @@ pub fn draw(app: &mut EnifApp, ui: &mut Ui) {
         vec2(w, RUNTIME_H),
     );
     panel_at(ui, rt, |ui| draw_runtime(app, ui));
-    let used = PAGE_HEADER_H + 8.0 + DEVICES_H + RUNTIME_H + metrics::GAP * 2.0;
-    let studio_h = (app.canvas_size.y - used).max(STUDIO_MIN_H);
-    let st = Rect::from_min_size(
-        pos2(origin.x, rt.bottom() + metrics::GAP),
-        vec2(w, studio_h),
+}
+
+pub fn draw_presets(app: &mut EnifApp, ui: &mut Ui) {
+    page_header(
+        ui,
+        "Presets",
+        "Default and per-model llama-server launch settings and live VRAM budget",
+        |_| {},
     );
+    ui.add_space(8.0);
+
+    let w = ui.available_width();
+    let origin = ui.cursor().min;
+    let used = PAGE_HEADER_H + 8.0 + app.banner_height();
+    let studio_h = (app.canvas_size.y - used).max(STUDIO_MIN_H);
+    let st = Rect::from_min_size(origin, vec2(w, studio_h));
     panel_at(ui, st, |ui| draw_studio(app, ui));
 }
 

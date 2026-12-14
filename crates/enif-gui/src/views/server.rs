@@ -613,7 +613,7 @@ fn draw_models_panel(app: &mut EnifApp, ui: &mut Ui) {
     }
     if let Some(id) = preset {
         app.selected_preset_target = Some(id);
-        app.nav = NavTab::Hardware;
+        app.nav = NavTab::Presets;
     }
 
     ui.add_space(10.0);

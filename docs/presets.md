@@ -368,7 +368,7 @@ Auto-tune finds faster load settings for one model by measuring them on your har
 
 ### Running it
 
-**Web UI:** in **Hardware & Runtime → Load preset studio**, select the model and click **Auto-tune**, then **Start auto-tune**. The results table appears below the preset fields and fills in as trials finish. **Stop** ends the run.
+**Web UI:** in **Presets**, select the model and click **Auto-tune**, then **Start auto-tune**. The results table appears below the preset fields and fills in as trials finish. **Stop** ends the run.
 
 **CLI** (against a running server; uses the local admin token on the same machine, or `--api-key`):
 

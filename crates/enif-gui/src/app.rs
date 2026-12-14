@@ -40,6 +40,7 @@ const REPAINT_STREAM_MS: u64 = 33;
 pub enum NavTab {
     Server,
     Models,
+    Presets,
     Hardware,
     Playground,
 }
@@ -594,6 +595,7 @@ impl EnifApp {
                                 match self.nav {
                                     NavTab::Server => views::server::draw(self, ui),
                                     NavTab::Models => views::models::draw(self, ui),
+                                    NavTab::Presets => views::hardware::draw_presets(self, ui),
                                     NavTab::Hardware => views::hardware::draw(self, ui),
                                     NavTab::Playground => views::playground::draw(self, ui),
                                 }
@@ -1207,7 +1209,7 @@ impl EnifApp {
         };
 
         section(ui, &mut y, "Hosting");
-        let items: [(NavTab, IconKind, &str, Pill); 3] = [
+        let items: [(NavTab, IconKind, &str, Pill); 4] = [
             (
                 NavTab::Server,
                 IconKind::Server,
@@ -1224,6 +1226,13 @@ impl EnifApp {
                     (!self.local_models.is_empty())
                         .then(|| (self.local_models.len().to_string(), pal.text_3))
                 },
+            ),
+            (
+                NavTab::Presets,
+                IconKind::Sliders,
+                "Presets",
+                (!self.config.model_presets.is_empty())
+                    .then(|| (self.config.model_presets.len().to_string(), pal.text_3)),
             ),
             (
                 NavTab::Hardware,

@@ -13,6 +13,7 @@ import {
   Network,
   Server,
   Settings,
+  SlidersHorizontal,
   Sun,
   TerminalSquare,
   UserRound,
@@ -29,6 +30,7 @@ import { ProvidersView } from '../views/Providers'
 import { RoutingView } from '../views/Routing'
 import { HardwareView } from '../views/Hardware'
 import { ModelsView } from '../views/Models'
+import { PresetsView } from '../views/Presets'
 import { PlaygroundView } from '../views/Playground'
 import { ServerView } from '../views/Server'
 import { SettingsView } from '../views/Settings'
@@ -66,6 +68,7 @@ export function Shell() {
     { route: 'routing', path: '/routing', label: t('nav.routing'), icon: <RouteIcon className="size-4" /> },
     { route: 'providers', path: '/providers', label: t('nav.providers'), icon: <Cloud className="size-4" /> },
     { route: 'models', path: '/models', label: t('nav.models'), icon: <Layers className="size-4" />, badge: activeDownloads },
+    { route: 'presets', path: '/presets', label: t('nav.presets'), icon: <SlidersHorizontal className="size-4" /> },
     { route: 'hardware', path: '/hardware', label: t('nav.hardware'), icon: <Cpu className="size-4" /> },
   ]
   const utility: NavItem[] = [
@@ -90,6 +93,8 @@ export function Shell() {
         return <ClusterView />
       case 'models':
         return <ModelsView />
+      case 'presets':
+        return <PresetsView />
       case 'hardware':
         return <HardwareView />
       case 'playground':

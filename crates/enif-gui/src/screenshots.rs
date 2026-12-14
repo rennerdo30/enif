@@ -755,7 +755,15 @@ fn render_all_screenshots() {
             true,
         ),
         (
-            "06_hardware_presets.png",
+            "06_presets.png",
+            NavTab::Presets,
+            ModelsSubTab::Local,
+            true,
+            FULL,
+            true,
+        ),
+        (
+            "06b_hardware_runtime.png",
             NavTab::Hardware,
             ModelsSubTab::Local,
             true,
