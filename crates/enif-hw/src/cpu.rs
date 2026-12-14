@@ -180,7 +180,7 @@ fn live_frequency_mhz(sys: Option<&System>) -> Option<u32> {
             count += 1;
         }
     }
-    (count > 0).then(|| (sum / count) as u32)
+    sum.checked_div(count).map(|f| f as u32)
 }
 
 fn live_temperature_c() -> Option<f32> {
@@ -387,8 +387,8 @@ fn read_linux_live_freq_mhz() -> Option<u32> {
             }
         }
     }
-    if count > 0 {
-        return Some((sum_khz / count / 1000) as u32);
+    if let Some(avg_khz) = sum_khz.checked_div(count) {
+        return Some((avg_khz / 1000) as u32);
     }
     // Fallback for VMs without cpufreq: average `cpu MHz` lines in /proc/cpuinfo.
     if let Ok(cpuinfo) = fs::read_to_string("/proc/cpuinfo") {
