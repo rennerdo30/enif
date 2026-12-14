@@ -95,6 +95,7 @@ pub struct EnifApp {
     // UI selection & input state
     pub quick_load_model_id: Option<String>,
     pub show_api_key: bool,
+    pub show_server_settings: bool,
     pub snippet_lang: SnippetLang,
     pub log_filter: String,
     pub selected_log_id: Option<uuid::Uuid>,
@@ -172,6 +173,7 @@ impl EnifApp {
             scheduler: enif_runtime::SchedulerSnapshot::default(),
             quick_load_model_id: None,
             show_api_key: false,
+            show_server_settings: false,
             snippet_lang: SnippetLang::Curl,
             log_filter: String::new(),
             selected_log_id: None,
@@ -1192,14 +1194,14 @@ impl EnifApp {
                     pos2(inner.left() + 10.0, *y + 8.0),
                     Align2::LEFT_CENTER,
                     label,
-                    semibold_font(type_scale::OVERLINE),
+                    regular_font(type_scale::LABEL),
                     pal.text_3,
                 );
                 *y += 24.0;
             }
         };
 
-        section(ui, &mut y, "HOSTING");
+        section(ui, &mut y, "Hosting");
         let items: [(NavTab, IconKind, &str, Pill); 3] = [
             (
                 NavTab::Server,
@@ -1248,7 +1250,7 @@ impl EnifApp {
             Stroke::new(1.0, pal.line_soft),
         );
         y += 12.0;
-        section(ui, &mut y, "UTILITY");
+        section(ui, &mut y, "Utility");
         if nav_item(
             ui,
             &mut y,
@@ -1309,7 +1311,7 @@ impl EnifApp {
             painter.text(
                 pos2(inner.left() + 10.0, top + 16.0),
                 Align2::LEFT_CENTER,
-                "RUNTIME",
+                "Runtime",
                 semibold_font(type_scale::OVERLINE),
                 pal.text_3,
             );

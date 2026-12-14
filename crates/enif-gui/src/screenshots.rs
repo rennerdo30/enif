@@ -562,6 +562,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
         },
         quick_load_model_id: Some("bartowski/Qwen2.5-Coder-14B-Instruct-Q4_K_M".into()),
         show_api_key: false,
+        show_server_settings: false,
         snippet_lang: SnippetLang::Curl,
         log_filter: String::new(),
         selected_log_id: runtime_installed.then_some(first_log_id),

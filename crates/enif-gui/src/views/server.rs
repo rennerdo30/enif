@@ -1,12 +1,13 @@
-//! Local Server: the flagship control center (status, memory slots, throughput, API gateway,
-//! live request inspector).
+//! Local Server: the flagship control center. A strip of live tiles (GPU memory, models,
+//! throughput, first token, queue), models in memory, how to connect, and the live request
+//! inspector. Server status and Start/Stop live in the title bar, so nothing here repeats them.
 
 use eframe::egui::{
     Align, Align2, Color32, CornerRadius, Layout, Rect, RichText, ScrollArea, Sense, Stroke,
     StrokeKind, Ui, pos2, vec2,
 };
 use enif_core::format_bytes;
-use enif_runtime::SlotStatus;
+use enif_runtime::{ModelPhase, SlotStatus};
 use enif_server::RequestLogEntry;
 
 use super::{format_ms, short_model_name, slot_index};
@@ -18,60 +19,59 @@ use crate::theme::{
     slot_color, type_scale,
 };
 use crate::widgets::{
-    Btn, ChartData, FieldOpts, IconKind, MemSeg, area_chart, button, button_sm, copy_button,
-    draw_icon, dropdown, icon_button, menu_item, paint_mem_bar, paint_text_fit, panel_at,
-    panel_header, place, ring, scroll_fade, segmented_h, stat, status_dot, stepper_u16, tag,
-    text_field, text_galley, toggle, vline,
+    Btn, FieldOpts, IconKind, MemSeg, button, button_sm, copy_button, draw_icon, dropdown,
+    icon_button, menu_item, paint_mem_bar, paint_panel, paint_text_fit, panel_at, panel_header,
+    place, ring, scroll_fade, segmented_h, status_dot, stepper_u16, tag, text_field, text_galley,
+    toggle, vline,
 };
 
-const HERO_H: f32 = 64.0;
-const ROW_A_H: f32 = 440.0;
-const THROUGHPUT_H: f32 = 160.0;
-const INSPECTOR_MIN_H: f32 = 244.0;
+const TILES_H: f32 = 84.0;
+const MAIN_H: f32 = 318.0;
+const INSPECTOR_MIN_H: f32 = 260.0;
 const INSPECTOR_EMPTY_MIN_H: f32 = 150.0;
-const GATEWAY_FRAC: f32 = 0.39;
-const GATEWAY_MIN_W: f32 = 360.0;
-const GATEWAY_MAX_W: f32 = 450.0;
+const CONNECT_FRAC: f32 = 0.36;
+const CONNECT_MIN_W: f32 = 360.0;
+const CONNECT_MAX_W: f32 = 460.0;
 /// Below this canvas width the columns stack vertically (page scrolls).
 const STACK_BREAKPOINT: f32 = 1000.0;
 const SLOT_ROW_H: f32 = 52.0;
-const VISIBLE_SLOT_ROWS: f32 = 2.0;
+const VISIBLE_SLOT_ROWS: f32 = 3.0;
 const DETAIL_MIN_TOTAL_W: f32 = 980.0;
 const DETAIL_FRAC: f32 = 0.31;
 const CODE_LINE_H: f32 = 16.5;
+/// Recent requests feeding the tile values and sparklines.
+const RECENT_REQUESTS: usize = 30;
+const SPARK_W: f32 = 84.0;
+const SPARK_H: f32 = 30.0;
+const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
 pub fn draw(app: &mut EnifApp, ui: &mut Ui) {
     let total_w = ui.available_width();
     let gap = metrics::GAP;
     let origin = ui.cursor().min;
 
-    draw_hero(app, ui, total_w);
+    let tiles = Rect::from_min_size(origin, vec2(total_w, TILES_H));
+    draw_tiles(app, ui, tiles);
 
     let stacked = total_w < STACK_BREAKPOINT;
-    let gw = if stacked {
+    let cw = if stacked {
         total_w
     } else {
-        (total_w * GATEWAY_FRAC).clamp(GATEWAY_MIN_W, GATEWAY_MAX_W)
+        (total_w * CONNECT_FRAC).clamp(CONNECT_MIN_W, CONNECT_MAX_W)
     };
-    let lw = if stacked { total_w } else { total_w - gw - gap };
-    let row_a_top = origin.y + HERO_H + gap;
-    let models_h = ROW_A_H - THROUGHPUT_H - gap;
-    let models_rect = Rect::from_min_size(pos2(origin.x, row_a_top), vec2(lw, models_h));
-    let tput_rect = Rect::from_min_size(
-        pos2(origin.x, models_rect.bottom() + gap),
-        vec2(lw, THROUGHPUT_H),
-    );
-    let gateway_rect = if stacked {
-        Rect::from_min_size(pos2(origin.x, tput_rect.bottom() + gap), vec2(gw, ROW_A_H))
+    let lw = if stacked { total_w } else { total_w - cw - gap };
+    let row_top = tiles.bottom() + gap;
+    let models_rect = Rect::from_min_size(pos2(origin.x, row_top), vec2(lw, MAIN_H));
+    let connect_rect = if stacked {
+        Rect::from_min_size(pos2(origin.x, models_rect.bottom() + gap), vec2(cw, MAIN_H))
     } else {
-        Rect::from_min_size(pos2(origin.x + lw + gap, row_a_top), vec2(gw, ROW_A_H))
+        Rect::from_min_size(pos2(origin.x + lw + gap, row_top), vec2(cw, MAIN_H))
     };
 
     panel_at(ui, models_rect, |ui| draw_models_panel(app, ui));
-    panel_at(ui, tput_rect, |ui| draw_throughput_panel(app, ui));
-    panel_at(ui, gateway_rect, |ui| draw_gateway_panel(app, ui));
+    panel_at(ui, connect_rect, |ui| draw_connect_panel(app, ui));
 
-    let insp_top = gateway_rect.bottom().max(tput_rect.bottom()) + gap;
+    let insp_top = connect_rect.bottom().max(models_rect.bottom()) + gap;
     let used = insp_top - origin.y;
     let avail = app.canvas_size.y - app.banner_height() - used;
     let insp_h = avail.max(if app.request_logs.is_empty() {
@@ -80,174 +80,230 @@ pub fn draw(app: &mut EnifApp, ui: &mut Ui) {
         INSPECTOR_MIN_H
     });
     let insp_rect = Rect::from_min_size(pos2(origin.x, insp_top), vec2(total_w, insp_h));
+    ui.allocate_rect(Rect::from_min_max(origin, insp_rect.min), Sense::hover());
     panel_at(ui, insp_rect, |ui| draw_inspector(app, ui));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Hero
+// Live tiles
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn draw_hero(app: &mut EnifApp, ui: &mut Ui, total_w: f32) {
+enum TileViz {
+    /// Fraction filled, drawn as a meter along the bottom.
+    Meter(f32, Color32),
+    /// Recent values, oldest first, drawn as a sparkline on the right.
+    Spark(Vec<f64>),
+    None,
+}
+
+struct Tile {
+    label: &'static str,
+    value: String,
+    unit: String,
+    value_color: Color32,
+    note: Option<(String, Color32)>,
+    viz: TileViz,
+}
+
+fn draw_tiles(app: &EnifApp, ui: &mut Ui, rect: Rect) {
     let pal = p();
-    let (rect, _) = ui.allocate_exact_size(vec2(total_w, HERO_H), Sense::hover());
-    let time = ui.input(|i| i.time);
-
-    // Left: overline + status headline + endpoint bar.
-    let painter = ui.painter().clone();
-    painter.text(
-        rect.left_top() + vec2(0.0, 6.0),
-        Align2::LEFT_CENTER,
-        "LOCAL SERVER  ·  OPENAI-COMPATIBLE API",
-        semibold_font(type_scale::OVERLINE),
-        pal.text_3,
-    );
-    let (headline, col) = if app.server_running {
-        ("Serving", pal.green)
-    } else if app.server_error.is_some() {
-        ("Error", pal.red)
-    } else {
-        ("Stopped", pal.text_2)
-    };
-    let line_y = rect.top() + 40.0;
-    status_dot(
-        &painter,
-        pos2(rect.left() + 5.0, line_y),
-        col,
-        app.server_running.then_some(time),
-    );
-    let hg = painter.layout_no_wrap(
-        headline.to_string(),
-        semibold_font(type_scale::DISPLAY),
-        pal.text,
-    );
-    let hx = rect.left() + 18.0;
-    painter.galley(pos2(hx, line_y - hg.size().y / 2.0), hg.clone(), pal.text);
-
-    let bar_left = hx + hg.size().x + 16.0;
-    let endpoint = app.active_endpoint_v1();
-    let left_end = place(
-        ui,
-        Rect::from_min_max(
-            pos2(bar_left, line_y - 15.0),
-            pos2(rect.right(), line_y + 15.0),
-        ),
-        Layout::left_to_right(Align::Center),
-        |ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            if app.server_running {
-                let g = text_galley(ui, &endpoint, mono_font(type_scale::LABEL), pal.text);
-                let w = g.size().x + 20.0;
-                let (r, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
-                ui.painter().rect(
-                    r,
-                    CornerRadius::same(metrics::CONTROL_RADIUS),
-                    pal.input,
-                    Stroke::new(1.0, pal.line),
-                    StrokeKind::Inside,
-                );
-                ui.painter().galley(
-                    pos2(r.left() + 10.0, r.center().y - g.size().y / 2.0),
-                    g,
-                    pal.text,
-                );
-                copy_button(ui, "hero_endpoint", &endpoint, "Copy", Btn::Secondary);
-            } else {
-                if button(ui, Btn::Primary, Some(IconKind::Play), "Start server").clicked() {
-                    app.server_error = None;
-                    app.send(BackendCommand::StartServer(app.config.clone()));
-                }
-                if let Some(err) = &app.server_error {
-                    ui.label(regular(err, type_scale::LABEL, pal.red));
-                }
-            }
-            ui.min_rect().right()
-        },
-    );
-
-    // Right: stats separated by hairlines; drop lowest priority ones if space is short.
-    let ready = app.ready_slot_count();
-    let tps: Vec<f64> = app
-        .request_logs
+    let recent: Vec<&RequestLogEntry> = app.request_logs.iter().take(RECENT_REQUESTS).collect();
+    let tps: Vec<f64> = recent
         .iter()
+        .rev()
         .filter_map(|l| l.tokens_per_sec)
         .collect();
-    let avg_tps = (!tps.is_empty()).then(|| tps.iter().sum::<f64>() / tps.len() as f64);
-    let ttft = app.request_logs.iter().find_map(|l| l.ttft_ms);
-    let served: u64 = app.slots.iter().map(|s| s.requests_served).sum();
-    let queued = app.scheduler.queue.len();
-    let mut stats: Vec<(&str, String, &str)> = vec![
-        (
-            "Models loaded",
-            format!("{ready} / {}", app.config.server.max_loaded_models),
-            "",
-        ),
-        (
-            "Throughput",
-            avg_tps.map_or("—".into(), |t| format!("{t:.1}")),
-            if avg_tps.is_some() { "tok/s" } else { "" },
-        ),
-        (
-            "First token",
-            ttft.map_or("—".into(), |t| t.to_string()),
-            if ttft.is_some() { "ms" } else { "" },
-        ),
-        ("Requests", served.to_string(), "served"),
-    ];
-    // While requests wait for a model swap, the queue replaces the lowest-priority stat.
-    if queued > 0 {
-        stats[3] = ("Queue", queued.to_string(), "waiting");
-    }
-    let sep = 28.0;
-    let widths: Vec<f32> = stats
+    let ttfts: Vec<f64> = recent
         .iter()
-        .map(|(l, v, u)| {
-            let lw = text_galley(
-                ui,
-                &l.to_uppercase(),
-                semibold_font(type_scale::OVERLINE),
-                pal.text,
-            )
-            .size()
-            .x;
-            let vw = text_galley(ui, v, semibold_font(type_scale::STAT), pal.text)
-                .size()
-                .x;
-            let uw = if u.is_empty() {
-                0.0
+        .rev()
+        .filter_map(|l| l.ttft_ms.map(|t| t as f64))
+        .collect();
+    let avg_tps = (!tps.is_empty()).then(|| tps.iter().sum::<f64>() / tps.len() as f64);
+    let median_ttft = {
+        let mut sorted = ttfts.clone();
+        sorted.sort_by(f64::total_cmp);
+        sorted.get(sorted.len() / 2).copied()
+    };
+
+    let total = app.hardware.total_vram_bytes();
+    let used = app.hardware.used_vram_bytes();
+    let vram_frac = if total > 0 {
+        used as f32 / total as f32
+    } else {
+        0.0
+    };
+    let vram_color = if vram_frac > 0.92 {
+        pal.red
+    } else if vram_frac > 0.8 {
+        pal.amber
+    } else {
+        pal.accent
+    };
+    let max = app.config.server.max_loaded_models.max(1);
+    let ready = app.ready_slot_count();
+    let loading = app
+        .slots
+        .iter()
+        .filter(|s| s.status == SlotStatus::Loading)
+        .count();
+    let queued = app.scheduler.queue.len();
+    let oldest = app
+        .scheduler
+        .queue
+        .iter()
+        .map(|q| q.waiting_ms)
+        .max()
+        .unwrap_or(0);
+
+    let tiles = [
+        Tile {
+            label: "GPU memory",
+            value: if total > 0 {
+                format!("{:.1}", used as f64 / GIB)
             } else {
-                text_galley(ui, u, regular_font(type_scale::LABEL), pal.text)
-                    .size()
-                    .x
-                    + 4.0
-            };
-            lw.max(vw + uw)
+                "–".into()
+            },
+            unit: if total > 0 {
+                format!("of {:.0} GiB", total as f64 / GIB)
+            } else {
+                "no GPU".into()
+            },
+            value_color: pal.text,
+            note: None,
+            viz: TileViz::Meter(vram_frac, vram_color),
+        },
+        Tile {
+            label: "Models loaded",
+            value: ready.to_string(),
+            unit: format!("of {max}"),
+            value_color: pal.text,
+            note: (loading > 0).then(|| (format!("{loading} loading"), pal.accent)),
+            viz: TileViz::Meter(ready as f32 / max as f32, pal.accent),
+        },
+        Tile {
+            label: "Throughput",
+            value: avg_tps.map_or("–".into(), |t| format!("{t:.1}")),
+            unit: "tok/s".into(),
+            value_color: pal.text,
+            note: avg_tps
+                .is_none()
+                .then(|| ("no requests yet".to_string(), pal.text_3)),
+            viz: TileViz::Spark(tps),
+        },
+        Tile {
+            label: "First token",
+            value: median_ttft.map_or("–".into(), |t| format!("{t:.0}")),
+            unit: "ms".into(),
+            value_color: pal.text,
+            note: None,
+            viz: TileViz::Spark(ttfts),
+        },
+        Tile {
+            label: "Queue",
+            value: queued.to_string(),
+            unit: "waiting".into(),
+            value_color: if queued > 0 { pal.amber } else { pal.text_3 },
+            note: (queued > 0)
+                .then(|| (format!("oldest {:.1} s", oldest as f64 / 1000.0), pal.amber)),
+            viz: TileViz::None,
+        },
+    ];
+
+    let gap = metrics::GAP;
+    let w = (rect.width() - gap * (tiles.len() as f32 - 1.0)) / tiles.len() as f32;
+    let painter = ui.painter().clone();
+    for (i, tile) in tiles.iter().enumerate() {
+        let r = Rect::from_min_size(
+            pos2(rect.left() + i as f32 * (w + gap), rect.top()),
+            vec2(w, rect.height()),
+        );
+        paint_panel(&painter, r);
+        let inner = r.shrink2(vec2(16.0, 14.0));
+        painter.text(
+            inner.left_top() + vec2(0.0, 7.0),
+            Align2::LEFT_CENTER,
+            tile.label,
+            regular_font(type_scale::LABEL),
+            pal.text_3,
+        );
+        let vg = painter.layout_no_wrap(
+            tile.value.clone(),
+            semibold_font(type_scale::STAT),
+            tile.value_color,
+        );
+        let vsize = vg.size();
+        let vy = inner.top() + 20.0;
+        painter.galley(pos2(inner.left(), vy), vg, tile.value_color);
+        let ug = painter.layout_no_wrap(
+            tile.unit.clone(),
+            regular_font(type_scale::LABEL),
+            pal.text_3,
+        );
+        let ux = inner.left() + vsize.x + 5.0;
+        let usize = ug.size();
+        painter.galley(pos2(ux, vy + vsize.y - usize.y - 3.0), ug, pal.text_3);
+        if let Some((note, color)) = &tile.note {
+            let ng =
+                painter.layout_no_wrap(note.clone(), regular_font(type_scale::CAPTION), *color);
+            let nx = (ux + usize.x + 10.0).min(inner.right() - ng.size().x);
+            painter.galley(pos2(nx, vy + vsize.y - ng.size().y - 3.0), ng, *color);
+        }
+        match &tile.viz {
+            TileViz::Meter(frac, color) => {
+                let track = Rect::from_min_max(
+                    pos2(r.left() + 16.0, r.bottom() - 10.0),
+                    pos2(r.right() - 16.0, r.bottom() - 7.0),
+                );
+                painter.rect_filled(track, CornerRadius::same(2), pal.raised);
+                let fill = Rect::from_min_size(
+                    track.min,
+                    vec2(
+                        (track.width() * frac.clamp(0.0, 1.0)).max(if *frac > 0.0 {
+                            3.0
+                        } else {
+                            0.0
+                        }),
+                        track.height(),
+                    ),
+                );
+                painter.rect_filled(fill, CornerRadius::same(2), *color);
+            }
+            TileViz::Spark(values) if values.len() >= 2 => {
+                let spark = Rect::from_min_size(
+                    pos2(inner.right() - SPARK_W, inner.top() + 22.0),
+                    vec2(SPARK_W, SPARK_H),
+                );
+                if spark.left() > ux + usize.x + 8.0 {
+                    sparkline(&painter, spark, values, pal.accent);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn sparkline(painter: &eframe::egui::Painter, rect: Rect, values: &[f64], color: Color32) {
+    let (lo, hi) = values
+        .iter()
+        .fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
+    let span = (hi - lo).max(f64::EPSILON);
+    let step = rect.width() / (values.len() - 1) as f32;
+    let points: Vec<_> = values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            pos2(
+                rect.left() + i as f32 * step,
+                rect.bottom() - ((v - lo) / span) as f32 * rect.height(),
+            )
         })
         .collect();
-    let room = rect.right() - left_end - 32.0;
-    let mut count = stats.len();
-    while count > 0 && widths[..count].iter().sum::<f32>() + sep * 2.0 * (count as f32 - 1.0) > room
-    {
-        count -= 1;
-    }
-    let mut x = rect.right();
-    for i in (0..count).rev() {
-        let w = widths[i];
-        let r = Rect::from_min_size(pos2(x - w, rect.top() + 12.0), vec2(w, 46.0));
-        let (label, value, unit) = &stats[i];
-        let color = if *label == "Queue" {
-            pal.amber
-        } else {
-            pal.text
-        };
-        place(ui, r, Layout::top_down(Align::Min), |ui| {
-            stat(ui, label, value, unit, color);
-        });
-        x -= w;
-        if i > 0 {
-            x -= sep;
-            vline(&painter, x, rect.top() + 14.0, rect.bottom() - 4.0);
-            x -= sep;
-        }
+    painter.add(eframe::egui::Shape::line(
+        points.clone(),
+        Stroke::new(1.5, color),
+    ));
+    if let Some(last) = points.last() {
+        painter.circle_filled(*last, 2.5, color);
     }
 }
 
@@ -300,17 +356,13 @@ fn draw_models_panel(app: &mut EnifApp, ui: &mut Ui) {
     let (cap, _) = ui.allocate_exact_size(vec2(w, 14.0), Sense::hover());
     let painter = ui.painter();
     if total > 0 {
-        let left = format!(
-            "GPU memory  {} of {}",
-            format_bytes(used.max(slot_sum)),
-            format_bytes(total)
-        );
+        // Totals are in the GPU memory tile; this row only names what fills the bar.
         painter.text(
             cap.left_center(),
             Align2::LEFT_CENTER,
-            left,
+            "Planned VRAM per loaded model",
             regular_font(type_scale::CAPTION),
-            pal.text_2,
+            pal.text_3,
         );
         let mut rx = cap.right();
         let free_txt = format!("{} free", format_bytes(free));
@@ -441,8 +493,7 @@ fn draw_models_panel(app: &mut EnifApp, ui: &mut Ui) {
                     let running_txt = format!("{running} running");
                     let (status_col, status_txt) = match &slot.status {
                         SlotStatus::Ready
-                            if sched
-                                .is_some_and(|m| m.phase == enif_runtime::ModelPhase::Draining) =>
+                            if sched.is_some_and(|m| m.phase == ModelPhase::Draining) =>
                         {
                             (pal.amber, "Finishing")
                         }
@@ -465,19 +516,19 @@ fn draw_models_panel(app: &mut EnifApp, ui: &mut Ui) {
                     let size_txt = format_bytes(slot.estimated_vram_bytes);
                     let backend_txt = slot.backend.short_name().to_uppercase();
                     let candidates = [
-                        format!("{size_txt}  ·  {backend_txt}  ·  :{}", slot.port),
-                        format!("{size_txt}  ·  {backend_txt}"),
+                        format!("{size_txt}    {backend_txt} on port {}", slot.port),
+                        format!("{size_txt}    {backend_txt}"),
                         size_txt.clone(),
                     ];
                     let mut mg = painter.layout_no_wrap(
                         candidates[2].clone(),
-                        mono_font(type_scale::CAPTION),
+                        regular_font(type_scale::CAPTION),
                         pal.text_3,
                     );
                     for cand in &candidates {
                         let g = painter.layout_no_wrap(
                             cand.clone(),
-                            mono_font(type_scale::CAPTION),
+                            regular_font(type_scale::CAPTION),
                             pal.text_3,
                         );
                         if text_w - g.size().x - 16.0 >= natural {
@@ -678,115 +729,129 @@ fn preset_pills(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Throughput chart
+// Connect: endpoint, access, client snippet; network settings folded away
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn draw_throughput_panel(app: &EnifApp, ui: &mut Ui) {
+fn draw_connect_panel(app: &mut EnifApp, ui: &mut Ui) {
     let pal = p();
-    let series: Vec<&RequestLogEntry> = app
-        .request_logs
-        .iter()
-        .rev()
-        .filter(|l| l.tokens_per_sec.is_some())
-        .collect();
-    let values: Vec<f64> = series.iter().filter_map(|l| l.tokens_per_sec).collect();
-    let bars: Vec<f64> = series
-        .iter()
-        .map(|l| l.completion_tokens.unwrap_or(0) as f64)
-        .collect();
-
-    ui.allocate_ui_with_layout(
-        vec2(ui.available_width(), 22.0),
-        Layout::left_to_right(Align::Center),
-        |ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            ui.label(semibold("Throughput", type_scale::TITLE - 1.0, pal.text));
-            ui.label(regular(
-                "generation speed per request",
-                type_scale::LABEL,
-                pal.text_3,
-            ));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                legend(ui, "completion tokens", alpha(pal.text_2, 0.45), true);
-                ui.add_space(8.0);
-                legend(ui, "tok/s", pal.accent, false);
-            });
-        },
-    );
-    ui.add_space(8.0);
-    let fmt_time = |l: Option<&&RequestLogEntry>| {
-        l.map(|e| {
-            e.timestamp
-                .with_timezone(&chrono::Local)
-                .format("%H:%M:%S")
-                .to_string()
-        })
-        .unwrap_or_default()
-    };
-    let first = fmt_time(series.first());
-    let last = fmt_time(series.last());
-    let size = vec2(ui.available_width(), ui.available_height());
-    area_chart(
+    let settings_open = app.show_server_settings;
+    panel_header(
         ui,
-        size,
-        &ChartData {
-            values: &values,
-            bars: &bars,
-            color: pal.accent,
-            bar_color: pal.text_2,
-            unit: "tok/s",
-            x_labels: (&first, &last),
+        if settings_open {
+            "Server settings"
+        } else {
+            "Connect"
+        },
+        None,
+        |ui| {
+            let (icon, label) = if settings_open {
+                (IconKind::Close, "Done")
+            } else {
+                (IconKind::Sliders, "Server settings")
+            };
+            if button_sm(ui, Btn::Ghost, Some(icon), label).clicked() {
+                app.show_server_settings = !settings_open;
+            }
         },
     );
-}
-
-fn legend(ui: &mut Ui, label: &str, color: Color32, block: bool) {
-    let pal = p();
-    ui.label(regular(label, type_scale::CAPTION, pal.text_3));
-    let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
-    if block {
-        ui.painter().rect_filled(
-            Rect::from_center_size(r.center(), vec2(6.0, 10.0)),
-            CornerRadius::same(1),
-            color,
-        );
-    } else {
-        ui.painter()
-            .line_segment([r.left_center(), r.right_center()], Stroke::new(2.0, color));
+    ui.add_space(10.0);
+    if settings_open {
+        draw_server_settings(app, ui);
+        return;
     }
-}
 
-// ─────────────────────────────────────────────────────────────────────────────
-// API gateway
-// ─────────────────────────────────────────────────────────────────────────────
-
-fn draw_gateway_panel(app: &mut EnifApp, ui: &mut Ui) {
-    let pal = p();
-    panel_header(ui, "API gateway", None, |ui| {
-        if button_sm(
-            ui,
-            Btn::Secondary,
-            Some(IconKind::Refresh),
-            "Apply & restart",
-        )
-        .on_hover_text("Save network settings and restart the server")
-        .clicked()
-        {
-            app.save_and_restart_server();
+    // Endpoint with copy, or the start action when the gateway is down.
+    let endpoint = app.active_endpoint_v1();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if app.server_running {
+            let w = ui.available_width() - 86.0;
+            let (r, _) = ui.allocate_exact_size(vec2(w, metrics::CONTROL_H), Sense::hover());
+            ui.painter().rect(
+                r,
+                CornerRadius::same(metrics::CONTROL_RADIUS),
+                pal.input,
+                Stroke::new(1.0, pal.line),
+                StrokeKind::Inside,
+            );
+            paint_text_fit(
+                ui.painter(),
+                pos2(r.left() + 10.0, r.center().y),
+                Align2::LEFT_CENTER,
+                &endpoint,
+                mono_font(type_scale::LABEL),
+                pal.text,
+                w - 20.0,
+            );
+            copy_button(ui, "connect_endpoint", &endpoint, "Copy", Btn::Secondary);
+        } else {
+            if button(ui, Btn::Primary, Some(IconKind::Play), "Start server").clicked() {
+                app.server_error = None;
+                app.send(BackendCommand::StartServer(app.config.clone()));
+            }
+            if let Some(err) = &app.server_error {
+                ui.label(regular(err, type_scale::LABEL, pal.red));
+            }
         }
     });
-    ui.add_space(12.0);
-    ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
+    ui.add_space(8.0);
 
-    // Row 1: bind + port.
+    // Who can reach it, in plain words.
+    let keyed = app
+        .config
+        .server
+        .api_key
+        .as_deref()
+        .is_some_and(|k| !k.trim().is_empty());
+    let lan = app.config.server.host == "0.0.0.0";
+    let facts: [(Color32, &str); 2] = [
+        if lan {
+            (pal.amber, "Reachable from your network")
+        } else {
+            (pal.green, "Only this computer can connect")
+        },
+        if keyed {
+            (pal.green, "API key required")
+        } else {
+            (pal.text_3, "No API key required")
+        },
+    ];
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 16.0;
+        for (color, text) in facts {
+            let g = text_galley(ui, text, regular_font(type_scale::LABEL), pal.text_2);
+            let (r, _) = ui.allocate_exact_size(vec2(g.size().x + 12.0, 18.0), Sense::hover());
+            status_dot(
+                ui.painter(),
+                pos2(r.left() + 3.5, r.center().y),
+                color,
+                None,
+            );
+            ui.painter().galley(
+                pos2(r.left() + 12.0, r.center().y - g.size().y / 2.0),
+                g,
+                pal.text_2,
+            );
+        }
+    });
+    ui.add_space(10.0);
+
+    let code_rect = Rect::from_min_max(ui.cursor().min, ui.max_rect().max);
+    ui.advance_cursor_after_rect(code_rect);
+    draw_code_block(app, ui, code_rect);
+}
+
+fn draw_server_settings(app: &mut EnifApp, ui: &mut Ui) {
+    let pal = p();
+    ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
+
     ui.horizontal(|ui| {
         let mut is_lan = app.config.server.host == "0.0.0.0";
         if segmented_h(
             ui,
             "bind",
             &mut is_lan,
-            &[(false, "Localhost"), (true, "LAN  0.0.0.0")],
+            &[(false, "This computer"), (true, "Network")],
             metrics::CONTROL_H,
         ) {
             app.config.server.host = if is_lan { "0.0.0.0" } else { "127.0.0.1" }.to_string();
@@ -804,27 +869,33 @@ fn draw_gateway_panel(app: &mut EnifApp, ui: &mut Ui) {
         });
     });
 
-    // Row 2: CORS + JIT.
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 18.0;
-        if toggle(ui, &mut app.config.server.cors_enabled, "CORS")
-            .on_hover_text("Allow browser clients from any origin")
-            .changed()
+        if toggle(
+            ui,
+            &mut app.config.server.jit_load,
+            "Load models on request",
+        )
+        .on_hover_text("Load a local model automatically when the API asks for it")
+        .changed()
         {
             app.save_config();
         }
-        if toggle(ui, &mut app.config.server.jit_load, "Load on request")
-            .on_hover_text("Load a local model automatically when the API asks for it")
-            .changed()
+        if toggle(
+            ui,
+            &mut app.config.server.cors_enabled,
+            "Allow browser apps (CORS)",
+        )
+        .on_hover_text("Allow browser clients from any origin")
+        .changed()
         {
             app.save_config();
         }
     });
 
-    // Row 3: idle unload.
     ui.horizontal(|ui| {
         ui.label(regular(
-            "Unload when idle",
+            "Unload idle models after",
             type_scale::LABEL + 0.5,
             pal.text_2,
         ));
@@ -834,7 +905,12 @@ fn draw_gateway_panel(app: &mut EnifApp, ui: &mut Ui) {
                 ui,
                 "ttl",
                 &mut ttl,
-                &[(0, "Never"), (300, "5m"), (1800, "30m"), (3600, "1h")],
+                &[
+                    (0, "Never"),
+                    (300, "5 min"),
+                    (1800, "30 min"),
+                    (3600, "1 h"),
+                ],
                 metrics::CONTROL_H_SM,
             ) {
                 app.config.server.idle_ttl_secs = ttl;
@@ -843,7 +919,6 @@ fn draw_gateway_panel(app: &mut EnifApp, ui: &mut Ui) {
         });
     });
 
-    // Row 4: API key.
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let w = ui.available_width() - 36.0;
@@ -851,7 +926,7 @@ fn draw_gateway_panel(app: &mut EnifApp, ui: &mut Ui) {
         if text_field(
             ui,
             key,
-            "Bearer key (open access when empty)",
+            "API key (leave empty for open access)",
             w,
             FieldOpts {
                 password: !app.show_api_key,
@@ -874,10 +949,23 @@ fn draw_gateway_panel(app: &mut EnifApp, ui: &mut Ui) {
         }
     });
 
-    ui.add_space(6.0);
-    let code_rect = Rect::from_min_max(ui.cursor().min, ui.max_rect().max);
-    ui.advance_cursor_after_rect(code_rect);
-    draw_code_block(app, ui, code_rect);
+    ui.add_space(4.0);
+    ui.label(regular(
+        "Address and port changes apply after a restart. Running requests are cut off.",
+        type_scale::CAPTION,
+        pal.text_3,
+    ));
+    if button(
+        ui,
+        Btn::Primary,
+        Some(IconKind::Refresh),
+        "Save and restart server",
+    )
+    .clicked()
+    {
+        app.save_and_restart_server();
+        app.show_server_settings = false;
+    }
 }
 
 fn draw_code_block(app: &mut EnifApp, ui: &mut Ui, rect: Rect) {
@@ -1022,7 +1110,7 @@ const COLS: [Col; 7] = [
         right: false,
     },
     Col {
-        title: "TTFT",
+        title: "First token",
         width: 62.0,
         right: true,
     },
@@ -1163,8 +1251,8 @@ fn draw_inspector(app: &mut EnifApp, ui: &mut Ui) {
         painter.text(
             pos,
             align,
-            c.title.to_uppercase(),
-            semibold_font(type_scale::OVERLINE),
+            c.title,
+            regular_font(type_scale::LABEL),
             pal.text_3,
         );
     }

@@ -501,10 +501,9 @@ pub fn mono(text: impl Into<String>, size: f32, color: Color32) -> RichText {
     RichText::new(text).font(mono_font(size)).color(color)
 }
 
-/// Small uppercase tracking label used for section overlines and column headers.
+/// Small sentence-case label used for field groups and column headers.
 pub fn overline(text: impl Into<String>) -> RichText {
-    RichText::new(text.into().to_uppercase())
-        .font(semibold_font(type_scale::OVERLINE))
+    RichText::new(text)
+        .font(regular_font(type_scale::LABEL))
         .color(p().text_3)
-        .extra_letter_spacing(0.6)
 }
