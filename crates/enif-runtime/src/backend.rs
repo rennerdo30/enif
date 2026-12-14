@@ -1,6 +1,6 @@
 use enif_core::{
-    BackendPreference, KvCacheQuant, LoadPreset, LocalModel, MoeOffloadAction, MoePlan, SplitMode,
-    moe_layer_split, resolve_moe_plan,
+    BackendPreference, KvCacheQuant, LoadPreset, LocalModel, MoeOffloadAction, MoePlan,
+    SpeculativeMode, SplitMode, moe_layer_split, resolve_moe_plan,
 };
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -22,6 +22,30 @@ pub trait InferenceBackend: Send + Sync {
         available_vram_bytes: u64,
         available_ram_bytes: u64,
     ) -> LaunchSpec;
+}
+
+/// `llama-server` arguments for multi-token-prediction speculative decoding, if the preset asks
+/// for it and the model has a draft file (`mtp-*.gguf`) or MTP heads inside the model.
+pub fn speculative_args(model: &LocalModel, preset: &LoadPreset) -> Vec<String> {
+    if preset.speculative == SpeculativeMode::Off {
+        return Vec::new();
+    }
+    let mut args = Vec::new();
+    if let Some(draft) = &model.draft_path {
+        args.extend(["-md".to_string(), draft.to_string_lossy().to_string()]);
+    } else if !model
+        .metadata
+        .as_ref()
+        .and_then(|m| m.nextn_predict_layers)
+        .is_some_and(|n| n > 0)
+    {
+        return Vec::new();
+    }
+    args.extend(["--spec-type".to_string(), "draft-mtp".to_string()]);
+    if let Some(n) = preset.spec_draft_max {
+        args.extend(["--spec-draft-n-max".to_string(), n.max(1).to_string()]);
+    }
+    args
 }
 
 #[derive(Debug, Clone)]
@@ -77,10 +101,39 @@ impl InferenceBackend for LlamaServerBackend {
             preset.batch_size.max(64).to_string(),
             "-ub".to_string(),
             preset.ubatch_size.max(32).to_string(),
-            "-np".to_string(),
-            preset.parallel_slots.max(1).to_string(),
             "--metrics".to_string(),
         ];
+
+        // `-np` only when set: left alone, llama.cpp picks the slot count and shares one KV cache.
+        // Speculative decoding runs with a single slot.
+        let speculative = speculative_args(model, preset);
+        if !speculative.is_empty() {
+            args.extend(["-np".to_string(), "1".to_string()]);
+            args.extend(speculative);
+        } else if let Some(slots) = preset.parallel_slots {
+            args.extend(["-np".to_string(), slots.max(1).to_string()]);
+        }
+        if preset.kv_unified {
+            args.push("--kv-unified".to_string());
+        }
+        for (flag, value) in [
+            ("--temp", preset.temperature.map(|v| v.to_string())),
+            ("--top-p", preset.top_p.map(|v| v.to_string())),
+            ("--top-k", preset.top_k.map(|v| v.to_string())),
+            ("--min-p", preset.min_p.map(|v| v.to_string())),
+            (
+                "--presence-penalty",
+                preset.presence_penalty.map(|v| v.to_string()),
+            ),
+            (
+                "--repeat-penalty",
+                preset.repeat_penalty.map(|v| v.to_string()),
+            ),
+        ] {
+            if let Some(value) = value {
+                args.extend([flag.to_string(), value]);
+            }
+        }
 
         let ngl = if self.backend == BackendPreference::Cpu {
             0
@@ -235,6 +288,7 @@ mod tests {
             mmproj_bytes: 0,
             draft_path: None,
             draft_bytes: 0,
+            variant_of: None,
             source_repo: None,
         };
         let preset = LoadPreset {
@@ -303,6 +357,7 @@ mod tests {
                 sliding_window_pattern: None,
                 kv_lora_rank: None,
                 rope_dimension_count: None,
+                nextn_predict_layers: None,
                 tensor_summary: None,
                 tensors: Vec::new(),
             }),
@@ -310,6 +365,7 @@ mod tests {
             mmproj_bytes: 0,
             draft_path: None,
             draft_bytes: 0,
+            variant_of: None,
             source_repo: None,
         };
 

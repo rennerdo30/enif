@@ -46,6 +46,9 @@ pub struct LocalModel {
     pub draft_path: Option<PathBuf>,
     #[serde(default)]
     pub draft_bytes: u64,
+    /// For model variants: the id of the model file this configuration is based on.
+    #[serde(default)]
+    pub variant_of: Option<String>,
 }
 
 impl LocalModel {
@@ -112,6 +115,43 @@ pub fn is_auxiliary_gguf_filename(file_name: &str) -> bool {
         || stem.starts_with("vocab_")
         || stem.ends_with("-vocab")
         || stem.ends_with("_vocab")
+}
+
+/// Adds the configured variants (named load configurations of a model file) as models of
+/// their own. Variants of missing models and ids that clash with a real model are skipped.
+pub fn with_variants(
+    mut models: Vec<LocalModel>,
+    variants: &[crate::config::ModelVariant],
+) -> Vec<LocalModel> {
+    let mut extra = Vec::new();
+    for v in variants {
+        let id = v.id.trim();
+        if id.is_empty()
+            || models
+                .iter()
+                .chain(extra.iter())
+                .any(|m: &LocalModel| m.id == id)
+        {
+            continue;
+        }
+        if let Some(base) = models
+            .iter()
+            .find(|m| m.id == v.model && m.variant_of.is_none())
+        {
+            let mut variant = base.clone();
+            variant.id = id.to_string();
+            variant.display_name = v
+                .display_name
+                .clone()
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| id.to_string());
+            variant.variant_of = Some(base.id.clone());
+            extra.push(variant);
+        }
+    }
+    models.extend(extra);
+    models.sort_by_key(|a| a.id.to_ascii_lowercase());
+    models
 }
 
 /// `mtp-*.gguf` style draft files (multi-token prediction heads for speculative decoding).
@@ -287,6 +327,7 @@ pub fn scan_model_directories(dirs: &[PathBuf]) -> Vec<LocalModel> {
             metadata,
             mmproj_bytes: file_len(mmproj_path.as_ref()),
             draft_bytes: file_len(draft_path.as_ref()),
+            variant_of: None,
             mmproj_path,
             draft_path,
             source_repo,
@@ -361,6 +402,7 @@ pub fn import_local_gguf(
         mmproj_bytes: 0,
         draft_path: None,
         draft_bytes: 0,
+        variant_of: None,
         source_repo: None,
     })
 }
@@ -481,6 +523,39 @@ mod tests {
         assert!(
             models[0].draft_path.is_some(),
             "mtp file next to the model is the draft"
+        );
+    }
+
+    #[test]
+    fn variants_become_models_of_their_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("Base-Q8_0.gguf"), b"weights").unwrap();
+        let models = scan_model_directories(&[tmp.path().to_path_buf()]);
+        let variants = vec![
+            crate::config::ModelVariant {
+                id: "Base-Q8_0-MoECache".into(),
+                model: "Base-Q8_0".into(),
+                display_name: Some("Base (MoE cache)".into()),
+            },
+            crate::config::ModelVariant {
+                id: "Base-Q8_0".into(),
+                model: "Base-Q8_0".into(),
+                display_name: None,
+            },
+            crate::config::ModelVariant {
+                id: "orphan".into(),
+                model: "missing".into(),
+                display_name: None,
+            },
+        ];
+        let all = with_variants(models, &variants);
+        assert_eq!(all.len(), 2, "clashing and orphaned variants are skipped");
+        let v = all.iter().find(|m| m.id == "Base-Q8_0-MoECache").unwrap();
+        assert_eq!(v.variant_of.as_deref(), Some("Base-Q8_0"));
+        assert_eq!(v.display_name, "Base (MoE cache)");
+        assert_eq!(
+            v.path,
+            all.iter().find(|m| m.id == "Base-Q8_0").unwrap().path
         );
     }
 

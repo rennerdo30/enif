@@ -73,6 +73,8 @@ export interface LocalModel {
   quant: string | null
   metadata: GgufMetadata | null
   mmproj_path: string | null
+  draft_path?: string | null
+  variant_of?: string | null
   source_repo: string | null
 }
 
@@ -93,7 +95,17 @@ export interface LoadPreset {
   split_mode: SplitMode
   tensor_split: string | null
   embeddings: boolean
-  parallel_slots: number
+  parallel_slots: number | null
+  kv_unified?: boolean
+  speculative?: 'off' | 'mtp'
+  spec_draft_max?: number | null
+  temperature?: number | null
+  top_p?: number | null
+  top_k?: number | null
+  min_p?: number | null
+  presence_penalty?: number | null
+  repeat_penalty?: number | null
+  context_warning_above?: number | null
   moe_offload: MoeOffloadMode
   moe_cpu_layers: number | null
   moe_cache_mib: number | null

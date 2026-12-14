@@ -134,6 +134,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
                 sliding_window_pattern: None,
                 kv_lora_rank: None,
                 rope_dimension_count: None,
+                nextn_predict_layers: None,
                 tensor_summary: None,
                 tensors: Vec::new(),
             }),
@@ -141,6 +142,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             mmproj_bytes: 0,
             draft_path: None,
             draft_bytes: 0,
+            variant_of: None,
             source_repo: Some("bartowski/Qwen2.5-Coder-14B-Instruct-GGUF".into()),
         },
         LocalModel {
@@ -188,6 +190,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
                 sliding_window_pattern: None,
                 kv_lora_rank: None,
                 rope_dimension_count: None,
+                nextn_predict_layers: None,
                 tensor_summary: None,
                 tensors: Vec::new(),
             }),
@@ -195,6 +198,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             mmproj_bytes: 0,
             draft_path: None,
             draft_bytes: 0,
+            variant_of: None,
             source_repo: Some("nomic-ai/nomic-embed-text-v1.5-GGUF".into()),
         },
         LocalModel {
@@ -245,6 +249,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
                 sliding_window_pattern: None,
                 kv_lora_rank: None,
                 rope_dimension_count: None,
+                nextn_predict_layers: None,
                 tensor_summary: None,
                 tensors: Vec::new(),
             }),
@@ -252,6 +257,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             mmproj_bytes: 0,
             draft_path: None,
             draft_bytes: 0,
+            variant_of: None,
             source_repo: Some("bartowski/Llama-3.3-70B-Instruct-GGUF".into()),
         },
         LocalModel {
@@ -306,6 +312,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
                 sliding_window_pattern: None,
                 kv_lora_rank: None,
                 rope_dimension_count: None,
+                nextn_predict_layers: None,
                 tensor_summary: None,
                 tensors: Vec::new(),
             }),
@@ -313,6 +320,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             mmproj_bytes: 0,
             draft_path: None,
             draft_bytes: 0,
+            variant_of: None,
             source_repo: Some("unsloth/Qwen4-35B-A3B-GGUF".into()),
         },
     ];

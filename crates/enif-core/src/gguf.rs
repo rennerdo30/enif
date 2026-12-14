@@ -81,6 +81,9 @@ pub struct GgufMetadata {
     pub kv_lora_rank: Option<u32>,
     #[serde(default)]
     pub rope_dimension_count: Option<u32>,
+    /// Multi-token-prediction (NextN) layers inside the model file, usable for speculative decoding.
+    #[serde(default)]
+    pub nextn_predict_layers: Option<u32>,
     /// Sizes derived from the tensor table.
     #[serde(default)]
     pub tensor_summary: Option<TensorSummary>,
@@ -436,6 +439,7 @@ pub fn parse_gguf_reader<R: Read>(reader: &mut R) -> Result<GgufMetadata, GgufEr
         None => None,
     };
     let kv_lora_rank = arch_get("attention.kv_lora_rank").and_then(ScalarValue::as_u32);
+    let nextn_predict_layers = arch_get("nextn_predict_layers").and_then(ScalarValue::as_u32);
     let rope_dimension_count = arch_get("rope.dimension_count").and_then(ScalarValue::as_u32);
     let feed_forward_length = arch_get("feed_forward_length").and_then(ScalarValue::as_u32);
     let attention_key_length = arch_get("attention.key_length").and_then(ScalarValue::as_u32);
@@ -538,6 +542,7 @@ pub fn parse_gguf_reader<R: Read>(reader: &mut R) -> Result<GgufMetadata, GgufEr
         sliding_window_pattern,
         kv_lora_rank,
         rope_dimension_count,
+        nextn_predict_layers,
         tensor_summary,
         tensors,
     })
@@ -568,6 +573,7 @@ fn is_interesting_key(key: &str) -> bool {
         || key.ends_with(".attention.sliding_window_pattern")
         || key.ends_with(".attention.kv_lora_rank")
         || key.ends_with(".rope.dimension_count")
+        || key.ends_with(".nextn_predict_layers")
 }
 
 #[allow(clippy::too_many_arguments)]

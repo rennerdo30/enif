@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use enif_core::{
-    AppConfig, BackendPreference, LoadPreset, LocalModel, import_local_gguf, scan_model_directories,
+    AppConfig, BackendPreference, LoadPreset, LocalModel, import_local_gguf,
+    scan_model_directories, with_variants,
 };
 use enif_hf::{
     DownloadManager, DownloadStatus, DownloadTaskInfo, HfClient, HfGgufOption, HfRepoSummary,
@@ -135,7 +136,10 @@ impl Controller {
     pub fn new(config: AppConfig, auth: Arc<AuthService>, options: ControllerOptions) -> Self {
         let mut monitor = HardwareMonitor::new();
         let hardware = monitor.snapshot();
-        let models = scan_model_directories(&config.all_model_dirs());
+        let models = with_variants(
+            scan_model_directories(&config.all_model_dirs()),
+            &config.model_variants,
+        );
         let downloads = DownloadManager::new(HfClient::new(config.hf_token.clone()));
         let mut state = ServerState::new(config, models, hardware, RuntimeManager::new(), auth);
         if options.persist_config {
@@ -143,6 +147,9 @@ impl Controller {
             state
                 .runtime
                 .set_learned_vram_store(enif_core::default_data_dir().join(LEARNED_VRAM_FILE));
+            if let Err(err) = state.auth.issue_local_token(&enif_core::default_data_dir()) {
+                tracing::warn!("Cannot write the local admin token: {err}");
+            }
         }
         let monitor = Arc::new(Mutex::new(monitor));
         {
@@ -456,10 +463,12 @@ impl Controller {
     }
 
     pub async fn rescan_models(&self) -> Vec<LocalModel> {
-        let dirs = self.config().await.all_model_dirs();
-        let models = tokio::task::spawn_blocking(move || scan_model_directories(&dirs))
+        let cfg = self.config().await;
+        let dirs = cfg.all_model_dirs();
+        let scanned = tokio::task::spawn_blocking(move || scan_model_directories(&dirs))
             .await
             .unwrap_or_default();
+        let models = with_variants(scanned, &cfg.model_variants);
         *self.state().models.write().await = models.clone();
         self.emit(ControlEvent::Models(models.clone()));
         models

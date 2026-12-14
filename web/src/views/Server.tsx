@@ -17,6 +17,7 @@ import {
   cx,
 } from '../components/ui'
 import { formatBytes, formatDuration, formatNumber, formatTime, t } from '../i18n'
+import { contextWarnings } from './Hardware'
 import { run, useAppData, useCan } from '../state'
 import type { ModelPhase, RequestLog, Slot } from '../types'
 
@@ -253,6 +254,11 @@ function SlotsCard() {
                       })}
                     </div>
                   )}
+                  {contextWarnings(slot.preset, snapshot.models.find((m) => m.id === slot.model_id)?.metadata?.context_length ?? null).map((w) => (
+                    <div key={w} className="mt-0.5 text-xs text-amber">
+                      {w}
+                    </div>
+                  ))}
                   {typeof slot.status === 'object' && <div className="mt-1 text-xs text-red">{slot.status.error}</div>}
                 </div>
                 <div className="hidden shrink-0 text-right text-xs sm:block">

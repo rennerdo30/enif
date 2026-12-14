@@ -293,13 +293,32 @@ async fn main() {
         .trim_end_matches('/')
         .to_string();
 
-    if let Err(err) = run(cli.command, config, &server_base, cli.api_key).await {
+    // Commands against a server on this machine can use its local admin token.
+    let api_key = cli.api_key.or_else(|| local_admin_token(&server_base));
+    if let Err(err) = run(cli.command, config, &server_base, api_key).await {
         eprintln!("error: {err}");
         std::process::exit(1);
     }
 }
 
 /// HTTP client for `/enif/*` control routes, authenticating with `--api-key` when given.
+/// The local admin token of a server running on this machine (same data directory).
+fn local_admin_token(server_base: &str) -> Option<String> {
+    let url = reqwest::Url::parse(server_base).ok()?;
+    let host = url.host_str()?.trim_matches(['[', ']']);
+    let local = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if !local {
+        return None;
+    }
+    std::fs::read_to_string(enif_core::default_data_dir().join(enif_server::auth::LOCAL_TOKEN_FILE))
+        .ok()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+}
+
 fn control_client(api_key: Option<&str>) -> Result<reqwest::Client, Box<dyn std::error::Error>> {
     let mut headers = reqwest::header::HeaderMap::new();
     if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {

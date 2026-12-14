@@ -248,7 +248,7 @@ fn compute_kv_and_overhead(
     preset: &LoadPreset,
 ) -> (Option<u32>, u64, u64) {
     let ctx = u64::from(preset.context_length.max(512));
-    let parallel = u64::from(preset.parallel_slots.max(1));
+    let parallel = u64::from(preset.effective_parallel_slots());
 
     let (layers, kv_cache_bytes) = if let Some(meta) = metadata {
         let layers = meta.block_count.unwrap_or(32);
@@ -617,6 +617,7 @@ mod tests {
             sliding_window_pattern: None,
             kv_lora_rank: None,
             rope_dimension_count: None,
+            nextn_predict_layers: None,
             tensor_summary: None,
             tensors: Vec::new(),
         }
@@ -636,9 +637,9 @@ mod tests {
         let full = kv_only(&dense, &preset);
 
         // The context is shared by all slots: more slots must not multiply the cache.
-        preset.parallel_slots = 4;
+        preset.parallel_slots = Some(4);
         assert_eq!(kv_only(&dense, &preset) / (16 * MIB), full / (16 * MIB));
-        preset.parallel_slots = 1;
+        preset.parallel_slots = Some(1);
 
         // Hybrid: one attention layer in four.
         let mut hybrid = dense.clone();

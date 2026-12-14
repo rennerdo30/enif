@@ -34,7 +34,7 @@ function useTargetOptions(): string[] {
 
 export function RoutingView() {
   const isAdmin = useCan('admin')
-  const saved = useQuery({ queryKey: PRESETS_KEY, queryFn: () => api.get<RoutePreset[]>('/api/presets') })
+  const saved = useQuery({ queryKey: PRESETS_KEY, queryFn: () => api.get<RoutePreset[]>('/api/routing/presets') })
   const [draft, setDraft] = useState<RoutePreset[] | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -51,7 +51,7 @@ export function RoutingView() {
     setBusy(true)
     setError(null)
     try {
-      await api.put('/api/presets', presets)
+      await api.put('/api/routing/presets', presets)
       await queryClient.invalidateQueries({ queryKey: PRESETS_KEY })
       setDraft(null)
     } catch (err) {

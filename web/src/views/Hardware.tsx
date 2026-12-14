@@ -90,6 +90,30 @@ function UsageRow({ used, total, unit, extra }: { used: number; total: number; u
   )
 }
 
+const DEFAULT_CONTEXT_WARNING = 65_536
+
+/** Warnings for a context length: beyond the model's trained length, or above the preset's own limit. */
+export function contextWarnings(preset: LoadPreset, trained: number | null): string[] {
+  const out: string[] = []
+  if (trained && preset.context_length > trained && preset.rope_scaling === 'none') {
+    out.push(t('preset.beyondTrained', { trained: formatNumber(trained, 0) }))
+  }
+  if (preset.context_warning_above != null && preset.context_length > preset.context_warning_above) {
+    out.push(t('preset.aboveWarning', { limit: formatNumber(preset.context_warning_above, 0) }))
+  }
+  return out
+}
+
+/** Default sampling a preset can set (requests may still override them). */
+const SAMPLING_FIELDS = [
+  { key: 'temperature', label: 'preset.temperature' },
+  { key: 'top_p', label: 'preset.topP' },
+  { key: 'top_k', label: 'preset.topK' },
+  { key: 'min_p', label: 'preset.minP' },
+  { key: 'presence_penalty', label: 'preset.presencePenalty' },
+  { key: 'repeat_penalty', label: 'preset.repeatPenalty' },
+] as const
+
 function RuntimeCard() {
   const { snapshot, config } = useAppData()
   const isAdmin = useCan('admin')
@@ -278,6 +302,26 @@ function PresetStudio() {
               options={CONTEXT_PRESETS.map((c) => ({ value: c, label: `${c / 1024}K` }))}
             />
             <NumberInput className="w-28" ariaLabel={t('preset.context')} value={preset.context_length} min={512} max={MAX_CONTEXT} onChange={(v) => set('context_length', v)} />
+            {contextWarnings(preset, model?.metadata?.context_length ?? null).map((w) => (
+              <span key={w} className="basis-full text-xs text-amber">{w}</span>
+            ))}
+          </Row>
+          <Row label={t('preset.contextWarning')} hint={t('preset.contextWarningHint')}>
+            <Toggle
+              checked={preset.context_warning_above != null}
+              onChange={(on) => set('context_warning_above', on ? Math.min(preset.context_length, DEFAULT_CONTEXT_WARNING) : null)}
+              label={t('preset.contextWarningOn')}
+            />
+            {preset.context_warning_above != null && (
+              <NumberInput
+                className="w-28"
+                ariaLabel={t('preset.contextWarning')}
+                value={preset.context_warning_above}
+                min={512}
+                max={MAX_CONTEXT}
+                onChange={(v) => set('context_warning_above', v)}
+              />
+            )}
           </Row>
           <Row label={t('preset.flashAttention')}>
             <Toggle checked={preset.flash_attention} onChange={(v) => set('flash_attention', v)} label={t('preset.flashAttentionHint')} />
@@ -350,7 +394,42 @@ function PresetStudio() {
             />
           </Row>
           <Row label={t('preset.parallel')} hint={t('preset.parallelHint')}>
-            <NumberInput className="w-20" ariaLabel={t('preset.parallel')} value={preset.parallel_slots} min={1} max={64} onChange={(v) => set('parallel_slots', v)} />
+            <Toggle checked={preset.parallel_slots == null} onChange={(auto) => set('parallel_slots', auto ? null : 1)} label={t('preset.auto')} />
+            {preset.parallel_slots != null && (
+              <NumberInput className="w-20" ariaLabel={t('preset.parallel')} value={preset.parallel_slots} min={1} max={64} onChange={(v) => set('parallel_slots', v)} />
+            )}
+            <Toggle checked={preset.kv_unified ?? false} onChange={(v) => set('kv_unified', v)} label={t('preset.kvUnified')} />
+          </Row>
+          <Row label={t('preset.speculative')} hint={t('preset.speculativeHint')}>
+            <Toggle
+              checked={(preset.speculative ?? 'off') === 'mtp'}
+              onChange={(on) => set('speculative', on ? 'mtp' : 'off')}
+              label={t('preset.mtp')}
+            />
+            {preset.speculative === 'mtp' && (
+              <>
+                <span className="text-xs text-text-3">{t('preset.draftMax')}</span>
+                <NumberInput className="w-16" ariaLabel={t('preset.draftMax')} value={preset.spec_draft_max ?? 3} min={1} max={16} onChange={(v) => set('spec_draft_max', v)} />
+              </>
+            )}
+          </Row>
+          <Row label={t('preset.sampling')} hint={t('preset.samplingHint')}>
+            {SAMPLING_FIELDS.map((f) => (
+              <label key={f.key} className="flex items-center gap-1.5 text-xs text-text-3">
+                {t(f.label)}
+                <TextInput
+                  className="w-16 font-mono"
+                  inputMode="decimal"
+                  placeholder="–"
+                  value={preset[f.key] == null ? '' : String(preset[f.key])}
+                  onChange={(e) => {
+                    const v = e.target.value.trim()
+                    const n = Number(v)
+                    set(f.key, v === '' || Number.isNaN(n) ? null : n)
+                  }}
+                />
+              </label>
+            ))}
           </Row>
           <Row label={t('preset.moeCache')}>
             <Toggle checked={preset.moe_cache_mib == null} onChange={(auto) => set('moe_cache_mib', auto ? null : 0)} label={t('preset.auto')} />

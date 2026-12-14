@@ -80,7 +80,9 @@ pub fn routes(controller: Controller) -> Router {
             "/api/providers/{name}",
             patch(update_provider).delete(remove_provider),
         )
-        .route("/api/presets", get(list_presets).put(save_presets))
+        .route("/api/routing/presets", get(list_presets).put(save_presets))
+        .route("/api/variants", post(add_variant))
+        .route("/api/variants/{*id}", delete(remove_variant))
         .route("/api/cluster/nodes", post(add_node))
         .route(
             "/api/cluster/nodes/{name}",
@@ -1661,5 +1663,97 @@ async fn save_presets(
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     tracing::info!("'{}' saved routing presets", p.username);
+    Ok(ok())
+}
+
+// ---------------------------------------------------------------------------
+// Model variants
+// ---------------------------------------------------------------------------
+
+const MAX_VARIANT_ID_CHARS: usize = 120;
+
+fn valid_variant_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.chars().count() <= MAX_VARIANT_ID_CHARS
+        && id
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '+'))
+}
+
+#[derive(Deserialize)]
+struct VariantRequest {
+    id: String,
+    /// Model the variant is based on.
+    model: String,
+    #[serde(default)]
+    display_name: Option<String>,
+}
+
+async fn add_variant(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Json(req): Json<VariantRequest>,
+) -> ApiResult<Json<Value>> {
+    p.require(Role::Admin)?;
+    let id = req.id.trim().to_string();
+    if !valid_variant_id(&id) {
+        return Err(ApiError::bad_request(
+            "Variant names use letters, digits and - _ . / : + (up to 120 characters)",
+        ));
+    }
+    let models = c.state().models.read().await.clone();
+    let base = models
+        .iter()
+        .find(|m| m.id == req.model && m.variant_of.is_none())
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Base model not found"))?;
+    if models.iter().any(|m| m.id.eq_ignore_ascii_case(&id)) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            format!("A model named '{id}' already exists"),
+        ));
+    }
+    let mut cfg = c.config().await;
+    // The variant starts as a copy of the base model's load settings.
+    let preset = cfg.preset_for(&base.id);
+    cfg.model_presets.insert(id.clone(), preset);
+    cfg.model_variants.push(enif_core::ModelVariant {
+        id: id.clone(),
+        model: base.id.clone(),
+        display_name: req
+            .display_name
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty()),
+    });
+    c.update_config(cfg)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    c.rescan_models().await;
+    tracing::info!(
+        "'{}' added model variant '{id}' of '{}'",
+        p.username,
+        req.model
+    );
+    Ok(ok())
+}
+
+async fn remove_variant(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    p.require(Role::Admin)?;
+    let mut cfg = c.config().await;
+    let before = cfg.model_variants.len();
+    cfg.model_variants.retain(|v| v.id != id);
+    if cfg.model_variants.len() == before {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "Variant not found"));
+    }
+    cfg.model_presets.remove(&id);
+    c.update_config(cfg)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let _ = c.state().scheduler.unload(&id).await;
+    c.rescan_models().await;
+    tracing::info!("'{}' removed model variant '{id}'", p.username);
     Ok(ok())
 }

@@ -846,12 +846,17 @@ fn find_local_model<'a>(models: &'a [LocalModel], query: &str) -> Option<&'a Loc
                 .find(|m| m.display_name.eq_ignore_ascii_case(q))
         })
         .or_else(|| {
+            // A partial name only counts when exactly one model matches; otherwise a typo
+            // could silently pick a different model with an overlapping name.
             let q_lower = q.to_ascii_lowercase();
-            models
+            let mut matches = models
                 .iter()
-                .find(|m| m.id.to_ascii_lowercase().contains(&q_lower))
+                .filter(|m| m.id.to_ascii_lowercase().contains(&q_lower));
+            let first = matches.next()?;
+            matches.next().is_none().then_some(first)
         })
 }
+
 
 fn openai_error(status: StatusCode, message: &str, err_type: &str) -> Response {
     (
@@ -891,5 +896,52 @@ pub(crate) fn truncate_preview(s: &str, max_chars: usize) -> String {
         let mut out: String = clean.chars().take(max_chars).collect();
         out.push('…');
         out
+    }
+}
+
+#[cfg(test)]
+mod lookup_tests {
+    use super::*;
+
+    fn model(id: &str) -> LocalModel {
+        LocalModel {
+            id: id.into(),
+            display_name: id.into(),
+            path: std::path::PathBuf::from(format!("{id}.gguf")),
+            shard_paths: Vec::new(),
+            total_bytes: 0,
+            modified_at: None,
+            quant: None,
+            metadata: None,
+            mmproj_path: None,
+            mmproj_bytes: 0,
+            draft_path: None,
+            draft_bytes: 0,
+            variant_of: None,
+            source_repo: None,
+        }
+    }
+
+    #[test]
+    fn partial_names_only_match_when_unambiguous() {
+        let models = vec![
+            model("Qwen3.8-Flash-Next-UD-Q3_K_XL"),
+            model("Qwen3.8-Flash-Next-UD-Q3_K_XL-MoECache"),
+            model("gemma-4-26b"),
+        ];
+        assert_eq!(
+            find_local_model(&models, "Qwen3.8-Flash-Next-UD-Q3_K_XL")
+                .unwrap()
+                .id,
+            "Qwen3.8-Flash-Next-UD-Q3_K_XL"
+        );
+        assert_eq!(
+            find_local_model(&models, "gemma").unwrap().id,
+            "gemma-4-26b"
+        );
+        assert!(
+            find_local_model(&models, "Flash-Next").is_none(),
+            "two models contain it"
+        );
     }
 }

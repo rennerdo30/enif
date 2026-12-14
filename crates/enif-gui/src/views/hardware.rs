@@ -727,19 +727,22 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
         (
             "Parallel slots",
             Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
-                stepper_u32(
-                    ui,
-                    "parallel",
-                    &mut preset.parallel_slots,
-                    (1, 16),
-                    1,
-                    "",
-                    104.0,
-                );
+                // Auto leaves `-np` to llama.cpp, which then shares one KV cache between slots.
+                let mut auto = preset.parallel_slots.is_none();
+                if toggle(ui, &mut auto, "Auto").changed() {
+                    preset.parallel_slots = if auto { None } else { Some(1) };
+                }
+                if let Some(slots) = preset.parallel_slots.as_mut() {
+                    stepper_u32(ui, "parallel", slots, (1, 16), 1, "", 104.0);
+                }
                 ui.label(
-                    eframe::egui::RichText::new("concurrent requests per model")
-                        .font(regular_font(type_scale::LABEL))
-                        .color(pal.text_3),
+                    eframe::egui::RichText::new(if preset.parallel_slots.is_none() {
+                        "llama.cpp decides (shared KV cache)"
+                    } else {
+                        "concurrent requests per model"
+                    })
+                    .font(regular_font(type_scale::LABEL))
+                    .color(pal.text_3),
                 );
             }),
         ),

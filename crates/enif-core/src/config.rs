@@ -215,6 +215,20 @@ impl MoeDirectIoMode {
     }
 }
 
+/// Speculative decoding policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeculativeMode {
+    #[default]
+    Off,
+    /// Use multi-token prediction when available: an `mtp-*.gguf` draft next to the model, or
+    /// MTP heads inside the model file. Runs with a single slot (`-np 1`).
+    Mtp,
+}
+
+/// Slots llama.cpp uses when `-np` is left to it (for planning).
+pub const AUTO_PARALLEL_SLOTS: u32 = 4;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LoadPreset {
@@ -250,8 +264,25 @@ pub struct LoadPreset {
     pub tensor_split: Option<String>,
     /// Enable embedding extraction endpoint (`--embeddings`).
     pub embeddings: bool,
-    /// Concurrent request slots inside `llama-server` (`-np`).
-    pub parallel_slots: u32,
+    /// Concurrent request slots inside `llama-server` (`-np`); `None` lets llama.cpp decide
+    /// (it then also shares one KV cache between the slots).
+    pub parallel_slots: Option<u32>,
+    /// One KV cache shared by all slots (`--kv-unified`): each request can use the whole context.
+    pub kv_unified: bool,
+    /// Speculative decoding with multi-token prediction (`--spec-type draft-mtp`).
+    pub speculative: SpeculativeMode,
+    /// Tokens drafted per step (`--spec-draft-n-max`); `None` = llama.cpp default.
+    pub spec_draft_max: Option<u32>,
+    /// Default sampling (requests can still override these).
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub top_k: Option<u32>,
+    pub min_p: Option<f32>,
+    pub presence_penalty: Option<f32>,
+    pub repeat_penalty: Option<f32>,
+    /// Warn when the context is set above this many tokens (known quality or speed problems of a
+    /// model or llama.cpp build beyond a length).
+    pub context_warning_above: Option<u32>,
     /// Mixture-of-Experts routed expert offload policy (`-cmoe` / `-ncmoe`).
     pub moe_offload: MoeOffloadMode,
     /// Number of leading MoE layers to offload to host when `moe_offload == FirstNLayers` (`-ncmoe N`).
@@ -265,6 +296,16 @@ pub struct LoadPreset {
     pub moe_direct_io: MoeDirectIoMode,
     /// Extra verbatim CLI arguments appended to `llama-server`.
     pub extra_args: Vec<String>,
+}
+
+impl LoadPreset {
+    /// Slots llama-server runs with: one for speculative decoding, else the preset's or llama.cpp's.
+    pub fn effective_parallel_slots(&self) -> u32 {
+        if self.speculative != SpeculativeMode::Off {
+            return 1;
+        }
+        self.parallel_slots.unwrap_or(AUTO_PARALLEL_SLOTS).max(1)
+    }
 }
 
 impl Default for LoadPreset {
@@ -286,7 +327,17 @@ impl Default for LoadPreset {
             split_mode: SplitMode::Layer,
             tensor_split: None,
             embeddings: false,
-            parallel_slots: 1,
+            parallel_slots: None,
+            kv_unified: false,
+            speculative: SpeculativeMode::Off,
+            spec_draft_max: None,
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            min_p: None,
+            presence_penalty: None,
+            repeat_penalty: None,
+            context_warning_above: None,
             moe_offload: MoeOffloadMode::Auto,
             moe_cpu_layers: None,
             moe_cache_mib: None,
@@ -607,6 +658,18 @@ impl Default for ClusterConfig {
     }
 }
 
+/// A second (third, …) configuration of one model file, e.g. a long-context or CPU-expert
+/// variant. It appears as its own model `id` with its own load preset (`model_presets[id]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelVariant {
+    /// Model id clients and presets use.
+    pub id: String,
+    /// Id of the model file it is based on.
+    pub model: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+}
+
 /// Wire protocol of an external model provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -751,6 +814,8 @@ pub struct AppConfig {
     pub providers: Vec<ProviderConfig>,
     /// Virtual models with fallback lists and routing rules.
     pub presets: Vec<RoutePreset>,
+    /// Extra named load configurations of model files (each with its own load preset).
+    pub model_variants: Vec<ModelVariant>,
 }
 
 impl Default for AppConfig {
@@ -773,6 +838,7 @@ impl Default for AppConfig {
             cluster: ClusterConfig::default(),
             providers: Vec::new(),
             presets: Vec::new(),
+            model_variants: Vec::new(),
         }
     }
 }

@@ -11,6 +11,8 @@ import {
   RefreshCw,
   Search,
   SlidersHorizontal,
+  Copy,
+  Trash2,
   X,
 } from 'lucide-react'
 import { api } from '../api'
@@ -20,7 +22,9 @@ import {
   Card,
   EmptyState,
   ErrorNote,
+  Field,
   Meter,
+  Modal,
   Segmented,
   TextInput,
   Toggle,
@@ -28,7 +32,7 @@ import {
 } from '../components/ui'
 import { formatBytes, formatCompact, formatNumber, formatParams, t } from '../i18n'
 import { navigate } from '../router'
-import { errorMessage, run, useAppData, useCan } from '../state'
+import { errorMessage, run, toast, useAppData, useCan } from '../state'
 import type { Download, FitLevel, HfOption, HfRepo, LocalModel, VramEstimate } from '../types'
 
 type Tab = 'library' | 'discover' | 'downloads'
@@ -90,6 +94,7 @@ function Library() {
   const isAdmin = useCan('admin')
   const [filter, setFilter] = useState('')
   const [importing, setImporting] = useState(false)
+  const [variantOf, setVariantOf] = useState<LocalModel | null>(null)
   const loaded = new Map(snapshot.slots.map((s) => [s.model_id, s]))
   const models = useMemo(() => {
     const f = filter.trim().toLowerCase()
@@ -157,6 +162,9 @@ function Library() {
                         {moe && <Badge tone="violet">{t('models.moe', { experts: meta?.expert_count ?? 0, active: meta?.expert_used_count ?? 0 })}</Badge>}
                         {meta?.supports_vision && <Badge tone="accent">{t('models.vision')}</Badge>}
                         {meta?.is_embedding_model && <Badge>{t('models.embedding')}</Badge>}
+                        {m.variant_of && (
+                          <Badge title={m.variant_of}>{t('models.variantOf', { model: m.variant_of.split('/').pop() ?? m.variant_of })}</Badge>
+                        )}
                       </div>
                       <div className="truncate font-mono text-xs text-text-3">{m.id}</div>
                     </td>
@@ -178,6 +186,25 @@ function Library() {
                         >
                           <span className="sr-only">{t('models.preset')}</span>
                         </Button>
+                        {isAdmin && !m.variant_of && (
+                          <Button size="sm" variant="ghost" title={t('models.addVariant')} icon={<Copy className="size-3.5" />} onClick={() => setVariantOf(m)}>
+                            <span className="sr-only">{t('models.addVariant')}</span>
+                          </Button>
+                        )}
+                        {isAdmin && m.variant_of && (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            title={t('models.removeVariant')}
+                            icon={<Trash2 className="size-3.5" />}
+                            onClick={() =>
+                              window.confirm(t('models.confirmRemoveVariant', { name: m.display_name })) &&
+                              run(() => api.del(`/api/variants/${m.id.split('/').map(encodeURIComponent).join('/')}`), t('models.variantRemoved', { name: m.display_name }))
+                            }
+                          >
+                            <span className="sr-only">{t('models.removeVariant')}</span>
+                          </Button>
+                        )}
                         {canOperate &&
                           (slot ? (
                             <Button size="sm" icon={<Eject className="size-3.5" />} onClick={() => run(() => api.post('/api/models/unload', { model_id: m.id }))}>
@@ -202,6 +229,7 @@ function Library() {
           </table>
         </div>
       )}
+      {variantOf && <VariantModal base={variantOf} onClose={() => setVariantOf(null)} />}
     </Card>
   )
 }
@@ -432,5 +460,52 @@ function Downloads({ downloads }: { downloads: Download[] }) {
         </ul>
       )}
     </Card>
+  )
+}
+
+/** Creates a variant: the same model file under a new name with its own load settings. */
+function VariantModal({ base, onClose }: { base: LocalModel; onClose: () => void }) {
+  const [id, setId] = useState(`${base.id}-variant`)
+  const [name, setName] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const submit = async (e?: FormEvent) => {
+    e?.preventDefault()
+    setBusy(true)
+    setError(null)
+    try {
+      await api.post('/api/variants', { id: id.trim(), model: base.id, display_name: name.trim() || null })
+      toast(t('models.variantAdded', { name: name.trim() || id.trim() }))
+      onClose()
+      navigate(`/hardware?preset=${encodeURIComponent(id.trim())}`)
+    } catch (err) {
+      setError(errorMessage(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <Modal
+      title={t('models.addVariantOf', { model: base.display_name })}
+      onClose={onClose}
+      footer={
+        <>
+          <Button variant="ghost" onClick={onClose}>{t('common.cancel')}</Button>
+          <Button variant="primary" busy={busy} disabled={!id.trim()} onClick={() => submit()}>{t('models.createVariant')}</Button>
+        </>
+      }
+    >
+      <form onSubmit={submit} className="flex flex-col gap-4">
+        {error && <ErrorNote>{error}</ErrorNote>}
+        <p className="text-xs text-text-3">{t('models.variantHint')}</p>
+        <Field label={t('models.variantId')} hint={t('models.variantIdHint')}>
+          <TextInput autoFocus className="font-mono" value={id} onChange={(e) => setId(e.target.value)} />
+        </Field>
+        <Field label={t('models.variantName')}>
+          <TextInput value={name} placeholder={id} onChange={(e) => setName(e.target.value)} />
+        </Field>
+        <button type="submit" hidden />
+      </form>
+    </Modal>
   )
 }

@@ -155,6 +155,25 @@ How a request is routed:
 
 Each worker still queues and swaps models for its own GPUs, so the rules in [Model scheduling and queueing](#model-scheduling-and-queueing) apply per server. Worker keys are stored in the master's `config.toml` and are never returned by the API. Use HTTPS or a private network between master and workers.
 
+## Load presets, variants and speculative decoding
+
+Each model has a load preset (Hardware & Runtime → Load preset studio). Beyond GPU layers, context and KV cache type it covers:
+
+- **Parallel slots**: *Auto* leaves `-np` to llama.cpp, which then shares one KV cache between the slots so a single request can use the whole context. A fixed number splits the context between the slots unless **Shared KV cache** (`--kv-unified`) is on.
+- **Speculative decoding (MTP)**: uses a multi-token-prediction draft (`mtp-*.gguf` next to the model or in an `MTP/` folder) or MTP heads inside the model file (`--spec-type draft-mtp`). It typically speeds up decoding by 30–70% and runs one request at a time.
+- **Default sampling** (temperature, top-p, top-k, min-p, presence and repeat penalty): the model vendor's recommended values; requests can still override them.
+- **Context warning**: warns when the context is set above a length where a model or llama.cpp build is known to slow down or lose quality. Contexts beyond the model's trained length are always flagged.
+
+**Variants** are extra configurations of one model file under their own name, e.g. a long-context or CPU-expert version next to the default one. Create one with the copy button on the Models page; it starts with the model's settings, appears as its own model (in `/v1/models`, routing presets and the scheduler) and has its own preset.
+
+Projectors (`mmproj*.gguf`) are found next to the model or in a parent folder up to the models folder, as in Hugging Face repositories that keep quantizations in subfolders.
+
+**GPU memory planning** reads each model's tensor table: weights are exact (minus the input embeddings, which stay in host memory, and tensors pinned to the CPU with `--override-tensor …=CPU` in the extra arguments), the KV cache follows the model's real layout (hybrid recurrent layers, sliding-window layers, compressed MLA caches) and the projector and draft model are included. After a model has run once, Enif remembers how much memory it really used with that preset and plans with that.
+
+## Local operations
+
+`enif serve` writes a random admin token to `local-admin.token` in its data directory (readable only by the server's user). The `enif` CLI uses it automatically for commands against a server on the same machine, e.g. `enif ps` or `enif unload --all` inside the container or on the host, without creating an API key. The token is only accepted from loopback addresses.
+
 ## External providers and routing presets
 
 **Providers** add model APIs next to your own GPUs. Open **Providers → Add provider**, pick a template (OpenAI, OpenRouter, Anthropic, Gemini, DeepSeek, Groq, Mistral, Together, Ollama) or enter any OpenAI-compatible address, paste the API key, choose **Load models** and tick the models to offer. Clients then call them as `<provider>/<model>`, e.g. `openrouter/meta-llama/llama-4-maverick`. Three API types are supported: OpenAI-compatible, the Anthropic Messages API and the Gemini API. Requests, responses and streams (tools, images, reasoning, token usage and prompt caching) are translated as needed. Keys are stored in `config.toml` and never returned by the API.

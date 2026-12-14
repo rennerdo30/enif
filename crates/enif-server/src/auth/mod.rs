@@ -76,6 +76,8 @@ pub enum AuthSource {
     Proxy,
     /// Direct loopback client before any account exists.
     LocalTrust,
+    /// The local admin token from the data directory, presented from this machine.
+    LocalToken,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -265,9 +267,36 @@ pub struct AuthService {
     /// Set when the store file could not be read: nothing is written (so accounts on disk are
     /// never overwritten), first-run setup and loopback trust are disabled.
     locked: bool,
+    /// Admin token written to the data directory for local operations (CLI, health checks).
+    local_token: Mutex<Option<String>>,
 }
 
+/// Name logged for requests made with the local admin token.
+pub const LOCAL_ADMIN: &str = "local-admin";
+/// File in the data directory that holds the local admin token.
+pub const LOCAL_TOKEN_FILE: &str = "local-admin.token";
+
 impl AuthService {
+    /// Creates a fresh local admin token, writes it to `dir/local-admin.token` (owner-only) and
+    /// accepts it from loopback clients from now on.
+    pub fn issue_local_token(&self, dir: &std::path::Path) -> std::io::Result<()> {
+        let token = random_token();
+        std::fs::create_dir_all(dir)?;
+        let path = dir.join(LOCAL_TOKEN_FILE);
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, &token)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        }
+        std::fs::rename(&tmp, &path)?;
+        if let Ok(mut slot) = self.local_token.lock() {
+            *slot = Some(token);
+        }
+        Ok(())
+    }
+
     pub fn open(path: PathBuf) -> Result<Self, StoreError> {
         let mut data = AuthData::load(&path)?;
         data.prune_expired_sessions();
@@ -281,6 +310,7 @@ impl AuthService {
             data: RwLock::new(data),
             setup_token: Mutex::new(setup_token),
             login_failures: Mutex::new(HashMap::new()),
+            local_token: Mutex::new(None),
             oidc: oidc::OidcClient::new(),
             locked: false,
         })
@@ -304,6 +334,7 @@ impl AuthService {
                 data: RwLock::new(AuthData::default()),
                 setup_token: Mutex::new(None),
                 login_failures: Mutex::new(HashMap::new()),
+                local_token: Mutex::new(None),
                 oidc: oidc::OidcClient::new(),
                 locked: true,
             }
@@ -396,6 +427,24 @@ impl AuthService {
         cfg: &AppConfig,
     ) -> Result<Option<Principal>, AuthError> {
         if let Some(secret) = presented_api_key(headers) {
+            // The local token only works from this machine: it lives in a file only the server's
+            // user can read, and a copy taken elsewhere is useless.
+            if client.ip.is_loopback()
+                && self
+                    .local_token
+                    .lock()
+                    .ok()
+                    .and_then(|t| t.clone())
+                    .is_some_and(|t| constant_time_eq(&secret, &t))
+            {
+                return Ok(Some(Principal {
+                    user_id: None,
+                    username: LOCAL_ADMIN.to_string(),
+                    role: Some(Role::Admin),
+                    source: AuthSource::LocalToken,
+                    csrf_token: None,
+                }));
+            }
             return self.authenticate_key(&secret, cfg).map(Some);
         }
 
@@ -900,6 +949,31 @@ mod tests {
             via_trusted_proxy: false,
             same_origin: true,
         }
+    }
+
+    #[test]
+    fn local_admin_token_works_only_from_this_machine() {
+        let (auth, dir) = service();
+        auth.issue_local_token(&dir).expect("token");
+        let token = std::fs::read_to_string(dir.join(LOCAL_TOKEN_FILE)).expect("token file");
+        let cfg = AppConfig::default();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).expect("hdr"),
+        );
+        let p = auth
+            .authenticate(&Method::POST, &headers, &client(true), &cfg)
+            .expect("ok")
+            .expect("principal");
+        assert_eq!(p.source, AuthSource::LocalToken);
+        assert!(p.require(Role::Admin).is_ok());
+        assert!(
+            auth.authenticate(&Method::POST, &headers, &client(false), &cfg)
+                .is_err(),
+            "a copied token is useless from another address"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

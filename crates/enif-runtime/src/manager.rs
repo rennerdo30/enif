@@ -24,6 +24,8 @@ const LEARNED_VRAM_MARGIN_PERCENT: u64 = 5;
 const PERCENT: u64 = 100;
 /// A new measurement replaces the stored one when it differs by more than this share.
 const LEARNED_VRAM_UPDATE_PERCENT: u64 = 2;
+/// Cache and buffers of a draft model, as a share of its weights.
+const DRAFT_CACHE_PERCENT: u64 = 25;
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
 
@@ -523,6 +525,15 @@ pub fn estimate_slot_vram_bytes(
     .0
 }
 
+/// Extra GPU memory for a separate MTP draft model when speculative decoding uses one: its weights
+/// plus a little for its cache.
+fn draft_vram_bytes(model: &LocalModel, preset: &LoadPreset) -> u64 {
+    if crate::backend::speculative_args(model, preset).is_empty() || model.draft_path.is_none() {
+        return 0;
+    }
+    model.draft_bytes + model.draft_bytes * DRAFT_CACHE_PERCENT / PERCENT
+}
+
 /// Planned GPU memory of a slot and what it consists of (MoE offloading keeps experts on the CPU).
 fn slot_vram_plan(
     model: &LocalModel,
@@ -541,7 +552,8 @@ fn slot_vram_plan(
     let total = moe_plan
         .filter(|p| p.action.is_offloading())
         .map_or(estimate.total_required_bytes, |p| p.estimated_vram_bytes)
-        .saturating_add(model.mmproj_bytes);
+        .saturating_add(model.mmproj_bytes)
+        .saturating_add(draft_vram_bytes(model, preset));
     let fixed = estimate
         .kv_cache_bytes
         .saturating_add(estimate.compute_overhead_bytes);
