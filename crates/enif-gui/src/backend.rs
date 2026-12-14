@@ -1,19 +1,17 @@
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use enif_core::{
-    AppConfig, BackendPreference, LoadPreset, LocalModel, import_local_gguf, scan_model_directories,
-};
-use enif_hf::{DownloadManager, DownloadTaskInfo, HfClient, HfGgufOption, HfRepoSummary};
-use enif_hw::{HardwareMonitor, HardwareSnapshot};
-use enif_runtime::{
-    LoadedSlotInfo, RuntimeBinary, RuntimeManager, discover_runtime, install_llama_cpp,
-};
-use enif_server::{RequestLogEntry, ServerHandle, ServerState, start_server};
+use enif_core::{AppConfig, BackendPreference, LoadPreset, LocalModel};
+use enif_hf::{DownloadTaskInfo, HfGgufOption, HfRepoSummary};
+use enif_hw::HardwareSnapshot;
+use enif_runtime::{LoadedSlotInfo, RuntimeBinary};
+use enif_server::auth::AuthService;
+use enif_server::{ControlEvent, Controller, ControllerOptions, RequestLogEntry};
 use futures_util::StreamExt;
 use tokio::sync::mpsc;
+
+const UPDATE_CHECK_DELAY: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone)]
 pub enum BackendEvent {
@@ -69,36 +67,22 @@ pub enum BackendCommand {
     ImportModel {
         source: PathBuf,
         copy: bool,
-        config: AppConfig,
     },
     LoadModel {
-        model: Box<LocalModel>,
+        model_id: String,
         preset: Box<LoadPreset>,
-        config: Box<AppConfig>,
     },
     UnloadModel(String),
     UnloadAll,
     ClearRequestLogs,
-    SearchHf {
-        query: String,
-        token: Option<String>,
-    },
-    FetchHfFiles {
-        repo_id: String,
-        token: Option<String>,
-    },
-    StartDownload {
-        option: HfGgufOption,
-        models_dir: PathBuf,
-    },
+    SearchHf(String),
+    FetchHfFiles(String),
+    StartDownload(Box<HfGgufOption>),
     PauseDownload(uuid::Uuid),
     ResumeDownload(uuid::Uuid),
     CancelDownload(uuid::Uuid),
     ClearFinishedDownloads,
-    InstallRuntime {
-        backend: BackendPreference,
-        runtime_dir: PathBuf,
-    },
+    InstallRuntime(BackendPreference),
     CheckAppUpdate {
         force: bool,
     },
@@ -119,6 +103,64 @@ pub struct BackendBridge {
     event_rx: Arc<Mutex<mpsc::UnboundedReceiver<BackendEvent>>>,
 }
 
+/// Translates shared `ControlEvent`s into the desktop UI's `BackendEvent`s.
+struct EventMapper {
+    event_tx: mpsc::UnboundedSender<BackendEvent>,
+    install_finished_ok: bool,
+}
+
+impl EventMapper {
+    fn forward(&mut self, event: ControlEvent) {
+        let mapped = match event {
+            ControlEvent::Gateway(status) => {
+                match (status.running, status.endpoint, status.error) {
+                    (true, Some(endpoint), _) => BackendEvent::ServerStarted { endpoint },
+                    (_, _, Some(err)) => BackendEvent::ServerError(err),
+                    _ => BackendEvent::ServerStopped,
+                }
+            }
+            ControlEvent::Hardware(hw) => BackendEvent::HardwareUpdated(hw),
+            ControlEvent::Runtime(bin) => {
+                if self.install_finished_ok
+                    && let Some(bin) = bin.clone()
+                {
+                    self.install_finished_ok = false;
+                    let _ = self.event_tx.send(BackendEvent::RuntimeInstalled(Ok(bin)));
+                }
+                BackendEvent::RuntimeDiscovered(bin)
+            }
+            ControlEvent::RuntimeInstall(status) => {
+                if status.active {
+                    BackendEvent::RuntimeInstallProgress {
+                        downloaded: status.downloaded,
+                        total: status.total,
+                        message: status.message,
+                    }
+                } else if let Some(err) = status.error {
+                    BackendEvent::RuntimeInstalled(Err(err))
+                } else {
+                    self.install_finished_ok = true;
+                    return;
+                }
+            }
+            ControlEvent::Models(models) => BackendEvent::LocalModelsUpdated(models),
+            ControlEvent::Slots(slots) => BackendEvent::SlotsUpdated(slots),
+            ControlEvent::ModelLoadFinished { model_id, error } => {
+                BackendEvent::ModelLoadFinished {
+                    model_id,
+                    result: error.map_or(Ok(()), Err),
+                }
+            }
+            ControlEvent::Logs(logs) => BackendEvent::RequestLogsUpdated(logs),
+            ControlEvent::Downloads(list) => BackendEvent::DownloadsUpdated(list),
+            ControlEvent::Toast { message, is_error } => BackendEvent::Toast { message, is_error },
+            // Runtime-install failures already surface through RuntimeInstalled(Err).
+            ControlEvent::Scheduler(_) | ControlEvent::ConfigChanged => return,
+        };
+        let _ = self.event_tx.send(mapped);
+    }
+}
+
 impl BackendBridge {
     pub fn spawn(initial_config: AppConfig) -> Self {
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<BackendCommand>();
@@ -133,55 +175,42 @@ impl BackendBridge {
                     .expect("create tokio runtime");
 
                 rt.block_on(async move {
-                    let hw_monitor = Arc::new(Mutex::new(HardwareMonitor::new()));
-                    let initial_hw = hw_monitor
-                        .lock()
-                        .map(|mut m| m.snapshot())
-                        .unwrap_or_else(|_| enif_hw::detect_hardware());
-                    let initial_models = scan_model_directories(&initial_config.all_model_dirs());
-                    let runtime_mgr = RuntimeManager::new();
-                    let downloads = DownloadManager::new(HfClient::new(initial_config.hf_token.clone()));
-                    let server_state = ServerState::new(
-                        initial_config.clone(),
-                        initial_models.clone(),
-                        initial_hw.clone(),
-                        runtime_mgr.clone(),
-                    );
+                    let auth = Arc::new(AuthService::open_default());
+                    let controller =
+                        Controller::new(initial_config.clone(), auth, ControllerOptions::default());
+                    let mut control_rx = controller.subscribe();
+                    controller.spawn_background_tasks();
 
-                    let _ = event_tx.send(BackendEvent::HardwareUpdated(initial_hw.clone()));
-                    let _ = event_tx.send(BackendEvent::LocalModelsUpdated(initial_models));
-                    let _ = event_tx.send(BackendEvent::RuntimeDiscovered(discover_runtime(
-                        &initial_config,
-                        &initial_hw,
-                    )));
+                    let snapshot = controller.snapshot().await;
+                    let _ = event_tx.send(BackendEvent::HardwareUpdated(snapshot.hardware));
+                    let _ = event_tx.send(BackendEvent::LocalModelsUpdated(snapshot.models));
+                    let _ = event_tx.send(BackendEvent::RuntimeDiscovered(snapshot.runtime));
 
-                    let mut server_handle: Option<ServerHandle> = None;
+                    {
+                        let mut mapper = EventMapper {
+                            event_tx: event_tx.clone(),
+                            install_finished_ok: false,
+                        };
+                        tokio::spawn(async move {
+                            loop {
+                                match control_rx.recv().await {
+                                    Ok(event) => mapper.forward(event),
+                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                                }
+                            }
+                        });
+                    }
 
                     if initial_config.server.auto_start_server {
-                        match start_server(
-                            server_state.clone(),
-                            &initial_config.server.host,
-                            initial_config.server.port,
-                            initial_config.server.cors_enabled,
-                        )
-                        .await
-                        {
-                            Ok(h) => {
-                                let endpoint = format!("http://{}/v1", h.bound_addr);
-                                server_handle = Some(h);
-                                let _ = event_tx.send(BackendEvent::ServerStarted { endpoint });
-                            }
-                            Err(err) => {
-                                let _ = event_tx.send(BackendEvent::ServerError(err.to_string()));
-                            }
-                        }
+                        let _ = controller.start_gateway(None).await;
                     }
 
                     // Trigger one non-forced daily update check shortly after launch.
                     {
                         let event_tx = event_tx.clone();
                         tokio::spawn(async move {
-                            tokio::time::sleep(Duration::from_secs(3)).await;
+                            tokio::time::sleep(UPDATE_CHECK_DELAY).await;
                             let result = crate::update::check_for_updates(false).await;
                             let _ = event_tx.send(BackendEvent::AppUpdateChecked {
                                 force: false,
@@ -190,319 +219,11 @@ impl BackendBridge {
                         });
                     }
 
-                    // Periodic telemetry + slot + download + log sync loop.
-                    {
-                        let event_tx = event_tx.clone();
-                        let hw_monitor = Arc::clone(&hw_monitor);
-                        let server_state = server_state.clone();
-                        let runtime_mgr = runtime_mgr.clone();
-                        let downloads = downloads.clone();
-                        tokio::spawn(async move {
-                            let mut tick = tokio::time::interval(Duration::from_secs(2));
-                            let mut prev_completed = 0usize;
-                            loop {
-                                tick.tick().await;
-                                let maybe_snap = hw_monitor.lock().ok().map(|mut mon| mon.snapshot());
-                                if let Some(snap) = maybe_snap {
-                                    *server_state.hardware.write().await = snap.clone();
-                                    let _ = event_tx.send(BackendEvent::HardwareUpdated(snap));
-                                }
-                                let slots = runtime_mgr.list_slots().await;
-                                let _ = event_tx.send(BackendEvent::SlotsUpdated(slots));
-                                let logs = server_state.recent_logs();
-                                let _ = event_tx.send(BackendEvent::RequestLogsUpdated(logs));
-                                let dl_list = downloads.snapshot();
-                                let completed_now = dl_list
-                                    .iter()
-                                    .filter(|d| d.status == enif_hf::DownloadStatus::Completed)
-                                    .count();
-                                let _ = event_tx.send(BackendEvent::DownloadsUpdated(dl_list));
-
-                                if completed_now > prev_completed {
-                                    prev_completed = completed_now;
-                                    let cfg = server_state.config.read().await.clone();
-                                    let dirs = cfg.all_model_dirs();
-                                    let scanned = tokio::task::spawn_blocking(move || {
-                                        scan_model_directories(&dirs)
-                                    })
-                                    .await
-                                    .unwrap_or_default();
-                                    *server_state.models.write().await = scanned.clone();
-                                    let _ = event_tx.send(BackendEvent::LocalModelsUpdated(scanned));
-                                }
-                            }
-                        });
-                    }
-
                     while let Some(cmd) = cmd_rx.recv().await {
-                        match cmd {
-                            BackendCommand::StartServer(cfg) => {
-                                if let Some(h) = server_handle.take() {
-                                    h.stop();
-                                }
-                                *server_state.config.write().await = cfg.clone();
-                                server_state
-                                    .idle_ttl_secs
-                                    .store(cfg.server.idle_ttl_secs, Ordering::Relaxed);
-                                match start_server(
-                                    server_state.clone(),
-                                    &cfg.server.host,
-                                    cfg.server.port,
-                                    cfg.server.cors_enabled,
-                                )
-                                .await
-                                {
-                                    Ok(h) => {
-                                        let endpoint = format!("http://{}/v1", h.bound_addr);
-                                        server_handle = Some(h);
-                                        let _ = event_tx
-                                            .send(BackendEvent::ServerStarted { endpoint });
-                                    }
-                                    Err(err) => {
-                                        let _ = event_tx
-                                            .send(BackendEvent::ServerError(err.to_string()));
-                                    }
-                                }
-                            }
-                            BackendCommand::StopServer => {
-                                if let Some(h) = server_handle.take() {
-                                    h.stop();
-                                }
-                                let _ = event_tx.send(BackendEvent::ServerStopped);
-                            }
-                            BackendCommand::UpdateConfig(cfg) => {
-                                let _ = cfg.save();
-                                downloads.set_token(cfg.hf_token.clone());
-                                server_state
-                                    .idle_ttl_secs
-                                    .store(cfg.server.idle_ttl_secs, Ordering::Relaxed);
-                                *server_state.config.write().await = cfg.clone();
-                                let hw = server_state.hardware.read().await.clone();
-                                let _ = event_tx
-                                    .send(BackendEvent::RuntimeDiscovered(discover_runtime(
-                                        &cfg, &hw,
-                                    )));
-                            }
-                            BackendCommand::RescanModels(cfg) => {
-                                let dirs = cfg.all_model_dirs();
-                                let models = tokio::task::spawn_blocking(move || {
-                                    scan_model_directories(&dirs)
-                                })
-                                .await
-                                .unwrap_or_default();
-                                *server_state.models.write().await = models.clone();
-                                let _ = event_tx.send(BackendEvent::LocalModelsUpdated(models));
-                            }
-                            BackendCommand::ImportModel {
-                                source,
-                                copy,
-                                config,
-                            } => {
-                                let models_dir = config.models_dir.clone();
-                                let res = tokio::task::spawn_blocking(move || {
-                                    import_local_gguf(&source, &models_dir, copy)
-                                })
-                                .await;
-                                match res {
-                                    Ok(Ok(imported)) => {
-                                        let mut cfg = config;
-                                        if !copy
-                                            && let Some(parent) = imported.path.parent()
-                                            && !cfg.all_model_dirs().contains(&parent.to_path_buf())
-                                        {
-                                            cfg.extra_model_dirs.push(parent.to_path_buf());
-                                            let _ = cfg.save();
-                                            *server_state.config.write().await = cfg.clone();
-                                        }
-                                        let dirs = cfg.all_model_dirs();
-                                        let models = tokio::task::spawn_blocking(move || {
-                                            scan_model_directories(&dirs)
-                                        })
-                                        .await
-                                        .unwrap_or_default();
-                                        *server_state.models.write().await = models.clone();
-                                        let _ =
-                                            event_tx.send(BackendEvent::LocalModelsUpdated(models));
-                                        let _ = event_tx.send(BackendEvent::Toast {
-                                            message: format!("Imported {}", imported.display_name),
-                                            is_error: false,
-                                        });
-                                    }
-                                    Ok(Err(err)) => {
-                                        let _ = event_tx.send(BackendEvent::Toast {
-                                            message: format!("Import failed: {err}"),
-                                            is_error: true,
-                                        });
-                                    }
-                                    Err(err) => {
-                                        let _ = event_tx.send(BackendEvent::Toast {
-                                            message: format!("Import task error: {err}"),
-                                            is_error: true,
-                                        });
-                                    }
-                                }
-                            }
-                            BackendCommand::LoadModel {
-                                model,
-                                preset,
-                                config,
-                            } => {
-                                let runtime_mgr = runtime_mgr.clone();
-                                let server_state = server_state.clone();
-                                let event_tx = event_tx.clone();
-                                tokio::spawn(async move {
-                                    let hw = server_state.hardware.read().await.clone();
-                                    let res = runtime_mgr
-                                        .load_model(&model, *preset, &config, &hw)
-                                        .await
-                                        .map(|_| ())
-                                        .map_err(|e| e.to_string());
-                                    let slots = runtime_mgr.list_slots().await;
-                                    let _ = event_tx.send(BackendEvent::SlotsUpdated(slots));
-                                    let _ = event_tx.send(BackendEvent::ModelLoadFinished {
-                                        model_id: model.id,
-                                        result: res,
-                                    });
-                                });
-                            }
-                            BackendCommand::UnloadModel(id) => {
-                                let _ = runtime_mgr.unload_model(&id).await;
-                                let slots = runtime_mgr.list_slots().await;
-                                let _ = event_tx.send(BackendEvent::SlotsUpdated(slots));
-                            }
-                            BackendCommand::UnloadAll => {
-                                runtime_mgr.unload_all().await;
-                                let _ = event_tx.send(BackendEvent::SlotsUpdated(Vec::new()));
-                            }
-                            BackendCommand::ClearRequestLogs => {
-                                server_state.clear_logs();
-                                let _ = event_tx.send(BackendEvent::RequestLogsUpdated(Vec::new()));
-                            }
-                            BackendCommand::SearchHf { query, token } => {
-                                let event_tx = event_tx.clone();
-                                tokio::spawn(async move {
-                                    let client = HfClient::new(token);
-                                    let res = client
-                                        .search_gguf_models(&query, 20)
-                                        .await
-                                        .map_err(|e| e.to_string());
-                                    let _ = event_tx.send(BackendEvent::HfSearchResults(res));
-                                });
-                            }
-                            BackendCommand::FetchHfFiles { repo_id, token } => {
-                                let event_tx = event_tx.clone();
-                                tokio::spawn(async move {
-                                    let client = HfClient::new(token);
-                                    let res = client
-                                        .list_gguf_files(&repo_id)
-                                        .await
-                                        .map_err(|e| e.to_string());
-                                    let _ = event_tx.send(BackendEvent::HfRepoFiles {
-                                        repo_id,
-                                        result: res,
-                                    });
-                                });
-                            }
-                            BackendCommand::StartDownload { option, models_dir } => {
-                                downloads.start_download(option, models_dir);
-                                let _ = event_tx
-                                    .send(BackendEvent::DownloadsUpdated(downloads.snapshot()));
-                            }
-                            BackendCommand::PauseDownload(id) => {
-                                downloads.pause(id);
-                                let _ = event_tx
-                                    .send(BackendEvent::DownloadsUpdated(downloads.snapshot()));
-                            }
-                            BackendCommand::ResumeDownload(id) => {
-                                downloads.resume(id);
-                                let _ = event_tx
-                                    .send(BackendEvent::DownloadsUpdated(downloads.snapshot()));
-                            }
-                            BackendCommand::CancelDownload(id) => {
-                                downloads.cancel(id);
-                                let _ = event_tx
-                                    .send(BackendEvent::DownloadsUpdated(downloads.snapshot()));
-                            }
-                            BackendCommand::ClearFinishedDownloads => {
-                                downloads.clear_finished();
-                                let _ = event_tx
-                                    .send(BackendEvent::DownloadsUpdated(downloads.snapshot()));
-                            }
-                            BackendCommand::InstallRuntime {
-                                backend,
-                                runtime_dir,
-                            } => {
-                                let event_tx = event_tx.clone();
-                                tokio::spawn(async move {
-                                    let res = install_llama_cpp(
-                                        backend,
-                                        &runtime_dir,
-                                        |downloaded, total, msg| {
-                                            let _ = event_tx.send(
-                                                BackendEvent::RuntimeInstallProgress {
-                                                    downloaded,
-                                                    total,
-                                                    message: msg.to_string(),
-                                                },
-                                            );
-                                        },
-                                    )
-                                    .await
-                                    .map_err(|e| e.to_string());
-                                    let _ = event_tx.send(BackendEvent::RuntimeInstalled(res));
-                                });
-                            }
-                            BackendCommand::CheckAppUpdate { force } => {
-                                let event_tx = event_tx.clone();
-                                tokio::spawn(async move {
-                                    let result = crate::update::check_for_updates(force).await;
-                                    let _ = event_tx.send(BackendEvent::AppUpdateChecked {
-                                        force,
-                                        result,
-                                    });
-                                });
-                            }
-                            BackendCommand::InstallAppUpdate(candidate) => {
-                                let event_tx = event_tx.clone();
-                                tokio::spawn(async move {
-                                    let res =
-                                        crate::update::download_and_launch_installer(&candidate)
-                                            .await;
-                                    let _ =
-                                        event_tx.send(BackendEvent::AppUpdateInstallFinished(res));
-                                });
-                            }
-                            BackendCommand::PlaygroundSend {
-                                endpoint_v1,
-                                api_key,
-                                model,
-                                system_prompt,
-                                messages,
-                                temperature,
-                                max_tokens,
-                            } => {
-                                let event_tx = event_tx.clone();
-                                tokio::spawn(async move {
-                                    run_playground_stream(
-                                        event_tx,
-                                        endpoint_v1,
-                                        api_key,
-                                        model,
-                                        system_prompt,
-                                        messages,
-                                        temperature,
-                                        max_tokens,
-                                    )
-                                    .await;
-                                });
-                            }
-                        }
+                        handle_command(&controller, &event_tx, cmd).await;
                     }
 
-                    if let Some(h) = server_handle.take() {
-                        h.stop();
-                    }
-                    runtime_mgr.unload_all().await;
+                    controller.shutdown().await;
                 });
             })
             .expect("spawn backend thread");
@@ -525,6 +246,110 @@ impl BackendBridge {
             }
         }
         out
+    }
+}
+
+async fn handle_command(
+    controller: &Controller,
+    event_tx: &mpsc::UnboundedSender<BackendEvent>,
+    cmd: BackendCommand,
+) {
+    match cmd {
+        BackendCommand::StartServer(cfg) => {
+            let _ = controller.start_gateway(Some(cfg)).await;
+        }
+        BackendCommand::StopServer => controller.stop_gateway().await,
+        BackendCommand::UpdateConfig(cfg) => {
+            if let Err(err) = controller.update_config(cfg).await {
+                controller.toast(format!("Saving settings failed: {err}"), true);
+            }
+        }
+        BackendCommand::RescanModels(cfg) => {
+            if cfg != controller.config().await {
+                let _ = controller.update_config(cfg).await;
+            }
+            controller.rescan_models().await;
+        }
+        BackendCommand::ImportModel { source, copy } => {
+            match controller.import_model(source, copy).await {
+                Ok(imported) => {
+                    controller.toast(format!("Imported {}", imported.display_name), false)
+                }
+                Err(err) => controller.toast(format!("Import failed: {err}"), true),
+            }
+        }
+        BackendCommand::LoadModel { model_id, preset } => {
+            controller.load_model_in_background(model_id, Some(*preset));
+        }
+        BackendCommand::UnloadModel(id) => {
+            let _ = controller.unload_model(&id).await;
+        }
+        BackendCommand::UnloadAll => controller.unload_all().await,
+        BackendCommand::ClearRequestLogs => controller.clear_logs(),
+        BackendCommand::SearchHf(query) => {
+            let controller = controller.clone();
+            let event_tx = event_tx.clone();
+            tokio::spawn(async move {
+                let res = controller.search_hf(&query).await;
+                let _ = event_tx.send(BackendEvent::HfSearchResults(res));
+            });
+        }
+        BackendCommand::FetchHfFiles(repo_id) => {
+            let controller = controller.clone();
+            let event_tx = event_tx.clone();
+            tokio::spawn(async move {
+                let result = controller.hf_files(&repo_id).await;
+                let _ = event_tx.send(BackendEvent::HfRepoFiles { repo_id, result });
+            });
+        }
+        BackendCommand::StartDownload(option) => {
+            controller.start_download(*option).await;
+        }
+        BackendCommand::PauseDownload(id) => controller.pause_download(id),
+        BackendCommand::ResumeDownload(id) => controller.resume_download(id),
+        BackendCommand::CancelDownload(id) => controller.cancel_download(id),
+        BackendCommand::ClearFinishedDownloads => controller.clear_finished_downloads(),
+        BackendCommand::InstallRuntime(backend) => {
+            controller.install_runtime(backend).await;
+        }
+        BackendCommand::CheckAppUpdate { force } => {
+            let event_tx = event_tx.clone();
+            tokio::spawn(async move {
+                let result = crate::update::check_for_updates(force).await;
+                let _ = event_tx.send(BackendEvent::AppUpdateChecked { force, result });
+            });
+        }
+        BackendCommand::InstallAppUpdate(candidate) => {
+            let event_tx = event_tx.clone();
+            tokio::spawn(async move {
+                let res = crate::update::download_and_launch_installer(&candidate).await;
+                let _ = event_tx.send(BackendEvent::AppUpdateInstallFinished(res));
+            });
+        }
+        BackendCommand::PlaygroundSend {
+            endpoint_v1,
+            api_key,
+            model,
+            system_prompt,
+            messages,
+            temperature,
+            max_tokens,
+        } => {
+            let event_tx = event_tx.clone();
+            tokio::spawn(async move {
+                run_playground_stream(
+                    event_tx,
+                    endpoint_v1,
+                    api_key,
+                    model,
+                    system_prompt,
+                    messages,
+                    temperature,
+                    max_tokens,
+                )
+                .await;
+            });
+        }
     }
 }
 

@@ -2,14 +2,11 @@ use std::collections::{HashMap, VecDeque};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use enif_core::{
-    AppConfig, BackendPreference, LoadPreset, LocalModel, MoePlan, estimate_vram_fit,
-};
+use enif_core::{AppConfig, BackendPreference, LoadPreset, LocalModel, MoePlan, estimate_vram_fit};
 use enif_hw::HardwareSnapshot;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -25,7 +22,9 @@ const MAX_SLOT_LOGS: usize = 80;
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
-    #[error("No llama-server binary found. Install a runtime backend in Hardware & Runtime or run `enif runtime install`.")]
+    #[error(
+        "No llama-server binary found. Install a runtime backend in Hardware & Runtime or run `enif runtime install`."
+    )]
     RuntimeNotInstalled,
     #[error("Failed to allocate loopback port: {0}")]
     PortAllocation(std::io::Error),
@@ -173,30 +172,9 @@ impl RuntimeManager {
             return Ok(existing);
         }
 
+        // Capacity (slot count, VRAM budget, eviction) is enforced by `Scheduler` before this is called.
         let runtime = discover_runtime(config, hw).ok_or(RuntimeError::RuntimeNotInstalled)?;
         let backend_impl = LlamaServerBackend::new(runtime.backend);
-
-        // Enforce max_loaded_models via LRU eviction.
-        let max_slots = config.server.max_loaded_models.max(1);
-        loop {
-            let evict_id = {
-                let guard = self.slots.read().await;
-                if guard.len() < max_slots {
-                    None
-                } else {
-                    guard
-                        .values()
-                        .min_by_key(|s| s.info.last_used_at)
-                        .map(|s| s.info.model_id.clone())
-                }
-            };
-            if let Some(id) = evict_id {
-                tracing::info!("Evicting LRU model slot '{id}' to respect max_loaded_models={max_slots}");
-                let _ = self.unload_model(&id).await;
-            } else {
-                break;
-            }
-        }
 
         let port = allocate_loopback_port()?;
         let spec = backend_impl.build_launch_spec(
@@ -262,19 +240,13 @@ impl RuntimeManager {
             });
         }
 
-        let estimate = estimate_vram_fit(
-            model.total_bytes,
-            model.metadata.as_ref(),
+        let estimated_vram_bytes = slot_vram_from_spec(
+            model,
             &preset,
+            spec.moe_plan.as_ref(),
             hw.available_vram_bytes(),
             hw.ram_available_bytes,
         );
-
-        let estimated_vram_bytes = spec
-            .moe_plan
-            .as_ref()
-            .filter(|p| p.action.is_offloading())
-            .map_or(estimate.total_required_bytes, |p| p.estimated_vram_bytes);
 
         let now = Utc::now();
         let info = LoadedSlotInfo {
@@ -331,9 +303,7 @@ impl RuntimeManager {
                 let mut guard = self.slots.write().await;
                 let detail = guard
                     .remove(&model.id)
-                    .and_then(|slot| {
-                        slot.logs.lock().ok().map(|q| summarize_exit_logs(&q))
-                    })
+                    .and_then(|slot| slot.logs.lock().ok().map(|q| summarize_exit_logs(&q)))
                     .unwrap_or_else(|| "no stderr captured".to_string());
                 return Err(RuntimeError::ProcessExited {
                     status: exit.to_string(),
@@ -385,41 +355,50 @@ impl RuntimeManager {
             let _ = self.unload_model(&id).await;
         }
     }
+}
 
-    /// Spawns a background task that unloads idle model slots whose `last_used_at` exceeds
-    /// `idle_ttl_secs` (when `idle_ttl_secs > 0`).
-    pub fn spawn_idle_reaper(&self, idle_ttl_secs: Arc<AtomicU64>) -> tokio::task::JoinHandle<()> {
-        let manager = self.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(15));
-            loop {
-                interval.tick().await;
-                let ttl = idle_ttl_secs.load(Ordering::Relaxed);
-                if ttl == 0 {
-                    continue;
-                }
-                let now = Utc::now();
-                let expired: Vec<String> = {
-                    let guard = manager.slots.read().await;
-                    guard
-                        .values()
-                        .filter(|s| s.info.status == SlotStatus::Ready)
-                        .filter(|s| {
-                            let idle = now
-                                .signed_duration_since(s.info.last_used_at)
-                                .num_seconds();
-                            idle >= ttl as i64
-                        })
-                        .map(|s| s.info.model_id.clone())
-                        .collect()
-                };
-                for model_id in expired {
-                    tracing::info!("Idle TTL ({ttl}s) reached for '{model_id}'; unloading to reclaim VRAM");
-                    let _ = manager.unload_model(&model_id).await;
-                }
-            }
-        })
-    }
+/// Estimated VRAM a slot for `model` will occupy with `preset`, given the VRAM/RAM it may use.
+/// Used by the scheduler to decide whether a model fits next to the ones already loaded.
+pub fn estimate_slot_vram_bytes(
+    model: &LocalModel,
+    preset: &LoadPreset,
+    backend: BackendPreference,
+    available_vram_bytes: u64,
+    available_ram_bytes: u64,
+) -> u64 {
+    let spec = LlamaServerBackend::new(backend).build_launch_spec(
+        model,
+        preset,
+        0,
+        available_vram_bytes,
+        available_ram_bytes,
+    );
+    slot_vram_from_spec(
+        model,
+        preset,
+        spec.moe_plan.as_ref(),
+        available_vram_bytes,
+        available_ram_bytes,
+    )
+}
+
+fn slot_vram_from_spec(
+    model: &LocalModel,
+    preset: &LoadPreset,
+    moe_plan: Option<&MoePlan>,
+    available_vram_bytes: u64,
+    available_ram_bytes: u64,
+) -> u64 {
+    let estimate = estimate_vram_fit(
+        model.total_bytes,
+        model.metadata.as_ref(),
+        preset,
+        available_vram_bytes,
+        available_ram_bytes,
+    );
+    moe_plan
+        .filter(|p| p.action.is_offloading())
+        .map_or(estimate.total_required_bytes, |p| p.estimated_vram_bytes)
 }
 
 fn allocate_loopback_port() -> Result<u16, RuntimeError> {
@@ -515,6 +494,9 @@ mod tests {
     #[test]
     fn strips_ansi_color_codes_from_llama_logs() {
         let raw = "\x1b[34m0.00.127.294\x1b[0m \x1b[32mI \x1b[0msrv llama_server: initializing";
-        assert_eq!(strip_ansi(raw), "0.00.127.294 I srv llama_server: initializing");
+        assert_eq!(
+            strip_ansi(raw),
+            "0.00.127.294 I srv llama_server: initializing"
+        );
     }
 }

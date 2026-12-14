@@ -127,15 +127,18 @@ fn compute_kv_and_overhead(
         let heads = meta.attention_head_count.unwrap_or(32).max(1);
         let kv_heads = meta.attention_head_count_kv.unwrap_or(heads).max(1);
         let default_head_dim = (embed / heads).max(64);
-        let k_dim = meta.attention_key_length.unwrap_or(default_head_dim).max(32);
+        let k_dim = meta
+            .attention_key_length
+            .unwrap_or(default_head_dim)
+            .max(32);
         let v_dim = meta.attention_value_length.unwrap_or(k_dim).max(32);
         let k_bpe = preset.kv_cache_k.bytes_per_element();
         let v_bpe = preset.kv_cache_v.bytes_per_element();
         let per_token_per_layer =
             f64::from(kv_heads) * (f64::from(k_dim) * k_bpe + f64::from(v_dim) * v_bpe);
-        let kv_bytes = ((f64::from(layers) * (ctx as f64) * (parallel as f64) * per_token_per_layer)
-            as u64)
-            .max(16 * MIB);
+        let kv_bytes =
+            ((f64::from(layers) * (ctx as f64) * (parallel as f64) * per_token_per_layer) as u64)
+                .max(16 * MIB);
         (Some(layers), kv_bytes)
     } else {
         // Pre-download fallback when only file size is known (~12% of weights at 8K ctx, scaled linearly).
@@ -172,8 +175,9 @@ pub fn resolve_moe_plan(
         .saturating_add(kv_cache_bytes)
         .saturating_add(compute_overhead_bytes);
 
-    let cpu_only =
-        backend == BackendPreference::Cpu || preset.gpu_layers == Some(0) || available_vram_bytes == 0;
+    let cpu_only = backend == BackendPreference::Cpu
+        || preset.gpu_layers == Some(0)
+        || available_vram_bytes == 0;
     let safe_vram_full = (available_vram_bytes as f64 * 0.95) as u64;
     let safe_vram_cache = (available_vram_bytes as f64 * 0.88) as u64;
 
@@ -214,7 +218,8 @@ pub fn resolve_moe_plan(
                     .unwrap_or(0);
                 let static_budget = total_vram_headroom.saturating_sub(cache_reserve);
                 let resident = (static_budget / per_layer_expert_bytes)
-                    .min(u64::from(total_moe_layers.saturating_sub(1))) as u32;
+                    .min(u64::from(total_moe_layers.saturating_sub(1)))
+                    as u32;
                 if resident > 0 && f64::from(resident) / f64::from(total_moe_layers) >= 0.20 {
                     MoeOffloadAction::FirstNLayers(total_moe_layers.saturating_sub(resident))
                 } else {

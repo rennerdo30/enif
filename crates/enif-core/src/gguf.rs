@@ -107,8 +107,10 @@ impl GgufMetadata {
         let v = f64::from(self.vocab_size.unwrap_or(128_000));
 
         let moe_params = l_moe * n_experts * 3.0 * d * f_exp;
-        let dense_params =
-            l * (4.0 * d * d) + l_dense * (3.0 * d * f_dense) + l_moe * (3.0 * d * f_shared) + 2.0 * v * d;
+        let dense_params = l * (4.0 * d * d)
+            + l_dense * (3.0 * d * f_dense)
+            + l_moe * (3.0 * d * f_shared)
+            + 2.0 * v * d;
         let total = moe_params + dense_params;
         if total <= 0.0 {
             return 0.85;
@@ -208,7 +210,9 @@ pub fn parse_gguf_reader<R: Read>(reader: &mut R) -> Result<GgufMetadata, GgufEr
         .and_then(ScalarValue::as_str)
         .map(ToOwned::to_owned);
     let file_type = kv.get("general.file_type").and_then(ScalarValue::as_u32);
-    let quant_label = file_type.and_then(file_type_to_label).map(ToOwned::to_owned);
+    let quant_label = file_type
+        .and_then(file_type_to_label)
+        .map(ToOwned::to_owned);
 
     let arch_get = |suffix: &str| -> Option<&ScalarValue> {
         let arch = architecture.as_deref()?;
@@ -420,10 +424,10 @@ fn skip_gguf_string<R: Read>(r: &mut R) -> Result<(), GgufError> {
 
 fn fixed_type_width(value_type: u32) -> Option<u64> {
     match value_type {
-        0 | 1 | 7 => Some(1),  // u8, i8, bool
-        2 | 3 => Some(2),      // u16, i16
-        4..=6 => Some(4),    // u32, i32, f32
-        10..=12 => Some(8),  // u64, i64, f64
+        0 | 1 | 7 => Some(1), // u8, i8, bool
+        2 | 3 => Some(2),     // u16, i16
+        4..=6 => Some(4),     // u32, i32, f32
+        10..=12 => Some(8),   // u64, i64, f64
         _ => None,
     }
 }
@@ -675,9 +679,15 @@ mod tests {
         assert_eq!(meta.moe_layer_count(), 41);
         assert_eq!(meta.attention_key_length, Some(256));
         let frac = meta.estimated_moe_weight_fraction();
-        assert!(frac > 0.85 && frac <= 0.96, "unexpected moe fraction {frac}");
+        assert!(
+            frac > 0.85 && frac <= 0.96,
+            "unexpected moe fraction {frac}"
+        );
         let params = meta.parameter_count.expect("estimated moe params");
-        assert!(params > 30_000_000_000 && params < 40_000_000_000, "params={params}");
+        assert!(
+            params > 30_000_000_000 && params < 40_000_000_000,
+            "params={params}"
+        );
     }
 
     #[test]

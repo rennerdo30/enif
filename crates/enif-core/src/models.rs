@@ -76,8 +76,7 @@ impl LocalModel {
     }
 
     pub fn supports_vision(&self) -> bool {
-        self.mmproj_path.is_some()
-            || self.metadata.as_ref().is_some_and(|m| m.supports_vision)
+        self.mmproj_path.is_some() || self.metadata.as_ref().is_some_and(|m| m.supports_vision)
     }
 
     pub fn is_moe(&self) -> bool {
@@ -381,8 +380,16 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let repo_dir = tmp.path().join("bartowski").join("Demo-7B-GGUF");
         std::fs::create_dir_all(&repo_dir).unwrap();
-        std::fs::write(repo_dir.join("Demo-7B-Q4_K_M-00001-of-00002.gguf"), b"not-gguf").unwrap();
-        std::fs::write(repo_dir.join("Demo-7B-Q4_K_M-00002-of-00002.gguf"), b"part2").unwrap();
+        std::fs::write(
+            repo_dir.join("Demo-7B-Q4_K_M-00001-of-00002.gguf"),
+            b"not-gguf",
+        )
+        .unwrap();
+        std::fs::write(
+            repo_dir.join("Demo-7B-Q4_K_M-00002-of-00002.gguf"),
+            b"part2",
+        )
+        .unwrap();
         std::fs::write(repo_dir.join("mmproj-model-f16.gguf"), b"proj").unwrap();
         std::fs::write(repo_dir.join("mtp-Qwen4-35B-A3B-BF16.gguf"), b"mtp").unwrap();
 

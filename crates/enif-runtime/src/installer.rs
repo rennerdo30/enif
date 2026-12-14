@@ -203,8 +203,13 @@ where
     let (release, asset) = releases
         .iter()
         .find_map(|rel| {
-            select_release_asset(&rel.assets, std::env::consts::OS, std::env::consts::ARCH, backend)
-                .map(|a| (rel, a))
+            select_release_asset(
+                &rel.assets,
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                backend,
+            )
+            .map(|a| (rel, a))
         })
         .ok_or(InstallError::NoMatchingAsset {
             os: std::env::consts::OS,
@@ -260,7 +265,11 @@ where
         && let Some(cudart) = select_cudart_companion(&release.assets, &asset.name)
     {
         let cudart_path = install_dir.join(&cudart.name);
-        on_progress(0, cudart.size, &format!("Downloading CUDA runtime {}...", cudart.name));
+        on_progress(
+            0,
+            cudart.size,
+            &format!("Downloading CUDA runtime {}...", cudart.name),
+        );
         if let Ok(c_resp) = http.get(&cudart.browser_download_url).send().await
             && c_resp.status().is_success()
         {
@@ -348,17 +357,19 @@ fn select_release_asset<'a>(
             &["bin-win-cuda", "x64", ".zip"],
         ],
         ("windows", "x86_64", BackendPreference::Vulkan) => {
-            vec![&["bin-win-vulkan-x64", ".zip"], &["win-vulkan", "x64", ".zip"]]
+            vec![
+                &["bin-win-vulkan-x64", ".zip"],
+                &["win-vulkan", "x64", ".zip"],
+            ]
         }
         ("windows", "x86_64", BackendPreference::Rocm) => vec![
             &["bin-win-rocm", "x64", ".zip"],
             &["bin-win-hip", "x64", ".zip"],
             &["win-rocm", ".zip"],
         ],
-        ("windows", "x86_64", _) => vec![
-            &["bin-win-cpu-x64", ".zip"],
-            &["bin-win-avx2-x64", ".zip"],
-        ],
+        ("windows", "x86_64", _) => {
+            vec![&["bin-win-cpu-x64", ".zip"], &["bin-win-avx2-x64", ".zip"]]
+        }
         ("windows", "aarch64", BackendPreference::Vulkan) => {
             vec![&["bin-win-vulkan-arm64", ".zip"]]
         }
@@ -380,10 +391,7 @@ fn select_release_asset<'a>(
             &["bin-ubuntu-cuda", "x64", ".tar.gz"],
             &["bin-ubuntu-vulkan-x64", ".tar.gz"],
         ],
-        ("linux", "x86_64", _) => vec![
-            &["bin-ubuntu-x64", ".tar.gz"],
-            &["bin-ubuntu-x64", ".zip"],
-        ],
+        ("linux", "x86_64", _) => vec![&["bin-ubuntu-x64", ".tar.gz"], &["bin-ubuntu-x64", ".zip"]],
         ("linux", "aarch64", BackendPreference::Vulkan) => {
             vec![&["bin-ubuntu-vulkan-arm64", ".tar.gz"]]
         }
@@ -395,10 +403,7 @@ fn select_release_asset<'a>(
             &["bin-macos-arm64", ".tar.gz"],
             &["bin-macos-arm64", ".zip"],
         ],
-        ("macos", "x86_64", _) => vec![
-            &["bin-macos-x64", ".tar.gz"],
-            &["bin-macos-x64", ".zip"],
-        ],
+        ("macos", "x86_64", _) => vec![&["bin-macos-x64", ".tar.gz"], &["bin-macos-x64", ".zip"]],
         _ => vec![],
     };
 
@@ -406,8 +411,7 @@ fn select_release_asset<'a>(
         if let Some(found) = assets.iter().find(|a| {
             let lower = a.name.to_ascii_lowercase();
             // Skip cudart-only companion archives when picking the primary binary archive.
-            !lower.starts_with("cudart-")
-                && required.iter().all(|needle| lower.contains(needle))
+            !lower.starts_with("cudart-") && required.iter().all(|needle| lower.contains(needle))
         }) {
             return Some(found);
         }
@@ -453,10 +457,12 @@ fn extract_archive(archive_path: &Path, dest_dir: &Path) -> Result<(), InstallEr
             let mut entry = entry?;
             let rel = entry.path()?.into_owned();
             // Guard against path traversal.
-            if rel
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
-            {
+            if rel.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir | std::path::Component::RootDir
+                )
+            }) {
                 continue;
             }
             let out_path = dest_dir.join(rel);

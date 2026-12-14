@@ -70,7 +70,6 @@ pub fn draw(app: &mut EnifApp, ui: &mut Ui) {
             app.send(BackendCommand::ImportModel {
                 source: file,
                 copy: false,
-                config: app.config.clone(),
             });
         }
     });
@@ -890,10 +889,7 @@ fn draw_discover(app: &mut EnifApp, ui: &mut Ui, h: f32) {
             });
     });
     if let Some(option) = start {
-        app.send(BackendCommand::StartDownload {
-            option: option.clone(),
-            models_dir: app.config.models_dir.clone(),
-        });
+        app.send(BackendCommand::StartDownload(Box::new(option.clone())));
         app.models_subtab = ModelsSubTab::Downloads;
         app.push_toast(format!("Started download: {}", option.display_name), false);
     }

@@ -39,8 +39,10 @@ pub fn is_installed_copy() -> bool {
             return false;
         };
         let dir = PathBuf::from(local).join("Programs").join("enif");
-        exe.parent()
-            .is_some_and(|p| p.to_string_lossy().eq_ignore_ascii_case(&dir.to_string_lossy()))
+        exe.parent().is_some_and(|p| {
+            p.to_string_lossy()
+                .eq_ignore_ascii_case(&dir.to_string_lossy())
+        })
     }
     #[cfg(not(windows))]
     {
@@ -107,8 +109,7 @@ pub async fn download_and_launch_installer(candidate: &Candidate) -> Result<(), 
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("enif-update-{}-{nonce}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("enif-update-{}-{nonce}", std::process::id()));
         tokio::fs::create_dir(&dir)
             .await
             .map_err(|e| format!("Could not create temp update folder: {e}"))?;

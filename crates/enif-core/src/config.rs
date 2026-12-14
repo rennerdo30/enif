@@ -350,6 +350,13 @@ pub struct ServerConfig {
     pub idle_ttl_secs: u64,
     pub max_loaded_models: usize,
     pub auto_start_server: bool,
+    /// Only load a model next to others when its estimated VRAM fits the GPU budget;
+    /// otherwise queue the request and swap models once in-flight requests drain.
+    pub vram_aware_scheduling: bool,
+    /// How long a request may wait in the model-swap queue before failing with 503.
+    pub queue_timeout_secs: u64,
+    /// Maximum number of requests waiting for a model swap; further requests get 429.
+    pub max_queue_length: usize,
 }
 
 impl Default for ServerConfig {
@@ -363,6 +370,9 @@ impl Default for ServerConfig {
             idle_ttl_secs: 1800,
             max_loaded_models: 4,
             auto_start_server: true,
+            vram_aware_scheduling: true,
+            queue_timeout_secs: 300,
+            max_queue_length: 128,
         }
     }
 }
@@ -382,6 +392,176 @@ impl ServerConfig {
     }
 }
 
+/// Access level of a signed-in user or API key. Ordered: `Viewer < Operator < Admin`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    /// Read-only: telemetry, models, logs.
+    #[default]
+    Viewer,
+    /// Viewer plus loading/unloading models, downloads and inference.
+    Operator,
+    /// Everything, including configuration, runtime installs, users and API keys.
+    Admin,
+}
+
+impl Role {
+    pub const ALL: [Self; 3] = [Self::Viewer, Self::Operator, Self::Admin];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::Operator => "operator",
+            Self::Admin => "admin",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|r| r.as_str().eq_ignore_ascii_case(value.trim()))
+    }
+}
+
+/// Web management UI and HTTP management API settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebConfig {
+    /// Serve the browser management UI and `/api` on the gateway port.
+    pub enabled: bool,
+    /// Externally visible base URL (e.g. `https://enif.example.com`). Required for OIDC
+    /// callbacks behind a reverse proxy; also turns on `Secure` cookies when it is `https`.
+    pub public_url: Option<String>,
+    /// Honor `X-Forwarded-For` / `X-Forwarded-Proto` from a reverse proxy listed in `trusted_proxies`.
+    pub trust_proxy_headers: bool,
+    /// Reverse proxy IP addresses whose forwarding and identity headers are trusted.
+    pub trusted_proxies: Vec<String>,
+    /// Lifetime of a browser session in hours.
+    pub session_ttl_hours: u64,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            public_url: None,
+            trust_proxy_headers: false,
+            trusted_proxies: vec!["127.0.0.1".to_string(), "::1".to_string()],
+            session_ttl_hours: 168,
+        }
+    }
+}
+
+/// OpenID Connect single sign-on (GitLab, Keycloak, Authentik, Entra ID, Google, ...).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OidcConfig {
+    pub enabled: bool,
+    /// Label on the login button, e.g. "GitLab".
+    pub display_name: String,
+    /// Issuer URL; `<issuer>/.well-known/openid-configuration` must exist.
+    pub issuer_url: String,
+    pub client_id: String,
+    /// Client secret. The `ENIF_OIDC_CLIENT_SECRET` environment variable overrides it.
+    pub client_secret: Option<String>,
+    pub scopes: Vec<String>,
+    /// Claim holding the login name (falls back to `nickname`, `email`, then `sub`).
+    pub username_claim: String,
+    /// Claim holding the user's groups (GitLab, Keycloak and Authentik use `groups`).
+    pub groups_claim: String,
+    /// Only members of at least one of these groups may sign in (empty = anyone at the IdP).
+    pub allowed_groups: Vec<String>,
+    pub admin_groups: Vec<String>,
+    pub operator_groups: Vec<String>,
+    /// Create unknown users on first sign-in.
+    pub auto_create_users: bool,
+    /// Role for users matching no group mapping.
+    pub default_role: Role,
+}
+
+impl Default for OidcConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            display_name: "Single sign-on".to_string(),
+            issuer_url: String::new(),
+            client_id: String::new(),
+            client_secret: None,
+            scopes: vec!["openid".into(), "profile".into(), "email".into()],
+            username_claim: "preferred_username".to_string(),
+            groups_claim: "groups".to_string(),
+            allowed_groups: Vec::new(),
+            admin_groups: Vec::new(),
+            operator_groups: Vec::new(),
+            auto_create_users: true,
+            default_role: Role::Viewer,
+        }
+    }
+}
+
+impl OidcConfig {
+    pub fn effective_client_secret(&self) -> Option<String> {
+        std::env::var("ENIF_OIDC_CLIENT_SECRET")
+            .ok()
+            .or_else(|| self.client_secret.clone())
+            .filter(|s| !s.trim().is_empty())
+    }
+}
+
+/// Identity supplied by an authenticating reverse proxy (oauth2-proxy, Authelia, Authentik outpost, ...).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProxyAuthConfig {
+    pub enabled: bool,
+    pub user_header: String,
+    pub email_header: String,
+    /// Comma-separated group list header.
+    pub groups_header: String,
+    pub admin_groups: Vec<String>,
+    pub operator_groups: Vec<String>,
+    pub auto_create_users: bool,
+    pub default_role: Role,
+}
+
+impl Default for ProxyAuthConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            user_header: "X-Forwarded-User".to_string(),
+            email_header: "X-Forwarded-Email".to_string(),
+            groups_header: "X-Forwarded-Groups".to_string(),
+            admin_groups: Vec::new(),
+            operator_groups: Vec::new(),
+            auto_create_users: true,
+            default_role: Role::Viewer,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuthConfig {
+    /// Allow username/password sign-in for local accounts.
+    pub local_login: bool,
+    /// Require an API key (or a signed-in session) for `/v1` inference even when no key exists yet.
+    pub require_api_key: bool,
+    pub oidc: OidcConfig,
+    pub proxy: ProxyAuthConfig,
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            local_login: true,
+            require_api_key: false,
+            oidc: OidcConfig::default(),
+            proxy: ProxyAuthConfig::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -396,6 +576,8 @@ pub struct AppConfig {
     pub hf_token: Option<String>,
     pub minimize_to_tray: bool,
     pub run_at_login: bool,
+    pub web: WebConfig,
+    pub auth: AuthConfig,
 }
 
 impl Default for AppConfig {
@@ -412,6 +594,8 @@ impl Default for AppConfig {
             hf_token: None,
             minimize_to_tray: true,
             run_at_login: false,
+            web: WebConfig::default(),
+            auth: AuthConfig::default(),
         }
     }
 }
@@ -448,7 +632,10 @@ impl AppConfig {
         match Self::load_from(&path) {
             Ok(cfg) => cfg,
             Err(err) => {
-                tracing::warn!("Failed to read config at {}: {err}; using defaults", path.display());
+                tracing::warn!(
+                    "Failed to read config at {}: {err}; using defaults",
+                    path.display()
+                );
                 Self::default()
             }
         }
@@ -459,7 +646,7 @@ impl AppConfig {
             std::fs::create_dir_all(parent)?;
         }
         let serialized = toml::to_string_pretty(self)?;
-        std::fs::write(path, serialized)?;
+        write_private_file(path, serialized.as_bytes())?;
         Ok(())
     }
 
@@ -468,17 +655,56 @@ impl AppConfig {
     }
 }
 
+/// Owner-only (`0600` on Unix) file mode for files that may hold secrets.
+#[cfg(unix)]
+const PRIVATE_FILE_MODE: u32 = 0o600;
+
+/// Atomically writes `contents` to `path` (temp file + rename), readable only by the owner on Unix.
+pub fn write_private_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("tmp");
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(PRIVATE_FILE_MODE);
+        }
+        let mut file = opts.open(&tmp)?;
+        std::io::Write::write_all(&mut file, contents)?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)
+}
+
+/// Directory override for headless/service installs (`ENIF_HOME`): config, auth data,
+/// models and runtimes all live below it instead of the per-user OS directories.
+fn enif_home() -> Option<PathBuf> {
+    std::env::var_os("ENIF_HOME")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+}
+
 pub fn project_dirs() -> Option<ProjectDirs> {
     ProjectDirs::from("dev", "rennerdo30", "enif")
 }
 
 pub fn default_config_path() -> PathBuf {
+    if let Some(home) = enif_home() {
+        return home.join("config.toml");
+    }
     project_dirs()
         .map(|d| d.config_dir().join("config.toml"))
         .unwrap_or_else(|| PathBuf::from("enif-config.toml"))
 }
 
 pub fn default_data_dir() -> PathBuf {
+    if let Some(home) = enif_home() {
+        return home;
+    }
     project_dirs()
         .map(|d| d.data_local_dir().to_path_buf())
         .unwrap_or_else(|| PathBuf::from(".enif"))

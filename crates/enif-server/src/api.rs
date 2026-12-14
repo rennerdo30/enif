@@ -1,0 +1,1038 @@
+//! Management REST API (`/api/*`) and server-sent event stream for the web UI.
+
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, State};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::{delete, get, patch, post};
+use axum::{Json, Router};
+use chrono::{Duration as ChronoDuration, Utc};
+use enif_core::{AppConfig, BackendPreference, LoadPreset, Role, VramEstimate, estimate_vram_fit};
+use enif_hf::HfGgufOption;
+use futures_util::Stream;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::auth::store::{ApiKey, KeyScope, StoreError};
+use crate::auth::{
+    AuthError, ClientInfo, NewSession, OIDC_STATE_COOKIE, Principal, PublicUser, SESSION_COOKIE,
+    cookie_value, set_cookie,
+};
+use crate::control::{ControlEvent, Controller};
+
+/// Signed-in event streams re-check their credentials this often.
+const SSE_REAUTH_INTERVAL: Duration = Duration::from_secs(30);
+const SSE_KEEPALIVE: Duration = Duration::from_secs(15);
+const OIDC_STATE_COOKIE_MAX_AGE_SECS: i64 = 600;
+const OIDC_CALLBACK_PATH: &str = "/api/auth/oidc/callback";
+const MAX_KEY_EXPIRY_DAYS: i64 = 3650;
+
+pub fn routes(controller: Controller) -> Router {
+    Router::new()
+        .route("/api/auth/status", get(auth_status))
+        .route("/api/auth/setup", post(auth_setup))
+        .route("/api/auth/login", post(auth_login))
+        .route("/api/auth/logout", post(auth_logout))
+        .route("/api/auth/me", get(auth_me))
+        .route("/api/auth/password", post(auth_password))
+        .route("/api/auth/oidc/login", get(oidc_login))
+        .route(OIDC_CALLBACK_PATH, get(oidc_callback))
+        .route("/api/state", get(state_snapshot))
+        .route("/api/events", get(events))
+        .route("/api/config", get(get_config).put(put_config))
+        .route("/api/gateway/restart", post(restart_gateway))
+        .route("/api/models/rescan", post(rescan_models))
+        .route("/api/models/import", post(import_model))
+        .route("/api/models/load", post(load_model))
+        .route("/api/models/unload", post(unload_model))
+        .route("/api/presets", post(save_preset))
+        .route("/api/presets/estimate", post(estimate_preset))
+        .route("/api/logs", delete(clear_logs))
+        .route("/api/hf/search", get(hf_search))
+        .route("/api/hf/files", get(hf_files))
+        .route(
+            "/api/downloads",
+            get(list_downloads)
+                .post(start_download)
+                .delete(clear_downloads),
+        )
+        .route("/api/downloads/{id}/{action}", post(download_action))
+        .route("/api/runtime/install", post(install_runtime))
+        .route("/api/users", get(list_users).post(create_user))
+        .route("/api/users/{id}", patch(update_user).delete(delete_user))
+        .route("/api/keys", get(list_keys).post(create_key))
+        .route("/api/keys/{id}", delete(revoke_key))
+        .with_state(controller)
+}
+
+// ---------------------------------------------------------------------------
+// Errors and extractors
+// ---------------------------------------------------------------------------
+
+pub struct ApiError {
+    status: StatusCode,
+    message: String,
+}
+
+impl ApiError {
+    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+        }
+    }
+
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, message)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.status, Json(json!({ "error": self.message }))).into_response()
+    }
+}
+
+impl From<AuthError> for ApiError {
+    fn from(err: AuthError) -> Self {
+        let status = match &err {
+            AuthError::Unauthenticated | AuthError::InvalidApiKey | AuthError::BadCredentials => {
+                StatusCode::UNAUTHORIZED
+            }
+            AuthError::Forbidden
+            | AuthError::Csrf
+            | AuthError::LocalLoginDisabled
+            | AuthError::BadSetupToken => StatusCode::FORBIDDEN,
+            AuthError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+            AuthError::SetupComplete => StatusCode::CONFLICT,
+            AuthError::Store(e) => return Self::from(StoreErrorRef(e)),
+            AuthError::Oidc(_) => StatusCode::BAD_GATEWAY,
+        };
+        Self::new(status, err.to_string())
+    }
+}
+
+struct StoreErrorRef<'a>(&'a StoreError);
+
+impl From<StoreErrorRef<'_>> for ApiError {
+    fn from(StoreErrorRef(err): StoreErrorRef<'_>) -> Self {
+        let status = match err {
+            StoreError::UserExists(_) => StatusCode::CONFLICT,
+            StoreError::UserNotFound | StoreError::KeyNotFound => StatusCode::NOT_FOUND,
+            StoreError::InvalidUsername | StoreError::WeakPassword | StoreError::LastAdmin => {
+                StatusCode::BAD_REQUEST
+            }
+            StoreError::Io(_) | StoreError::Parse(_) | StoreError::Hash => {
+                tracing::error!("Auth store error: {err}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        };
+        Self::new(status, err.to_string())
+    }
+}
+
+impl From<StoreError> for ApiError {
+    fn from(err: StoreError) -> Self {
+        Self::from(StoreErrorRef(&err))
+    }
+}
+
+type ApiResult<T> = Result<T, ApiError>;
+
+/// Network facts of the caller (no authentication).
+struct Client(ClientInfo);
+
+impl FromRequestParts<Controller> for Client {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &Controller) -> Result<Self, ApiError> {
+        let peer = peer_addr(parts)?;
+        let cfg = state.state().config.read().await;
+        Ok(Self(ClientInfo::from_request(
+            peer,
+            &parts.headers,
+            &cfg.web,
+        )))
+    }
+}
+
+/// Authenticated caller (session, API key, proxy identity or first-run loopback trust).
+struct Authed(Principal);
+
+impl FromRequestParts<Controller> for Authed {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &Controller) -> Result<Self, ApiError> {
+        let peer = peer_addr(parts)?;
+        let (principal, _) = state
+            .state()
+            .principal(&parts.method, &parts.headers, peer)
+            .await?;
+        Ok(Self(principal))
+    }
+}
+
+fn peer_addr(parts: &Parts) -> Result<SocketAddr, ApiError> {
+    parts
+        .extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0)
+        .ok_or_else(|| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "missing peer address"))
+}
+
+fn ok() -> Json<Value> {
+    Json(json!({ "ok": true }))
+}
+
+// ---------------------------------------------------------------------------
+// Authentication
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct Me {
+    user: Option<PublicUser>,
+    username: String,
+    role: Option<Role>,
+    source: crate::auth::AuthSource,
+    csrf_token: Option<String>,
+}
+
+fn me_from(controller: &Controller, principal: &Principal) -> Me {
+    let user = principal
+        .user_id
+        .and_then(|id| controller.auth().read(|d| d.user(id).map(PublicUser::from)));
+    Me {
+        user,
+        username: principal.username.clone(),
+        role: principal.role,
+        source: principal.source,
+        csrf_token: principal.csrf_token.clone(),
+    }
+}
+
+/// JSON body plus `Set-Cookie` for a freshly created session.
+fn session_response(user: &PublicUser, session: NewSession, client: &ClientInfo) -> Response {
+    let cookie = set_cookie(
+        SESSION_COOKIE,
+        &session.token,
+        session.max_age_secs,
+        client.https,
+    );
+    let body = Json(Me {
+        user: Some(user.clone()),
+        username: user.username.clone(),
+        role: Some(user.role),
+        source: crate::auth::AuthSource::Session,
+        csrf_token: Some(session.csrf_token),
+    });
+    let mut resp = body.into_response();
+    if let Ok(value) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().append(header::SET_COOKIE, value);
+    }
+    resp
+}
+
+async fn auth_status(
+    State(c): State<Controller>,
+    Client(client): Client,
+    method: axum::http::Method,
+    headers: HeaderMap,
+) -> Json<Value> {
+    let cfg = c.config().await;
+    let setup_required = !c.auth().has_users();
+    let me = c
+        .auth()
+        .authenticate(&method, &headers, &client, &cfg)
+        .ok()
+        .flatten()
+        .map(|p| me_from(&c, &p));
+    Json(json!({
+        "setup_required": setup_required,
+        "setup_requires_token": setup_required && !client.direct_loopback,
+        "local_login": cfg.auth.local_login,
+        "oidc": cfg.auth.oidc.enabled.then(|| json!({ "name": cfg.auth.oidc.display_name })),
+        "proxy": cfg.auth.proxy.enabled,
+        "me": me,
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+#[derive(Deserialize)]
+struct SetupRequest {
+    username: String,
+    password: String,
+    #[serde(default)]
+    token: Option<String>,
+}
+
+async fn auth_setup(
+    State(c): State<Controller>,
+    Client(client): Client,
+    Json(req): Json<SetupRequest>,
+) -> ApiResult<Response> {
+    let cfg = c.config().await;
+    let (user, session) = c.auth().complete_setup(
+        &req.username,
+        &req.password,
+        req.token.as_deref(),
+        &client,
+        &cfg,
+    )?;
+    Ok(session_response(&user, session, &client))
+}
+
+#[derive(Deserialize)]
+struct LoginRequest {
+    username: String,
+    password: String,
+}
+
+async fn auth_login(
+    State(c): State<Controller>,
+    Client(client): Client,
+    Json(req): Json<LoginRequest>,
+) -> ApiResult<Response> {
+    let cfg = c.config().await;
+    let (user, session) = c
+        .auth()
+        .login_password(&req.username, &req.password, &client, &cfg)?;
+    Ok(session_response(&user, session, &client))
+}
+
+async fn auth_logout(
+    State(c): State<Controller>,
+    Client(client): Client,
+    headers: HeaderMap,
+) -> Response {
+    c.auth().end_session(&headers);
+    let mut resp = ok().into_response();
+    if let Ok(v) = HeaderValue::from_str(&set_cookie(SESSION_COOKIE, "", 0, client.https)) {
+        resp.headers_mut().append(header::SET_COOKIE, v);
+    }
+    resp
+}
+
+async fn auth_me(State(c): State<Controller>, Authed(p): Authed) -> Json<Me> {
+    Json(me_from(&c, &p))
+}
+
+#[derive(Deserialize)]
+struct PasswordRequest {
+    #[serde(default)]
+    current: String,
+    new: String,
+}
+
+async fn auth_password(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Client(client): Client,
+    Json(req): Json<PasswordRequest>,
+) -> ApiResult<Response> {
+    let user_id = p
+        .user_id
+        .filter(|_| p.source == crate::auth::AuthSource::Session)
+        .ok_or_else(|| {
+            ApiError::bad_request("Only signed-in accounts can change their password")
+        })?;
+    let cfg = c.config().await;
+    let session = c
+        .auth()
+        .change_own_password(user_id, &req.current, &req.new, &cfg)?;
+    let user = c
+        .auth()
+        .read(|d| d.user(user_id).map(PublicUser::from))
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "User not found"))?;
+    Ok(session_response(&user, session, &client))
+}
+
+/// Only same-site relative paths are allowed as post-login destinations.
+fn safe_next(next: Option<String>) -> Option<String> {
+    next.filter(|n| n.starts_with('/') && !n.starts_with("//") && !n.contains('\\'))
+}
+
+fn external_base_url(cfg: &AppConfig, headers: &HeaderMap, client: &ClientInfo) -> String {
+    if let Some(url) = cfg
+        .web
+        .public_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+    {
+        return url.trim_end_matches('/').to_string();
+    }
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("localhost");
+    let scheme = if client.https { "https" } else { "http" };
+    format!("{scheme}://{host}")
+}
+
+#[derive(Deserialize)]
+struct OidcLoginQuery {
+    next: Option<String>,
+}
+
+async fn oidc_login(
+    State(c): State<Controller>,
+    Client(client): Client,
+    headers: HeaderMap,
+    Query(q): Query<OidcLoginQuery>,
+) -> Response {
+    let cfg = c.config().await;
+    let redirect_uri = format!(
+        "{}{OIDC_CALLBACK_PATH}",
+        external_base_url(&cfg, &headers, &client)
+    );
+    match c
+        .auth()
+        .oidc_begin(&cfg, &redirect_uri, safe_next(q.next))
+        .await
+    {
+        Ok((url, state)) => {
+            let mut resp = Redirect::to(&url).into_response();
+            let cookie = set_cookie(
+                OIDC_STATE_COOKIE,
+                &state,
+                OIDC_STATE_COOKIE_MAX_AGE_SECS,
+                client.https,
+            );
+            if let Ok(v) = HeaderValue::from_str(&cookie) {
+                resp.headers_mut().append(header::SET_COOKIE, v);
+            }
+            resp
+        }
+        Err(err) => login_error_redirect(&err.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct OidcCallbackQuery {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
+fn login_error_redirect(message: &str) -> Response {
+    let mut url = reqwest::Url::parse("http://enif.invalid/login").expect("static URL parses");
+    url.query_pairs_mut().append_pair("error", message);
+    let relative = format!("/login?{}", url.query().unwrap_or_default());
+    Redirect::to(&relative).into_response()
+}
+
+async fn oidc_callback(
+    State(c): State<Controller>,
+    Client(client): Client,
+    headers: HeaderMap,
+    Query(q): Query<OidcCallbackQuery>,
+) -> Response {
+    if let Some(err) = q.error {
+        return login_error_redirect(&q.error_description.unwrap_or(err));
+    }
+    let (Some(code), Some(state)) = (q.code, q.state) else {
+        return login_error_redirect("The identity provider returned no authorization code");
+    };
+    let cfg = c.config().await;
+    let browser_state = cookie_value(&headers, OIDC_STATE_COOKIE);
+    match c
+        .auth()
+        .oidc_complete(&cfg, &code, &state, browser_state.as_deref())
+        .await
+    {
+        Ok((_, session, next)) => {
+            let mut resp = Redirect::to(&next.unwrap_or_else(|| "/".to_string())).into_response();
+            for cookie in [
+                set_cookie(
+                    SESSION_COOKIE,
+                    &session.token,
+                    session.max_age_secs,
+                    client.https,
+                ),
+                set_cookie(OIDC_STATE_COOKIE, "", 0, client.https),
+            ] {
+                if let Ok(v) = HeaderValue::from_str(&cookie) {
+                    resp.headers_mut().append(header::SET_COOKIE, v);
+                }
+            }
+            resp
+        }
+        Err(err) => {
+            tracing::warn!("Single sign-on failed: {err}");
+            login_error_redirect(&err.to_string())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// State and events
+// ---------------------------------------------------------------------------
+
+async fn state_snapshot(State(c): State<Controller>, Authed(p): Authed) -> ApiResult<Json<Value>> {
+    p.require(Role::Viewer)?;
+    let snapshot = c.snapshot().await;
+    let cfg = c.config().await;
+    Ok(Json(json!({
+        "snapshot": snapshot,
+        "config": redacted_config(&cfg, &c),
+        "me": me_from(&c, &p),
+    })))
+}
+
+async fn events(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    method: axum::http::Method,
+    headers: HeaderMap,
+) -> ApiResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
+    p.require(Role::Viewer)?;
+    struct StreamState {
+        controller: Controller,
+        rx: tokio::sync::broadcast::Receiver<ControlEvent>,
+        method: axum::http::Method,
+        headers: HeaderMap,
+        peer: SocketAddr,
+        checked: Instant,
+    }
+    let initial = StreamState {
+        rx: c.subscribe(),
+        controller: c,
+        method,
+        headers,
+        peer,
+        checked: Instant::now(),
+    };
+    let stream = futures_util::stream::unfold(initial, |mut st| async move {
+        loop {
+            let event = match st.rx.recv().await {
+                Ok(e) => e,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            };
+            if st.checked.elapsed() >= SSE_REAUTH_INTERVAL {
+                let still_valid = st
+                    .controller
+                    .state()
+                    .principal(&st.method, &st.headers, st.peer)
+                    .await
+                    .is_ok_and(|(p, _)| p.require(Role::Viewer).is_ok());
+                if !still_valid {
+                    return None;
+                }
+                st.checked = Instant::now();
+            }
+            let data = serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_string());
+            return Some((Ok(Event::default().data(data)), st));
+        }
+    });
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(SSE_KEEPALIVE)))
+}
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct SecretFlags {
+    hf_token: bool,
+    api_key: bool,
+    oidc_client_secret: bool,
+}
+
+/// Configuration with secrets removed, plus which secrets are set.
+fn redacted_config(cfg: &AppConfig, c: &Controller) -> Value {
+    let mut clean = cfg.clone();
+    let flags = SecretFlags {
+        hf_token: clean.hf_token.take().is_some_and(|s| !s.is_empty()),
+        api_key: clean.server.api_key.take().is_some_and(|s| !s.is_empty()),
+        oidc_client_secret: clean.auth.oidc.effective_client_secret().is_some(),
+    };
+    clean.auth.oidc.client_secret = None;
+    json!({
+        "config": clean,
+        "secrets": flags,
+        "inference_auth_required": c.auth().inference_auth_required(cfg),
+    })
+}
+
+async fn get_config(State(c): State<Controller>, Authed(p): Authed) -> ApiResult<Json<Value>> {
+    p.require(Role::Admin)?;
+    Ok(Json(redacted_config(&c.config().await, &c)))
+}
+
+/// `None` keeps the stored secret, `""` clears it, anything else replaces it.
+#[derive(Deserialize, Default)]
+struct SecretUpdates {
+    hf_token: Option<String>,
+    api_key: Option<String>,
+    oidc_client_secret: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ConfigUpdate {
+    config: AppConfig,
+    #[serde(default)]
+    secrets: SecretUpdates,
+}
+
+fn merge_secret(update: Option<String>, current: Option<String>) -> Option<String> {
+    match update {
+        None => current,
+        Some(v) if v.trim().is_empty() => None,
+        Some(v) => Some(v.trim().to_string()),
+    }
+}
+
+async fn put_config(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Json(update): Json<ConfigUpdate>,
+) -> ApiResult<Json<Value>> {
+    p.require(Role::Admin)?;
+    let current = c.config().await;
+    let mut cfg = update.config;
+    cfg.hf_token = merge_secret(update.secrets.hf_token, current.hf_token.clone());
+    cfg.server.api_key = merge_secret(update.secrets.api_key, current.server.api_key.clone());
+    cfg.auth.oidc.client_secret = merge_secret(
+        update.secrets.oidc_client_secret,
+        current.auth.oidc.client_secret.clone(),
+    );
+    if !cfg.auth.local_login && !cfg.auth.oidc.enabled && !cfg.auth.proxy.enabled {
+        return Err(ApiError::bad_request(
+            "Enable at least one sign-in method (local accounts, single sign-on or proxy)",
+        ));
+    }
+    let restart_required = cfg.server.host != current.server.host
+        || cfg.server.port != current.server.port
+        || cfg.server.cors_enabled != current.server.cors_enabled
+        || cfg.web.enabled != current.web.enabled;
+    c.update_config(cfg)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    tracing::info!("Configuration updated by '{}'", p.username);
+    Ok(Json(json!({ "restart_required": restart_required })))
+}
+
+async fn restart_gateway(State(c): State<Controller>, Authed(p): Authed) -> ApiResult<Json<Value>> {
+    p.require(Role::Admin)?;
+    let cfg = c.config().await;
+    c.restart_gateway_soon();
+    Ok(Json(
+        json!({ "host": cfg.server.host, "port": cfg.server.port }),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Models, presets, logs
+// ---------------------------------------------------------------------------
+
+async fn rescan_models(State(c): State<Controller>, Authed(p): Authed) -> ApiResult<Json<Value>> {
+    p.require(Role::Operator)?;
+    let models = c.rescan_models().await;
+    Ok(Json(json!({ "count": models.len() })))
+}
+
+#[derive(Deserialize)]
+struct ImportRequest {
+    path: PathBuf,
+    #[serde(default)]
+    copy: bool,
+}
+
+async fn import_model(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Json(req): Json<ImportRequest>,
+) -> ApiResult<Json<Value>> {
+    p.require(Role::Admin)?;
+    let model = c
+        .import_model(req.path, req.copy)
+        .await
+        .map_err(ApiError::bad_request)?;
+    Ok(Json(json!({ "model": model })))
+}
+
+#[derive(Deserialize)]
+struct LoadRequest {
+    model_id: String,
+    #[serde(default)]
+    preset: Option<LoadPreset>,
+}
+
+/// Starts loading in the background; completion arrives as a `model_load_finished` event.
+async fn load_model(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Json(req): Json<LoadRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    p.require(Role::Operator)?;
+    let exists = c
+        .state()
+        .models
+        .read()
+        .await
+        .iter()
+        .any(|m| m.id == req.model_id);
+    if !exists {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("Model '{}' not found", req.model_id),
+        ));
+    }
+    tracing::info!("'{}' requested load of '{}'", p.username, req.model_id);
+    c.load_model_in_background(req.model_id, req.preset);
+    Ok((StatusCode::ACCEPTED, Json(json!({ "accepted": true }))))
+}
+
+#[derive(Deserialize)]
+struct UnloadRequest {
+    #[serde(default)]
+    model_id: Option<String>,
+    #[serde(default)]
+    all: bool,
+}
+
+async fn unload_model(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Json(req): Json<UnloadRequest>,
+) -> ApiResult<Json<Value>> {
+    p.require(Role::Operator)?;
+    if req.all {
+        c.unload_all().await;
+        return Ok(ok());
+    }
+    let id = req
+        .model_id
+        .ok_or_else(|| ApiError::bad_request("Provide model_id or all: true"))?;
+    c.unload_model(&id)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::NOT_FOUND, e))?;
+    Ok(ok())
+}
+
+#[derive(Deserialize)]
+struct PresetRequest {
+    /// `None` edits the default preset used by models without their own.
+    #[serde(default)]
+    model_id: Option<String>,
+    /// `None` resets a model to the default preset.
+    #[serde(default)]
+    preset: Option<LoadPreset>,
+}
+
+async fn save_preset(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Json(req): Json<PresetRequest>,
+) -> ApiResult<Json<Value>> {
+    p.require(Role::Operator)?;
+    match req.model_id {
+        Some(id) => c.set_model_preset(&id, req.preset).await,
+        None => {
+            let mut cfg = c.config().await;
+            cfg.default_preset = req.preset.unwrap_or_default();
+            c.update_config(cfg).await
+        }
+    }
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(ok())
+}
+
+#[derive(Deserialize)]
+struct EstimateRequest {
+    model_id: String,
+    preset: LoadPreset,
+}
+
+async fn estimate_preset(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Json(req): Json<EstimateRequest>,
+) -> ApiResult<Json<VramEstimate>> {
+    p.require(Role::Viewer)?;
+    let model = c
+        .state()
+        .models
+        .read()
+        .await
+        .iter()
+        .find(|m| m.id == req.model_id)
+        .cloned()
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Model not found"))?;
+    let hw = c.state().hardware.read().await.clone();
+    Ok(Json(estimate_vram_fit(
+        model.total_bytes,
+        model.metadata.as_ref(),
+        &req.preset,
+        hw.total_vram_bytes(),
+        hw.ram_total_bytes,
+    )))
+}
+
+async fn clear_logs(State(c): State<Controller>, Authed(p): Authed) -> ApiResult<Json<Value>> {
+    p.require(Role::Operator)?;
+    c.clear_logs();
+    Ok(ok())
+}
+
+// ---------------------------------------------------------------------------
+// Hugging Face, downloads, runtime
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    q: String,
+}
+
+async fn hf_search(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Query(q): Query<SearchQuery>,
+) -> ApiResult<Json<Value>> {
+    p.require(Role::Operator)?;
+    let results = c
+        .search_hf(&q.q)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(json!({ "results": results })))
+}
+
+#[derive(Deserialize)]
+struct FilesQuery {
+    repo: String,
+}
+
+async fn hf_files(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Query(q): Query<FilesQuery>,
+) -> ApiResult<Json<Value>> {
+    p.require(Role::Operator)?;
+    let files = c
+        .hf_files(&q.repo)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(json!({ "files": files })))
+}
+
+async fn list_downloads(State(c): State<Controller>, Authed(p): Authed) -> ApiResult<Json<Value>> {
+    p.require(Role::Viewer)?;
+    Ok(Json(json!({ "downloads": c.downloads() })))
+}
+
+#[derive(Deserialize)]
+struct DownloadRequest {
+    option: HfGgufOption,
+}
+
+async fn start_download(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Json(req): Json<DownloadRequest>,
+) -> ApiResult<Json<Value>> {
+    p.require(Role::Operator)?;
+    let id = c.start_download(req.option).await;
+    Ok(Json(json!({ "id": id })))
+}
+
+async fn download_action(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Path((id, action)): Path<(Uuid, String)>,
+) -> ApiResult<Json<Value>> {
+    p.require(Role::Operator)?;
+    match action.as_str() {
+        "pause" => c.pause_download(id),
+        "resume" => c.resume_download(id),
+        "cancel" => c.cancel_download(id),
+        _ => return Err(ApiError::bad_request("Unknown action")),
+    }
+    Ok(ok())
+}
+
+async fn clear_downloads(State(c): State<Controller>, Authed(p): Authed) -> ApiResult<Json<Value>> {
+    p.require(Role::Operator)?;
+    c.clear_finished_downloads();
+    Ok(ok())
+}
+
+#[derive(Deserialize)]
+struct InstallRequest {
+    backend: BackendPreference,
+}
+
+async fn install_runtime(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Json(req): Json<InstallRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    p.require(Role::Admin)?;
+    if !c.install_runtime(req.backend).await {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "A runtime install is already running",
+        ));
+    }
+    Ok((StatusCode::ACCEPTED, Json(json!({ "accepted": true }))))
+}
+
+// ---------------------------------------------------------------------------
+// Users and API keys
+// ---------------------------------------------------------------------------
+
+async fn list_users(State(c): State<Controller>, Authed(p): Authed) -> ApiResult<Json<Value>> {
+    p.require(Role::Admin)?;
+    let users: Vec<PublicUser> = c
+        .auth()
+        .read(|d| d.users.iter().map(PublicUser::from).collect());
+    Ok(Json(json!({ "users": users })))
+}
+
+#[derive(Deserialize)]
+struct CreateUserRequest {
+    username: String,
+    #[serde(default)]
+    password: Option<String>,
+    role: Role,
+}
+
+async fn create_user(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Json(req): Json<CreateUserRequest>,
+) -> ApiResult<Json<PublicUser>> {
+    p.require(Role::Admin)?;
+    let password = req.password.filter(|s| !s.is_empty());
+    let user = c
+        .auth()
+        .write(|d| d.create_user(&req.username, password.as_deref(), req.role))?;
+    tracing::info!(
+        "'{}' created user '{}' ({})",
+        p.username,
+        user.username,
+        user.role.as_str()
+    );
+    Ok(Json(PublicUser::from(&user)))
+}
+
+#[derive(Deserialize)]
+struct UpdateUserRequest {
+    #[serde(default)]
+    role: Option<Role>,
+    #[serde(default)]
+    disabled: Option<bool>,
+    #[serde(default)]
+    password: Option<String>,
+}
+
+async fn update_user(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Path(id): Path<Uuid>,
+    Json(req): Json<UpdateUserRequest>,
+) -> ApiResult<Json<PublicUser>> {
+    p.require(Role::Admin)?;
+    let password = req.password.filter(|s| !s.is_empty());
+    let user = c
+        .auth()
+        .write(|d| d.update_user(id, req.role, req.disabled, password.as_deref()))?;
+    tracing::info!("'{}' updated user '{}'", p.username, user.username);
+    Ok(Json(PublicUser::from(&user)))
+}
+
+async fn delete_user(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    p.require(Role::Admin)?;
+    if p.user_id == Some(id) {
+        return Err(ApiError::bad_request("You cannot delete your own account"));
+    }
+    c.auth().write(|d| d.delete_user(id))?;
+    tracing::info!("'{}' deleted user {id}", p.username);
+    Ok(ok())
+}
+
+#[derive(Serialize)]
+struct PublicKey {
+    id: Uuid,
+    name: String,
+    display: String,
+    scope: KeyScope,
+    created_by: Option<String>,
+    created_at: chrono::DateTime<Utc>,
+    expires_at: Option<chrono::DateTime<Utc>>,
+}
+
+fn public_key(c: &Controller, k: &ApiKey) -> PublicKey {
+    PublicKey {
+        id: k.id,
+        name: k.name.clone(),
+        display: k.display.clone(),
+        scope: k.scope,
+        created_by: k
+            .created_by
+            .and_then(|id| c.auth().read(|d| d.user(id).map(|u| u.username.clone()))),
+        created_at: k.created_at,
+        expires_at: k.expires_at,
+    }
+}
+
+async fn list_keys(State(c): State<Controller>, Authed(p): Authed) -> ApiResult<Json<Value>> {
+    p.require(Role::Admin)?;
+    let keys: Vec<ApiKey> = c.auth().read(|d| d.api_keys.clone());
+    let keys: Vec<PublicKey> = keys.iter().map(|k| public_key(&c, k)).collect();
+    Ok(Json(json!({ "keys": keys })))
+}
+
+#[derive(Deserialize)]
+struct CreateKeyRequest {
+    name: String,
+    scope: KeyScope,
+    #[serde(default)]
+    expires_in_days: Option<i64>,
+}
+
+async fn create_key(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Json(req): Json<CreateKeyRequest>,
+) -> ApiResult<Json<Value>> {
+    p.require(Role::Admin)?;
+    if req.name.trim().is_empty() {
+        return Err(ApiError::bad_request("Give the key a name"));
+    }
+    let expires_at = req
+        .expires_in_days
+        .filter(|d| *d > 0)
+        .map(|d| Utc::now() + ChronoDuration::days(d.min(MAX_KEY_EXPIRY_DAYS)));
+    let (key, secret) = c
+        .auth()
+        .write(|d| Ok(d.create_api_key(&req.name, req.scope, p.user_id, expires_at)))?;
+    tracing::info!("'{}' created API key '{}'", p.username, key.name);
+    Ok(Json(
+        json!({ "key": public_key(&c, &key), "secret": secret }),
+    ))
+}
+
+async fn revoke_key(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    p.require(Role::Admin)?;
+    c.auth().write(|d| d.revoke_api_key(id))?;
+    tracing::info!("'{}' revoked API key {id}", p.username);
+    Ok(ok())
+}

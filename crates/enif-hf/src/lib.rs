@@ -154,7 +154,10 @@ impl HfClient {
             params.push(("search", trimmed.to_string()));
         }
 
-        let resp = self.apply_auth(self.http.get(&url).query(&params)).send().await?;
+        let resp = self
+            .apply_auth(self.http.get(&url).query(&params))
+            .send()
+            .await?;
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
@@ -290,13 +293,9 @@ struct RawHfModel {
 
 impl RawHfModel {
     fn into_summary(self) -> HfRepoSummary {
-        let author = self.author.unwrap_or_else(|| {
-            self.id
-                .split('/')
-                .next()
-                .unwrap_or("unknown")
-                .to_string()
-        });
+        let author = self
+            .author
+            .unwrap_or_else(|| self.id.split('/').next().unwrap_or("unknown").to_string());
         let gated = match self.gated {
             serde_json::Value::Bool(b) => b,
             serde_json::Value::String(s) => !s.is_empty() && s != "false",
@@ -568,11 +567,7 @@ where
     let mut base_done = 0u64;
 
     for part in &option.parts {
-        let file_name = part
-            .rfilename
-            .rsplit('/')
-            .next()
-            .unwrap_or(&part.rfilename);
+        let file_name = part.rfilename.rsplit('/').next().unwrap_or(&part.rfilename);
         let final_path = dest_dir.join(file_name);
         let part_path = dest_dir.join(format!("{file_name}.part"));
 
@@ -677,11 +672,7 @@ async fn run_download_job(
     for part in &option.parts {
         check_ctrl(&ctrl_rx)?;
 
-        let file_name = part
-            .rfilename
-            .rsplit('/')
-            .next()
-            .unwrap_or(&part.rfilename);
+        let file_name = part.rfilename.rsplit('/').next().unwrap_or(&part.rfilename);
         let final_path = dest_dir.join(file_name);
         let part_path = dest_dir.join(format!("{file_name}.part"));
 

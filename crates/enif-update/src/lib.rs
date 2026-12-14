@@ -78,10 +78,7 @@ impl Version {
         let mut ids = Vec::new();
         if let Some(pre) = pre {
             for part in pre.split('.') {
-                if part.is_empty()
-                    || !part
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                if part.is_empty() || !part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
                 {
                     return Err(err("invalid prerelease identifier"));
                 }
@@ -240,9 +237,7 @@ pub fn pick(
             .get("prerelease")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        if version <= *current
-            || (channel == Channel::Stable && (pre || version.is_prerelease()))
-        {
+        if version <= *current || (channel == Channel::Stable && (pre || version.is_prerelease())) {
             continue;
         }
         let Some(assets) = rel.get("assets").and_then(Value::as_array) else {
@@ -311,10 +306,7 @@ pub fn due(stamp: &Path, now: SystemTime) -> bool {
     let last = std::fs::read_to_string(stamp)
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok());
-    let now = now
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+    let now = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     last.is_none_or(|l| now.saturating_sub(l) >= CHECK_INTERVAL.as_secs() || l > now)
 }
 
@@ -322,10 +314,7 @@ pub fn write_stamp(stamp: &Path, now: SystemTime) -> Result<(), UpdateError> {
     if let Some(dir) = stamp.parent() {
         std::fs::create_dir_all(dir).map_err(|e| err(e.to_string()))?;
     }
-    let secs = now
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+    let secs = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     std::fs::write(stamp, secs.to_string()).map_err(|e| err(e.to_string()))
 }
 
@@ -381,10 +370,7 @@ async fn fetch_bounded(url: &str, limit: usize) -> Result<Vec<u8>, UpdateError> 
 }
 
 /// Checks GitHub Releases for a newer version on `channel`.
-pub async fn check(
-    current: &Version,
-    channel: Channel,
-) -> Result<Option<Candidate>, UpdateError> {
+pub async fn check(current: &Version, channel: Channel) -> Result<Option<Candidate>, UpdateError> {
     let body = fetch_bounded(API_URL, MAX_METADATA).await?;
     pick(current, channel, &body)
 }

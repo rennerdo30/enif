@@ -454,8 +454,7 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
             total_vram_for_auto,
             total_ram_for_auto,
         );
-        est.moe_plan
-            .map(|p| (p.action, p.cache_mib))
+        est.moe_plan.map(|p| (p.action, p.cache_mib))
     });
     let preset: &mut LoadPreset = match &app.selected_preset_target {
         Some(id) => {
@@ -616,7 +615,8 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
         (
             "MoE CPU share",
             Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
-                let mut pct = f64::from((preset.moe_cache_cpu_share.unwrap_or(0.0) * 100.0).round());
+                let mut pct =
+                    f64::from((preset.moe_cache_cpu_share.unwrap_or(0.0) * 100.0).round());
                 if slider(
                     ui,
                     "moe_cpu_share",
@@ -763,7 +763,9 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
                     );
                 } else {
                     let hint = match auto_cache_preview {
-                        Some((a, mib)) if a.is_offloading() && mib > 0 => format!("auto: {mib} MiB"),
+                        Some((a, mib)) if a.is_offloading() && mib > 0 => {
+                            format!("auto: {mib} MiB")
+                        }
                         Some((enif_core::MoeOffloadAction::FirstNLayers(_), _)) => {
                             "auto: 0 MiB (static -ncmoe)".to_string()
                         }
@@ -1016,7 +1018,10 @@ fn draw_budget(ui: &Ui, rect: Rect, est: &VramEstimate, total_vram: u64, model: 
     let (txt, col) = if let Some(plan) = active_moe {
         let summary = plan.short_summary().unwrap_or_default();
         (
-            format!("{summary} · {} on host", format_bytes(plan.host_expert_bytes)),
+            format!(
+                "{summary} · {} on host",
+                format_bytes(plan.host_expert_bytes)
+            ),
             if plan.expected_direct_io {
                 pal.violet
             } else {

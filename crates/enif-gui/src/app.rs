@@ -247,10 +247,7 @@ impl EnifApp {
                 backend.short_name().to_uppercase()
             ),
         ));
-        self.send(BackendCommand::InstallRuntime {
-            backend,
-            runtime_dir: self.config.runtime_dir.clone(),
-        });
+        self.send(BackendCommand::InstallRuntime(backend));
     }
 
     /// Loads a model, or seamlessly auto-installs the recommended runtime first and loads it
@@ -281,29 +278,22 @@ impl EnifApp {
         let preset = self.config.preset_for(&model.id);
         self.push_toast(format!("Loading {}…", model.display_name), false);
         self.send(BackendCommand::LoadModel {
-            model: Box::new(model),
+            model_id: model.id,
             preset: Box::new(preset),
-            config: Box::new(self.config.clone()),
         });
     }
 
     pub fn trigger_hf_search(&mut self) {
         self.hf_searching = true;
         self.hf_error = None;
-        self.send(BackendCommand::SearchHf {
-            query: self.hf_query.clone(),
-            token: self.config.hf_token.clone(),
-        });
+        self.send(BackendCommand::SearchHf(self.hf_query.clone()));
     }
 
     pub fn select_hf_repo(&mut self, repo_id: String) {
         self.hf_selected_repo = Some(repo_id.clone());
         self.hf_loading_files = true;
         self.hf_selected_files.clear();
-        self.send(BackendCommand::FetchHfFiles {
-            repo_id,
-            token: self.config.hf_token.clone(),
-        });
+        self.send(BackendCommand::FetchHfFiles(repo_id));
     }
 
     pub fn push_toast(&mut self, message: impl Into<String>, is_error: bool) {
@@ -1365,11 +1355,8 @@ impl EnifApp {
                 pos2(inner.right() - 82.0, ver_y - 9.0),
                 pos2(inner.right() - 6.0, ver_y + 9.0),
             );
-            let check_resp = ui.interact(
-                check_rect,
-                Id::unique("enif_check_updates"),
-                Sense::click(),
-            );
+            let check_resp =
+                ui.interact(check_rect, Id::unique("enif_check_updates"), Sense::click());
             let check_label = if self.update_checking {
                 "Checking…"
             } else {

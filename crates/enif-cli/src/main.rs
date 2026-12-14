@@ -1,5 +1,9 @@
+mod accounts;
+mod service;
+
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use enif_core::{
@@ -8,8 +12,16 @@ use enif_core::{
 };
 use enif_hf::{HfClient, download_option_blocking};
 use enif_hw::detect_hardware;
-use enif_runtime::{RuntimeManager, discover_runtime, install_llama_cpp};
-use enif_server::{EnifStatusResponse, ServerState, start_server};
+use enif_runtime::{discover_runtime, install_llama_cpp};
+use enif_server::auth::AuthService;
+use enif_server::{Controller, ControllerOptions, EnifStatusResponse};
+use tracing_subscriber::Layer as _;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+
+/// Rotated daily log files kept in `<data dir>/logs` by `enif serve`.
+const MAX_LOG_FILES: usize = 14;
+const DEFAULT_LOG_FILTER: &str = "enif=info,enif_server=info,enif_runtime=info,warn";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -21,6 +33,10 @@ struct Cli {
     /// Base URL of a running Enif server for control commands (`ps`, `load`, `unload`).
     #[arg(long, global = true, env = "ENIF_SERVER_URL")]
     server_url: Option<String>,
+
+    /// API key for control commands against a server with accounts (`enif apikey create`).
+    #[arg(long, global = true, env = "ENIF_API_KEY", hide_env_values = true)]
+    api_key: Option<String>,
 
     #[command(subcommand)]
     command: Commands,
@@ -107,6 +123,21 @@ enum Commands {
     Runtime {
         #[command(subcommand)]
         action: RuntimeAction,
+    },
+    /// Manage web UI / API accounts (works while the server runs).
+    User {
+        #[command(subcommand)]
+        action: accounts::UserAction,
+    },
+    /// Manage API keys for /v1 clients and automation.
+    Apikey {
+        #[command(subcommand)]
+        action: accounts::KeyAction,
+    },
+    /// Install Enif as a systemd service (Linux).
+    Service {
+        #[command(subcommand)]
+        action: service::ServiceAction,
     },
 }
 
@@ -197,17 +228,53 @@ impl From<CliMoeDirectIo> for MoeDirectIoMode {
     }
 }
 
+/// Console logging for every command; `serve` also writes rotated files to `<data dir>/logs`.
+/// The returned guard flushes the file writer on drop.
+fn init_logging(to_file: bool) -> Option<tracing_appender::non_blocking::WorkerGuard> {
+    let filter = || {
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| DEFAULT_LOG_FILTER.into())
+    };
+    let console = tracing_subscriber::fmt::layer()
+        .with_target(false)
+        .with_filter(filter());
+    let log_dir = enif_core::default_data_dir().join("logs");
+    let file = (to_file && std::fs::create_dir_all(&log_dir).is_ok())
+        .then(|| {
+            tracing_appender::rolling::Builder::new()
+                .rotation(tracing_appender::rolling::Rotation::DAILY)
+                .filename_prefix("enif")
+                .filename_suffix("log")
+                .max_log_files(MAX_LOG_FILES)
+                .build(&log_dir)
+                .map_err(|err| eprintln!("warning: file logging disabled: {err}"))
+                .ok()
+        })
+        .flatten()
+        .map(tracing_appender::non_blocking);
+    let (file_layer, guard) = match file {
+        Some((writer, guard)) => (
+            Some(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(writer)
+                    .with_filter(filter()),
+            ),
+            Some(guard),
+        ),
+        None => (None, None),
+    };
+    tracing_subscriber::registry()
+        .with(console)
+        .with(file_layer)
+        .init();
+    guard
+}
+
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "enif=info,warn".into()),
-        )
-        .with_target(false)
-        .init();
-
     let cli = Cli::parse();
+    let _log_guard = init_logging(matches!(cli.command, Commands::Serve { .. }));
     let config = AppConfig::load_or_default();
     let server_base = cli
         .server_url
@@ -215,9 +282,52 @@ async fn main() {
         .trim_end_matches('/')
         .to_string();
 
-    if let Err(err) = run(cli.command, config, &server_base).await {
+    if let Err(err) = run(cli.command, config, &server_base, cli.api_key).await {
         eprintln!("error: {err}");
         std::process::exit(1);
+    }
+}
+
+/// HTTP client for `/enif/*` control routes, authenticating with `--api-key` when given.
+fn control_client(api_key: Option<&str>) -> Result<reqwest::Client, Box<dyn std::error::Error>> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        let mut value = reqwest::header::HeaderValue::from_str(&format!("Bearer {key}"))?;
+        value.set_sensitive(true);
+        headers.insert(reqwest::header::AUTHORIZATION, value);
+    }
+    Ok(reqwest::Client::builder()
+        .default_headers(headers)
+        .build()?)
+}
+
+fn unauthorized_hint(status: reqwest::StatusCode) -> &'static str {
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        " (this server has accounts: pass --api-key or set ENIF_API_KEY; create one with `enif apikey create <name> --scope operator`)"
+    } else {
+        ""
+    }
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }
 
@@ -225,13 +335,14 @@ async fn run(
     command: Commands,
     mut config: AppConfig,
     server_base: &str,
+    api_key: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match command {
         Commands::Serve {
             host,
             port,
             cors,
-            api_key,
+            api_key: inference_key,
             jit,
             idle_ttl,
             model,
@@ -245,7 +356,7 @@ async fn run(
             if let Some(c) = cors {
                 config.server.cors_enabled = c;
             }
-            if let Some(k) = api_key {
+            if let Some(k) = inference_key {
                 config.server.api_key = Some(k);
             }
             if let Some(j) = jit {
@@ -255,16 +366,17 @@ async fn run(
                 config.server.idle_ttl_secs = t;
             }
 
-            let hw = detect_hardware();
-            let models = scan_model_directories(&config.all_model_dirs());
-            let runtime = RuntimeManager::new();
-            let discovered = runtime.discover(&config, &hw);
-
-            println!("Enif Local Model Server");
-            println!(
-                "  Endpoint : http://{}:{}/v1",
-                config.server.host, config.server.port
+            let auth = Arc::new(AuthService::open_default());
+            let controller = Controller::new(
+                config.clone(),
+                Arc::clone(&auth),
+                ControllerOptions::default(),
             );
+            controller.spawn_background_tasks();
+            let snapshot = controller.snapshot().await;
+            let hw = &snapshot.hardware;
+
+            println!("Enif Local Model Server {}", env!("CARGO_PKG_VERSION"));
             println!(
                 "  Hardware : {} | VRAM {} | RAM {}",
                 hw.primary_gpu()
@@ -275,37 +387,48 @@ async fn run(
             );
             println!(
                 "  Runtime  : {}",
-                discovered
+                snapshot
+                    .runtime
                     .as_ref()
                     .map(|r| format!("{} ({:?})", r.path.display(), r.backend))
                     .unwrap_or_else(|| {
-                        "NOT INSTALLED (run `enif runtime install`)".to_string()
+                        "NOT INSTALLED (run `enif runtime install` or install it from the web UI)"
+                            .to_string()
                     })
             );
             println!(
                 "  Library  : {} local GGUF model(s) in {}",
-                models.len(),
+                snapshot.models.len(),
                 config.models_dir.display()
             );
 
-            let state = ServerState::new(config.clone(), models.clone(), hw.clone(), runtime.clone());
-            let mut log_rx = state.log_tx.subscribe();
-            let handle = start_server(
-                state.clone(),
-                &config.server.host,
-                config.server.port,
-                config.server.cors_enabled,
-            )
-            .await?;
+            let mut log_rx = controller.state().log_tx.subscribe();
+            let endpoint = controller.start_gateway(None).await?;
+            let base = endpoint.trim_end_matches("/v1");
+            println!("  API      : {endpoint}");
+            if config.web.enabled {
+                println!("  Web UI   : {base}/");
+            }
+            if let Some(token) = auth.setup_token() {
+                println!();
+                println!("First-run setup: no accounts exist yet.");
+                println!(
+                    "  On this machine, open http://127.0.0.1:{}/ to create the admin account.",
+                    config.server.port
+                );
+                println!("  From another machine, enter this one-time setup token: {token}");
+                println!("  Or run: enif user add <name> --role admin");
+                tracing::warn!("First-run setup token: {token}");
+            }
 
             if let Some(m_query) = model {
-                if let Some(found) = models
+                if let Some(found) = snapshot
+                    .models
                     .iter()
                     .find(|m| m.id.eq_ignore_ascii_case(&m_query) || m.id.contains(&m_query))
                 {
                     println!("Pre-loading model '{}'...", found.id);
-                    let preset = config.preset_for(&found.id);
-                    runtime.load_model(found, preset, &config, &hw).await?;
+                    controller.load_model(&found.id, None).await?;
                     println!("Loaded '{}'.", found.id);
                 } else {
                     eprintln!("warning: startup model '{m_query}' not found in local library");
@@ -322,27 +445,38 @@ async fn run(
                         .ttft_ms
                         .map(|ms| format!("TTFT {ms}ms"))
                         .unwrap_or_default();
-                    println!(
-                        "[{}] {} {} -> {} | {} | {}ms {} {}",
-                        entry.timestamp.format("%H:%M:%S"),
+                    let queued = entry
+                        .queue_ms
+                        .filter(|ms| *ms > 0)
+                        .map(|ms| format!("queued {ms}ms"))
+                        .unwrap_or_default();
+                    tracing::info!(
+                        "{} {} -> {} | {} | {}ms {} {} {}",
                         entry.method,
                         entry.path,
                         entry.status,
                         entry.model,
                         entry.duration_ms,
+                        queued,
                         ttft,
                         tps
                     );
                 }
             });
 
-            println!("Press Ctrl+C to stop server and release VRAM.");
-            tokio::signal::ctrl_c().await?;
-            println!("\nShutting down Enif server...");
-            handle.stop();
-            runtime.unload_all().await;
+            println!("Press Ctrl+C to stop the server and release VRAM.");
+            wait_for_shutdown_signal().await;
+            println!(
+                "
+Shutting down Enif server..."
+            );
+            controller.shutdown().await;
             Ok(())
         }
+
+        Commands::User { action } => accounts::run_user(action),
+        Commands::Apikey { action } => accounts::run_key(action),
+        Commands::Service { action } => service::run(action),
 
         Commands::Ls { dir } => {
             let mut dirs = config.all_model_dirs();
@@ -359,7 +493,9 @@ async fn run(
                         .collect::<Vec<_>>()
                         .join(", ")
                 );
-                println!("Use `enif pull <org/repo>` or drop .gguf files into the models directory.");
+                println!(
+                    "Use `enif pull <org/repo>` or drop .gguf files into the models directory."
+                );
                 return Ok(());
             }
 
@@ -394,10 +530,18 @@ async fn run(
         }
 
         Commands::Ps => {
-            let http = reqwest::Client::new();
-            let resp = http.get(format!("{server_base}/enif/status")).send().await?;
+            let http = control_client(api_key.as_deref())?;
+            let resp = http
+                .get(format!("{server_base}/enif/status"))
+                .send()
+                .await?;
             if !resp.status().is_success() {
-                return Err(format!("Server returned {}", resp.status()).into());
+                return Err(format!(
+                    "Server returned {}{}",
+                    resp.status(),
+                    unauthorized_hint(resp.status())
+                )
+                .into());
             }
             let status: EnifStatusResponse = resp.json().await?;
             println!(
@@ -475,7 +619,7 @@ async fn run(
                 preset.moe_direct_io = MoeDirectIoMode::from(dio);
             }
 
-            let http = reqwest::Client::new();
+            let http = control_client(api_key.as_deref())?;
             let resp = http
                 .post(format!("{server_base}/enif/models/load"))
                 .json(&serde_json::json!({
@@ -485,8 +629,9 @@ async fn run(
                 .send()
                 .await?;
             if !resp.status().is_success() {
+                let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
-                return Err(format!("Load failed: {body}").into());
+                return Err(format!("Load failed: {body}{}", unauthorized_hint(status)).into());
             }
             let slot: enif_runtime::LoadedSlotInfo = resp.json().await?;
             println!(
@@ -503,7 +648,7 @@ async fn run(
             if !all && model.is_none() {
                 return Err("Specify a model ID or pass --all".into());
             }
-            let http = reqwest::Client::new();
+            let http = control_client(api_key.as_deref())?;
             let resp = http
                 .post(format!("{server_base}/enif/models/unload"))
                 .json(&serde_json::json!({
@@ -513,8 +658,9 @@ async fn run(
                 .send()
                 .await?;
             if !resp.status().is_success() {
+                let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
-                return Err(format!("Unload failed: {body}").into());
+                return Err(format!("Unload failed: {body}{}", unauthorized_hint(status)).into());
             }
             println!("Unloaded successfully.");
             Ok(())
@@ -587,22 +733,31 @@ async fn run(
                 fit.fit.label()
             );
 
-            let files = download_option_blocking(&client, &chosen, &config.models_dir, |done, total, speed| {
-                let pct = if total > 0 {
-                    (done as f64 / total as f64) * 100.0
-                } else {
-                    0.0
-                };
-                print!(
-                    "\r  {pct:5.1}%  {} / {}  ({}/s)   ",
-                    format_bytes(done),
-                    format_bytes(total),
-                    format_bytes(speed)
-                );
-                let _ = std::io::stdout().flush();
-            })
+            let files = download_option_blocking(
+                &client,
+                &chosen,
+                &config.models_dir,
+                |done, total, speed| {
+                    let pct = if total > 0 {
+                        (done as f64 / total as f64) * 100.0
+                    } else {
+                        0.0
+                    };
+                    print!(
+                        "\r  {pct:5.1}%  {} / {}  ({}/s)   ",
+                        format_bytes(done),
+                        format_bytes(total),
+                        format_bytes(speed)
+                    );
+                    let _ = std::io::stdout().flush();
+                },
+            )
             .await?;
-            println!("\nSaved {} file(s) to {}", files.len(), config.models_dir.display());
+            println!(
+                "\nSaved {} file(s) to {}",
+                files.len(),
+                config.models_dir.display()
+            );
             Ok(())
         }
 
@@ -632,7 +787,11 @@ async fn run(
                         g.vendor.label(),
                         format_bytes(g.vram_used_bytes),
                         format_bytes(g.vram_total_bytes),
-                        if g.is_integrated { "Integrated" } else { "Discrete" }
+                        if g.is_integrated {
+                            "Integrated"
+                        } else {
+                            "Discrete"
+                        }
                     );
                 }
             }
@@ -659,7 +818,9 @@ async fn run(
                                 "Recommended backend for this machine: {}",
                                 hw.recommended_backend.label()
                             );
-                            println!("Run `enif runtime install` to download the latest official binary.");
+                            println!(
+                                "Run `enif runtime install` to download the latest official binary."
+                            );
                         }
                     }
                     Ok(())
@@ -674,7 +835,11 @@ async fn run(
                     let bin = install_llama_cpp(pref, &config.runtime_dir, |done, total, msg| {
                         if total > 0 {
                             let pct = (done as f64 / total as f64) * 100.0;
-                            print!("\r  {msg} {pct:5.1}% ({} / {})   ", format_bytes(done), format_bytes(total));
+                            print!(
+                                "\r  {msg} {pct:5.1}% ({} / {})   ",
+                                format_bytes(done),
+                                format_bytes(total)
+                            );
                         } else {
                             print!("\r  {msg}   ");
                         }

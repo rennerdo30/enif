@@ -4,9 +4,10 @@ pub mod models;
 pub mod vram;
 
 pub use config::{
-    AppConfig, BackendPreference, ConfigError, KvCacheQuant, LoadPreset, MoeDirectIoMode,
-    MoeOffloadMode, RopeScaling, ServerConfig, SplitMode, default_config_path, default_data_dir,
-    default_models_dir, default_runtime_dir,
+    AppConfig, AuthConfig, BackendPreference, ConfigError, KvCacheQuant, LoadPreset,
+    MoeDirectIoMode, MoeOffloadMode, OidcConfig, ProxyAuthConfig, Role, RopeScaling, ServerConfig,
+    SplitMode, WebConfig, default_config_path, default_data_dir, default_models_dir,
+    default_runtime_dir, write_private_file,
 };
 pub use gguf::{
     GgufError, GgufMetadata, bits_per_weight, file_type_to_label, infer_quant_from_filename,

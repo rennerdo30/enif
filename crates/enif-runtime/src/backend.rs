@@ -297,8 +297,7 @@ mod tests {
             moe_direct_io: MoeDirectIoMode::ForceOn,
             ..Default::default()
         };
-        let explicit_spec =
-            backend.build_launch_spec(&model, &explicit, 49152, 16 * gib, 48 * gib);
+        let explicit_spec = backend.build_launch_spec(&model, &explicit, 49152, 16 * gib, 48 * gib);
         assert!(explicit_spec.args.windows(2).any(|w| w == ["-ncmoe", "24"]));
         assert!(
             explicit_spec

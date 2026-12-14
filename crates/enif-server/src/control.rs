@@ -1,0 +1,591 @@
+//! Management layer shared by the desktop app, the headless `enif serve` and the web API.
+//!
+//! [`Controller`] owns the gateway lifecycle, model library, scheduler, downloads, runtime
+//! installs and hardware telemetry, and publishes changes as [`ControlEvent`]s.
+
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use enif_core::{
+    AppConfig, BackendPreference, LoadPreset, LocalModel, import_local_gguf, scan_model_directories,
+};
+use enif_hf::{
+    DownloadManager, DownloadStatus, DownloadTaskInfo, HfClient, HfGgufOption, HfRepoSummary,
+};
+use enif_hw::{HardwareMonitor, HardwareSnapshot};
+use enif_runtime::{
+    LoadedSlotInfo, RuntimeBinary, RuntimeManager, SchedulerSnapshot, discover_runtime,
+    install_llama_cpp,
+};
+use serde::Serialize;
+use tokio::sync::broadcast;
+use uuid::Uuid;
+
+use crate::auth::AuthService;
+use crate::gateway::{RequestLogEntry, ServerState};
+use crate::{ServerHandle, start_server};
+
+const EVENT_CHANNEL_CAPACITY: usize = 256;
+const TELEMETRY_INTERVAL: Duration = Duration::from_secs(2);
+const HF_SEARCH_LIMIT: usize = 20;
+/// Lets the HTTP response that requested a gateway restart reach the client first.
+const RESTART_DELAY: Duration = Duration::from_millis(300);
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct GatewayStatus {
+    pub running: bool,
+    pub endpoint: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RuntimeInstallStatus {
+    pub active: bool,
+    pub backend: Option<BackendPreference>,
+    pub downloaded: u64,
+    pub total: u64,
+    pub message: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum ControlEvent {
+    Gateway(GatewayStatus),
+    Hardware(HardwareSnapshot),
+    Runtime(Option<RuntimeBinary>),
+    RuntimeInstall(RuntimeInstallStatus),
+    Models(Vec<LocalModel>),
+    Slots(Vec<LoadedSlotInfo>),
+    Scheduler(SchedulerSnapshot),
+    ModelLoadFinished {
+        model_id: String,
+        error: Option<String>,
+    },
+    Logs(Vec<RequestLogEntry>),
+    Downloads(Vec<DownloadTaskInfo>),
+    ConfigChanged,
+    Toast {
+        message: String,
+        is_error: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ControllerOptions {
+    /// Write configuration changes to the config file.
+    pub persist_config: bool,
+}
+
+impl Default for ControllerOptions {
+    fn default() -> Self {
+        Self {
+            persist_config: true,
+        }
+    }
+}
+
+/// Everything a client needs to render the full UI in one request.
+#[derive(Debug, Clone, Serialize)]
+pub struct ControlSnapshot {
+    pub version: &'static str,
+    pub gateway: GatewayStatus,
+    pub hardware: HardwareSnapshot,
+    pub runtime: Option<RuntimeBinary>,
+    pub runtime_install: RuntimeInstallStatus,
+    pub models: Vec<LocalModel>,
+    pub slots: Vec<LoadedSlotInfo>,
+    pub scheduler: SchedulerSnapshot,
+    pub logs: Vec<RequestLogEntry>,
+    pub downloads: Vec<DownloadTaskInfo>,
+}
+
+struct Inner {
+    state: ServerState,
+    downloads: DownloadManager,
+    monitor: Arc<Mutex<HardwareMonitor>>,
+    gateway: tokio::sync::Mutex<Option<ServerHandle>>,
+    gateway_status: Mutex<GatewayStatus>,
+    install: Mutex<RuntimeInstallStatus>,
+    events: broadcast::Sender<ControlEvent>,
+    options: ControllerOptions,
+}
+
+#[derive(Clone)]
+pub struct Controller {
+    inner: Arc<Inner>,
+}
+
+impl Controller {
+    /// Scans models and hardware. Call [`Controller::spawn_background_tasks`] inside a Tokio runtime next.
+    pub fn new(config: AppConfig, auth: Arc<AuthService>, options: ControllerOptions) -> Self {
+        let mut monitor = HardwareMonitor::new();
+        let hardware = monitor.snapshot();
+        let models = scan_model_directories(&config.all_model_dirs());
+        let downloads = DownloadManager::new(HfClient::new(config.hf_token.clone()));
+        let state = ServerState::new(config, models, hardware, RuntimeManager::new(), auth);
+        let monitor = Arc::new(Mutex::new(monitor));
+        {
+            let monitor = Arc::clone(&monitor);
+            state.scheduler.set_hardware_probe(Arc::new(move || {
+                monitor
+                    .lock()
+                    .map(|mut m| m.snapshot())
+                    .unwrap_or_else(|_| enif_hw::detect_hardware())
+            }));
+        }
+        let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        Self {
+            inner: Arc::new(Inner {
+                state,
+                downloads,
+                monitor,
+                gateway: tokio::sync::Mutex::new(None),
+                gateway_status: Mutex::new(GatewayStatus::default()),
+                install: Mutex::new(RuntimeInstallStatus::default()),
+                events,
+                options,
+            }),
+        }
+    }
+
+    pub fn state(&self) -> &ServerState {
+        &self.inner.state
+    }
+
+    pub fn auth(&self) -> &Arc<AuthService> {
+        &self.inner.state.auth
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<ControlEvent> {
+        self.inner.events.subscribe()
+    }
+
+    fn emit(&self, event: ControlEvent) {
+        let _ = self.inner.events.send(event);
+    }
+
+    pub fn toast(&self, message: impl Into<String>, is_error: bool) {
+        self.emit(ControlEvent::Toast {
+            message: message.into(),
+            is_error,
+        });
+    }
+
+    /// Starts the idle reaper and the telemetry loop (hardware, slots, queue, logs, downloads).
+    pub fn spawn_background_tasks(&self) {
+        let state = self.state();
+        state
+            .scheduler
+            .spawn_idle_reaper(Arc::clone(&state.idle_ttl_secs));
+        let this = self.clone();
+        tokio::spawn(async move { this.telemetry_loop().await });
+    }
+
+    async fn telemetry_loop(self) {
+        let mut tick = tokio::time::interval(TELEMETRY_INTERVAL);
+        let mut prev_completed = self.completed_downloads();
+        let mut prev_log_head: Option<Uuid> = None;
+        let mut prev_downloads_active = false;
+        loop {
+            tick.tick().await;
+            let monitor = Arc::clone(&self.inner.monitor);
+            if let Ok(Ok(snap)) = tokio::task::spawn_blocking(move || {
+                monitor.lock().map(|mut m| m.snapshot()).map_err(|_| ())
+            })
+            .await
+            {
+                *self.state().hardware.write().await = snap.clone();
+                self.emit(ControlEvent::Hardware(snap));
+            }
+            self.emit(ControlEvent::Slots(self.state().runtime.list_slots().await));
+            self.emit(ControlEvent::Scheduler(self.state().scheduler.snapshot()));
+
+            let logs = self.state().recent_logs();
+            let head = logs.first().map(|l| l.id);
+            if head != prev_log_head {
+                prev_log_head = head;
+                self.emit(ControlEvent::Logs(logs));
+            }
+
+            let downloads = self.inner.downloads.snapshot();
+            let active = downloads.iter().any(|d| {
+                matches!(
+                    d.status,
+                    DownloadStatus::Queued
+                        | DownloadStatus::Downloading
+                        | DownloadStatus::Verifying
+                )
+            });
+            if active || prev_downloads_active {
+                self.emit(ControlEvent::Downloads(downloads));
+            }
+            prev_downloads_active = active;
+
+            let completed = self.completed_downloads();
+            if completed > prev_completed {
+                self.rescan_models().await;
+            }
+            prev_completed = completed;
+        }
+    }
+
+    fn completed_downloads(&self) -> usize {
+        self.inner
+            .downloads
+            .snapshot()
+            .iter()
+            .filter(|d| d.status == DownloadStatus::Completed)
+            .count()
+    }
+
+    pub async fn config(&self) -> AppConfig {
+        self.state().config.read().await.clone()
+    }
+
+    pub async fn snapshot(&self) -> ControlSnapshot {
+        let cfg = self.config().await;
+        let hardware = self.state().hardware.read().await.clone();
+        ControlSnapshot {
+            version: env!("CARGO_PKG_VERSION"),
+            gateway: self.gateway_status(),
+            runtime: discover_runtime(&cfg, &hardware),
+            hardware,
+            runtime_install: self
+                .inner
+                .install
+                .lock()
+                .map(|s| s.clone())
+                .unwrap_or_default(),
+            models: self.state().models.read().await.clone(),
+            slots: self.state().runtime.list_slots().await,
+            scheduler: self.state().scheduler.snapshot(),
+            logs: self.state().recent_logs(),
+            downloads: self.inner.downloads.snapshot(),
+        }
+    }
+
+    pub fn gateway_status(&self) -> GatewayStatus {
+        self.inner
+            .gateway_status
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default()
+    }
+
+    fn set_gateway_status(&self, status: GatewayStatus) {
+        if let Ok(mut guard) = self.inner.gateway_status.lock() {
+            *guard = status.clone();
+        }
+        self.emit(ControlEvent::Gateway(status));
+    }
+
+    /// (Re)starts the HTTP gateway with `config` (or the current config) and returns its `/v1` URL.
+    pub async fn start_gateway(&self, config: Option<AppConfig>) -> Result<String, String> {
+        if let Some(cfg) = config {
+            self.apply_config(cfg).await;
+        }
+        let cfg = self.config().await;
+        let mut gateway = self.inner.gateway.lock().await;
+        if let Some(handle) = gateway.take() {
+            handle.stop();
+        }
+        let extra = cfg
+            .web
+            .enabled
+            .then(|| crate::management_routes(self.clone()));
+        match start_server(
+            self.state().clone(),
+            &cfg.server.host,
+            cfg.server.port,
+            cfg.server.cors_enabled,
+            extra,
+        )
+        .await
+        {
+            Ok(handle) => {
+                let endpoint = format!("http://{}/v1", handle.bound_addr);
+                *gateway = Some(handle);
+                self.set_gateway_status(GatewayStatus {
+                    running: true,
+                    endpoint: Some(endpoint.clone()),
+                    error: None,
+                });
+                Ok(endpoint)
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.set_gateway_status(GatewayStatus {
+                    running: false,
+                    endpoint: None,
+                    error: Some(msg.clone()),
+                });
+                Err(msg)
+            }
+        }
+    }
+
+    /// Restarts the gateway shortly after returning, so a web client's request can complete.
+    pub fn restart_gateway_soon(&self) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(RESTART_DELAY).await;
+            if let Err(err) = this.start_gateway(None).await {
+                tracing::error!("Gateway restart failed: {err}");
+            }
+        });
+    }
+
+    pub async fn stop_gateway(&self) {
+        if let Some(handle) = self.inner.gateway.lock().await.take() {
+            handle.stop();
+        }
+        self.set_gateway_status(GatewayStatus::default());
+    }
+
+    /// Stops the gateway and all model processes.
+    pub async fn shutdown(&self) {
+        self.stop_gateway().await;
+        self.state().scheduler.unload_all().await;
+    }
+
+    async fn apply_config(&self, cfg: AppConfig) {
+        self.inner.downloads.set_token(cfg.hf_token.clone());
+        self.state()
+            .idle_ttl_secs
+            .store(cfg.server.idle_ttl_secs, Ordering::Relaxed);
+        *self.state().config.write().await = cfg;
+    }
+
+    /// Applies and persists a new configuration (gateway address changes need [`Self::start_gateway`]).
+    pub async fn update_config(&self, cfg: AppConfig) -> Result<(), String> {
+        if self.inner.options.persist_config {
+            cfg.save().map_err(|e| e.to_string())?;
+        }
+        let dirs_changed = self.config().await.all_model_dirs() != cfg.all_model_dirs();
+        self.apply_config(cfg.clone()).await;
+        let hw = self.state().hardware.read().await.clone();
+        self.emit(ControlEvent::Runtime(discover_runtime(&cfg, &hw)));
+        self.emit(ControlEvent::ConfigChanged);
+        if dirs_changed {
+            self.rescan_models().await;
+        }
+        Ok(())
+    }
+
+    /// Saves (`Some`) or resets (`None`) the load preset of one model.
+    pub async fn set_model_preset(
+        &self,
+        model_id: &str,
+        preset: Option<LoadPreset>,
+    ) -> Result<(), String> {
+        let mut cfg = self.config().await;
+        match preset {
+            Some(p) => {
+                cfg.model_presets.insert(model_id.to_string(), p);
+            }
+            None => {
+                cfg.model_presets.remove(model_id);
+            }
+        }
+        self.update_config(cfg).await
+    }
+
+    pub async fn rescan_models(&self) -> Vec<LocalModel> {
+        let dirs = self.config().await.all_model_dirs();
+        let models = tokio::task::spawn_blocking(move || scan_model_directories(&dirs))
+            .await
+            .unwrap_or_default();
+        *self.state().models.write().await = models.clone();
+        self.emit(ControlEvent::Models(models.clone()));
+        models
+    }
+
+    /// Imports a `.gguf` from a path on the server (copied into the models dir, or linked in place).
+    pub async fn import_model(&self, source: PathBuf, copy: bool) -> Result<LocalModel, String> {
+        let cfg = self.config().await;
+        let models_dir = cfg.models_dir.clone();
+        let imported =
+            tokio::task::spawn_blocking(move || import_local_gguf(&source, &models_dir, copy))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+        if !copy
+            && let Some(parent) = imported.path.parent()
+            && !cfg.all_model_dirs().contains(&parent.to_path_buf())
+        {
+            let mut cfg = cfg;
+            cfg.extra_model_dirs.push(parent.to_path_buf());
+            self.update_config(cfg).await?;
+        }
+        self.rescan_models().await;
+        Ok(imported)
+    }
+
+    /// Loads a model through the scheduler queue.
+    pub async fn load_model(
+        &self,
+        model_id: &str,
+        preset: Option<LoadPreset>,
+    ) -> Result<LoadedSlotInfo, String> {
+        let result = self.state().load_model(model_id, preset).await;
+        self.emit(ControlEvent::Slots(self.state().runtime.list_slots().await));
+        self.emit(ControlEvent::ModelLoadFinished {
+            model_id: model_id.to_string(),
+            error: result.as_ref().err().cloned(),
+        });
+        result
+    }
+
+    /// Starts a load in the background; the result arrives as [`ControlEvent::ModelLoadFinished`].
+    pub fn load_model_in_background(&self, model_id: String, preset: Option<LoadPreset>) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let _ = this.load_model(&model_id, preset).await;
+        });
+    }
+
+    pub async fn unload_model(&self, model_id: &str) -> Result<(), String> {
+        let result = self
+            .state()
+            .scheduler
+            .unload(model_id)
+            .await
+            .map_err(|e| e.to_string());
+        self.emit(ControlEvent::Slots(self.state().runtime.list_slots().await));
+        result
+    }
+
+    pub async fn unload_all(&self) {
+        self.state().scheduler.unload_all().await;
+        self.emit(ControlEvent::Slots(Vec::new()));
+    }
+
+    pub fn clear_logs(&self) {
+        self.state().clear_logs();
+        self.emit(ControlEvent::Logs(Vec::new()));
+    }
+
+    pub async fn search_hf(&self, query: &str) -> Result<Vec<HfRepoSummary>, String> {
+        HfClient::new(self.config().await.hf_token)
+            .search_gguf_models(query, HF_SEARCH_LIMIT)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn hf_files(&self, repo_id: &str) -> Result<Vec<HfGgufOption>, String> {
+        HfClient::new(self.config().await.hf_token)
+            .list_gguf_files(repo_id)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn downloads(&self) -> Vec<DownloadTaskInfo> {
+        self.inner.downloads.snapshot()
+    }
+
+    fn emit_downloads(&self) {
+        self.emit(ControlEvent::Downloads(self.inner.downloads.snapshot()));
+    }
+
+    pub async fn start_download(&self, option: HfGgufOption) -> Uuid {
+        let models_dir = self.config().await.models_dir;
+        let id = self.inner.downloads.start_download(option, models_dir);
+        self.emit_downloads();
+        id
+    }
+
+    pub fn pause_download(&self, id: Uuid) {
+        self.inner.downloads.pause(id);
+        self.emit_downloads();
+    }
+
+    pub fn resume_download(&self, id: Uuid) {
+        self.inner.downloads.resume(id);
+        self.emit_downloads();
+    }
+
+    pub fn cancel_download(&self, id: Uuid) {
+        self.inner.downloads.cancel(id);
+        self.emit_downloads();
+    }
+
+    pub fn clear_finished_downloads(&self) {
+        self.inner.downloads.clear_finished();
+        self.emit_downloads();
+    }
+
+    pub fn runtime_install_status(&self) -> RuntimeInstallStatus {
+        self.inner
+            .install
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default()
+    }
+
+    fn update_install(&self, f: impl FnOnce(&mut RuntimeInstallStatus)) {
+        let snapshot = {
+            let Ok(mut guard) = self.inner.install.lock() else {
+                return;
+            };
+            f(&mut guard);
+            guard.clone()
+        };
+        self.emit(ControlEvent::RuntimeInstall(snapshot));
+    }
+
+    /// Downloads and installs llama.cpp for `backend` in the background. Returns `false` if an
+    /// install is already running.
+    pub async fn install_runtime(&self, backend: BackendPreference) -> bool {
+        if self.runtime_install_status().active {
+            return false;
+        }
+        let cfg = self.config().await;
+        let hw = self.state().hardware.read().await.clone();
+        let resolved = hw.resolve_backend(backend);
+        self.update_install(|s| {
+            *s = RuntimeInstallStatus {
+                active: true,
+                backend: Some(resolved),
+                message: "Starting…".to_string(),
+                ..RuntimeInstallStatus::default()
+            };
+        });
+        let this = self.clone();
+        tokio::spawn(async move {
+            let progress = this.clone();
+            let result =
+                install_llama_cpp(resolved, &cfg.runtime_dir, move |downloaded, total, msg| {
+                    progress.update_install(|s| {
+                        s.downloaded = downloaded;
+                        s.total = total;
+                        s.message = msg.to_string();
+                    });
+                })
+                .await;
+            match result {
+                Ok(bin) => {
+                    this.update_install(|s| {
+                        s.active = false;
+                        s.message =
+                            format!("Installed {}", bin.version.as_deref().unwrap_or("latest"));
+                    });
+                    let hw = this.state().hardware.read().await.clone();
+                    let cfg = this.config().await;
+                    this.emit(ControlEvent::Runtime(discover_runtime(&cfg, &hw)));
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    this.update_install(|s| {
+                        s.active = false;
+                        s.error = Some(msg.clone());
+                    });
+                    this.toast(format!("Runtime install failed: {msg}"), true);
+                }
+            }
+        });
+        true
+    }
+}

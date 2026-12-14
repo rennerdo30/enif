@@ -375,8 +375,8 @@ fn detect_gpus(_ram_total: u64, _ram_available: u64) -> Vec<GpuInfo> {
             }
             let dev = entry.path().join("device");
             let vendor_hex = std::fs::read_to_string(dev.join("vendor")).unwrap_or_default();
-            let vendor_id = u32::from_str_radix(vendor_hex.trim().trim_start_matches("0x"), 16)
-                .unwrap_or(0);
+            let vendor_id =
+                u32::from_str_radix(vendor_hex.trim().trim_start_matches("0x"), 16).unwrap_or(0);
             let vendor = GpuVendor::from_pci_vendor_id(vendor_id);
             if vendor == GpuVendor::Nvidia && !gpus.is_empty() {
                 continue;
