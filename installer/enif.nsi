@@ -110,7 +110,13 @@ Section "Enif"
   File "${SRC}\LICENSE.txt"
   File "${SRC}\THIRD-PARTY-NOTICES.txt"
   WriteUninstaller "$INSTDIR\uninstall.exe"
-  CreateShortcut "$SMPROGRAMS\Enif.lnk" "$INSTDIR\enif-gui.exe"
+  ; Recreate the shortcut with an explicit icon so it never keeps an older one.
+  Delete "$SMPROGRAMS\Enif.lnk"
+  CreateShortcut "$SMPROGRAMS\Enif.lnk" "$INSTDIR\enif-gui.exe" "" "$INSTDIR\enif-gui.exe" 0
+  ; Explorer caches icons of shortcuts and pinned taskbar buttons; after replacing the exe, tell
+  ; it to reload them (SHCNE_UPDATEITEM for the exe, SHCNE_ASSOCCHANGED for the icon cache).
+  System::Call 'shell32::SHChangeNotify(i 0x00002000, i 0x0005, w "$INSTDIR\enif-gui.exe", i 0)'
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0x1000, i 0, i 0)'
 
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "Enif"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"

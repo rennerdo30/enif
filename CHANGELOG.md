@@ -4,6 +4,8 @@
 
 - **Fixed: models pulled with the CLI appear right away.** `enif pull` asks a server running on the same machine to rescan its model folders, instead of the model only showing up after a restart.
 - `enif service install` on macOS no longer prints a launchd error on a first install.
+- **Fixed: old icon on the taskbar after updating.** The Windows installer recreates the Start menu shortcut with an explicit icon and tells Explorer to reload cached icons, so pinned taskbar buttons pick up the new icon.
+- **Changed: the web UI scales with the screen.** Text and layout grow on large monitors, and a text-size button in the top bar makes it smaller or larger.
 
 ## 0.1.0-beta.4
 
