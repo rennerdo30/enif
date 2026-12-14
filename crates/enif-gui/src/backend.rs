@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use enif_core::{AppConfig, BackendPreference, LoadPreset, LocalModel};
 use enif_hf::{DownloadTaskInfo, HfGgufOption, HfRepoSummary};
 use enif_hw::HardwareSnapshot;
-use enif_runtime::{LoadedSlotInfo, RuntimeBinary};
+use enif_runtime::{LoadedSlotInfo, RuntimeBinary, SchedulerSnapshot};
 use enif_server::auth::AuthService;
 use enif_server::{ControlEvent, Controller, ControllerOptions, RequestLogEntry};
 use futures_util::StreamExt;
@@ -35,6 +35,7 @@ pub enum BackendEvent {
         result: Result<(), String>,
     },
     RequestLogsUpdated(Vec<RequestLogEntry>),
+    SchedulerUpdated(SchedulerSnapshot),
     HfSearchResults(Result<Vec<HfRepoSummary>, String>),
     HfRepoFiles {
         repo_id: String,
@@ -155,7 +156,8 @@ impl EventMapper {
             ControlEvent::Downloads(list) => BackendEvent::DownloadsUpdated(list),
             ControlEvent::Toast { message, is_error } => BackendEvent::Toast { message, is_error },
             // Runtime-install failures already surface through RuntimeInstalled(Err).
-            ControlEvent::Scheduler(_) | ControlEvent::ConfigChanged => return,
+            ControlEvent::Scheduler(snapshot) => BackendEvent::SchedulerUpdated(snapshot),
+            ControlEvent::ConfigChanged => return,
         };
         let _ = self.event_tx.send(mapped);
     }

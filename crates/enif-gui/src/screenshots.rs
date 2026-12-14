@@ -523,6 +523,38 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
         pending_load_after_install: None,
         local_models,
         slots: if runtime_installed { slots } else { Vec::new() },
+        scheduler: if runtime_installed {
+            enif_runtime::SchedulerSnapshot {
+                models: vec![
+                    enif_runtime::ScheduledModel {
+                        model_id: "bartowski/Qwen2.5-Coder-14B-Instruct-Q4_K_M".into(),
+                        phase: enif_runtime::ModelPhase::Draining,
+                        in_flight: 2,
+                        vram_bytes: 9_920_000_000,
+                    },
+                    enif_runtime::ScheduledModel {
+                        model_id: "nomic-ai/nomic-embed-text-v1.5-Q8_0".into(),
+                        phase: enif_runtime::ModelPhase::Ready,
+                        in_flight: 0,
+                        vram_bytes: 1_230_000_000,
+                    },
+                ],
+                queue: vec![
+                    enif_runtime::QueuedRequest {
+                        model_id: "bartowski/Llama-3.3-70B-Instruct-Q4_K_M".into(),
+                        waiting_ms: 4_200,
+                    },
+                    enif_runtime::QueuedRequest {
+                        model_id: "bartowski/Llama-3.3-70B-Instruct-Q4_K_M".into(),
+                        waiting_ms: 1_900,
+                    },
+                ],
+                vram_budget_bytes: Some(16_340_000_000),
+                max_loaded_models: 4,
+            }
+        } else {
+            enif_runtime::SchedulerSnapshot::default()
+        },
         request_logs: if runtime_installed {
             request_logs
         } else {

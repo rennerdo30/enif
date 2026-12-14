@@ -174,7 +174,8 @@ fn draw_hero(app: &mut EnifApp, ui: &mut Ui, total_w: f32) {
     let avg_tps = (!tps.is_empty()).then(|| tps.iter().sum::<f64>() / tps.len() as f64);
     let ttft = app.request_logs.iter().find_map(|l| l.ttft_ms);
     let served: u64 = app.slots.iter().map(|s| s.requests_served).sum();
-    let stats: Vec<(&str, String, &str)> = vec![
+    let queued = app.scheduler.queue.len();
+    let mut stats: Vec<(&str, String, &str)> = vec![
         (
             "Models loaded",
             format!("{ready} / {}", app.config.server.max_loaded_models),
@@ -192,6 +193,10 @@ fn draw_hero(app: &mut EnifApp, ui: &mut Ui, total_w: f32) {
         ),
         ("Requests", served.to_string(), "served"),
     ];
+    // While requests wait for a model swap, the queue replaces the lowest-priority stat.
+    if queued > 0 {
+        stats[3] = ("Queue", queued.to_string(), "waiting");
+    }
     let sep = 28.0;
     let widths: Vec<f32> = stats
         .iter()
@@ -229,8 +234,13 @@ fn draw_hero(app: &mut EnifApp, ui: &mut Ui, total_w: f32) {
         let w = widths[i];
         let r = Rect::from_min_size(pos2(x - w, rect.top() + 12.0), vec2(w, 46.0));
         let (label, value, unit) = &stats[i];
+        let color = if *label == "Queue" {
+            pal.amber
+        } else {
+            pal.text
+        };
         place(ui, r, Layout::top_down(Align::Min), |ui| {
-            stat(ui, label, value, unit, pal.text);
+            stat(ui, label, value, unit, color);
         });
         x -= w;
         if i > 0 {
@@ -422,7 +432,21 @@ fn draw_models_panel(app: &mut EnifApp, ui: &mut Ui) {
                     let actions_w = 92.0;
                     let tx = r.left() + 46.0;
                     let text_w = r.right() - actions_w - tx - 8.0;
+                    let sched = app
+                        .scheduler
+                        .models
+                        .iter()
+                        .find(|m| m.model_id == slot.model_id);
+                    let running = sched.map_or(0, |m| m.in_flight);
+                    let running_txt = format!("{running} running");
                     let (status_col, status_txt) = match &slot.status {
+                        SlotStatus::Ready
+                            if sched
+                                .is_some_and(|m| m.phase == enif_runtime::ModelPhase::Draining) =>
+                        {
+                            (pal.amber, "Finishing")
+                        }
+                        SlotStatus::Ready if running > 0 => (pal.green, running_txt.as_str()),
                         SlotStatus::Ready => (pal.green, "Ready"),
                         SlotStatus::Loading => (pal.amber, "Loading"),
                         SlotStatus::Unloading => (pal.text_3, "Unloading"),

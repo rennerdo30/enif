@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- **New look and logo.** A new constellation logo (Enif, the bright star at the nose of Pegasus) across the desktop app, web UI, installer and website. The web UI gets a new visual identity: night-indigo instrument panels, a starlight-gold accent, the Instrument Sans typeface with condensed live readouts, a GPU memory map on the dashboard and a waiting/loading/running view of the request queue.
+- **New logo.** A constellation mark (Enif, the bright star at the nose of Pegasus, joined to two neighbouring stars) across the desktop app, web UI, installer and website.
+- The dashboard shows waiting requests only while the queue is not empty, and models that finish their requests before a swap are marked "Finishing".
 - **New: web management UI.** `enif serve` (and the desktop app's gateway) serves a browser UI on the same port as the API: dashboard with VRAM slots, request queue, throughput and live requests; model library, Hugging Face discovery and downloads; hardware, runtime install and the load preset studio; playground; settings; users and API keys. Dark and light themes.
 - **New: accounts, single sign-on and API keys.** Local accounts (Argon2id), OpenID Connect sign-in for GitLab, Keycloak, Authentik, Entra ID, Google and others, with group-to-role mapping; identity headers from a trusted reverse proxy; viewer/operator/admin roles; named API keys scoped to inference only or a management role. First-run setup works locally or with a one-time token from the server log.
 - **Changed: management routes now require credentials.** Once the first account exists, `/enif/*` (used by `enif ps/load/unload`) requires an account or API key; pass `--api-key` or set `ENIF_API_KEY`. Before that, only clients on the same machine can manage the server. Configured inference API keys now also apply to local clients.

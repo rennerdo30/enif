@@ -90,6 +90,7 @@ pub struct EnifApp {
     pub local_models: Vec<LocalModel>,
     pub slots: Vec<LoadedSlotInfo>,
     pub request_logs: Vec<RequestLogEntry>,
+    pub scheduler: enif_runtime::SchedulerSnapshot,
 
     // UI selection & input state
     pub quick_load_model_id: Option<String>,
@@ -168,6 +169,7 @@ impl EnifApp {
             local_models: Vec::new(),
             slots: Vec::new(),
             request_logs: Vec::new(),
+            scheduler: enif_runtime::SchedulerSnapshot::default(),
             quick_load_model_id: None,
             show_api_key: false,
             snippet_lang: SnippetLang::Curl,
@@ -408,6 +410,9 @@ impl EnifApp {
                     Ok(()) => self.push_toast(format!("Loaded '{model_id}' into VRAM"), false),
                     Err(err) => self.push_toast(format!("Load '{model_id}' failed: {err}"), true),
                 },
+                BackendEvent::SchedulerUpdated(snapshot) => {
+                    self.scheduler = snapshot;
+                }
                 BackendEvent::RequestLogsUpdated(logs) => {
                     self.request_logs = logs;
                 }

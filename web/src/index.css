@@ -1,89 +1,78 @@
 @import 'tailwindcss';
-@import '@fontsource-variable/instrument-sans/standard.css';
 
-/* Enif design tokens: an observatory instrument panel. Night indigo surfaces, one starlight-gold
-   accent for identity and primary actions, cool data colors, and Instrument Sans throughout
-   (its condensed width axis carries the large numeric readouts). */
+/* Enif design tokens, shared with the desktop app (crates/enif-gui/src/theme.rs). */
 :root,
 [data-theme='dark'] {
   color-scheme: dark;
-  --chrome: #0d1222;
-  --canvas: #111729;
-  --surface: #151c30;
-  --raised: #1c2440;
-  --hover: #222b4a;
-  --pressed: #29335a;
-  --input: #0e1426;
-  --line: #273156;
-  --line-soft: #1d2643;
-  --line-strong: #39457a;
-  --text: #ebeffa;
-  --text-2: #a9b3d0;
-  --text-3: #7c88aa;
-  --text-4: #4e5a80;
-  --accent: #f4be4f;
-  --accent-fill: #f4be4f;
-  --accent-fill-hover: #f8cd6d;
-  --on-accent: #1c1505;
-  --accent-soft: #2b2618;
-  --sky: #8fa6e8;
-  --sky-soft: #1d2747;
-  --green: #4fd69a;
-  --green-soft: #12291f;
-  --amber: #f48a5c;
-  --amber-soft: #33201a;
-  --red: #f26a77;
-  --red-soft: #321821;
+  --chrome: #0b0c0f;
+  --canvas: #101115;
+  --surface: #16181d;
+  --raised: #1c1f25;
+  --hover: #22252c;
+  --pressed: #282c34;
+  --input: #0d0e11;
+  --line: #25282f;
+  --line-soft: #1e2127;
+  --line-strong: #363a43;
+  --text: #edeff3;
+  --text-2: #a3a8b2;
+  --text-3: #707681;
+  --text-4: #4a4f59;
+  --accent: #6eb8ff;
+  --accent-fill: #60b0ff;
+  --accent-fill-hover: #80c2ff;
+  --on-accent: #061221;
+  --accent-soft: #18273a;
+  --green: #46d691;
+  --green-soft: #132920;
+  --amber: #f0b650;
+  --amber-soft: #2d2313;
+  --red: #f76970;
+  --red-soft: #30171a;
   --violet: #ac9eff;
-  --violet-soft: #241f3d;
+  --violet-soft: #221f36;
   /* Categorical slot colors, validated for CVD separation on --surface (dataviz checks). */
   --slot-1: #4a9ef0;
-  --slot-2: #d9628f;
-  --slot-3: #9686f0;
-  --slot-4: #2fae9f;
-  --hero: linear-gradient(160deg, #1a2342 0%, #141b31 55%, #121829 100%);
-  --hero-line: rgb(143 166 232 / 0.055);
-  --shadow: 0 12px 32px rgb(3 6 18 / 0.55);
+  --slot-2: #d48a35;
+  --slot-3: #2fae9f;
+  --slot-4: #9686f0;
+  --shadow: 0 10px 28px rgb(0 0 0 / 0.47);
 }
 
 [data-theme='light'] {
   color-scheme: light;
-  --chrome: #edf0f7;
-  --canvas: #f4f6fb;
+  --chrome: #eef0f3;
+  --canvas: #f5f6f8;
   --surface: #ffffff;
-  --raised: #eef1f8;
-  --hover: #e7ebf4;
-  --pressed: #dde3ef;
-  --input: #f7f9fc;
-  --line: #d9dfec;
-  --line-soft: #e8ecf4;
-  --line-strong: #c3cbdd;
-  --text: #121933;
-  --text-2: #475273;
-  --text-3: #727d9b;
-  --text-4: #a9b1c7;
-  --accent: #9a6206;
-  --accent-fill: #f1b544;
-  --accent-fill-hover: #f5c35f;
-  --on-accent: #1d1606;
-  --accent-soft: #fbf0d6;
-  --sky: #3557b7;
-  --sky-soft: #e6ecfb;
-  --green: #11804f;
-  --green-soft: #e0f3ea;
-  --amber: #c2561d;
-  --amber-soft: #fbe9df;
-  --red: #c42b3a;
-  --red-soft: #fbe5e8;
-  --violet: #5f45cf;
-  --violet-soft: #ece8fb;
-  --slot-1: #1f6fd1;
-  --slot-2: #c2457a;
-  --slot-3: #7357dd;
-  --slot-4: #0a8f82;
-  --hero: linear-gradient(160deg, #ffffff 0%, #f6f8fd 60%, #eef2fa 100%);
-  --hero-line: rgb(53 87 183 / 0.05);
-  --shadow: 0 12px 32px rgb(18 25 51 / 0.12);
+  --raised: #f4f5f8;
+  --hover: #eceef2;
+  --pressed: #e2e5ea;
+  --input: #f7f8fa;
+  --line: #dee1e7;
+  --line-soft: #eaecf0;
+  --line-strong: #c8cdd5;
+  --text: #14161b;
+  --text-2: #525863;
+  --text-3: #7e848f;
+  --text-4: #b0b5be;
+  --accent: #0a68cc;
+  --accent-fill: #0d6cce;
+  --accent-fill-hover: #1c78d8;
+  --on-accent: #ffffff;
+  --accent-soft: #e4effc;
+  --green: #128a54;
+  --green-soft: #e1f4ea;
+  --amber: #b0700a;
+  --amber-soft: #fbf1dc;
+  --red: #c82d34;
+  --red-soft: #fce6e7;
+  --violet: #684ed6;
+  --violet-soft: #eeeafc;
+  --slot-1: #0d6cce;
+  --slot-2: #d68014;
+  --slot-3: #0a9688;
+  --slot-4: #785ce2;
+  --shadow: 0 10px 28px rgb(0 0 0 / 0.11);
 }
 
 @theme inline {
@@ -106,8 +95,6 @@
   --color-accent-fill-hover: var(--accent-fill-hover);
   --color-on-accent: var(--on-accent);
   --color-accent-soft: var(--accent-soft);
-  --color-sky: var(--sky);
-  --color-sky-soft: var(--sky-soft);
   --color-green: var(--green);
   --color-green-soft: var(--green-soft);
   --color-amber: var(--amber);
@@ -116,7 +103,8 @@
   --color-red-soft: var(--red-soft);
   --color-violet: var(--violet);
   --color-violet-soft: var(--violet-soft);
-  --font-sans: 'Instrument Sans Variable', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  --font-sans: 'Segoe UI Variable Text', 'Segoe UI', system-ui, -apple-system, BlinkMacSystemFont,
+    'Helvetica Neue', Arial, sans-serif;
   --font-mono: 'Cascadia Mono', ui-monospace, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
   --shadow-panel: var(--shadow);
 }
@@ -132,10 +120,9 @@ body {
   background: var(--canvas);
   color: var(--text);
   font-family: var(--font-sans);
-  font-size: 13.5px;
+  font-size: 13px;
   line-height: 1.45;
   -webkit-font-smoothing: antialiased;
-  font-feature-settings: 'cv11';
 }
 
 * {
@@ -144,51 +131,12 @@ body {
 }
 
 :focus-visible {
-  outline: 2px solid var(--accent-fill);
+  outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
 
 .tabular {
   font-variant-numeric: tabular-nums;
-}
-
-/* Instrument readout: condensed width, tabular figures. */
-.readout {
-  font-stretch: 75%;
-  font-variant-numeric: tabular-nums;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-  line-height: 1;
-}
-
-.page-title {
-  font-size: 28px;
-  font-weight: 600;
-  font-stretch: 84%;
-  letter-spacing: -0.015em;
-  line-height: 1.1;
-}
-
-.hero-panel {
-  background: var(--hero);
-  background-image:
-    linear-gradient(var(--hero-line) 1px, transparent 1px),
-    linear-gradient(90deg, var(--hero-line) 1px, transparent 1px),
-    var(--hero);
-  background-size:
-    64px 64px,
-    64px 64px,
-    100% 100%;
-  background-position: -1px -1px;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    transition-duration: 0.01ms !important;
-  }
 }
 
 @media (forced-colors: active) {

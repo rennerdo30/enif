@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react'
-import { Eject, Hourglass, Loader2, Play, Search, Trash2, Zap } from 'lucide-react'
+import { CircleStop, Eject, Hourglass, Play, Search, Trash2 } from 'lucide-react'
 import { api } from '../api'
-import { ThroughputChart, slotColor } from '../components/charts'
+import { SLOT_COLORS, ThroughputChart, VramBar, slotColor } from '../components/charts'
 import {
   Badge,
   Button,
@@ -10,6 +10,7 @@ import {
   EmptyState,
   Select,
   Segmented,
+  Stat,
   StatusDot,
   TextInput,
   cx,
@@ -20,7 +21,6 @@ import type { ModelPhase, RequestLog, Slot } from '../types'
 
 const MAX_TABLE_ROWS = 60
 const RECENT_FOR_STATS = 20
-const GIB = 2 ** 30
 
 function median(values: number[]): number | null {
   if (values.length === 0) return null
@@ -31,182 +31,54 @@ function median(values: number[]): number | null {
 
 export function ServerView() {
   const { snapshot } = useAppData()
-  return (
-    <div className="mx-auto flex max-w-[1560px] flex-col gap-5">
-      <Observatory />
-      <div className="grid grid-cols-1 gap-5 xl:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)]">
-        <LoadedModels />
-        <QueueLane />
-      </div>
-      <div className="grid grid-cols-1 gap-5 xl:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)]">
-        <Card title={t('server.throughput')} subtitle={t('server.throughputSub')}>
-          <ThroughputChart logs={snapshot.logs} />
-        </Card>
-        <ConnectCard />
-      </div>
-      <RequestsCard logs={snapshot.logs} />
-    </div>
-  )
-}
-
-/** Hero: live readouts and the GPU memory map, the one thing to read in a second. */
-function Observatory() {
-  const { snapshot, config } = useAppData()
   const ready = snapshot.slots.filter((s) => s.status === 'ready').length
   const recent = snapshot.logs.slice(0, RECENT_FOR_STATS)
   const tps = recent.map((l) => l.tokens_per_sec).filter((v): v is number => v != null)
   const avgTps = tps.length ? tps.reduce((a, b) => a + b, 0) / tps.length : null
   const ttft = median(recent.map((l) => l.ttft_ms).filter((v): v is number => v != null))
-  const gw = snapshot.gateway
+  const served = snapshot.slots.reduce((a, s) => a + s.requests_served, 0)
   const queued = snapshot.scheduler.queue.length
-  const max = config.config.server.max_loaded_models
+  const gw = snapshot.gateway
 
   return (
-    <section className="hero-panel overflow-hidden rounded-2xl border border-line-soft">
-      <div className="flex flex-wrap items-start gap-x-10 gap-y-6 px-7 pt-6">
+    <div className="mx-auto flex max-w-[1500px] flex-col gap-[14px]">
+      <div className="flex flex-wrap items-end gap-x-8 gap-y-4">
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2.5">
+          <div className="text-[10.5px] font-semibold tracking-wider text-text-3 uppercase">{t('server.overline')}</div>
+          <div className="mt-1 flex flex-wrap items-center gap-3">
             <StatusDot tone={gw.running ? 'green' : 'red'} />
-            <span className="text-[13px] text-text-2">{gw.running ? t('server.heroServing') : t('server.heroStopped')}</span>
+            <h1 className="text-2xl font-semibold">{gw.running ? t('server.serving') : t('server.stopped')}</h1>
+            {gw.endpoint && (
+              <>
+                <code className="rounded-md border border-line bg-input px-2.5 py-1 font-mono text-[13px]">{gw.endpoint}</code>
+                <CopyButton value={gw.endpoint} />
+              </>
+            )}
           </div>
-          <div className="mt-2 flex flex-wrap items-center gap-3">
-            <span className="readout text-[30px] text-text" style={{ fontStretch: '82%' }}>
-              {gw.endpoint ?? t('server.noEndpoint')}
-            </span>
-            {gw.endpoint && <CopyButton value={gw.endpoint} />}
-          </div>
-          {gw.error && <p className="mt-2 text-[12.5px] text-red">{gw.error}</p>}
+          {gw.error && <p className="mt-1 text-xs text-red">{gw.error}</p>}
         </div>
-        <div className="grid grid-cols-2 gap-x-10 gap-y-5 sm:grid-cols-4">
-          <Readout label={t('server.statThroughput')} value={avgTps != null ? formatNumber(avgTps, 1) : '–'} unit={t('units.tps')} />
-          <Readout label={t('server.statTtft')} value={ttft != null ? formatNumber(ttft, 0) : '–'} unit={t('units.ms')} />
-          <Readout label={t('server.statLoaded')} value={`${ready}`} unit={t('server.ofMax', { max })} />
-          <Readout label={t('server.statQueue')} value={`${queued}`} unit={t('server.waitingUnit')} tone={queued > 0 ? 'amber' : undefined} />
-        </div>
-      </div>
-      <MemoryMap />
-    </section>
-  )
-}
-
-function Readout({ label, value, unit, tone }: { label: string; value: string; unit: string; tone?: 'amber' }) {
-  return (
-    <div className="min-w-[96px]">
-      <div className="text-[12.5px] text-text-3">{label}</div>
-      <div className="mt-1.5 flex items-baseline gap-1.5">
-        <span className={cx('readout text-[40px]', tone === 'amber' ? 'text-amber' : 'text-text')}>{value}</span>
-        <span className="text-[13px] text-text-3">{unit}</span>
-      </div>
-    </div>
-  )
-}
-
-/** Planned VRAM per loaded model (scheduler estimates) above measured usage per GPU. */
-function MemoryMap() {
-  const { snapshot } = useAppData()
-  const [hover, setHover] = useState<string | null>(null)
-  const hw = snapshot.hardware
-  const discrete = hw.gpus.filter((g) => !g.is_integrated)
-  const gpus = discrete.length ? discrete : hw.gpus
-  const total = gpus.reduce((a, g) => a + g.vram_total_bytes, 0)
-  const planned = snapshot.slots.reduce((a, s) => a + s.estimated_vram_bytes, 0)
-  const budget = snapshot.scheduler.vram_budget_bytes
-  const pct = (b: number) => (total > 0 ? Math.max(0, Math.min(100, (b / total) * 100)) : 0)
-
-  if (total === 0) {
-    return (
-      <div className="mt-6 border-t border-line-soft px-7 py-5 text-[13px] text-text-3">{t('server.noGpu')}</div>
-    )
-  }
-
-  return (
-    <div className="mt-6 border-t border-line-soft px-7 pt-5 pb-6">
-      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-        <h2 className="text-[15px] font-semibold">{t('server.memoryMap')}</h2>
-        <span className="text-[12.5px] text-text-3">
-          {t('server.memoryPlanned', { used: formatBytes(planned, 1), total: formatBytes(total, 1) })}
-        </span>
-        <span className="ml-auto readout text-[22px] text-text">
-          {formatNumber(Math.max(0, total - planned) / GIB, 1)}
-          <span className="ml-1 text-[13px] font-normal text-text-3" style={{ fontStretch: '100%' }}>
-            {t('server.gibFree')}
-          </span>
-        </span>
-      </div>
-
-      <div className="relative mt-4">
-        <div className="flex h-11 w-full gap-[3px] overflow-hidden rounded-lg bg-raised/70" role="img" aria-label={t('server.vramBarLabel')}>
-          {snapshot.slots.map((s, i) => (
-            <div
-              key={s.slot_id}
-              onMouseEnter={() => setHover(s.slot_id)}
-              onMouseLeave={() => setHover(null)}
-              className={cx(
-                'slot-swatch relative flex h-full min-w-[6px] items-center overflow-hidden px-3 transition-[width,filter] duration-700',
-                hover && hover !== s.slot_id && 'brightness-75',
-              )}
-              style={{ width: `${pct(s.estimated_vram_bytes)}%`, background: slotColor(i) }}
-              title={`${s.display_name}: ${formatBytes(s.estimated_vram_bytes, 1)}`}
-            >
-              {pct(s.estimated_vram_bytes) > 9 && (
-                <span className="truncate text-[12.5px] font-semibold text-white/95">{s.display_name}</span>
-              )}
-              {s.status === 'loading' && <span className="absolute inset-0 animate-pulse bg-white/15" />}
-            </div>
-          ))}
-        </div>
-        {budget != null && budget < total && (
-          <div
-            className="pointer-events-none absolute -top-1.5 -bottom-1.5 w-0.5 rounded bg-accent-fill"
-            style={{ left: `${pct(budget)}%` }}
-            title={t('server.budget')}
-          />
-        )}
-      </div>
-
-      {snapshot.slots.length > 0 ? (
-        <ul className="mt-3 flex flex-wrap items-center gap-x-6 gap-y-1.5">
-          {snapshot.slots.map((s, i) => (
-            <li key={s.slot_id} className="flex items-center gap-2 text-[12.5px]" onMouseEnter={() => setHover(s.slot_id)} onMouseLeave={() => setHover(null)}>
-              <span className="slot-swatch size-2.5 rounded-sm" style={{ background: slotColor(i) }} />
-              <span className="text-text">{s.display_name}</span>
-              <span className="tabular text-text-3">{formatBytes(s.estimated_vram_bytes, 1)}</span>
-            </li>
-          ))}
-          {budget != null && budget < total && (
-            <li className="ml-auto flex items-center gap-2 text-[12.5px]">
-              <span className="h-3 w-0.5 rounded bg-accent-fill" />
-              <span className="text-text-3">{t('server.budgetLegend', { size: formatBytes(budget, 1) })}</span>
-            </li>
+        <div className="grid grid-cols-2 gap-x-8 gap-y-3 sm:grid-cols-4">
+          <Stat label={t('server.statLoaded')} value={`${ready} / ${snapshot.scheduler.max_loaded_models}`} />
+          <Stat label={t('server.statThroughput')} value={avgTps != null ? formatNumber(avgTps, 1) : '–'} unit={t('units.tps')} />
+          <Stat label={t('server.statTtft')} value={ttft != null ? formatNumber(ttft, 0) : '–'} unit={t('units.ms')} />
+          {queued > 0 ? (
+            <Stat label={t('server.statQueue')} value={<span className="text-amber">{formatNumber(queued, 0)}</span>} unit={t('server.waitingUnit')} />
+          ) : (
+            <Stat label={t('server.statRequests')} value={formatNumber(served, 0)} unit={t('server.served')} />
           )}
-        </ul>
-      ) : (
-        <p className="mt-3 text-[12.5px] text-text-3">{t('server.mapEmpty')}</p>
-      )}
-
-      <div className="mt-5 grid gap-x-8 gap-y-3" style={{ gridTemplateColumns: `repeat(${Math.min(gpus.length, 4)}, minmax(0, 1fr))` }}>
-        {gpus.map((g) => {
-          const ratio = g.vram_total_bytes ? g.vram_used_bytes / g.vram_total_bytes : 0
-          return (
-            <div key={g.index} className="min-w-0">
-              <div className="flex items-baseline justify-between gap-2 text-[12.5px]">
-                <span className="truncate text-text-2" title={g.name}>
-                  {t('server.gpuShort', { index: g.index, name: g.name })}
-                </span>
-                <span className="tabular shrink-0 text-text-3">
-                  {formatNumber(g.vram_used_bytes / GIB, 1)} / {formatNumber(g.vram_total_bytes / GIB, 0)} GiB
-                </span>
-              </div>
-              <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-raised">
-                <div
-                  className={cx('h-full rounded-full transition-[width] duration-700', ratio > 0.92 ? 'bg-red' : ratio > 0.8 ? 'bg-amber' : 'bg-sky')}
-                  style={{ width: `${Math.min(100, ratio * 100)}%` }}
-                />
-              </div>
-            </div>
-          )
-        })}
+        </div>
       </div>
+
+      <div className="grid grid-cols-1 gap-[14px] xl:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]">
+        <SlotsCard />
+        <ConnectCard />
+      </div>
+
+      <Card title={t('server.throughput')} subtitle={t('server.throughputSub')}>
+        <ThroughputChart logs={snapshot.logs} />
+      </Card>
+
+      <RequestsCard logs={snapshot.logs} />
     </div>
   )
 }
@@ -221,17 +93,18 @@ function slotPhase(slot: Slot, phases: Map<string, { phase: ModelPhase; in_fligh
     case 'unloading':
       return { label: t('slot.unloading'), tone: 'neutral' as const }
     default:
-      return {
-        label: sched && sched.in_flight > 0 ? t('slot.busy', { count: sched.in_flight }) : t('slot.ready'),
-        tone: 'green' as const,
-      }
+      return { label: sched && sched.in_flight > 0 ? t('slot.busy', { count: sched.in_flight }) : t('slot.ready'), tone: 'green' as const }
   }
 }
 
-function LoadedModels() {
+function SlotsCard() {
   const { snapshot, config } = useAppData()
   const canOperate = useCan('operator')
   const [quick, setQuick] = useState<string>('')
+  const hw = snapshot.hardware
+  const gpus = hw.gpus.filter((g) => !g.is_integrated)
+  const total = (gpus.length ? gpus : hw.gpus).reduce((a, g) => a + g.vram_total_bytes, 0)
+  const used = snapshot.slots.reduce((a, s) => a + s.estimated_vram_bytes, 0)
   const phases = new Map(snapshot.scheduler.models.map((m) => [m.model_id, m]))
   const loadedIds = new Set(snapshot.slots.map((s) => s.model_id))
   const candidates = snapshot.models.filter((m) => !loadedIds.has(m.id))
@@ -254,39 +127,67 @@ function LoadedModels() {
         ) : null
       }
     >
+      {total > 0 && (
+        <div className="mb-4">
+          <VramBar
+            total={total}
+            budget={snapshot.scheduler.vram_budget_bytes}
+            segments={snapshot.slots.map((s, i) => ({
+              key: s.slot_id,
+              label: s.display_name,
+              bytes: s.estimated_vram_bytes,
+              color: slotColor(i),
+            }))}
+          />
+          <div className="mt-2 flex justify-between text-xs text-text-3">
+            <span>
+              {t('server.gpuMemory')} <span className="tabular text-text-2">{formatBytes(used, 1)}</span> {t('common.of')}{' '}
+              <span className="tabular text-text-2">{formatBytes(total, 1)}</span>
+            </span>
+            <span className="tabular">{t('server.free', { size: formatBytes(Math.max(0, total - used), 1) })}</span>
+          </div>
+        </div>
+      )}
+
+      <QueueNotice />
       {snapshot.slots.length === 0 ? (
-        <EmptyState icon={<Zap className="size-6" />} title={t('server.noSlots')}>
+        <EmptyState icon={<CircleStop className="size-6" />} title={t('server.noSlots')}>
           {config.config.server.jit_load ? t('server.noSlotsJit') : t('server.noSlotsManual')}
         </EmptyState>
       ) : (
-        <ul className="-mx-2 flex flex-col">
+        <ul className="flex flex-col divide-y divide-line-soft">
           {snapshot.slots.map((slot, i) => {
             const phase = slotPhase(slot, phases)
             return (
-              <li key={slot.slot_id} className="flex items-center gap-4 rounded-lg px-2 py-3 hover:bg-hover/40">
-                <span className="slot-swatch h-10 w-1.5 shrink-0 rounded-full" style={{ background: slotColor(i) }} />
+              <li key={slot.slot_id} className="flex items-center gap-3 py-2.5">
+                <span className="slot-swatch h-8 w-1 shrink-0 rounded-full" style={{ background: SLOT_COLORS[i % SLOT_COLORS.length] }} />
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
-                    <span className="truncate text-[14px] font-semibold" title={slot.model_id}>
+                    <span className="truncate font-semibold" title={slot.model_id}>
                       {slot.display_name}
                     </span>
                     <Badge tone={phase.tone}>{phase.label}</Badge>
                   </div>
-                  <div className="mt-1 flex flex-wrap gap-x-4 text-[12.5px] text-text-3">
+                  <div className="mt-0.5 flex flex-wrap gap-x-3 text-xs text-text-3">
                     <span>{t('slot.ctx', { ctx: formatNumber(slot.preset.context_length, 0) })}</span>
-                    <span>{slot.preset.gpu_layers == null ? t('slot.gpuAll') : t('slot.gpuLayers', { layers: slot.preset.gpu_layers })}</span>
+                    <span>
+                      {slot.preset.gpu_layers == null
+                        ? t('slot.gpuAll')
+                        : t('slot.gpuLayers', { layers: slot.preset.gpu_layers })}
+                    </span>
                     {slot.moe_plan?.is_moe && slot.moe_plan.action !== 'none' && <span>{t('slot.moeOffload')}</span>}
                     <span>{t('slot.served', { count: slot.requests_served })}</span>
-                    <span>{t('slot.backendPort', { backend: slot.backend.toUpperCase(), port: String(slot.port) })}</span>
                   </div>
-                  {typeof slot.status === 'object' && <div className="mt-1 text-[12.5px] text-red">{slot.status.error}</div>}
+                  {typeof slot.status === 'object' && <div className="mt-1 text-xs text-red">{slot.status.error}</div>}
                 </div>
-                <div className="hidden shrink-0 text-right sm:block">
-                  <div className="readout text-[22px] text-text">{formatNumber(slot.estimated_vram_bytes / GIB, 1)}</div>
-                  <div className="text-[12px] text-text-3">{t('server.gibVram')}</div>
+                <div className="hidden shrink-0 text-right text-xs sm:block">
+                  <div className="tabular font-medium text-text">{formatBytes(slot.estimated_vram_bytes, 2)}</div>
+                  <div className="font-mono text-text-3">
+                    {slot.backend.toUpperCase()} · :{slot.port}
+                  </div>
                 </div>
                 {canOperate && (
-                  <Button size="sm" variant="ghost" title={t('server.unload')} icon={<Eject className="size-4" />} onClick={() => unload(slot.model_id)}>
+                  <Button size="sm" variant="ghost" title={t('server.unload')} icon={<Eject className="size-3.5" />} onClick={() => unload(slot.model_id)}>
                     <span className="sr-only">{t('server.unload')}</span>
                   </Button>
                 )}
@@ -313,11 +214,10 @@ function LoadedModels() {
   )
 }
 
-/** Requests flow left to right: waiting for a model, model loading, running on a model. */
-function QueueLane() {
-  const { snapshot, config } = useAppData()
+/** One line per model with waiting requests; nothing at all when the queue is empty. */
+function QueueNotice() {
+  const { snapshot } = useAppData()
   const queue = snapshot.scheduler.queue
-  const srv = config.config.server
   const waiting = useMemo(() => {
     const map = new Map<string, { count: number; oldest: number }>()
     for (const q of queue) {
@@ -328,80 +228,18 @@ function QueueLane() {
     }
     return [...map.entries()]
   }, [queue])
-  const loading = snapshot.scheduler.models.filter((m) => m.phase === 'loading')
-  const running = snapshot.scheduler.models.filter((m) => m.in_flight > 0 || m.phase === 'draining')
+  if (waiting.length === 0) return null
   const name = (id: string) => snapshot.models.find((m) => m.id === id)?.display_name ?? id
-
   return (
-    <Card
-      title={t('queue.title')}
-      subtitle={srv.vram_aware_scheduling ? t('queue.vramAware') : t('queue.slotOnly')}
-    >
-      <div className="grid grid-cols-3 gap-3">
-        <Stage title={t('queue.stageWaiting')} count={queue.length} tone="amber" icon={<Hourglass className="size-4" />}>
-          {waiting.map(([model, info]) => (
-            <StageItem key={model} name={name(model)} detail={t('queue.waitingDetail', { count: info.count, time: formatDuration(info.oldest) })} />
-          ))}
-        </Stage>
-        <Stage title={t('queue.stageLoading')} count={loading.length} tone="sky" icon={<Loader2 className={cx('size-4', loading.length > 0 && 'animate-spin')} />}>
-          {loading.map((m) => (
-            <StageItem key={m.model_id} name={name(m.model_id)} detail={formatBytes(m.vram_bytes, 1)} />
-          ))}
-        </Stage>
-        <Stage title={t('queue.stageRunning')} count={running.reduce((a, m) => a + m.in_flight, 0)} tone="green" icon={<Zap className="size-4" />}>
-          {running.map((m) => (
-            <StageItem
-              key={m.model_id}
-              name={name(m.model_id)}
-              detail={m.phase === 'draining' ? t('queue.drainingCount', { count: m.in_flight }) : t('queue.requests', { count: m.in_flight })}
-              warn={m.phase === 'draining'}
-            />
-          ))}
-        </Stage>
-      </div>
-      <p className="mt-4 text-[12.5px] leading-relaxed text-text-3">
-        {queue.length === 0 && loading.length === 0
-          ? t('queue.emptyHint', { timeout: formatDuration(srv.queue_timeout_secs * 1000) })
-          : t('queue.explain')}
-      </p>
-    </Card>
-  )
-}
-
-function Stage({
-  title,
-  count,
-  tone,
-  icon,
-  children,
-}: {
-  title: string
-  count: number
-  tone: 'amber' | 'sky' | 'green'
-  icon: React.ReactNode
-  children: React.ReactNode
-}) {
-  const color = { amber: 'text-amber', sky: 'text-sky', green: 'text-green' }[tone]
-  return (
-    <div className="flex min-h-[124px] min-w-0 flex-col rounded-xl bg-raised/50 p-3.5">
-      <div className="flex items-center gap-2 text-[12.5px] text-text-2">
-        <span className={count > 0 ? color : 'text-text-4'}>{icon}</span>
-        {title}
-      </div>
-      <div className={cx('readout mt-2 text-[34px]', count > 0 ? color : 'text-text-4')}>{count}</div>
-      <ul className="mt-2 flex flex-col gap-1.5">{children}</ul>
-    </div>
-  )
-}
-
-function StageItem({ name, detail, warn }: { name: string; detail: string; warn?: boolean }) {
-  return (
-    <li className="min-w-0">
-      <div className="truncate text-[12.5px] font-medium text-text" title={name}>
-        {name}
-      </div>
-      <div className={cx('truncate text-[12px]', warn ? 'text-amber' : 'text-text-3')}>{detail}</div>
-    </li>
+    <ul className="mb-4 flex flex-col gap-1.5">
+      {waiting.map(([model, info]) => (
+        <li key={model} className="flex items-center gap-2 rounded-md bg-amber-soft px-3 py-2 text-xs text-amber">
+          <Hourglass className="size-3.5 shrink-0" aria-hidden />
+          <span className="min-w-0 flex-1 truncate">{t('queue.notice', { count: info.count, model: name(model) })}</span>
+          <span className="tabular shrink-0">{formatDuration(info.oldest)}</span>
+        </li>
+      ))}
+    </ul>
   )
 }
 
@@ -482,8 +320,8 @@ function RequestsCard({ logs }: { logs: RequestLog[] }) {
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_340px]">
           <div className="max-h-[420px] overflow-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="sticky top-0 bg-surface text-[12px] font-medium text-text-3">
+            <table className="w-full text-left text-xs whitespace-nowrap">
+              <thead className="sticky top-0 bg-surface text-[10.5px] tracking-wider text-text-3 uppercase">
                 <tr>
                   <th className="px-[18px] py-2 font-semibold">{t('requests.time')}</th>
                   <th className="px-2 py-2 font-semibold">{t('requests.status')}</th>
@@ -553,9 +391,9 @@ function RequestDetail({ log }: { log: RequestLog }) {
         </div>
       </dl>
       {log.error && <div className="mt-3 rounded bg-red-soft px-2 py-1.5 text-xs text-red">{log.error}</div>}
-      <div className="mt-3 text-[12px] font-medium text-text-3">{t('requests.prompt')}</div>
+      <div className="mt-3 text-[10.5px] font-semibold tracking-wider text-text-3 uppercase">{t('requests.prompt')}</div>
       <p className="mt-1 max-h-24 overflow-auto text-xs break-words text-text-2">{log.request_preview || '–'}</p>
-      <div className="mt-3 text-[12px] font-medium text-text-3">{t('requests.response')}</div>
+      <div className="mt-3 text-[10.5px] font-semibold tracking-wider text-text-3 uppercase">{t('requests.response')}</div>
       <p className="mt-1 max-h-32 overflow-auto text-xs break-words text-text-2">{log.response_preview || '–'}</p>
     </div>
   )
