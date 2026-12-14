@@ -3,22 +3,23 @@
 //! [`Controller`] owns the gateway lifecycle, model library, scheduler, downloads, runtime
 //! installs and hardware telemetry, and publishes changes as [`ControlEvent`]s.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use enif_core::{
-    AppConfig, BackendPreference, LoadPreset, LocalModel, RuntimeChannel, ServerConfig,
-    import_local_gguf, scan_model_directories, with_variants,
+    AppConfig, BackendPreference, LoadPreset, LocalModel, ModelEngine, RuntimeChannel,
+    ServerConfig, import_local_gguf, scan_model_directories, with_variants,
 };
 use enif_hf::{
     DownloadManager, DownloadStatus, DownloadTaskInfo, HfClient, HfGgufOption, HfRepoSummary,
 };
 use enif_hw::{HardwareMonitor, HardwareSnapshot};
 use enif_runtime::{
-    LoadedSlotInfo, RuntimeBinary, RuntimeManager, SchedulerSnapshot, discover_runtime,
-    install_llama_cpp,
+    LoadedSlotInfo, RuntimeBinary, RuntimeManager, SchedulerSnapshot, discover_all_runtimes,
+    discover_runtime, discover_runtime_for, install_engine_runtime as install_engine_bin,
 };
 use serde::Serialize;
 use tokio::sync::broadcast;
@@ -55,6 +56,8 @@ pub struct GatewayStatus {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct RuntimeInstallStatus {
     pub active: bool,
+    #[serde(default)]
+    pub engine: ModelEngine,
     pub backend: Option<BackendPreference>,
     pub downloaded: u64,
     pub total: u64,
@@ -68,6 +71,7 @@ pub enum ControlEvent {
     Gateway(GatewayStatus),
     Hardware(Box<HardwareSnapshot>),
     Runtime(Option<RuntimeBinary>),
+    Runtimes(HashMap<ModelEngine, RuntimeBinary>),
     RuntimeInstall(RuntimeInstallStatus),
     Models(Vec<LocalModel>),
     Slots(Vec<LoadedSlotInfo>),
@@ -107,6 +111,7 @@ pub struct ControlSnapshot {
     pub gateway: GatewayStatus,
     pub hardware: HardwareSnapshot,
     pub runtime: Option<RuntimeBinary>,
+    pub runtimes: HashMap<ModelEngine, RuntimeBinary>,
     pub runtime_install: RuntimeInstallStatus,
     pub models: Vec<LocalModel>,
     pub slots: Vec<LoadedSlotInfo>,
@@ -229,6 +234,43 @@ impl Controller {
         state.cluster.spawn_poller(Arc::clone(&state.config));
         let this = self.clone();
         tokio::spawn(async move { this.telemetry_loop().await });
+        let startup = self.clone();
+        tokio::spawn(async move { startup.load_startup_models().await });
+    }
+
+    /// Loads models whose preset has `load_on_startup` enabled (pinned & smallest first so
+    /// resident STT/embedding models claim their VRAM before heavier LLMs).
+    async fn load_startup_models(self) {
+        let cfg = self.config().await;
+        let hw = self.state().hardware.read().await.clone();
+        let models = self.state().models.read().await.clone();
+        let mut to_load: Vec<(LocalModel, LoadPreset)> = models
+            .into_iter()
+            .filter_map(|m| {
+                let preset = cfg.preset_for(&m.id);
+                preset.load_on_startup.then_some((m, preset))
+            })
+            .collect();
+        to_load.sort_by_key(|(m, p)| (!p.keep_loaded, m.total_bytes));
+        for (model, preset) in to_load {
+            if discover_runtime_for(model.engine, &cfg, &hw).is_none() {
+                tracing::warn!(
+                    "Skipping startup load of '{}': {} binary is not installed",
+                    model.id,
+                    model.engine.binary_name()
+                );
+                continue;
+            }
+            tracing::info!(
+                "Loading startup model '{}' (engine={}, pinned={})",
+                model.id,
+                model.engine.short_name(),
+                preset.keep_loaded
+            );
+            if let Err(err) = self.load_model(&model.id, Some(preset)).await {
+                tracing::warn!("Startup load of '{}' failed: {err}", model.id);
+            }
+        }
     }
 
     async fn telemetry_loop(self) {
@@ -333,6 +375,7 @@ impl Controller {
             version: env!("CARGO_PKG_VERSION"),
             gateway: self.gateway_status(),
             runtime: discover_runtime(&cfg, &hardware),
+            runtimes: discover_all_runtimes(&cfg, &hardware),
             hardware,
             runtime_install: self
                 .inner
@@ -465,7 +508,13 @@ impl Controller {
         self.apply_config(cfg.clone()).await;
         let hw = self.state().hardware.read().await.clone();
         self.emit(ControlEvent::Runtime(discover_runtime(&cfg, &hw)));
+        self.emit(ControlEvent::Runtimes(discover_all_runtimes(&cfg, &hw)));
         self.emit(ControlEvent::ConfigChanged);
+        // Keep pinned flags of currently running slots in sync with updated presets.
+        for slot in self.state().runtime.list_slots().await {
+            let keep = cfg.preset_for(&slot.model_id).keep_loaded;
+            self.state().scheduler.set_pinned(&slot.model_id, keep);
+        }
         if dirs_changed {
             self.rescan_models().await;
         }
@@ -635,6 +684,7 @@ impl Controller {
         let tag = enif_runtime::rollback_runtime(&cfg.runtime_dir, resolved)
             .map_err(|e| e.to_string())?;
         self.emit(ControlEvent::Runtime(discover_runtime(&cfg, &hw)));
+        self.emit(ControlEvent::Runtimes(discover_all_runtimes(&cfg, &hw)));
         Ok(tag)
     }
 
@@ -659,6 +709,19 @@ impl Controller {
         channel: Option<RuntimeChannel>,
         build: Option<String>,
     ) -> bool {
+        self.install_engine_runtime(ModelEngine::LlamaCpp, backend, channel, build)
+            .await
+    }
+
+    /// Downloads and installs the runtime for `engine` (`llama.cpp`, `whisper.cpp`, or
+    /// `stable-diffusion.cpp`) in the background. Returns `false` if an install is already running.
+    pub async fn install_engine_runtime(
+        &self,
+        engine: ModelEngine,
+        backend: BackendPreference,
+        channel: Option<RuntimeChannel>,
+        build: Option<String>,
+    ) -> bool {
         if self.runtime_install_status().active {
             return false;
         }
@@ -672,6 +735,7 @@ impl Controller {
         self.update_install(|s| {
             *s = RuntimeInstallStatus {
                 active: true,
+                engine,
                 backend: Some(resolved),
                 message: "Starting…".to_string(),
                 ..RuntimeInstallStatus::default()
@@ -680,8 +744,13 @@ impl Controller {
         let this = self.clone();
         tokio::spawn(async move {
             let progress = this.clone();
-            let build = build.or_else(|| cfg.runtime_build.clone());
-            let result = install_llama_cpp(
+            let build = if engine == ModelEngine::LlamaCpp {
+                build.or_else(|| cfg.runtime_build.clone())
+            } else {
+                build
+            };
+            let result = install_engine_bin(
+                engine,
                 resolved,
                 &cfg.runtime_dir,
                 channel,
@@ -699,12 +768,16 @@ impl Controller {
                 Ok(bin) => {
                     this.update_install(|s| {
                         s.active = false;
-                        s.message =
-                            format!("Installed {}", bin.version.as_deref().unwrap_or("latest"));
+                        s.message = format!(
+                            "Installed {} {}",
+                            engine.label(),
+                            bin.version.as_deref().unwrap_or("latest")
+                        );
                     });
                     let hw = this.state().hardware.read().await.clone();
                     let cfg = this.config().await;
                     this.emit(ControlEvent::Runtime(discover_runtime(&cfg, &hw)));
+                    this.emit(ControlEvent::Runtimes(discover_all_runtimes(&cfg, &hw)));
                 }
                 Err(err) => {
                     let msg = err.to_string();
@@ -712,7 +785,7 @@ impl Controller {
                         s.active = false;
                         s.error = Some(msg.clone());
                     });
-                    this.toast(format!("Runtime install failed: {msg}"), true);
+                    this.toast(format!("{} install failed: {msg}", engine.label()), true);
                 }
             }
         });

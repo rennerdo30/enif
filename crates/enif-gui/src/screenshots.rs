@@ -179,6 +179,8 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             draft_bytes: 0,
             variant_of: None,
             source_repo: Some("bartowski/Qwen2.5-Coder-14B-Instruct-GGUF".into()),
+            engine: enif_core::ModelEngine::LlamaCpp,
+            sd_components: None,
         },
         LocalModel {
             id: "nomic-ai/nomic-embed-text-v1.5-Q8_0".into(),
@@ -236,6 +238,8 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             draft_bytes: 0,
             variant_of: None,
             source_repo: Some("nomic-ai/nomic-embed-text-v1.5-GGUF".into()),
+            engine: enif_core::ModelEngine::LlamaCpp,
+            sd_components: None,
         },
         LocalModel {
             id: "bartowski/Llama-3.3-70B-Instruct-Q4_K_M".into(),
@@ -296,6 +300,8 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             draft_bytes: 0,
             variant_of: None,
             source_repo: Some("bartowski/Llama-3.3-70B-Instruct-GGUF".into()),
+            engine: enif_core::ModelEngine::LlamaCpp,
+            sd_components: None,
         },
         LocalModel {
             id: "unsloth/Qwen4-35B-A3B-UD-IQ1_S".into(),
@@ -360,6 +366,8 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             draft_bytes: 0,
             variant_of: None,
             source_repo: Some("unsloth/Qwen4-35B-A3B-GGUF".into()),
+            engine: enif_core::ModelEngine::LlamaCpp,
+            sd_components: None,
         },
     ];
 
@@ -383,6 +391,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             model_path: local_models[0].path.clone(),
             port: 51204,
             pid: Some(18420),
+            engine: enif_core::ModelEngine::LlamaCpp,
             backend: BackendPreference::Vulkan,
             preset: qwen_preset,
             moe_plan: None,
@@ -407,6 +416,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             model_path: local_models[1].path.clone(),
             port: 51209,
             pid: Some(18495),
+            engine: enif_core::ModelEngine::LlamaCpp,
             backend: BackendPreference::Vulkan,
             preset: embed_preset,
             moe_plan: None,
@@ -628,6 +638,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
         server_error: None,
         hardware: hw,
         runtime_binary: runtime_installed.then(|| RuntimeBinary {
+            engine: enif_core::ModelEngine::LlamaCpp,
             path: PathBuf::from("runtime/vulkan/llama-server.exe"),
             backend: BackendPreference::Vulkan,
             version: Some("b5412".into()),
@@ -647,12 +658,14 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
                         phase: enif_runtime::ModelPhase::Draining,
                         in_flight: 2,
                         vram_bytes: 9_920_000_000,
+                        pinned: false,
                     },
                     enif_runtime::ScheduledModel {
                         model_id: "nomic-ai/nomic-embed-text-v1.5-Q8_0".into(),
                         phase: enif_runtime::ModelPhase::Ready,
                         in_flight: 0,
                         vram_bytes: 1_230_000_000,
+                        pinned: true,
                     },
                 ],
                 queue: vec![

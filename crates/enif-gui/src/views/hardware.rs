@@ -1024,6 +1024,14 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
                 );
             }),
         ),
+        (
+            "Residency",
+            Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                toggle(ui, &mut preset.keep_loaded, "Keep loaded (pin)");
+                toggle(ui, &mut preset.load_on_startup, "Load on startup");
+            }),
+        ),
     ];
 
     for (col, rows) in [(0, left_rows), (1, right_rows)] {

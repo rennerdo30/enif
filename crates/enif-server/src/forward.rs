@@ -57,6 +57,10 @@ pub enum Endpoint {
     Completions,
     Embeddings,
     Rerank,
+    ImagesGenerations,
+    ImagesEdits,
+    AudioTranscriptions,
+    AudioTranslations,
 }
 
 impl Endpoint {
@@ -66,8 +70,35 @@ impl Endpoint {
             Self::Completions => "/completions",
             Self::Embeddings => "/embeddings",
             Self::Rerank => "/rerank",
+            Self::ImagesGenerations => "/images/generations",
+            Self::ImagesEdits => "/images/edits",
+            Self::AudioTranscriptions => "/audio/transcriptions",
+            Self::AudioTranslations => "/audio/translations",
         }
     }
+
+    fn is_audio(self) -> bool {
+        matches!(self, Self::AudioTranscriptions | Self::AudioTranslations)
+    }
+}
+
+/// One field of an incoming `multipart/form-data` inference request (audio upload or image edit).
+#[derive(Debug, Clone)]
+pub struct MultipartPart {
+    pub name: String,
+    pub file_name: Option<String>,
+    pub content_type: Option<String>,
+    pub bytes: Bytes,
+}
+
+/// One multipart `/v1` request (`/v1/audio/transcriptions`, `/v1/audio/translations`, `/v1/images/edits`).
+pub struct MultipartCall {
+    pub path: &'static str,
+    pub endpoint: Endpoint,
+    pub model: String,
+    pub preview: String,
+    pub parts: Vec<MultipartPart>,
+    pub client: Option<String>,
 }
 
 /// One `/v1` request, normalized.
@@ -306,8 +337,15 @@ pub fn apply_route_settings(
     base: &RouteRequestSettings,
     rule: Option<&RouteRequestSettings>,
 ) {
-    if matches!(call.endpoint, Endpoint::Embeddings | Endpoint::Rerank)
-        || (base.is_empty() && rule.is_none_or(RouteRequestSettings::is_empty))
+    if matches!(
+        call.endpoint,
+        Endpoint::Embeddings
+            | Endpoint::Rerank
+            | Endpoint::ImagesGenerations
+            | Endpoint::ImagesEdits
+            | Endpoint::AudioTranscriptions
+            | Endpoint::AudioTranslations
+    ) || (base.is_empty() && rule.is_none_or(RouteRequestSettings::is_empty))
     {
         return;
     }
@@ -1094,6 +1132,292 @@ fn stream_response(
     );
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     (status, headers, Body::from_stream(ReceiverStream::new(rx))).into_response()
+}
+
+fn build_multipart_form(
+    parts: &[MultipartPart],
+    model: &str,
+    whisper_local: bool,
+    translate: bool,
+) -> reqwest::multipart::Form {
+    let mut form = reqwest::multipart::Form::new();
+    let mut has_response_format = false;
+    for part in parts {
+        if part.name == "model" {
+            if !whisper_local {
+                form = form.text("model", model.to_string());
+            }
+            continue;
+        }
+        if part.name == "response_format" {
+            has_response_format = true;
+        }
+        let mut p = reqwest::multipart::Part::bytes(part.bytes.to_vec());
+        if let Some(fname) = &part.file_name {
+            p = p.file_name(fname.clone());
+        }
+        if let Some(ct) = &part.content_type
+            && let Ok(with_ct) = p.mime_str(ct)
+        {
+            p = with_ct;
+        } else {
+            p = reqwest::multipart::Part::bytes(part.bytes.to_vec());
+            if let Some(fname) = &part.file_name {
+                p = p.file_name(fname.clone());
+            }
+        }
+        form = form.part(part.name.clone(), p);
+    }
+    if whisper_local {
+        if !has_response_format {
+            form = form.text("response_format", "json");
+        }
+        if translate {
+            form = form.text("translate", "true");
+        }
+    }
+    form
+}
+
+/// Runs a multipart `/v1` request (`/v1/audio/transcriptions`, `/v1/audio/translations`,
+/// `/v1/images/edits`) through routing presets, scheduler leases, and cluster/provider failover.
+pub async fn run_multipart(state: &ServerState, call: MultipartCall) -> Response {
+    let started = Instant::now();
+    let cfg = state.config.read().await.clone();
+    let route = plan(&cfg, &call.model, &json!({}));
+    let (preset, targets) = (route.preset, route.targets);
+    let mut log = RequestLogEntry {
+        id: Uuid::new_v4(),
+        timestamp: Utc::now(),
+        method: "POST".into(),
+        path: call.path.into(),
+        model: if call.model.trim().is_empty() {
+            "(none)".into()
+        } else {
+            call.model.clone()
+        },
+        streaming: false,
+        request_preview: call.preview.clone(),
+        client: call.client.clone(),
+        preset: preset.clone(),
+        ..Default::default()
+    };
+    if targets.is_empty() {
+        let msg = format!(
+            "Routing preset '{}' has no targets",
+            preset.unwrap_or_default()
+        );
+        return finish_error(
+            state,
+            log,
+            started,
+            Protocol::OpenAi,
+            StatusCode::SERVICE_UNAVAILABLE,
+            &msg,
+        );
+    }
+
+    let local_exact = {
+        let models = state.models.read().await;
+        move |id: &str| models.iter().any(|m| m.id == id)
+    };
+    let mut last = (
+        StatusCode::NOT_FOUND,
+        format!("Model '{}' was not found", call.model),
+    );
+    let mut sent: Option<Box<Sent>> = None;
+
+    for (i, target) in targets.iter().enumerate() {
+        let more = i + 1 < targets.len();
+        let attempt = match find_provider(&cfg, target, local_exact(target)) {
+            Some((provider, model)) => {
+                if provider.kind != ProviderKind::OpenAi {
+                    Attempt::Next {
+                        status: StatusCode::BAD_REQUEST,
+                        message: format!(
+                            "Provider '{}' only supports chat requests",
+                            provider.name
+                        ),
+                    }
+                } else {
+                    let base = provider.endpoint();
+                    let url = format!("{base}{}", call.endpoint.openai_suffix());
+                    let form = build_multipart_form(&call.parts, &model.id, false, false);
+                    let mut req = state.http.post(url).multipart(form);
+                    if let Some(key) = provider
+                        .api_key
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|k| !k.is_empty())
+                    {
+                        req = req.bearer_auth(key);
+                    }
+                    for (name, value) in &provider.headers {
+                        req = req.header(name, value);
+                    }
+                    match req.send().await {
+                        Ok(response) => Attempt::Sent(Box::new(Sent {
+                            response,
+                            protocol: Protocol::OpenAi,
+                            model: format!("{}/{}", provider.name, model.id),
+                            node: None,
+                            provider: Some(provider.clone()),
+                            price: Some(model),
+                            queue_ms: None,
+                            guard: None,
+                        })),
+                        Err(err) => Attempt::Next {
+                            status: StatusCode::BAD_GATEWAY,
+                            message: format!(
+                                "Provider '{}': {}",
+                                provider.name,
+                                cluster::describe_send_error(&err)
+                            ),
+                        },
+                    }
+                }
+            }
+            None => try_enif_multipart(state, &call, target).await,
+        };
+        match attempt {
+            Attempt::Sent(s) if more && retryable(s.response.status()) => {
+                let status = s.response.status();
+                let model = s.model.clone();
+                let bytes = s.response.bytes().await.unwrap_or_default();
+                last = (status, format!("{model}: {}", error_message(&bytes)));
+            }
+            Attempt::Sent(s) => {
+                sent = Some(s);
+                break;
+            }
+            Attempt::Next { status, message } => {
+                last = (status, message);
+            }
+        }
+    }
+    drop(local_exact);
+
+    let Some(sent) = sent else {
+        return finish_error(state, log, started, Protocol::OpenAi, last.0, &last.1);
+    };
+    let Sent {
+        response,
+        model,
+        node,
+        provider,
+        queue_ms,
+        guard,
+        ..
+    } = *sent;
+    log.model = model;
+    log.node = node;
+    log.provider = provider.map(|p| p.name);
+    log.queue_ms = queue_ms;
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .cloned()
+        .unwrap_or_else(|| HeaderValue::from_static("application/json"));
+    let bytes = match response.bytes().await {
+        Ok(b) => b,
+        Err(err) => {
+            drop(guard);
+            let msg = format!("Failed reading the upstream response: {err}");
+            return finish_error(
+                state,
+                log,
+                started,
+                Protocol::OpenAi,
+                StatusCode::BAD_GATEWAY,
+                &msg,
+            );
+        }
+    };
+    drop(guard);
+
+    let preview = if content_type
+        .to_str()
+        .is_ok_and(|ct| ct.contains("json") || ct.starts_with("text/"))
+    {
+        truncate_preview(&String::from_utf8_lossy(&bytes), RESPONSE_PREVIEW_CHARS)
+    } else {
+        format!("binary response ({} B)", bytes.len())
+    };
+    let err = (!status.is_success()).then(|| error_message(&bytes));
+    log_finish(state, log, started, status, err, preview);
+
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, content_type);
+    (status, headers, bytes).into_response()
+}
+
+async fn try_enif_multipart(state: &ServerState, call: &MultipartCall, target: &str) -> Attempt {
+    let mut failed: Vec<String> = Vec::new();
+    loop {
+        let upstream = match resolve_upstream(state, target, &failed, None).await {
+            Ok(u) => u,
+            Err(resp) => {
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap_or_default();
+                return Attempt::Next {
+                    status,
+                    message: error_message(&bytes),
+                };
+            }
+        };
+        let is_local_whisper = upstream.node.is_none() && call.endpoint.is_audio();
+        let url = if is_local_whisper {
+            format!("{}/inference", upstream.base)
+        } else {
+            format!("{}/v1{}", upstream.base, call.endpoint.openai_suffix())
+        };
+        let form = build_multipart_form(
+            &call.parts,
+            &upstream.model_id,
+            is_local_whisper,
+            call.endpoint == Endpoint::AudioTranslations,
+        );
+        let mut req = state.http.post(url).multipart(form);
+        if let Some(key) = upstream
+            .bearer
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        {
+            req = req.bearer_auth(key);
+        }
+        match req.send().await {
+            Ok(response) => {
+                return Attempt::Sent(Box::new(Sent {
+                    response,
+                    protocol: Protocol::OpenAi,
+                    model: upstream.model_id.clone(),
+                    node: upstream.node.clone(),
+                    provider: None,
+                    price: None,
+                    queue_ms: upstream.queue_ms,
+                    guard: Some(upstream),
+                }));
+            }
+            Err(err) => {
+                let reason = cluster::describe_send_error(&err);
+                if let Some(node) = upstream.node.clone()
+                    && failed.len() < MAX_NODE_FAILOVERS
+                {
+                    state.cluster.mark_failed(&node, &reason).await;
+                    failed.push(node);
+                    continue;
+                }
+                return Attempt::Next {
+                    status: StatusCode::BAD_GATEWAY,
+                    message: format!("Failed to reach the model backend: {reason}"),
+                };
+            }
+        }
+    }
 }
 
 #[cfg(test)]

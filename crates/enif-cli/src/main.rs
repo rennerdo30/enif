@@ -8,12 +8,12 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use enif_core::{
-    AppConfig, BackendPreference, KvCacheQuant, MoeDirectIoMode, MoeOffloadMode, RuntimeChannel,
-    estimate_vram_fit, format_bytes, format_params, scan_model_directories,
+    AppConfig, BackendPreference, KvCacheQuant, ModelEngine, MoeDirectIoMode, MoeOffloadMode,
+    RuntimeChannel, estimate_vram_fit, format_bytes, format_params, scan_model_directories,
 };
 use enif_hf::{HfClient, download_option_blocking};
 use enif_hw::detect_hardware;
-use enif_runtime::{discover_runtime, install_llama_cpp, rollback_runtime};
+use enif_runtime::{discover_all_runtimes, install_engine_runtime, rollback_runtime};
 use enif_server::auth::AuthService;
 use enif_server::{Controller, ControllerOptions, EnifStatusResponse};
 use tracing_subscriber::Layer as _;
@@ -176,18 +176,38 @@ enum Commands {
     },
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliEngine {
+    Llama,
+    Whisper,
+    Sd,
+}
+
+impl From<CliEngine> for ModelEngine {
+    fn from(value: CliEngine) -> Self {
+        match value {
+            CliEngine::Llama => Self::LlamaCpp,
+            CliEngine::Whisper => Self::WhisperCpp,
+            CliEngine::Sd => Self::StableDiffusionCpp,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum RuntimeAction {
-    /// Inspect discovered llama-server runtime binaries.
+    /// Inspect discovered runtime server binaries (llama.cpp, whisper.cpp, stable-diffusion.cpp).
     Status,
-    /// Download and install a llama.cpp prebuilt runtime for this OS & GPU.
+    /// Download and install a prebuilt runtime engine for this OS & GPU.
     Install {
+        /// Inference engine to install (`llama`, `whisper`, or `sd`).
+        #[arg(long, value_enum, default_value_t = CliEngine::Llama)]
+        engine: CliEngine,
         #[arg(long, value_enum, default_value_t = CliBackend::Auto)]
         backend: CliBackend,
-        /// Release channel (`official` = ggml-org/llama.cpp, `enif-fork` = rennerdo30/llama.cpp).
+        /// Release channel for llama.cpp (`official` = ggml-org/llama.cpp, `enif-fork` = rennerdo30/llama.cpp).
         #[arg(long, value_enum)]
         channel: Option<CliRuntimeChannel>,
-        /// llama.cpp build to install (e.g. b13171 or enif-b1); default: the pinned build, else the newest.
+        /// Build tag to install (e.g. b13171 or enif-b1); default: the pinned build, else the newest.
         #[arg(long)]
         build: Option<String>,
     },
@@ -963,25 +983,26 @@ Shutting down Enif server..."
             let hw = detect_hardware();
             match action {
                 RuntimeAction::Status => {
-                    match discover_runtime(&config, &hw) {
-                        Some(bin) => {
-                            println!("Found llama-server:");
-                            println!("  Path    : {}", bin.path.display());
-                            println!("  Backend : {}", bin.backend.label());
-                            println!("  Source  : {:?}", bin.source);
-                            if let Some(v) = bin.version {
-                                println!("  Release : {v}");
+                    let runtimes = discover_all_runtimes(&config, &hw);
+                    for engine in ModelEngine::ALL {
+                        match runtimes.get(&engine) {
+                            Some(bin) => {
+                                println!("{} ({}):", engine.label(), engine.binary_name());
+                                println!("  Path    : {}", bin.path.display());
+                                println!("  Backend : {}", bin.backend.label());
+                                println!("  Source  : {:?}", bin.source);
+                                if let Some(v) = &bin.version {
+                                    println!("  Release : {v}");
+                                }
                             }
-                        }
-                        None => {
-                            println!("No llama-server binary found.");
-                            println!(
-                                "Recommended backend for this machine: {}",
-                                hw.recommended_backend.label()
-                            );
-                            println!(
-                                "Run `enif runtime install` to download the latest official binary."
-                            );
+                            None => {
+                                println!(
+                                    "{} ({}): not installed (run `enif runtime install --engine {}`)",
+                                    engine.label(),
+                                    engine.binary_name(),
+                                    engine.short_name()
+                                );
+                            }
                         }
                     }
                     Ok(())
@@ -996,27 +1017,34 @@ Shutting down Enif server..."
                     Ok(())
                 }
                 RuntimeAction::Install {
+                    engine,
                     backend,
                     channel,
                     build,
                 } => {
+                    let engine: ModelEngine = engine.into();
                     let pref = hw.resolve_backend(configured_backend(backend, &config));
                     let chosen_channel = channel.map(RuntimeChannel::from);
                     let active_channel = chosen_channel.unwrap_or(config.runtime_channel);
                     let pin = build.clone();
                     println!(
-                        "Installing {} llama.cpp runtime ({}, {}) into {}...",
-                        active_channel.label(),
-                        active_channel.github_repo(),
+                        "Installing {} runtime ({}) into {}...",
+                        engine.label(),
                         pref.label(),
                         config.runtime_dir.display()
                     );
-                    let build = build.or_else(|| {
-                        (chosen_channel.is_none() || chosen_channel == Some(config.runtime_channel))
+                    let build = if engine == ModelEngine::LlamaCpp {
+                        build.or_else(|| {
+                            (chosen_channel.is_none()
+                                || chosen_channel == Some(config.runtime_channel))
                             .then(|| config.runtime_build.clone())
                             .flatten()
-                    });
-                    let bin = install_llama_cpp(
+                        })
+                    } else {
+                        build
+                    };
+                    let bin = install_engine_runtime(
+                        engine,
                         pref,
                         &config.runtime_dir,
                         active_channel,
@@ -1042,25 +1070,28 @@ Shutting down Enif server..."
                         bin.version.as_deref().unwrap_or("latest")
                     );
                     let mut dirty = false;
-                    if let Some(ch) = chosen_channel.filter(|&c| c != config.runtime_channel) {
-                        config.runtime_channel = ch;
-                        if pin.is_none() {
-                            config.runtime_build = None;
+                    if engine == ModelEngine::LlamaCpp {
+                        if let Some(ch) = chosen_channel.filter(|&c| c != config.runtime_channel) {
+                            config.runtime_channel = ch;
+                            if pin.is_none() {
+                                config.runtime_build = None;
+                            }
+                            dirty = true;
+                            println!(
+                                "Saved runtime channel '{}'; future updates use {}.",
+                                ch.label(),
+                                ch.github_repo()
+                            );
                         }
-                        dirty = true;
-                        println!(
-                            "Saved runtime channel '{}'; future updates use {}.",
-                            ch.label(),
-                            ch.github_repo()
-                        );
-                    }
-                    // `--build` pins the build, like the build field in the web UI.
-                    if let Some(pin) = pin.filter(|b| config.runtime_build.as_ref() != Some(b)) {
-                        config.runtime_build = Some(pin.clone());
-                        dirty = true;
-                        println!(
-                            "Pinned build {pin}; updates install it until you change the pin (restart a running server to pick it up)."
-                        );
+                        // `--build` pins the build, like the build field in the web UI.
+                        if let Some(pin) = pin.filter(|b| config.runtime_build.as_ref() != Some(b))
+                        {
+                            config.runtime_build = Some(pin.clone());
+                            dirty = true;
+                            println!(
+                                "Pinned build {pin}; updates install it until you change the pin (restart a running server to pick it up)."
+                            );
+                        }
                     }
                     if dirty {
                         config.save()?;

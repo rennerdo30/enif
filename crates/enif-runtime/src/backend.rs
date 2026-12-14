@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::installer::RuntimeCapabilities;
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LaunchSpec {
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
@@ -17,6 +17,21 @@ pub struct LaunchSpec {
     pub speculative: bool,
     /// Settings Enif adjusted automatically, shown next to the loaded model.
     pub notes: Vec<LaunchNote>,
+    /// HTTP readiness probe path on `http://127.0.0.1:<port>`.
+    pub health_path: &'static str,
+}
+
+impl Default for LaunchSpec {
+    fn default() -> Self {
+        Self {
+            args: Vec::new(),
+            env: Vec::new(),
+            moe_plan: None,
+            speculative: false,
+            notes: Vec::new(),
+            health_path: "/health",
+        }
+    }
 }
 
 /// A setting Enif chose or changed on its own when starting a model.
@@ -481,6 +496,178 @@ impl InferenceBackend for LlamaServerBackend {
             moe_plan,
             speculative: speculative_on,
             notes,
+            health_path: "/health",
+        }
+    }
+}
+
+/// Speech-to-text backend backed by `whisper.cpp`'s `whisper-server`.
+pub struct WhisperServerBackend {
+    pub backend: BackendPreference,
+}
+
+impl WhisperServerBackend {
+    pub fn new(backend: BackendPreference) -> Self {
+        Self { backend }
+    }
+}
+
+impl InferenceBackend for WhisperServerBackend {
+    fn kind(&self) -> BackendPreference {
+        self.backend
+    }
+
+    fn build_server_args(&self, model: &LocalModel, preset: &LoadPreset, port: u16) -> Vec<String> {
+        self.build_launch_spec(model, preset, port, 0, 0).args
+    }
+
+    fn build_launch_spec(
+        &self,
+        model: &LocalModel,
+        preset: &LoadPreset,
+        port: u16,
+        _available_vram_bytes: u64,
+        _available_ram_bytes: u64,
+    ) -> LaunchSpec {
+        let mut args = vec![
+            "--host".to_string(),
+            "127.0.0.1".to_string(),
+            "--port".to_string(),
+            port.to_string(),
+            "-m".to_string(),
+            model.path.to_string_lossy().to_string(),
+            "--convert".to_string(),
+        ];
+        if let Some(threads) = preset.threads
+            && threads > 0
+        {
+            args.extend(["-t".to_string(), threads.to_string()]);
+        }
+        if self.backend == BackendPreference::Cpu || preset.gpu_layers == Some(0) {
+            args.push("-ng".to_string());
+        } else if preset.flash_attention {
+            args.push("-fa".to_string());
+        }
+        if let Some(lang) = preset
+            .whisper_language
+            .as_deref()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+        {
+            args.extend(["-l".to_string(), lang.to_string()]);
+        } else {
+            args.extend(["-l".to_string(), "auto".to_string()]);
+        }
+        for extra in &preset.extra_args {
+            if !extra.trim().is_empty() {
+                args.push(extra.clone());
+            }
+        }
+        LaunchSpec {
+            args,
+            env: Vec::new(),
+            moe_plan: None,
+            speculative: false,
+            notes: Vec::new(),
+            health_path: "/health",
+        }
+    }
+}
+
+/// Image generation backend backed by `stable-diffusion.cpp`'s `sd-server`.
+pub struct SdServerBackend {
+    pub backend: BackendPreference,
+}
+
+impl SdServerBackend {
+    pub fn new(backend: BackendPreference) -> Self {
+        Self { backend }
+    }
+}
+
+impl InferenceBackend for SdServerBackend {
+    fn kind(&self) -> BackendPreference {
+        self.backend
+    }
+
+    fn build_server_args(&self, model: &LocalModel, preset: &LoadPreset, port: u16) -> Vec<String> {
+        self.build_launch_spec(model, preset, port, 0, 0).args
+    }
+
+    fn build_launch_spec(
+        &self,
+        model: &LocalModel,
+        preset: &LoadPreset,
+        port: u16,
+        _available_vram_bytes: u64,
+        _available_ram_bytes: u64,
+    ) -> LaunchSpec {
+        let mut args = vec![
+            "--listen-ip".to_string(),
+            "127.0.0.1".to_string(),
+            "--listen-port".to_string(),
+            port.to_string(),
+        ];
+        if let Some(comp) = model.sd_components.as_ref().filter(|c| c.has_any()) {
+            args.extend([
+                "--diffusion-model".to_string(),
+                model.path.to_string_lossy().to_string(),
+            ]);
+            if let Some(vae) = &comp.vae_path {
+                args.extend(["--vae".to_string(), vae.to_string_lossy().to_string()]);
+            }
+            if let Some(clip_l) = &comp.clip_l_path {
+                args.extend(["--clip_l".to_string(), clip_l.to_string_lossy().to_string()]);
+            }
+            if let Some(clip_g) = &comp.clip_g_path {
+                args.extend(["--clip_g".to_string(), clip_g.to_string_lossy().to_string()]);
+            }
+            if let Some(t5) = &comp.t5xxl_path {
+                args.extend(["--t5xxl".to_string(), t5.to_string_lossy().to_string()]);
+            }
+            if let Some(llm) = &comp.llm_path {
+                args.extend(["--llm".to_string(), llm.to_string_lossy().to_string()]);
+            }
+        } else {
+            args.extend(["-m".to_string(), model.path.to_string_lossy().to_string()]);
+        }
+        if let Some(threads) = preset.threads
+            && threads > 0
+        {
+            args.extend(["-t".to_string(), threads.to_string()]);
+        }
+        if preset.flash_attention {
+            args.push("--diffusion-fa".to_string());
+        }
+        if preset.sd_offload_to_cpu {
+            args.push("--offload-to-cpu".to_string());
+        }
+        if preset.sd_vae_tiling {
+            args.push("--vae-tiling".to_string());
+        }
+        if let Some(steps) = preset.sd_steps
+            && steps > 0
+        {
+            args.extend(["--steps".to_string(), steps.to_string()]);
+        }
+        if let Some(cfg) = preset.sd_cfg_scale
+            && cfg.is_finite()
+            && cfg > 0.0
+        {
+            args.extend(["--cfg-scale".to_string(), cfg.to_string()]);
+        }
+        for extra in &preset.extra_args {
+            if !extra.trim().is_empty() {
+                args.push(extra.clone());
+            }
+        }
+        LaunchSpec {
+            args,
+            env: Vec::new(),
+            moe_plan: None,
+            speculative: false,
+            notes: Vec::new(),
+            health_path: "/v1/models",
         }
     }
 }
@@ -507,6 +694,8 @@ mod tests {
             draft_bytes: 0,
             variant_of: None,
             source_repo: None,
+            engine: enif_core::ModelEngine::LlamaCpp,
+            sd_components: None,
         };
         let preset = LoadPreset {
             gpu_layers: Some(33),
@@ -727,6 +916,8 @@ mod tests {
             draft_bytes: 0,
             variant_of: None,
             source_repo: None,
+            engine: enif_core::ModelEngine::LlamaCpp,
+            sd_components: None,
         }
     }
 
@@ -822,5 +1013,64 @@ mod tests {
         assert!(rerank_spec.args.iter().any(|a| a == "--reranking"));
         assert!(!rerank_spec.args.iter().any(|a| a == "--embeddings"));
         assert!(rerank_spec.args.windows(2).any(|w| w == ["-ub", "2048"]));
+    }
+
+    #[test]
+    fn builds_whisper_and_sd_server_cli_args() {
+        let mut whisper = moe_model();
+        whisper.id = "ggml-large-v3-turbo".into();
+        whisper.path = PathBuf::from("models/ggml-large-v3-turbo.bin");
+        whisper.engine = enif_core::ModelEngine::WhisperCpp;
+        let w_preset = LoadPreset {
+            whisper_language: Some("en".into()),
+            flash_attention: true,
+            ..LoadPreset::default()
+        };
+        let w_spec = WhisperServerBackend::new(BackendPreference::Cuda).build_launch_spec(
+            &whisper,
+            &w_preset,
+            49153,
+            16 * GIB,
+            32 * GIB,
+        );
+        assert_eq!(w_spec.health_path, "/health");
+        assert!(w_spec.args.windows(2).any(|w| w == ["-l", "en"]));
+        assert!(w_spec.args.iter().any(|a| a == "--convert"));
+        assert!(w_spec.args.iter().any(|a| a == "-fa"));
+
+        let mut sd = moe_model();
+        sd.id = "flux1-schnell-Q4_K_S".into();
+        sd.path = PathBuf::from("models/flux1-schnell-Q4_K_S.gguf");
+        sd.engine = enif_core::ModelEngine::StableDiffusionCpp;
+        sd.sd_components = Some(enif_core::SdModelComponents {
+            vae_path: Some(PathBuf::from("models/ae.safetensors")),
+            clip_l_path: Some(PathBuf::from("models/clip_l.safetensors")),
+            t5xxl_path: Some(PathBuf::from("models/t5xxl_fp8.safetensors")),
+            ..Default::default()
+        });
+        let sd_preset = LoadPreset {
+            sd_offload_to_cpu: true,
+            sd_vae_tiling: true,
+            sd_steps: Some(4),
+            sd_cfg_scale: Some(1.0),
+            ..LoadPreset::default()
+        };
+        let sd_spec = SdServerBackend::new(BackendPreference::Vulkan).build_launch_spec(
+            &sd,
+            &sd_preset,
+            49154,
+            16 * GIB,
+            32 * GIB,
+        );
+        assert_eq!(sd_spec.health_path, "/v1/models");
+        assert!(
+            sd_spec
+                .args
+                .windows(2)
+                .any(|w| w == ["--diffusion-model", "models/flux1-schnell-Q4_K_S.gguf"])
+        );
+        assert!(sd_spec.args.iter().any(|a| a == "--offload-to-cpu"));
+        assert!(sd_spec.args.iter().any(|a| a == "--vae-tiling"));
+        assert!(sd_spec.args.windows(2).any(|w| w == ["--steps", "4"]));
     }
 }

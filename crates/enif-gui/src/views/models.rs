@@ -272,11 +272,25 @@ fn draw_library(app: &mut EnifApp, ui: &mut Ui, h: f32) {
                         };
                         tags.push((moe_lbl, pal.violet, pal.violet_soft));
                     }
+                    if m.engine == enif_core::ModelEngine::WhisperCpp {
+                        tags.push(("STT".into(), pal.accent, pal.accent_soft));
+                    }
+                    if m.engine == enif_core::ModelEngine::StableDiffusionCpp {
+                        tags.push(("IMAGE".into(), pal.violet, pal.violet_soft));
+                    }
                     if m.is_embedding() {
                         tags.push(("EMBED".into(), pal.violet, pal.violet_soft));
                     }
                     if m.is_rerank() {
                         tags.push(("RERANK".into(), pal.violet, pal.violet_soft));
+                    }
+                    if app
+                        .config
+                        .model_presets
+                        .get(&m.id)
+                        .is_some_and(|p| p.keep_loaded)
+                    {
+                        tags.push(("PINNED".into(), pal.green, pal.green_soft));
                     }
                     if m.supports_vision() {
                         tags.push(("VISION".into(), pal.violet, pal.violet_soft));

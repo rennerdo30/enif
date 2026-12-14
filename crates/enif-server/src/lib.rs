@@ -663,6 +663,7 @@ mod tests {
                     phase: ModelPhase::Ready,
                     in_flight: 0,
                     vram_bytes: 6 * GIB,
+                    pinned: false,
                 }],
                 queue: Vec::new(),
                 vram_budget_bytes: Some(22 * GIB),

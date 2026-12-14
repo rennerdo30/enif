@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use enif_core::{AppConfig, BackendPreference, LoadPreset, LocalModel, MoePlan, estimate_vram_fit};
+use enif_core::{
+    AppConfig, BackendPreference, LoadPreset, LocalModel, ModelEngine, MoePlan, estimate_vram_fit,
+};
 use enif_hw::HardwareSnapshot;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -15,8 +17,11 @@ use tokio::process::{Child, Command};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
-use crate::backend::{InferenceBackend, LaunchNote, LaunchSpec, LlamaServerBackend};
-use crate::installer::{RuntimeBinary, discover_runtime};
+use crate::backend::{
+    InferenceBackend, LaunchNote, LaunchSpec, LlamaServerBackend, SdServerBackend,
+    WhisperServerBackend,
+};
+use crate::installer::{RuntimeBinary, discover_runtime, discover_runtime_for};
 
 const MAX_SLOT_LOGS: usize = 80;
 /// Headroom added to a learned (measured) VRAM size: allocations grow a little under load.
@@ -50,12 +55,16 @@ fn learned_key(model_id: &str, backend: BackendPreference, preset: &LoadPreset) 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
     #[error(
+        "No {0} binary found. Install it in Hardware & Runtime or run `enif runtime install --engine {1}`."
+    )]
+    EngineNotInstalled(&'static str, &'static str),
+    #[error(
         "No llama-server binary found. Install a runtime backend in Hardware & Runtime or run `enif runtime install`."
     )]
     RuntimeNotInstalled,
     #[error("Failed to allocate loopback port: {0}")]
     PortAllocation(std::io::Error),
-    #[error("Failed to spawn llama-server: {0}")]
+    #[error("Failed to spawn runtime server: {0}")]
     Spawn(std::io::Error),
     #[error("Model failed to start within timeout: {0}")]
     StartupTimeout(String),
@@ -82,6 +91,8 @@ pub struct LoadedSlotInfo {
     pub model_path: PathBuf,
     pub port: u16,
     pub pid: Option<u32>,
+    #[serde(default)]
+    pub engine: ModelEngine,
     pub backend: BackendPreference,
     pub preset: LoadPreset,
     #[serde(default)]
@@ -305,7 +316,11 @@ impl RuntimeManager {
         }
 
         // Capacity (slot count, VRAM budget, eviction) is enforced by `Scheduler` before this is called.
-        let runtime = discover_runtime(config, hw).ok_or(RuntimeError::RuntimeNotInstalled)?;
+        let engine = model.engine;
+        let runtime = discover_runtime_for(engine, config, hw).ok_or_else(|| match engine {
+            ModelEngine::LlamaCpp => RuntimeError::RuntimeNotInstalled,
+            _ => RuntimeError::EngineNotInstalled(engine.binary_name(), engine.short_name()),
+        })?;
         let gpu_free: Vec<u64> = hw
             .gpus
             .iter()
@@ -313,19 +328,36 @@ impl RuntimeManager {
             .map(|g| g.vram_free_bytes)
             .collect();
         let stats_dir = enif_core::default_data_dir().join("moe-stats");
-        let backend_impl = LlamaServerBackend::new(runtime.backend)
-            .with_gpus(gpu_free)
-            .with_capabilities(runtime.capabilities)
-            .with_expert_stats_dir(stats_dir.clone());
-
         let port = allocate_loopback_port()?;
-        let spec = backend_impl.build_launch_spec(
-            model,
-            &preset,
-            port,
-            hw.available_vram_bytes(),
-            hw.ram_available_bytes,
-        );
+        let spec = match engine {
+            ModelEngine::LlamaCpp => LlamaServerBackend::new(runtime.backend)
+                .with_gpus(gpu_free)
+                .with_capabilities(runtime.capabilities)
+                .with_expert_stats_dir(stats_dir.clone())
+                .build_launch_spec(
+                    model,
+                    &preset,
+                    port,
+                    hw.available_vram_bytes(),
+                    hw.ram_available_bytes,
+                ),
+            ModelEngine::WhisperCpp => WhisperServerBackend::new(runtime.backend)
+                .build_launch_spec(
+                    model,
+                    &preset,
+                    port,
+                    hw.available_vram_bytes(),
+                    hw.ram_available_bytes,
+                ),
+            ModelEngine::StableDiffusionCpp => SdServerBackend::new(runtime.backend)
+                .build_launch_spec(
+                    model,
+                    &preset,
+                    port,
+                    hw.available_vram_bytes(),
+                    hw.ram_available_bytes,
+                ),
+        };
         if spec.args.iter().any(|a| a == "--moe-expert-stats") {
             let _ = std::fs::create_dir_all(&stats_dir);
         }
@@ -406,6 +438,7 @@ impl RuntimeManager {
             model_path: model.path.clone(),
             port,
             pid,
+            engine,
             backend: runtime.backend,
             preset: preset.clone(),
             moe_plan: spec.moe_plan,
@@ -432,8 +465,8 @@ impl RuntimeManager {
             );
         }
 
-        // Poll `/health` until ready (up to 180 seconds for very large models).
-        let health_url = format!("http://127.0.0.1:{port}/health");
+        // Poll engine health endpoint until ready (up to 180 seconds for very large models).
+        let health_url = format!("http://127.0.0.1:{port}{}", spec.health_path);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
 
         loop {
@@ -553,6 +586,55 @@ fn slot_vram_plan(
     available_vram_bytes: u64,
     available_ram_bytes: u64,
 ) -> (u64, VramBreakdown) {
+    match model.engine {
+        ModelEngine::WhisperCpp => {
+            if preset.gpu_layers == Some(0) {
+                return (
+                    0,
+                    VramBreakdown {
+                        weights_bytes: 0,
+                        kv_cache_bytes: 0,
+                        compute_bytes: 0,
+                    },
+                );
+            }
+            let weights = model.total_bytes;
+            let compute = (model.total_bytes * 35 / 100).max(256 * 1024 * 1024);
+            let total = weights.saturating_add(compute);
+            return (
+                total,
+                VramBreakdown {
+                    weights_bytes: weights,
+                    kv_cache_bytes: 0,
+                    compute_bytes: compute,
+                },
+            );
+        }
+        ModelEngine::StableDiffusionCpp => {
+            let companion = model.sd_components.as_ref().map_or(0, |c| c.total_bytes);
+            let companion_vram = if preset.sd_offload_to_cpu {
+                companion / 3
+            } else {
+                companion
+            };
+            let weights = model.total_bytes.saturating_add(companion_vram);
+            let compute = if preset.sd_vae_tiling {
+                1024 * 1024 * 1024
+            } else {
+                1536 * 1024 * 1024
+            };
+            let total = weights.saturating_add(compute);
+            return (
+                total,
+                VramBreakdown {
+                    weights_bytes: weights,
+                    kv_cache_bytes: 0,
+                    compute_bytes: compute,
+                },
+            );
+        }
+        ModelEngine::LlamaCpp => {}
+    }
     let estimate = estimate_vram_fit(
         model.total_bytes,
         model.metadata.as_ref(),

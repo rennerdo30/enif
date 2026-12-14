@@ -6,7 +6,31 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use walkdir::WalkDir;
 
+use crate::config::ModelEngine;
 use crate::gguf::{GgufMetadata, infer_quant_from_filename, parse_gguf_file};
+
+/// Companion weights paired automatically with a modular diffusion model (FLUX, SD3.5, Z-Image, …).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SdModelComponents {
+    pub vae_path: Option<PathBuf>,
+    pub clip_l_path: Option<PathBuf>,
+    pub clip_g_path: Option<PathBuf>,
+    pub t5xxl_path: Option<PathBuf>,
+    pub llm_path: Option<PathBuf>,
+    /// Combined file size of paired companion weights.
+    pub total_bytes: u64,
+}
+
+impl SdModelComponents {
+    pub fn has_any(&self) -> bool {
+        self.vae_path.is_some()
+            || self.clip_l_path.is_some()
+            || self.clip_g_path.is_some()
+            || self.t5xxl_path.is_some()
+            || self.llm_path.is_some()
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum ModelError {
@@ -49,6 +73,12 @@ pub struct LocalModel {
     /// For model variants: the id of the model file this configuration is based on.
     #[serde(default)]
     pub variant_of: Option<String>,
+    /// Inference engine that runs this model (`llama_cpp`, `whisper_cpp`, `stable_diffusion_cpp`).
+    #[serde(default)]
+    pub engine: ModelEngine,
+    /// Companion VAE / text encoder weights for modular diffusion models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sd_components: Option<SdModelComponents>,
 }
 
 impl LocalModel {
@@ -211,12 +241,167 @@ fn file_len(path: Option<&PathBuf>) -> u64 {
         .map_or(0, |m| m.len())
 }
 
-/// Scans one or more directories recursively for `.gguf` models, grouping multi-part shards
-/// (`*-00001-of-00003.gguf`) and linking sibling `mmproj*.gguf` projectors automatically.
+/// GGML magic header used by `whisper.cpp` `.bin` model files (`0x67676d6c` LE = `"lmgg"`).
+const WHISPER_GGML_MAGIC: [u8; 4] = *b"lmgg";
+
+fn is_whisper_ggml_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).is_ok() && magic == WHISPER_GGML_MAGIC
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SdAuxKind {
+    Vae,
+    ClipL,
+    ClipG,
+    T5xxl,
+    Llm,
+    Ignore,
+}
+
+fn classify_sd_aux(path: &Path, file_name_lower: &str) -> Option<SdAuxKind> {
+    let parent_lower = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if parent_lower.contains("lora") || file_name_lower.contains("lora") {
+        return Some(SdAuxKind::Ignore);
+    }
+    if parent_lower == "vae"
+        || file_name_lower == "ae.safetensors"
+        || file_name_lower == "ae.sft"
+        || file_name_lower.contains("vae")
+        || file_name_lower.contains("taef")
+        || file_name_lower.contains("taesd")
+    {
+        return Some(SdAuxKind::Vae);
+    }
+    if file_name_lower.contains("clip_l") || file_name_lower.contains("clip-l") {
+        return Some(SdAuxKind::ClipL);
+    }
+    if file_name_lower.contains("clip_g") || file_name_lower.contains("clip-g") {
+        return Some(SdAuxKind::ClipG);
+    }
+    if file_name_lower.contains("t5xxl")
+        || file_name_lower.contains("t5-xxl")
+        || file_name_lower.starts_with("t5")
+    {
+        return Some(SdAuxKind::T5xxl);
+    }
+    if parent_lower == "text_encoders" || parent_lower == "clip" {
+        if file_name_lower.contains("qwen")
+            || file_name_lower.contains("llama")
+            || file_name_lower.contains("gemma")
+        {
+            return Some(SdAuxKind::Llm);
+        }
+        return Some(SdAuxKind::Ignore);
+    }
+    None
+}
+
+fn looks_like_diffusion_gguf(path: &Path, stem_lower: &str, meta: Option<&GgufMetadata>) -> bool {
+    let in_sd_folder = path.ancestors().take(3).any(|a| {
+        a.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+            let l = n.to_ascii_lowercase();
+            l == "diffusion_models" || l == "unet" || l == "image_models" || l == "checkpoints"
+        })
+    });
+    if in_sd_folder {
+        return true;
+    }
+    if let Some(arch) = meta.and_then(|m| m.architecture.as_deref()) {
+        let a = arch.to_ascii_lowercase();
+        if a.contains("flux")
+            || a.contains("sdxl")
+            || a.contains("sd3")
+            || a.contains("wan")
+            || a.contains("chroma")
+            || a.contains("diffusion")
+        {
+            return true;
+        }
+    }
+    // Diffusion GGUFs (e.g. FLUX / Z-Image / SD3.5) have no LLM vocab/context metadata.
+    let no_llm_meta = meta.is_none_or(|m| m.vocab_size.is_none() && m.context_length.is_none());
+    no_llm_meta
+        && (stem_lower.contains("flux")
+            || stem_lower.contains("sdxl")
+            || stem_lower.contains("sd3")
+            || stem_lower.contains("z-image")
+            || stem_lower.contains("z_image")
+            || stem_lower.contains("qwen-image")
+            || stem_lower.contains("chroma"))
+}
+
+fn pair_sd_components(
+    aux_by_dir: &BTreeMap<PathBuf, Vec<(SdAuxKind, PathBuf)>>,
+    dir: &Path,
+    root: &Path,
+) -> Option<SdModelComponents> {
+    let mut comp = SdModelComponents::default();
+    let mut search_dirs = vec![dir.to_path_buf()];
+    if let Some(parent) = dir.parent()
+        && dir != root
+        && parent.starts_with(root)
+    {
+        search_dirs.push(parent.to_path_buf());
+        for sub in ["vae", "text_encoders", "clip"] {
+            search_dirs.push(parent.join(sub));
+        }
+    }
+    for sub in ["vae", "text_encoders", "clip"] {
+        search_dirs.push(dir.join(sub));
+    }
+
+    for d in search_dirs {
+        let Some(entries) = aux_by_dir.get(&d) else {
+            continue;
+        };
+        for (kind, path) in entries {
+            match kind {
+                SdAuxKind::Vae if comp.vae_path.is_none() => comp.vae_path = Some(path.clone()),
+                SdAuxKind::ClipL if comp.clip_l_path.is_none() => {
+                    comp.clip_l_path = Some(path.clone())
+                }
+                SdAuxKind::ClipG if comp.clip_g_path.is_none() => {
+                    comp.clip_g_path = Some(path.clone())
+                }
+                SdAuxKind::T5xxl if comp.t5xxl_path.is_none() => {
+                    comp.t5xxl_path = Some(path.clone())
+                }
+                SdAuxKind::Llm if comp.llm_path.is_none() => comp.llm_path = Some(path.clone()),
+                _ => {}
+            }
+        }
+    }
+    if !comp.has_any() {
+        return None;
+    }
+    comp.total_bytes = file_len(comp.vae_path.as_ref())
+        + file_len(comp.clip_l_path.as_ref())
+        + file_len(comp.clip_g_path.as_ref())
+        + file_len(comp.t5xxl_path.as_ref())
+        + file_len(comp.llm_path.as_ref());
+    Some(comp)
+}
+
+/// Scans one or more directories recursively for `.gguf` (LLM / diffusion), Whisper GGML `.bin`,
+/// and Stable Diffusion `.safetensors` / `.ckpt` models, grouping multi-part shards and pairing
+/// companion projectors, drafts, VAEs, and text encoders automatically.
 pub fn scan_model_directories(dirs: &[PathBuf]) -> Vec<LocalModel> {
     let mut gguf_files: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut whisper_files: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut sd_files: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut mmproj_by_dir: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
     let mut draft_by_dir: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+    let mut sd_aux_by_dir: BTreeMap<PathBuf, Vec<(SdAuxKind, PathBuf)>> = BTreeMap::new();
 
     for root in dirs {
         if !root.exists() {
@@ -232,34 +417,70 @@ pub fn scan_model_directories(dirs: &[PathBuf]) -> Vec<LocalModel> {
                 continue;
             }
             let path = entry.into_path();
-            let is_gguf = path
+            let ext = path
                 .extension()
                 .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
-            if !is_gguf {
-                continue;
-            }
+                .unwrap_or_default()
+                .to_ascii_lowercase();
             let file_name = path
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or_default()
                 .to_ascii_lowercase();
-            if file_name.contains("mmproj") {
-                if let Some(parent) = path.parent() {
-                    mmproj_by_dir.insert(parent.to_path_buf(), path);
+
+            match ext.as_str() {
+                "gguf" => {
+                    if file_name.contains("mmproj") {
+                        if let Some(parent) = path.parent() {
+                            mmproj_by_dir.insert(parent.to_path_buf(), path);
+                        }
+                        continue;
+                    }
+                    if is_mtp_filename(&file_name) {
+                        if let Some(parent) = path.parent() {
+                            draft_by_dir.insert(parent.to_path_buf(), path);
+                        }
+                        continue;
+                    }
+                    if is_auxiliary_gguf_filename(&file_name) {
+                        continue;
+                    }
+                    if let Some(kind) = classify_sd_aux(&path, &file_name) {
+                        if kind != SdAuxKind::Ignore
+                            && let Some(parent) = path.parent()
+                        {
+                            sd_aux_by_dir
+                                .entry(parent.to_path_buf())
+                                .or_default()
+                                .push((kind, path));
+                        }
+                        continue;
+                    }
+                    gguf_files.push((root.clone(), path));
                 }
-                continue;
-            }
-            if is_mtp_filename(&file_name) {
-                if let Some(parent) = path.parent() {
-                    draft_by_dir.insert(parent.to_path_buf(), path);
+                "bin" => {
+                    if is_whisper_ggml_file(&path) {
+                        whisper_files.push((root.clone(), path));
+                    }
                 }
-                continue;
+                "safetensors" | "sft" | "ckpt" => {
+                    if let Some(kind) = classify_sd_aux(&path, &file_name) {
+                        if kind != SdAuxKind::Ignore
+                            && let Some(parent) = path.parent()
+                        {
+                            sd_aux_by_dir
+                                .entry(parent.to_path_buf())
+                                .or_default()
+                                .push((kind, path));
+                        }
+                        continue;
+                    }
+                    if ext != "sft" {
+                        sd_files.push((root.clone(), path));
+                    }
+                }
+                _ => {}
             }
-            if is_auxiliary_gguf_filename(&file_name) {
-                continue;
-            }
-            gguf_files.push((root.clone(), path));
         }
     }
 
@@ -316,6 +537,20 @@ pub fn scan_model_directories(dirs: &[PathBuf]) -> Vec<LocalModel> {
 
         let mmproj_path = find_aux(&mmproj_by_dir, &parent, &root, None);
         let draft_path = find_aux(&draft_by_dir, &parent, &root, Some(DRAFT_DIR));
+        let engine = if looks_like_diffusion_gguf(
+            &primary_path,
+            &base_stem.to_ascii_lowercase(),
+            metadata.as_ref(),
+        ) {
+            ModelEngine::StableDiffusionCpp
+        } else {
+            ModelEngine::LlamaCpp
+        };
+        let sd_components = if engine == ModelEngine::StableDiffusionCpp {
+            pair_sd_components(&sd_aux_by_dir, &parent, &root)
+        } else {
+            None
+        };
 
         models.push(LocalModel {
             id,
@@ -332,6 +567,93 @@ pub fn scan_model_directories(dirs: &[PathBuf]) -> Vec<LocalModel> {
             mmproj_path,
             draft_path,
             source_repo,
+            engine,
+            sd_components,
+        });
+    }
+
+    // Whisper GGML `.bin` models.
+    for (root, path) in whisper_files {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("whisper")
+            .to_string();
+        let total_bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
+        let modified_at = std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .map(DateTime::<Utc>::from);
+        let source_repo = infer_repo_from_relpath(&root, &path);
+        let id = match &source_repo {
+            Some(repo) => format!("{repo}/{stem}"),
+            None => stem.clone(),
+        };
+        let quant = infer_quant_from_filename(&stem).or_else(|| Some("GGML".to_string()));
+        models.push(LocalModel {
+            id,
+            display_name: stem,
+            path: path.clone(),
+            shard_paths: vec![path],
+            total_bytes,
+            modified_at,
+            quant,
+            metadata: None,
+            mmproj_path: None,
+            mmproj_bytes: 0,
+            draft_path: None,
+            draft_bytes: 0,
+            variant_of: None,
+            source_repo,
+            engine: ModelEngine::WhisperCpp,
+            sd_components: None,
+        });
+    }
+
+    // Stable Diffusion / FLUX `.safetensors` and `.ckpt` models.
+    for (root, path) in sd_files {
+        let parent = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(PathBuf::new);
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("diffusion")
+            .to_string();
+        let total_bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
+        let modified_at = std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .map(DateTime::<Utc>::from);
+        let source_repo = infer_repo_from_relpath(&root, &path);
+        let id = match &source_repo {
+            Some(repo) => format!("{repo}/{stem}"),
+            None => stem.clone(),
+        };
+        let quant = infer_quant_from_filename(&stem).or_else(|| {
+            path.extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_uppercase)
+        });
+        let sd_components = pair_sd_components(&sd_aux_by_dir, &parent, &root);
+        models.push(LocalModel {
+            id,
+            display_name: stem,
+            path: path.clone(),
+            shard_paths: vec![path],
+            total_bytes,
+            modified_at,
+            quant,
+            metadata: None,
+            mmproj_path: None,
+            mmproj_bytes: 0,
+            draft_path: None,
+            draft_bytes: 0,
+            variant_of: None,
+            source_repo,
+            engine: ModelEngine::StableDiffusionCpp,
+            sd_components,
         });
     }
 
@@ -346,13 +668,17 @@ pub fn import_local_gguf(
     models_dir: &Path,
     copy: bool,
 ) -> Result<LocalModel, ModelError> {
-    let is_gguf = source
+    let ext = source
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
-    if !is_gguf {
-        return Err(ModelError::NotGguf(source.to_path_buf()));
-    }
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let engine = match ext.as_str() {
+        "gguf" => ModelEngine::LlamaCpp,
+        "bin" if is_whisper_ggml_file(source) => ModelEngine::WhisperCpp,
+        "safetensors" | "ckpt" => ModelEngine::StableDiffusionCpp,
+        _ => return Err(ModelError::NotGguf(source.to_path_buf())),
+    };
 
     let final_path = if copy {
         let imported_dir = models_dir.join("imported");
@@ -379,7 +705,18 @@ pub fn import_local_gguf(
         .ok()
         .and_then(|m| m.modified().ok())
         .map(DateTime::<Utc>::from);
-    let metadata = parse_gguf_file(&final_path).ok();
+    let metadata = if engine == ModelEngine::LlamaCpp {
+        parse_gguf_file(&final_path).ok()
+    } else {
+        None
+    };
+    let engine = if engine == ModelEngine::LlamaCpp
+        && looks_like_diffusion_gguf(&final_path, &stem.to_ascii_lowercase(), metadata.as_ref())
+    {
+        ModelEngine::StableDiffusionCpp
+    } else {
+        engine
+    };
     let quant = metadata
         .as_ref()
         .and_then(|m| m.quant_label.clone())
@@ -405,6 +742,8 @@ pub fn import_local_gguf(
         draft_bytes: 0,
         variant_of: None,
         source_repo: None,
+        engine,
+        sd_components: None,
     })
 }
 
@@ -601,5 +940,69 @@ mod tests {
                 .is_some_and(|p| p.ends_with("mtp-Qwen4-35B-A3B.gguf"))
         );
         assert_eq!(models[0].draft_bytes, 5);
+    }
+
+    #[test]
+    fn scans_whisper_ggml_and_stable_diffusion_bundles() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Valid Whisper GGML binary + unrelated non-GGML .bin (must be ignored).
+        std::fs::write(
+            tmp.path().join("ggml-large-v3-turbo.bin"),
+            b"lmgg-whisper-data",
+        )
+        .unwrap();
+        std::fs::write(tmp.path().join("random-blob.bin"), b"not-ggml").unwrap();
+
+        // Modular FLUX folder with diffusion GGUF + VAE + CLIP-L + T5-XXL companions.
+        let flux_dir = tmp.path().join("flux-schnell");
+        std::fs::create_dir_all(&flux_dir).unwrap();
+        std::fs::write(flux_dir.join("flux1-schnell-Q4_K_S.gguf"), b"diffusion").unwrap();
+        std::fs::write(flux_dir.join("ae.safetensors"), b"vae-bytes").unwrap();
+        std::fs::write(flux_dir.join("clip_l.safetensors"), b"clipl").unwrap();
+        std::fs::write(flux_dir.join("t5xxl_fp8.safetensors"), b"t5-encoder").unwrap();
+
+        // Single-file SDXL safetensors checkpoint.
+        std::fs::write(tmp.path().join("sdxl-base-1.0.safetensors"), b"checkpoint").unwrap();
+
+        let models = scan_model_directories(&[tmp.path().to_path_buf()]);
+        assert_eq!(
+            models.len(),
+            3,
+            "found: {:?}",
+            models.iter().map(|m| &m.id).collect::<Vec<_>>()
+        );
+
+        let whisper = models
+            .iter()
+            .find(|m| m.id.contains("large-v3-turbo"))
+            .unwrap();
+        assert_eq!(whisper.engine, ModelEngine::WhisperCpp);
+
+        let flux = models
+            .iter()
+            .find(|m| m.id.contains("flux1-schnell"))
+            .unwrap();
+        assert_eq!(flux.engine, ModelEngine::StableDiffusionCpp);
+        let comp = flux.sd_components.as_ref().expect("paired SD components");
+        assert!(
+            comp.vae_path
+                .as_ref()
+                .is_some_and(|p| p.ends_with("ae.safetensors"))
+        );
+        assert!(
+            comp.clip_l_path
+                .as_ref()
+                .is_some_and(|p| p.ends_with("clip_l.safetensors"))
+        );
+        assert!(
+            comp.t5xxl_path
+                .as_ref()
+                .is_some_and(|p| p.ends_with("t5xxl_fp8.safetensors"))
+        );
+        assert_eq!(comp.total_bytes, 9 + 5 + 10);
+
+        let sdxl = models.iter().find(|m| m.id.contains("sdxl-base")).unwrap();
+        assert_eq!(sdxl.engine, ModelEngine::StableDiffusionCpp);
+        assert!(sdxl.sd_components.is_none());
     }
 }

@@ -5,18 +5,19 @@ pub mod vram;
 
 pub use config::{
     AUTO_PARALLEL_SLOTS, AppConfig, AuthConfig, BackendPreference, ClusterConfig, ClusterNode,
-    ConfigError, KvCacheQuant, LoadPreset, ModelVariant, MoeDirectIoMode, MoeOffloadMode,
-    OidcConfig, ProviderConfig, ProviderKind, ProviderModel, ProxyAuthConfig, ReasoningEffort,
-    Role, RopeScaling, RouteCondition, RoutePreset, RouteRequestSettings, RouteRule,
-    RuntimeChannel, ServerConfig, SpeculativeMode, SplitMode, WebConfig, default_config_path,
-    default_data_dir, default_models_dir, default_runtime_dir, write_private_file,
+    ConfigError, KvCacheQuant, LoadPreset, ModelEngine, ModelVariant, MoeDirectIoMode,
+    MoeOffloadMode, OidcConfig, ProviderConfig, ProviderKind, ProviderModel, ProxyAuthConfig,
+    ReasoningEffort, Role, RopeScaling, RouteCondition, RoutePreset, RouteRequestSettings,
+    RouteRule, RuntimeChannel, ServerConfig, SpeculativeMode, SplitMode, WebConfig,
+    default_config_path, default_data_dir, default_models_dir, default_runtime_dir,
+    write_private_file,
 };
 pub use gguf::{
     GgufError, GgufMetadata, bits_per_weight, file_type_to_label, infer_quant_from_filename,
     parse_gguf_file, parse_gguf_reader,
 };
 pub use models::{
-    LocalModel, ModelError, format_bytes, format_params, import_local_gguf,
+    LocalModel, ModelError, SdModelComponents, format_bytes, format_params, import_local_gguf,
     is_auxiliary_gguf_filename, scan_model_directories, with_variants,
 };
 pub use vram::{

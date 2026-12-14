@@ -89,7 +89,7 @@ function ModelFit({ model }: { model: LocalModel }) {
 }
 
 function Library() {
-  const { snapshot } = useAppData()
+  const { snapshot, config } = useAppData()
   const canOperate = useCan('operator')
   const isAdmin = useCan('admin')
   const [filter, setFilter] = useState('')
@@ -161,8 +161,11 @@ function Library() {
                         {slot && <Badge tone="green">{t('models.inMemory')}</Badge>}
                         {moe && <Badge tone="violet">{t('models.moe', { experts: meta?.expert_count ?? 0, active: meta?.expert_used_count ?? 0 })}</Badge>}
                         {(meta?.supports_vision || m.mmproj_path != null) && <Badge tone="accent">{t('models.vision')}</Badge>}
+                        {m.engine === 'whisper_cpp' && <Badge tone="accent">{t('models.stt')}</Badge>}
+                        {m.engine === 'stable_diffusion_cpp' && <Badge tone="violet">{t('models.image')}</Badge>}
                         {meta?.is_embedding_model && <Badge>{t('models.embedding')}</Badge>}
                         {(meta?.is_rerank_model || m.id.toLowerCase().includes('rerank')) && <Badge>{t('models.rerank')}</Badge>}
+                        {config.config.model_presets[m.id]?.keep_loaded && <Badge tone="green">{t('models.pinned')}</Badge>}
                         {m.variant_of && (
                           <Badge title={m.variant_of}>{t('models.variantOf', { model: m.variant_of.split('/').pop() ?? m.variant_of })}</Badge>
                         )}

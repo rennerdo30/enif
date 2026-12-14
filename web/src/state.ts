@@ -77,6 +77,8 @@ function applyEvent(event: ControlEvent) {
       return patchSnapshot((s) => ({ ...s, hardware: event.data }))
     case 'runtime':
       return patchSnapshot((s) => ({ ...s, runtime: event.data }))
+    case 'runtimes':
+      return patchSnapshot((s) => ({ ...s, runtimes: event.data }))
     case 'runtime_install':
       return patchSnapshot((s) => ({ ...s, runtime_install: event.data }))
     case 'models':

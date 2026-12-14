@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::Notify;
 
-use crate::installer::discover_runtime;
+use crate::installer::discover_runtime_for;
 use crate::manager::{LoadedSlotInfo, RuntimeError, RuntimeManager, estimate_slot_vram_bytes};
 
 /// Share of total GPU memory the scheduler may plan with; the rest is left for the driver,
@@ -61,6 +61,8 @@ pub struct ScheduledModel {
     pub phase: ModelPhase,
     pub in_flight: usize,
     pub vram_bytes: u64,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,13 +103,18 @@ impl Limits {
         }
     }
 
-    fn fits(&self, active: usize, used_vram: u64, needed_vram: u64) -> bool {
-        if active + 1 > self.max_loaded {
+    fn fits(&self, active: usize, pinned: usize, used_vram: u64, needed_vram: u64) -> bool {
+        // Pinned utility models (e.g. Whisper STT, embeddings) never starve on-demand slots on
+        // count alone, while their VRAM still counts toward the shared GPU budget.
+        let max_slots = self.max_loaded.max(pinned.saturating_add(1));
+        if active + 1 > max_slots {
             return false;
         }
+        let evictable = active.saturating_sub(pinned);
         match self.vram_budget {
-            // A model larger than the whole budget (CPU/MoE offload) may still run alone.
-            Some(budget) => active == 0 || used_vram.saturating_add(needed_vram) <= budget,
+            // Once no evictable models remain, allow the load to proceed (so CPU/MoE offload or
+            // partial GPU placement can run alongside pinned slots instead of deadlocking).
+            Some(budget) => evictable == 0 || used_vram.saturating_add(needed_vram) <= budget,
             None => true,
         }
     }
@@ -118,6 +125,7 @@ struct ModelEntry {
     generation: u64,
     in_flight: usize,
     vram_bytes: u64,
+    pinned: bool,
     upstream: Option<String>,
     last_used: Instant,
     /// Requests that were already waiting when this model became ready. While any of them is
@@ -270,7 +278,7 @@ impl Scheduler {
         hw: &HardwareSnapshot,
     ) -> Result<Lease, ScheduleError> {
         let limits = Limits::from_config(config, hw);
-        let backend = discover_runtime(config, hw)
+        let backend = discover_runtime_for(model.engine, config, hw)
             .map(|r| r.backend)
             .unwrap_or(hw.recommended_backend);
         // A size measured on an earlier load beats the estimate.
@@ -443,6 +451,24 @@ impl Scheduler {
         }
     }
 
+    /// Updates the pinned (`keep_loaded`) flag of a currently scheduled model without reloading it.
+    pub fn set_pinned(&self, model_id: &str, pinned: bool) {
+        let changed = {
+            let mut st = self.inner.lock();
+            if let Some(entry) = st.models.get_mut(model_id)
+                && entry.pinned != pinned
+            {
+                entry.pinned = pinned;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.inner.plan_and_notify();
+        }
+    }
+
     pub fn snapshot(&self) -> SchedulerSnapshot {
         let st = self.inner.lock();
         let now = Instant::now();
@@ -454,6 +480,7 @@ impl Scheduler {
                 phase: e.phase,
                 in_flight: e.in_flight,
                 vram_bytes: e.vram_bytes,
+                pinned: e.pinned,
             })
             .collect();
         models.sort_by(|a, b| a.model_id.cmp(&b.model_id));
@@ -493,6 +520,7 @@ impl Scheduler {
                         .iter_mut()
                         .filter(|(id, e)| {
                             e.phase == ModelPhase::Ready
+                                && !e.pinned
                                 && e.in_flight == 0
                                 && e.last_used.elapsed() >= ttl
                                 && !queued.contains(*id)
@@ -606,8 +634,9 @@ impl Inner {
                 continue;
             }
             let active = st.models.len();
+            let pinned_count = st.models.values().filter(|e| e.pinned).count();
             let used: u64 = st.models.values().map(|e| e.vram_bytes).sum();
-            if limits.fits(active, used, request.vram_bytes) {
+            if limits.fits(active, pinned_count, used, request.vram_bytes) {
                 let generation = st.next_id;
                 st.next_id += 1;
                 st.models.insert(
@@ -617,6 +646,7 @@ impl Inner {
                         generation,
                         in_flight: 0,
                         vram_bytes: request.vram_bytes,
+                        pinned: request.preset.keep_loaded,
                         upstream: None,
                         last_used: Instant::now(),
                         batch: HashSet::new(),
@@ -636,6 +666,7 @@ impl Inner {
                 .iter()
                 .filter(|(id, e)| {
                     e.phase == ModelPhase::Ready
+                        && !e.pinned
                         && !wanted_earlier.contains(*id)
                         && e.batch.is_disjoint(&queued_ids)
                 })
@@ -650,14 +681,14 @@ impl Inner {
             let mut victims = Vec::new();
             let (mut active_after, mut used_after) = (active, used);
             for (id, entry) in candidates {
-                if limits.fits(active_after, used_after, request.vram_bytes) {
+                if limits.fits(active_after, pinned_count, used_after, request.vram_bytes) {
                     break;
                 }
                 victims.push(id.clone());
                 active_after -= 1;
                 used_after = used_after.saturating_sub(entry.vram_bytes);
             }
-            if limits.fits(active_after, used_after, request.vram_bytes) {
+            if limits.fits(active_after, pinned_count, used_after, request.vram_bytes) {
                 for id in victims {
                     if let Some(entry) = st.models.get_mut(&id) {
                         if entry.in_flight == 0 {
@@ -793,12 +824,19 @@ mod tests {
     #[test]
     fn fits_respects_slot_count_and_vram_budget() {
         let l = limits(2, Some(24 * GIB));
-        assert!(l.fits(0, 0, 40 * GIB), "an oversized model may run alone");
-        assert!(l.fits(1, 10 * GIB, 12 * GIB));
-        assert!(!l.fits(1, 10 * GIB, 16 * GIB), "over the VRAM budget");
-        assert!(!l.fits(2, 0, GIB), "over the slot count");
         assert!(
-            limits(4, None).fits(3, 100 * GIB, 100 * GIB),
+            l.fits(0, 0, 0, 40 * GIB),
+            "an oversized model may run alone"
+        );
+        assert!(l.fits(1, 0, 10 * GIB, 12 * GIB));
+        assert!(!l.fits(1, 0, 10 * GIB, 16 * GIB), "over the VRAM budget");
+        assert!(!l.fits(2, 0, 0, GIB), "over the slot count");
+        assert!(
+            l.fits(2, 2, 2 * GIB, 16 * GIB),
+            "pinned utility slots do not block an on-demand slot that fits in VRAM"
+        );
+        assert!(
+            limits(4, None).fits(3, 0, 100 * GIB, 100 * GIB),
             "VRAM checks off"
         );
     }
@@ -809,10 +847,17 @@ mod tests {
             generation: 1,
             in_flight,
             vram_bytes: vram,
+            pinned: false,
             upstream: Some("http://127.0.0.1:1".into()),
             last_used: Instant::now(),
             batch: HashSet::new(),
         }
+    }
+
+    fn pinned_entry(phase: ModelPhase, in_flight: usize, vram: u64) -> ModelEntry {
+        let mut e = entry(phase, in_flight, vram);
+        e.pinned = true;
+        e
     }
 
     fn ticket(id: u64, model_id: &str, vram: u64) -> Ticket {
@@ -1006,5 +1051,32 @@ mod tests {
             })
             .collect();
         assert_eq!(loads, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn pinned_models_are_never_evicted_when_swapping_on_demand_models() {
+        // Whisper (2 GiB) is pinned; LLM A (16 GiB) is idle on-demand; Image gen B (16 GiB) arrives.
+        let inner = scheduler_with(
+            vec![
+                ("whisper", pinned_entry(ModelPhase::Ready, 0, 2 * GIB)),
+                ("llm-a", entry(ModelPhase::Ready, 0, 16 * GIB)),
+            ],
+            vec![ticket(1, "sd-flux", 16 * GIB)],
+            limits(2, Some(24 * GIB)),
+        );
+        let mut actions = Vec::new();
+        let mut st = inner.lock();
+        inner.plan_locked(&mut st, &mut actions);
+        assert_eq!(
+            st.models["whisper"].phase,
+            ModelPhase::Ready,
+            "pinned STT slot stays resident"
+        );
+        assert_eq!(
+            st.models["llm-a"].phase,
+            ModelPhase::Unloading,
+            "on-demand LLM is evicted to make room for image generation"
+        );
+        assert!(matches!(&actions[..], [Action::Unload { model_id, .. }] if model_id == "llm-a"));
     }
 }

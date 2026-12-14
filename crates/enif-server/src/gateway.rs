@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::extract::{ConnectInfo, State};
+use axum::extract::{ConnectInfo, Multipart, State};
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -28,7 +28,7 @@ use uuid::Uuid;
 
 use crate::auth::{AuthError, AuthService, AuthSource, ClientInfo, Principal};
 use crate::cluster::{self, Candidate, ClusterManager, NodeModel, Route};
-use crate::forward::{self, Endpoint, InferenceCall};
+use crate::forward::{self, Endpoint, InferenceCall, MultipartCall, MultipartPart};
 use crate::usage::UsageStore;
 
 const MAX_REQUEST_LOGS: usize = 250;
@@ -266,6 +266,13 @@ pub fn inference_routes(state: ServerState) -> Router {
         .route("/v1/embeddings", post(handle_embeddings))
         .route("/v1/rerank", post(handle_rerank))
         .route("/v1/reranking", post(handle_rerank))
+        .route(
+            "/v1/audio/transcriptions",
+            post(handle_audio_transcriptions),
+        )
+        .route("/v1/audio/translations", post(handle_audio_translations))
+        .route("/v1/images/generations", post(handle_images_generations))
+        .route("/v1/images/edits", post(handle_images_edits))
         .route("/v1/responses", post(handle_responses_shim))
         .route("/v1/messages", post(handle_anthropic_messages))
         .route(
@@ -616,6 +623,139 @@ async fn handle_rerank(
 ) -> Response {
     let call = InferenceCall::openai("/v1/rerank", Endpoint::Rerank, payload, client.0);
     forward::run(&state, call).await
+}
+
+async fn handle_images_generations(
+    State(state): State<ServerState>,
+    Extension(client): Extension<RequestClient>,
+    Json(payload): Json<Value>,
+) -> Response {
+    let call = InferenceCall::openai(
+        "/v1/images/generations",
+        Endpoint::ImagesGenerations,
+        payload,
+        client.0,
+    );
+    forward::run(&state, call).await
+}
+
+async fn parse_multipart(
+    mut multipart: Multipart,
+) -> Result<(String, String, Vec<MultipartPart>), Response> {
+    let mut parts = Vec::new();
+    let mut model = String::new();
+    let mut prompt = String::new();
+    let mut file_label = String::new();
+    while let Some(field) = multipart.next_field().await.map_err(|err| {
+        openai_error(
+            StatusCode::BAD_REQUEST,
+            &format!("Invalid multipart body: {err}"),
+            "invalid_request_error",
+        )
+    })? {
+        let name = field.name().unwrap_or_default().to_string();
+        let file_name = field.file_name().map(ToOwned::to_owned);
+        let content_type = field.content_type().map(ToOwned::to_owned);
+        let bytes = field.bytes().await.map_err(|err| {
+            openai_error(
+                StatusCode::BAD_REQUEST,
+                &format!("Failed reading multipart field '{name}': {err}"),
+                "invalid_request_error",
+            )
+        })?;
+        if name == "model" {
+            model = String::from_utf8_lossy(&bytes).trim().to_string();
+        } else if name == "prompt" {
+            prompt = String::from_utf8_lossy(&bytes).trim().to_string();
+        } else if let Some(fname) = &file_name
+            && file_label.is_empty()
+        {
+            file_label = format!("{fname} ({} B)", bytes.len());
+        }
+        parts.push(MultipartPart {
+            name,
+            file_name,
+            content_type,
+            bytes,
+        });
+    }
+    let preview = if !prompt.is_empty() {
+        truncate_preview(&prompt, 240)
+    } else if !file_label.is_empty() {
+        truncate_preview(&file_label, 240)
+    } else {
+        String::new()
+    };
+    Ok((model, preview, parts))
+}
+
+async fn handle_audio_transcriptions(
+    State(state): State<ServerState>,
+    Extension(client): Extension<RequestClient>,
+    multipart: Multipart,
+) -> Response {
+    let (model, preview, parts) = match parse_multipart(multipart).await {
+        Ok(parsed) => parsed,
+        Err(resp) => return resp,
+    };
+    forward::run_multipart(
+        &state,
+        MultipartCall {
+            path: "/v1/audio/transcriptions",
+            endpoint: Endpoint::AudioTranscriptions,
+            model,
+            preview,
+            parts,
+            client: client.0,
+        },
+    )
+    .await
+}
+
+async fn handle_audio_translations(
+    State(state): State<ServerState>,
+    Extension(client): Extension<RequestClient>,
+    multipart: Multipart,
+) -> Response {
+    let (model, preview, parts) = match parse_multipart(multipart).await {
+        Ok(parsed) => parsed,
+        Err(resp) => return resp,
+    };
+    forward::run_multipart(
+        &state,
+        MultipartCall {
+            path: "/v1/audio/translations",
+            endpoint: Endpoint::AudioTranslations,
+            model,
+            preview,
+            parts,
+            client: client.0,
+        },
+    )
+    .await
+}
+
+async fn handle_images_edits(
+    State(state): State<ServerState>,
+    Extension(client): Extension<RequestClient>,
+    multipart: Multipart,
+) -> Response {
+    let (model, preview, parts) = match parse_multipart(multipart).await {
+        Ok(parsed) => parsed,
+        Err(resp) => return resp,
+    };
+    forward::run_multipart(
+        &state,
+        MultipartCall {
+            path: "/v1/images/edits",
+            endpoint: Endpoint::ImagesEdits,
+            model,
+            preview,
+            parts,
+            client: client.0,
+        },
+    )
+    .await
 }
 
 /// Anthropic Messages API (`/v1/messages`): streaming, tools and images, for any target.
@@ -1003,6 +1143,8 @@ mod lookup_tests {
             draft_bytes: 0,
             variant_of: None,
             source_repo: None,
+            engine: enif_core::ModelEngine::LlamaCpp,
+            sd_components: None,
         }
     }
 

@@ -15,7 +15,7 @@ import {
 import { formatBytes, formatNumber, t } from '../i18n'
 import { navigate, searchParam } from '../router'
 import { run, toast, useAppData, useCan } from '../state'
-import type { Backend, CpuDetails, GpuDetails, RuntimeChannel } from '../types'
+import type { Backend, CpuDetails, GpuDetails, ModelEngine, RuntimeChannel } from '../types'
 
 const BACKENDS: Backend[] = ['auto', 'cuda', 'vulkan', 'rocm', 'metal', 'cpu']
 
@@ -77,6 +77,7 @@ export function HardwareView() {
         </Card>
       </div>
       <RuntimeCard />
+      <CompanionEnginesCard />
     </div>
   )
 }
@@ -328,7 +329,7 @@ function RuntimeCard() {
           ) : (
             <p className="text-xs text-text-3">{t('runtime.missingHint')}</p>
           )}
-          {install.active && (
+          {install.active && (install.engine ?? 'llama_cpp') === 'llama_cpp' && (
             <div>
               <div className="flex justify-between text-xs">
                 <span className="truncate text-text-2">{install.message}</span>
@@ -337,7 +338,7 @@ function RuntimeCard() {
               <Meter className="mt-1.5" value={install.downloaded} max={install.total || 1} label={t('runtime.installing')} />
             </div>
           )}
-          {install.error && <ErrorNote>{install.error}</ErrorNote>}
+          {install.error && (install.engine ?? 'llama_cpp') === 'llama_cpp' && <ErrorNote>{install.error}</ErrorNote>}
           {isAdmin && (
             <div className="flex flex-col gap-2">
               <Field label={t('runtime.build')} hint={t('runtime.buildHint')}>
@@ -349,7 +350,7 @@ function RuntimeCard() {
                 />
               </Field>
               <div className="flex flex-wrap gap-2">
-                <Button variant="primary" icon={<Download className="size-3.5" />} busy={install.active} onClick={installRuntime}>
+                <Button variant="primary" icon={<Download className="size-3.5" />} busy={install.active && (install.engine ?? 'llama_cpp') === 'llama_cpp'} disabled={install.active} onClick={installRuntime}>
                   {runtime ? t('runtime.update') : t('runtime.install')}
                 </Button>
                 {runtime?.source === 'managed' && (
@@ -370,6 +371,77 @@ function RuntimeCard() {
             </div>
           )}
         </div>
+      </div>
+    </Card>
+  )
+}
+
+const COMPANION_ENGINES: { engine: Exclude<ModelEngine, 'llama_cpp'>; short: string }[] = [
+  { engine: 'whisper_cpp', short: 'whisper.cpp' },
+  { engine: 'stable_diffusion_cpp', short: 'stable-diffusion.cpp' },
+]
+
+function CompanionEnginesCard() {
+  const { snapshot, config } = useAppData()
+  const isAdmin = useCan('admin')
+  const install = snapshot.runtime_install
+  const backend = config.config.backend_preference
+  const pct = install.total > 0 ? (install.downloaded / install.total) * 100 : 0
+  return (
+    <Card title={t('runtime.enginesTitle')} subtitle={t('runtime.enginesSubtitle')}>
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+        {COMPANION_ENGINES.map(({ engine, short }) => {
+          const bin = snapshot.runtimes?.[engine]
+          const installingThis = install.active && install.engine === engine
+          const errorThis = !install.active && install.engine === engine ? install.error : null
+          return (
+            <div key={engine} className="flex min-w-0 flex-col gap-3 rounded-md border border-line-soft bg-raised/30 p-4">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-sm font-semibold">{t(`runtime.engine.${engine}`)}</span>
+                <Badge tone={bin ? 'green' : 'amber'}>{bin ? t('runtime.ready') : t('runtime.missing')}</Badge>
+              </div>
+              <p className="text-xs text-text-3">{t(`runtime.engine.${engine}.hint`)}</p>
+              {bin ? (
+                <>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Badge tone="accent">{bin.backend.toUpperCase()}</Badge>
+                    {bin.version && <Badge>{bin.version}</Badge>}
+                    <Badge>{t(`runtime.source_${bin.source}`)}</Badge>
+                  </div>
+                  <code className="truncate font-mono text-xs text-text-2" title={bin.path}>
+                    {bin.path}
+                  </code>
+                </>
+              ) : (
+                <p className="text-xs text-text-3">{t('runtime.engineMissing')}</p>
+              )}
+              {installingThis && (
+                <div>
+                  <div className="flex justify-between text-xs">
+                    <span className="truncate text-text-2">{install.message}</span>
+                    {install.total > 0 && <span className="tabular text-text-3">{formatNumber(pct, 0)} %</span>}
+                  </div>
+                  <Meter className="mt-1.5" value={install.downloaded} max={install.total || 1} label={t('runtime.installing')} />
+                </div>
+              )}
+              {errorThis && <ErrorNote>{errorThis}</ErrorNote>}
+              {isAdmin && (
+                <div className="mt-auto pt-1">
+                  <Button
+                    size="sm"
+                    variant={bin ? 'secondary' : 'primary'}
+                    icon={<Download className="size-3.5" />}
+                    busy={installingThis}
+                    disabled={install.active}
+                    onClick={() => run(() => api.post('/api/runtime/install', { engine, backend }))}
+                  >
+                    {bin ? t('runtime.engineUpdate', { engine: short }) : t('runtime.engineInstall', { engine: short })}
+                  </Button>
+                </div>
+              )}
+            </div>
+          )
+        })}
       </div>
     </Card>
   )

@@ -5,11 +5,13 @@ pub mod manager;
 pub mod scheduler;
 
 pub use backend::{
-    InferenceBackend, LaunchNote, LaunchSpec, LlamaServerBackend, expert_stats_path,
+    InferenceBackend, LaunchNote, LaunchSpec, LlamaServerBackend, SdServerBackend,
+    WhisperServerBackend, expert_stats_path,
 };
 pub use installer::{
-    InstallError, RuntimeBinary, RuntimeCapabilities, RuntimeSource, discover_runtime,
-    install_llama_cpp, probe_capabilities, rollback_runtime, server_binary_name,
+    InstallError, RuntimeBinary, RuntimeCapabilities, RuntimeSource, discover_all_runtimes,
+    discover_runtime, discover_runtime_for, install_engine_runtime, install_llama_cpp,
+    probe_capabilities, rollback_runtime, server_binary_name,
 };
 pub use manager::{
     LoadedSlotInfo, RuntimeError, RuntimeManager, SlotStatus, VramBreakdown,

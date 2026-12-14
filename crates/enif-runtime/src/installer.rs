@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
-use enif_core::{AppConfig, BackendPreference, RuntimeChannel};
+use enif_core::{AppConfig, BackendPreference, ModelEngine, RuntimeChannel};
 use enif_hw::HardwareSnapshot;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -57,6 +57,8 @@ pub struct RuntimeCapabilities {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeBinary {
+    #[serde(default)]
+    pub engine: ModelEngine,
     pub path: PathBuf,
     pub backend: BackendPreference,
     pub version: Option<String>,
@@ -157,19 +159,60 @@ pub fn server_binary_name() -> &'static str {
     }
 }
 
-/// Discovers the best available `llama-server` binary:
-/// 1. Explicit custom path in `AppConfig`
-/// 2. Managed binary inside `<runtime_dir>/<resolved_backend>/`
-/// 3. Any other managed backend inside `<runtime_dir>/`
-/// 4. `llama-server` on system `PATH`
+/// Discovers the best available `llama-server` binary (convenience wrapper over `discover_runtime_for`).
 pub fn discover_runtime(config: &AppConfig, hw: &HardwareSnapshot) -> Option<RuntimeBinary> {
-    let resolved = hw.resolve_backend(config.backend_preference);
+    discover_runtime_for(ModelEngine::LlamaCpp, config, hw)
+}
 
-    if let Some(custom) = &config.custom_llama_server_path
+/// Discovers every available engine binary (`llama-server`, `whisper-server`, `sd-server`).
+pub fn discover_all_runtimes(
+    config: &AppConfig,
+    hw: &HardwareSnapshot,
+) -> HashMap<ModelEngine, RuntimeBinary> {
+    let mut map = HashMap::new();
+    for engine in ModelEngine::ALL {
+        if let Some(bin) = discover_runtime_for(engine, config, hw) {
+            map.insert(engine, bin);
+        }
+    }
+    map
+}
+
+fn engine_runtime_root(runtime_dir: &Path, engine: ModelEngine) -> PathBuf {
+    match engine {
+        ModelEngine::LlamaCpp => runtime_dir.to_path_buf(),
+        ModelEngine::WhisperCpp => runtime_dir.join("whisper"),
+        ModelEngine::StableDiffusionCpp => runtime_dir.join("sd"),
+    }
+}
+
+/// Discovers the best available server binary for `engine`:
+/// 1. Explicit custom path in `AppConfig`
+/// 2. Managed binary inside `<engine_root>/<resolved_backend>/`
+/// 3. Any other managed backend inside `<engine_root>/`
+/// 4. Engine server binary on system `PATH`
+pub fn discover_runtime_for(
+    engine: ModelEngine,
+    config: &AppConfig,
+    hw: &HardwareSnapshot,
+) -> Option<RuntimeBinary> {
+    let resolved = hw.resolve_backend(config.backend_preference);
+    let custom_path = match engine {
+        ModelEngine::LlamaCpp => config.custom_llama_server_path.as_ref(),
+        ModelEngine::WhisperCpp => config.custom_whisper_server_path.as_ref(),
+        ModelEngine::StableDiffusionCpp => config.custom_sd_server_path.as_ref(),
+    };
+
+    if let Some(custom) = custom_path
         && custom.is_file()
     {
         return Some(RuntimeBinary {
-            capabilities: probe_capabilities(custom),
+            engine,
+            capabilities: if engine == ModelEngine::LlamaCpp {
+                probe_capabilities(custom)
+            } else {
+                RuntimeCapabilities::default()
+            },
             path: custom.clone(),
             backend: resolved,
             version: None,
@@ -178,7 +221,8 @@ pub fn discover_runtime(config: &AppConfig, hw: &HardwareSnapshot) -> Option<Run
         });
     }
 
-    if let Some(found) = find_managed_in(&config.runtime_dir, resolved) {
+    let root = engine_runtime_root(&config.runtime_dir, engine);
+    if let Some(found) = find_managed_in_engine(&root, engine, resolved) {
         return Some(found);
     }
 
@@ -191,15 +235,20 @@ pub fn discover_runtime(config: &AppConfig, hw: &HardwareSnapshot) -> Option<Run
         BackendPreference::Cpu,
     ] {
         if candidate != resolved
-            && let Some(found) = find_managed_in(&config.runtime_dir, candidate)
+            && let Some(found) = find_managed_in_engine(&root, engine, candidate)
         {
             return Some(found);
         }
     }
 
-    if let Some(path_bin) = find_on_path(server_binary_name()) {
+    if let Some(path_bin) = find_on_path(engine.binary_name()) {
         return Some(RuntimeBinary {
-            capabilities: probe_capabilities(&path_bin),
+            engine,
+            capabilities: if engine == ModelEngine::LlamaCpp {
+                probe_capabilities(&path_bin)
+            } else {
+                RuntimeCapabilities::default()
+            },
             path: path_bin,
             backend: resolved,
             version: None,
@@ -211,25 +260,42 @@ pub fn discover_runtime(config: &AppConfig, hw: &HardwareSnapshot) -> Option<Run
     None
 }
 
+#[cfg(test)]
 fn find_managed_in(runtime_dir: &Path, backend: BackendPreference) -> Option<RuntimeBinary> {
-    let dir = runtime_dir.join(backend.short_name());
+    find_managed_in_engine(runtime_dir, ModelEngine::LlamaCpp, backend)
+}
+
+fn find_managed_in_engine(
+    engine_root: &Path,
+    engine: ModelEngine,
+    backend: BackendPreference,
+) -> Option<RuntimeBinary> {
+    let dir = engine_root.join(backend.short_name());
     if !dir.is_dir() {
         return None;
     }
     let meta = read_meta(&dir);
-    // Versioned layout: `<backend>/<tag>/…`; older installs extracted straight into `<backend>/`.
+    let bin_name = engine.binary_name();
     let exe = meta
         .as_ref()
         .map(|m| dir.join(&m.tag))
         .filter(|d| d.is_dir())
-        .and_then(|d| find_binary_recursive(&d, server_binary_name(), 3))
-        .or_else(|| find_binary_recursive(&dir, server_binary_name(), 3))?;
+        .and_then(|d| find_binary_recursive(&d, bin_name, 3))
+        .or_else(|| find_binary_recursive(&dir, bin_name, 3))?;
     let (version, channel) = match meta {
-        Some(m) => (Some(m.tag), Some(m.channel)),
+        Some(m) => (
+            Some(m.tag),
+            (engine == ModelEngine::LlamaCpp).then_some(m.channel),
+        ),
         None => (None, None),
     };
     Some(RuntimeBinary {
-        capabilities: probe_capabilities(&exe),
+        engine,
+        capabilities: if engine == ModelEngine::LlamaCpp {
+            probe_capabilities(&exe)
+        } else {
+            RuntimeCapabilities::default()
+        },
         path: exe,
         backend,
         version,
@@ -547,6 +613,7 @@ where
 
     on_progress(1, 1, "Runtime installed.");
     Ok(RuntimeBinary {
+        engine: ModelEngine::LlamaCpp,
         capabilities: probe_capabilities(&exe),
         path: exe,
         backend,
@@ -554,6 +621,351 @@ where
         source: RuntimeSource::Managed,
         channel: Some(channel),
     })
+}
+
+/// Installs the requested engine (`llama.cpp`, `whisper.cpp`, or `stable-diffusion.cpp`).
+pub async fn install_engine_runtime<F>(
+    engine: ModelEngine,
+    backend: BackendPreference,
+    runtime_dir: &Path,
+    channel: RuntimeChannel,
+    build: Option<&str>,
+    on_progress: F,
+) -> Result<RuntimeBinary, InstallError>
+where
+    F: FnMut(u64, u64, &str),
+{
+    match engine {
+        ModelEngine::LlamaCpp => {
+            install_llama_cpp(backend, runtime_dir, channel, build, on_progress).await
+        }
+        ModelEngine::WhisperCpp => {
+            install_companion_engine(
+                ModelEngine::WhisperCpp,
+                "ggml-org/whisper.cpp",
+                backend,
+                runtime_dir,
+                build,
+                on_progress,
+            )
+            .await
+        }
+        ModelEngine::StableDiffusionCpp => {
+            install_companion_engine(
+                ModelEngine::StableDiffusionCpp,
+                "leejet/stable-diffusion.cpp",
+                backend,
+                runtime_dir,
+                build,
+                on_progress,
+            )
+            .await
+        }
+    }
+}
+
+async fn verify_companion_binary(exe: &Path) -> Result<(), InstallError> {
+    let mut cmd = tokio::process::Command::new(exe);
+    cmd.arg("--help")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let output = match tokio::time::timeout(VERIFY_TIMEOUT, cmd.output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(err)) => return Err(InstallError::Verify(err.to_string())),
+        Err(_) => {
+            return Err(InstallError::Verify(format!(
+                "{} --help did not finish",
+                exe.display()
+            )));
+        }
+    };
+    if output.status.success() || !output.stdout.is_empty() || !output.stderr.is_empty() {
+        return Ok(());
+    }
+    Err(InstallError::Verify(format!(
+        "exited with {}",
+        output.status
+    )))
+}
+
+async fn install_companion_engine<F>(
+    engine: ModelEngine,
+    repo: &str,
+    backend: BackendPreference,
+    runtime_dir: &Path,
+    build: Option<&str>,
+    mut on_progress: F,
+) -> Result<RuntimeBinary, InstallError>
+where
+    F: FnMut(u64, u64, &str),
+{
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+    let build = build.map(str::trim).filter(|b| !b.is_empty());
+    if let Some(tag) = build
+        && !valid_tag(tag)
+    {
+        return Err(InstallError::Archive(format!("Invalid build name '{tag}'")));
+    }
+
+    let http = reqwest::Client::builder()
+        .user_agent("Enif-Model-Server/0.1")
+        .timeout(Duration::from_secs(600))
+        .build()?;
+
+    let url = match build {
+        Some(tag) => format!("https://api.github.com/repos/{repo}/releases/tags/{tag}"),
+        None => format!("https://api.github.com/repos/{repo}/releases?per_page=15"),
+    };
+    on_progress(0, 0, &format!("Fetching {} releases...", engine.label()));
+    let resp = http.get(&url).send().await?;
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(InstallError::ApiStatus(code, body));
+    }
+    let releases: Vec<GhRelease> = if build.is_some() {
+        vec![resp.json().await?]
+    } else {
+        resp.json().await?
+    };
+
+    let (release, asset, effective_backend) = releases
+        .into_iter()
+        .find_map(|rel| {
+            let pick = match engine {
+                ModelEngine::WhisperCpp => select_whisper_asset(&rel.assets, os, arch, backend),
+                ModelEngine::StableDiffusionCpp => select_sd_asset(&rel.assets, os, arch, backend),
+                ModelEngine::LlamaCpp => None,
+            }
+            .map(|(a, eff)| {
+                (
+                    GhAsset {
+                        name: a.name.clone(),
+                        browser_download_url: a.browser_download_url.clone(),
+                        size: a.size,
+                    },
+                    eff,
+                )
+            });
+            pick.map(|(cloned, eff)| (rel, cloned, eff))
+        })
+        .ok_or(InstallError::NoMatchingAsset { os, arch, backend })?;
+
+    if !valid_tag(&release.tag_name) {
+        return Err(InstallError::Archive(format!(
+            "Unexpected release tag '{}'",
+            release.tag_name
+        )));
+    }
+
+    let root = engine_runtime_root(runtime_dir, engine);
+    let backend_dir = root.join(effective_backend.short_name());
+    tokio::fs::create_dir_all(&backend_dir).await?;
+    let archive_path = backend_dir.join(&asset.name);
+    let label = format!("Downloading {} ({})...", asset.name, release.tag_name);
+    download(
+        &http,
+        &asset.browser_download_url,
+        &archive_path,
+        asset.size,
+        &label,
+        &mut on_progress,
+    )
+    .await?;
+
+    let build_dir = backend_dir.join(&release.tag_name);
+    if build_dir.exists() {
+        let _ = tokio::fs::remove_dir_all(&build_dir).await;
+    }
+    tokio::fs::create_dir_all(&build_dir).await?;
+
+    on_progress(1, 1, &format!("Extracting {}...", engine.label()));
+    let archive_clone = archive_path.clone();
+    let dest_clone = build_dir.clone();
+    tokio::task::spawn_blocking(move || extract_archive(&archive_clone, &dest_clone))
+        .await
+        .map_err(|e| InstallError::Archive(e.to_string()))??;
+    let _ = tokio::fs::remove_file(&archive_path).await;
+
+    let bin_name = engine.binary_name();
+    let exe = find_binary_recursive(&build_dir, bin_name, 3).ok_or_else(|| {
+        let _ = std::fs::remove_dir_all(&build_dir);
+        InstallError::Archive(format!("{bin_name} not found inside {}", asset.name))
+    })?;
+    let exe_dir = exe
+        .parent()
+        .map_or_else(|| build_dir.clone(), Path::to_path_buf);
+
+    // Windows CUDA sd-server ships companion CUDA runtime DLLs in `cudart-sd-bin-win-cu12-x64.zip`.
+    if engine == ModelEngine::StableDiffusionCpp
+        && effective_backend == BackendPreference::Cuda
+        && let Some(cudart) = release
+            .assets
+            .iter()
+            .find(|a| a.name.to_ascii_lowercase().starts_with("cudart-sd-"))
+    {
+        let cudart_path = backend_dir.join(&cudart.name);
+        let label = format!("Downloading CUDA runtime {}...", cudart.name);
+        if download(
+            &http,
+            &cudart.browser_download_url,
+            &cudart_path,
+            cudart.size,
+            &label,
+            &mut on_progress,
+        )
+        .await
+        .is_ok()
+        {
+            let staging = backend_dir.join(format!(".{}-cudart", release.tag_name));
+            let (c_clone, s_clone, d_clone) =
+                (cudart_path.clone(), staging.clone(), exe_dir.clone());
+            let _ = tokio::task::spawn_blocking(move || -> Result<(), InstallError> {
+                extract_archive(&c_clone, &s_clone)?;
+                merge_libraries(&s_clone, &d_clone)?;
+                let _ = std::fs::remove_dir_all(&s_clone);
+                Ok(())
+            })
+            .await;
+        }
+        let _ = tokio::fs::remove_file(&cudart_path).await;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(&exe) {
+            let mut perms = meta.permissions();
+            perms.set_mode(perms.mode() | 0o755);
+            let _ = std::fs::set_permissions(&exe, perms);
+        }
+    }
+
+    on_progress(1, 1, &format!("Checking that {bin_name} starts..."));
+    if let Err(err) = verify_companion_binary(&exe).await {
+        let _ = tokio::fs::remove_dir_all(&build_dir).await;
+        return Err(err);
+    }
+
+    let old = read_meta(&backend_dir);
+    let previous = old
+        .as_ref()
+        .map(|m| m.tag.clone())
+        .filter(|t| *t != release.tag_name && backend_dir.join(t).is_dir());
+    let meta = RuntimeMeta {
+        tag: release.tag_name.clone(),
+        backend: effective_backend,
+        asset: asset.name.clone(),
+        channel: RuntimeChannel::Official,
+        previous: previous.clone(),
+    };
+    write_meta(&backend_dir, &meta)?;
+    prune_builds(
+        &backend_dir,
+        &[Some(release.tag_name.as_str()), previous.as_deref()],
+    );
+
+    on_progress(1, 1, &format!("{} installed.", engine.label()));
+    Ok(RuntimeBinary {
+        engine,
+        capabilities: RuntimeCapabilities::default(),
+        path: exe,
+        backend: effective_backend,
+        version: Some(release.tag_name.clone()),
+        source: RuntimeSource::Managed,
+        channel: None,
+    })
+}
+
+fn select_whisper_asset<'a>(
+    assets: &'a [GhAsset],
+    os: &str,
+    arch: &str,
+    backend: BackendPreference,
+) -> Option<(&'a GhAsset, BackendPreference)> {
+    let find = |pred: &dyn Fn(&str) -> bool| -> Option<&'a GhAsset> {
+        assets.iter().find(|a| pred(&a.name.to_ascii_lowercase()))
+    };
+    match (os, arch) {
+        ("windows", "x86_64") => {
+            if backend == BackendPreference::Cuda
+                && let Some(a) = find(&|n| n.contains("win-cuda-12") && n.ends_with("-x64.zip"))
+                    .or_else(|| find(&|n| n.contains("win-cuda-") && n.ends_with("-x64.zip")))
+            {
+                return Some((a, BackendPreference::Cuda));
+            }
+            find(&|n| n == "whisper-blas-bin-x64.zip")
+                .or_else(|| find(&|n| n == "whisper-bin-x64.zip"))
+                .map(|a| (a, BackendPreference::Cpu))
+        }
+        ("windows", "aarch64") => find(&|n| n.contains("win-cpu-arm64") && n.ends_with(".zip"))
+            .map(|a| (a, BackendPreference::Cpu)),
+        ("linux", "x86_64") => find(&|n| n.contains("ubuntu-x64") && n.ends_with(".tar.gz"))
+            .map(|a| (a, BackendPreference::Cpu)),
+        ("linux", "aarch64") => find(&|n| n.contains("ubuntu-arm64") && n.ends_with(".tar.gz"))
+            .map(|a| (a, BackendPreference::Cpu)),
+        _ => None,
+    }
+}
+
+fn select_sd_asset<'a>(
+    assets: &'a [GhAsset],
+    os: &str,
+    arch: &str,
+    backend: BackendPreference,
+) -> Option<(&'a GhAsset, BackendPreference)> {
+    let find = |pred: &dyn Fn(&str) -> bool| -> Option<&'a GhAsset> {
+        assets.iter().find(|a| {
+            let n = a.name.to_ascii_lowercase();
+            n.starts_with("sd-") && (n.ends_with(".zip") || n.ends_with(".tar.gz")) && pred(&n)
+        })
+    };
+    match (os, arch) {
+        ("windows", "x86_64") => match backend {
+            BackendPreference::Cuda => find(&|n| n.contains("win-cuda") && n.contains("x64"))
+                .map(|a| (a, BackendPreference::Cuda))
+                .or_else(|| {
+                    find(&|n| n.contains("win-vulkan") && n.contains("x64"))
+                        .map(|a| (a, BackendPreference::Vulkan))
+                }),
+            BackendPreference::Vulkan => find(&|n| n.contains("win-vulkan") && n.contains("x64"))
+                .map(|a| (a, BackendPreference::Vulkan)),
+            BackendPreference::Rocm => find(&|n| n.contains("win-rocm") && n.contains("x64"))
+                .map(|a| (a, BackendPreference::Rocm))
+                .or_else(|| {
+                    find(&|n| n.contains("win-vulkan") && n.contains("x64"))
+                        .map(|a| (a, BackendPreference::Vulkan))
+                }),
+            _ => find(&|n| n.contains("win-cpu") && n.contains("x64"))
+                .map(|a| (a, BackendPreference::Cpu)),
+        }
+        .or_else(|| {
+            find(&|n| n.contains("win-cpu") && n.contains("x64"))
+                .map(|a| (a, BackendPreference::Cpu))
+        }),
+        ("linux", "x86_64") => match backend {
+            BackendPreference::Rocm => find(&|n| n.contains("linux") && n.contains("rocm"))
+                .map(|a| (a, BackendPreference::Rocm)),
+            BackendPreference::Vulkan | BackendPreference::Cuda => {
+                find(&|n| n.contains("linux") && n.contains("vulkan"))
+                    .map(|a| (a, BackendPreference::Vulkan))
+            }
+            _ => None,
+        }
+        .or_else(|| {
+            find(&|n| {
+                n.contains("linux")
+                    && !n.contains("vulkan")
+                    && !n.contains("rocm")
+                    && !n.contains("cuda")
+            })
+            .map(|a| (a, BackendPreference::Cpu))
+        }),
+        ("macos", "aarch64") => find(&|n| n.contains("macos") && n.contains("arm64"))
+            .map(|a| (a, BackendPreference::Metal)),
+        _ => None,
+    }
 }
 
 /// Copies the files of an extracted companion archive (flattened) into `dest`.
@@ -1146,6 +1558,83 @@ mod tests {
             select_release_asset(&assets, "linux", "x86_64", BackendPreference::Rocm)
                 .map(|a| a.name.as_str()),
             Some("llama-b13068-bin-ubuntu-rocm-10.0-x64.tar.gz")
+        );
+    }
+
+    #[test]
+    fn selects_whisper_and_sd_release_assets() {
+        let whisper_assets: Vec<GhAsset> = [
+            "whisper-bin-ubuntu-x64.tar.gz",
+            "whisper-bin-win-cuda-12.4.0-x64.zip",
+            "whisper-blas-bin-x64.zip",
+            "whisper-bin-x64.zip",
+        ]
+        .into_iter()
+        .map(|name| GhAsset {
+            name: name.to_string(),
+            browser_download_url: format!("https://example.invalid/{name}"),
+            size: 1000,
+        })
+        .collect();
+        assert_eq!(
+            select_whisper_asset(
+                &whisper_assets,
+                "windows",
+                "x86_64",
+                BackendPreference::Cuda
+            )
+            .map(|(a, b)| (a.name.as_str(), b)),
+            Some((
+                "whisper-bin-win-cuda-12.4.0-x64.zip",
+                BackendPreference::Cuda
+            ))
+        );
+        assert_eq!(
+            select_whisper_asset(&whisper_assets, "linux", "x86_64", BackendPreference::Cuda)
+                .map(|(a, b)| (a.name.as_str(), b)),
+            Some(("whisper-bin-ubuntu-x64.tar.gz", BackendPreference::Cpu))
+        );
+
+        let sd_assets: Vec<GhAsset> = [
+            "cudart-sd-bin-win-cu12-x64.zip",
+            "sd-master-999f489-bin-Darwin-macOS-26.7.3-arm64.zip",
+            "sd-master-999f489-bin-Linux-Ubuntu-24.04-x86_64-rocm-10.1.0.zip",
+            "sd-master-999f489-bin-Linux-Ubuntu-24.04-x86_64-vulkan.zip",
+            "sd-master-999f489-bin-Linux-Ubuntu-24.04-x86_64.zip",
+            "sd-master-999f489-bin-win-cpu-x64.zip",
+            "sd-master-999f489-bin-win-cuda12-x64.zip",
+            "sd-master-999f489-bin-win-vulkan-x64.zip",
+        ]
+        .into_iter()
+        .map(|name| GhAsset {
+            name: name.to_string(),
+            browser_download_url: format!("https://example.invalid/{name}"),
+            size: 1000,
+        })
+        .collect();
+        assert_eq!(
+            select_sd_asset(&sd_assets, "windows", "x86_64", BackendPreference::Cuda)
+                .map(|(a, b)| (a.name.as_str(), b)),
+            Some((
+                "sd-master-999f489-bin-win-cuda12-x64.zip",
+                BackendPreference::Cuda
+            ))
+        );
+        assert_eq!(
+            select_sd_asset(&sd_assets, "linux", "x86_64", BackendPreference::Vulkan)
+                .map(|(a, b)| (a.name.as_str(), b)),
+            Some((
+                "sd-master-999f489-bin-Linux-Ubuntu-24.04-x86_64-vulkan.zip",
+                BackendPreference::Vulkan
+            ))
+        );
+        assert_eq!(
+            select_sd_asset(&sd_assets, "macos", "aarch64", BackendPreference::Metal)
+                .map(|(a, b)| (a.name.as_str(), b)),
+            Some((
+                "sd-master-999f489-bin-Darwin-macOS-26.7.3-arm64.zip",
+                BackendPreference::Metal
+            ))
         );
     }
 }

@@ -6,7 +6,7 @@ With several servers, each server still schedules its own GPUs exactly as descri
 
 ## Overview
 
-Every local model runs in its own `llama-server` process (one *slot* in Enif's terms). Enif's scheduler sits in front of these processes:
+Every local model runs in its own engine process (`llama-server` for LLMs/VLMs/embeddings/rerankers, `whisper-server` for speech-to-text, or `sd-server` for image generation — one *slot* in Enif's terms). Enif's scheduler sits in front of all of these processes so one GPU budget orchestrates every modality cleanly:
 
 1. A request for a model that is already loaded and ready is admitted immediately.
 2. A request for a library model that is not loaded waits in a single queue. The scheduler loads the model if it fits next to the loaded ones, or frees room by unloading other models.
@@ -61,6 +61,14 @@ When a model finishes loading, every request that was waiting for it at that mom
 Example with room for one model, `a` loaded, and the queue `b, a, a, a`: the three `a` requests were waiting when `a` finished loading, so they run first. Then `a` drains and `b` gets its swap.
 
 Requests that arrive while a model is loaded and ready are admitted immediately. Requests for a model that is already draining wait in the queue like any other request, so traffic for the draining model cannot keep it loaded forever.
+
+### Pinned residency and startup loading
+
+In **Presets** (`/presets`), any model can be marked **Keep loaded (pin)** (`keep_loaded = true`) and/or **Load on startup** (`load_on_startup = true`):
+
+- **Pinned (`keep_loaded`)** models stay resident in VRAM permanently — neither LRU swapping nor the idle TTL reaper will evict them (you can still unload them manually). This is ideal for small, latency-sensitive models such as a Whisper speech-to-text model or an embedding/reranker model alongside large on-demand LLMs and image generators.
+- Pinned models' VRAM is counted against the shared GPU budget, while pinned slots never deadlock on-demand model swaps by exhausting `max_loaded_models`.
+- **Load on startup (`load_on_startup`)** loads those models automatically in the background when Enif starts (pinned and smallest models first).
 
 ### Eviction: which model makes room
 

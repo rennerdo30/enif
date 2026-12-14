@@ -20,6 +20,10 @@ Enif listens on port `1234` by default. Replace `<enif-host>` with the server's 
 | `POST /v1/completions` | OpenAI | Plain text completion |
 | `POST /v1/embeddings` | OpenAI | Embeddings |
 | `POST /v1/rerank` | OpenAI / Cohere | Document reranking (also `/v1/reranking`) |
+| `POST /v1/audio/transcriptions` | OpenAI | Speech-to-text (`whisper.cpp` `whisper-server` or provider) |
+| `POST /v1/audio/translations` | OpenAI | Audio translation to English (`whisper-server` or provider) |
+| `POST /v1/images/generations` | OpenAI | Image generation (`stable-diffusion.cpp` `sd-server` or provider) |
+| `POST /v1/images/edits` | OpenAI | Image editing (`sd-server` or provider) |
 | `POST /v1/responses` | OpenAI | Basic compatibility only, see [Responses API](#responses-api) |
 | `POST /v1/messages` | Anthropic | Messages API with streaming, tools and images, for every target |
 | `POST /v1/messages/count_tokens` | Anthropic | Token estimate |

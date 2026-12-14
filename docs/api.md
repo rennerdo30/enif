@@ -162,6 +162,10 @@ Enif's canonical format is the OpenAI chat format. A request arrives as OpenAI o
 | `POST` | `/v1/completions` | OpenAI legacy text completions |
 | `POST` | `/v1/embeddings` | OpenAI embeddings |
 | `POST` | `/v1/rerank` | Reranking (also `/v1/reranking`; llama.cpp `--reranking`, Cohere/Jina-compatible JSON) |
+| `POST` | `/v1/audio/transcriptions` | OpenAI speech-to-text (`multipart/form-data`, routed to local `whisper-server` or OpenAI-compatible provider) |
+| `POST` | `/v1/audio/translations` | OpenAI audio translation to English (`multipart/form-data`, `whisper-server` or OpenAI-compatible provider) |
+| `POST` | `/v1/images/generations` | OpenAI image generation (JSON, routed to local `sd-server` or OpenAI-compatible provider) |
+| `POST` | `/v1/images/edits` | OpenAI image editing (`multipart/form-data`, `sd-server` or OpenAI-compatible provider) |
 | `POST` | `/v1/responses` | Minimal OpenAI Responses shim (non-streaming) |
 | `POST` | `/v1/messages` | Anthropic Messages, streaming and non-streaming |
 | `POST` | `/v1/messages/count_tokens` | Anthropic token count (estimate) |
@@ -246,7 +250,7 @@ For Anthropic and Gemini providers the request is translated, and only fields wi
 | `response_format` (`json_object`, `json_schema`) | Dropped | `responseMimeType`, `responseJsonSchema` |
 | `user` | `metadata.user_id` | Dropped |
 
-Anthropic and Gemini providers only accept chat requests; `/v1/completions`, `/v1/embeddings` and `/v1/rerank` sent to them fail over to the next target.
+Anthropic and Gemini providers only accept chat requests; `/v1/completions`, `/v1/embeddings`, `/v1/rerank`, `/v1/audio/*` and `/v1/images/*` sent to them fail over to the next target.
 
 **The response.** When the target speaks OpenAI, you receive its response body unchanged. For llama.cpp models this includes llama.cpp's `timings` object next to `usage`. Answers from Anthropic or Gemini providers are translated into a `chat.completion` with `message.content`, `message.tool_calls`, `message.reasoning_content` (thinking) and `usage`; their `model` field is the name you asked for.
 

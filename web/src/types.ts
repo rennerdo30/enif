@@ -82,6 +82,8 @@ export interface Hardware {
   recommended_backend: Backend
 }
 
+export type ModelEngine = 'llama_cpp' | 'whisper_cpp' | 'stable_diffusion_cpp'
+
 export type RuntimeChannel = 'official' | 'enif_fork'
 
 export interface RuntimeCapabilities {
@@ -89,6 +91,7 @@ export interface RuntimeCapabilities {
 }
 
 export interface RuntimeBinary {
+  engine?: ModelEngine
   path: string
   backend: Backend
   source: 'custom' | 'managed' | 'system_path'
@@ -99,6 +102,7 @@ export interface RuntimeBinary {
 
 export interface RuntimeInstallStatus {
   active: boolean
+  engine?: ModelEngine
   backend: Backend | null
   downloaded: number
   total: number
@@ -119,6 +123,15 @@ export interface GgufMetadata {
   supports_vision: boolean
 }
 
+export interface SdModelComponents {
+  vae_path: string | null
+  clip_l_path: string | null
+  clip_g_path: string | null
+  t5xxl_path: string | null
+  llm_path: string | null
+  total_bytes: number
+}
+
 export interface LocalModel {
   id: string
   display_name: string
@@ -131,6 +144,8 @@ export interface LocalModel {
   draft_path?: string | null
   variant_of?: string | null
   source_repo: string | null
+  engine?: ModelEngine
+  sd_components?: SdModelComponents | null
 }
 
 export interface LoadPreset {
@@ -151,6 +166,13 @@ export interface LoadPreset {
   tensor_split: string | null
   embeddings: boolean
   reranking?: boolean
+  keep_loaded?: boolean
+  load_on_startup?: boolean
+  whisper_language?: string | null
+  sd_offload_to_cpu?: boolean
+  sd_vae_tiling?: boolean
+  sd_steps?: number | null
+  sd_cfg_scale?: number | null
   parallel_slots: number | null
   kv_unified?: boolean
   speculative?: 'off' | 'mtp'
@@ -231,6 +253,7 @@ export interface Slot {
   display_name: string
   port: number
   pid: number | null
+  engine?: ModelEngine
   backend: Backend
   preset: LoadPreset
   moe_plan: MoePlan | null
@@ -248,7 +271,7 @@ export interface Slot {
 export type ModelPhase = 'loading' | 'ready' | 'draining' | 'unloading'
 
 export interface SchedulerSnapshot {
-  models: { model_id: string; phase: ModelPhase; in_flight: number; vram_bytes: number }[]
+  models: { model_id: string; phase: ModelPhase; in_flight: number; vram_bytes: number; pinned?: boolean }[]
   queue: { model_id: string; waiting_ms: number }[]
   vram_budget_bytes: number | null
   max_loaded_models: number
@@ -326,6 +349,7 @@ export interface Snapshot {
   gateway: GatewayStatus
   hardware: Hardware
   runtime: RuntimeBinary | null
+  runtimes?: Partial<Record<ModelEngine, RuntimeBinary>>
   runtime_install: RuntimeInstallStatus
   models: LocalModel[]
   slots: Slot[]
@@ -635,6 +659,7 @@ export type ControlEvent =
   | { type: 'gateway'; data: GatewayStatus }
   | { type: 'hardware'; data: Hardware }
   | { type: 'runtime'; data: RuntimeBinary | null }
+  | { type: 'runtimes'; data: Partial<Record<ModelEngine, RuntimeBinary>> }
   | { type: 'runtime_install'; data: RuntimeInstallStatus }
   | { type: 'models'; data: LocalModel[] }
   | { type: 'slots'; data: Slot[] }

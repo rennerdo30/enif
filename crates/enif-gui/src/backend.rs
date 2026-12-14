@@ -132,6 +132,7 @@ impl EventMapper {
                 }
                 BackendEvent::RuntimeDiscovered(bin)
             }
+            ControlEvent::Runtimes(_) => return,
             ControlEvent::RuntimeInstall(status) => {
                 if status.active {
                     BackendEvent::RuntimeInstallProgress {

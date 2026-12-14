@@ -343,6 +343,13 @@ Enif runs models with llama.cpp's `llama-server`. This card shows **Ready** or *
 
 Without a runtime, models cannot load. [Installation](installation.md) covers backends, drivers and glibc requirements.
 
+### Companion engines
+
+Below the `llama.cpp` runtime card, **Companion engines** manages optional `ggml` server binaries that share the same GPU scheduler:
+
+- **Speech-to-text (`whisper.cpp`)**: downloads `whisper-server` to serve `/v1/audio/transcriptions` and `/v1/audio/translations` for GGML Whisper `.bin` models in your models folder.
+- **Image generation (`stable-diffusion.cpp`)**: downloads `sd-server` to serve `/v1/images/generations` and `/v1/images/edits` for `.safetensors`, `.ckpt`, and diffusion `.gguf` models (with automatic pairing of companion VAE, CLIP, T5, and LLM text encoders).
+
 ## Presets
 
 `/presets` holds the load preset studio and auto-tune (legacy `/hardware?preset=<model-id>` bookmarks redirect here).
@@ -355,6 +362,7 @@ Operators can edit the fields and click **Save preset**. **Reset** discards unsa
 
 | Field | What it controls |
 |---|---|
+| **Residency** | **Keep loaded (pin)** keeps the model resident in VRAM (never evicted by LRU or idle TTL); **Load on startup** loads it automatically when Enif starts |
 | **GPU offload** | **All layers** on the GPU, or a number of layers |
 | **Context length** | Quick picks from 4K to 128K, or any value; warnings appear beyond the trained length |
 | **Context warning** | **Warn above** a length, for models or builds known to degrade beyond it |

@@ -266,6 +266,20 @@ pub struct LoadPreset {
     pub embeddings: bool,
     /// Enable reranking endpoint (`--reranking`, attaches rank pooling head).
     pub reranking: bool,
+    /// Keep this model pinned in VRAM: never evicted by LRU swapping or idle TTL.
+    pub keep_loaded: bool,
+    /// Load this model automatically when the Enif server starts up.
+    pub load_on_startup: bool,
+    /// Default spoken language for `whisper-server` (e.g. `"auto"`, `"en"`, `"de"`, `"ja"`).
+    pub whisper_language: Option<String>,
+    /// Offload Stable Diffusion text encoders / weights to CPU RAM (`--offload-to-cpu`).
+    pub sd_offload_to_cpu: bool,
+    /// Enable VAE tiling in `sd-server` (`--vae-tiling`) to lower peak VRAM at high resolution.
+    pub sd_vae_tiling: bool,
+    /// Default sampling steps for `sd-server` (`--steps N`).
+    pub sd_steps: Option<u32>,
+    /// Default CFG scale for `sd-server` (`--cfg-scale F`).
+    pub sd_cfg_scale: Option<f32>,
     /// Concurrent request slots inside `llama-server` (`-np`); `None` lets llama.cpp decide
     /// (it then also shares one KV cache between the slots).
     pub parallel_slots: Option<u32>,
@@ -345,6 +359,13 @@ impl Default for LoadPreset {
             tensor_split: None,
             embeddings: false,
             reranking: false,
+            keep_loaded: false,
+            load_on_startup: false,
+            whisper_language: None,
+            sd_offload_to_cpu: false,
+            sd_vae_tiling: false,
+            sd_steps: None,
+            sd_cfg_scale: None,
             parallel_slots: None,
             kv_unified: false,
             speculative: SpeculativeMode::Off,
@@ -945,6 +966,65 @@ impl Default for RoutePreset {
     }
 }
 
+/// Which inference engine binary runs a model slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelEngine {
+    /// `llama-server` (llama.cpp): LLMs, VLMs, embeddings, and rerankers.
+    #[default]
+    LlamaCpp,
+    /// `whisper-server` (whisper.cpp): speech-to-text transcriptions and translations.
+    WhisperCpp,
+    /// `sd-server` (stable-diffusion.cpp): image generation and editing.
+    StableDiffusionCpp,
+}
+
+impl ModelEngine {
+    pub const ALL: [Self; 3] = [Self::LlamaCpp, Self::WhisperCpp, Self::StableDiffusionCpp];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LlamaCpp => "llama.cpp",
+            Self::WhisperCpp => "whisper.cpp",
+            Self::StableDiffusionCpp => "stable-diffusion.cpp",
+        }
+    }
+
+    pub fn short_name(self) -> &'static str {
+        match self {
+            Self::LlamaCpp => "llama",
+            Self::WhisperCpp => "whisper",
+            Self::StableDiffusionCpp => "sd",
+        }
+    }
+
+    pub fn binary_name(self) -> &'static str {
+        match self {
+            Self::LlamaCpp => {
+                if cfg!(windows) {
+                    "llama-server.exe"
+                } else {
+                    "llama-server"
+                }
+            }
+            Self::WhisperCpp => {
+                if cfg!(windows) {
+                    "whisper-server.exe"
+                } else {
+                    "whisper-server"
+                }
+            }
+            Self::StableDiffusionCpp => {
+                if cfg!(windows) {
+                    "sd-server.exe"
+                } else {
+                    "sd-server"
+                }
+            }
+        }
+    }
+}
+
 /// Which GitHub repository `enif runtime install` downloads `llama-server` releases from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -980,6 +1060,8 @@ pub struct AppConfig {
     pub extra_model_dirs: Vec<PathBuf>,
     pub runtime_dir: PathBuf,
     pub custom_llama_server_path: Option<PathBuf>,
+    pub custom_whisper_server_path: Option<PathBuf>,
+    pub custom_sd_server_path: Option<PathBuf>,
     /// llama.cpp release channel (`official` or `enif_fork`).
     pub runtime_channel: RuntimeChannel,
     /// llama.cpp build to install (e.g. `b13171` or `enif-b1`); `None` installs the newest one.
@@ -1007,6 +1089,8 @@ impl Default for AppConfig {
             extra_model_dirs: Vec::new(),
             runtime_dir: default_runtime_dir(),
             custom_llama_server_path: None,
+            custom_whisper_server_path: None,
+            custom_sd_server_path: None,
             runtime_channel: RuntimeChannel::Official,
             runtime_build: None,
             backend_preference: BackendPreference::Auto,

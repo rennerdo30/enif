@@ -235,19 +235,28 @@ function SlotsCard() {
               <li key={slot.slot_id} className="flex items-center gap-3 py-2.5">
                 <span className="slot-swatch h-8 w-1 shrink-0 rounded-full" style={{ background: SLOT_COLORS[i % SLOT_COLORS.length] }} />
                 <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="truncate font-semibold" title={slot.model_id}>
                       {slot.display_name}
                     </span>
                     <Badge tone={phase.tone}>{phase.label}</Badge>
+                    {slot.engine === 'whisper_cpp' && <Badge tone="accent">{t('models.stt')}</Badge>}
+                    {slot.engine === 'stable_diffusion_cpp' && <Badge tone="violet">{t('models.image')}</Badge>}
+                    {(slot.preset.keep_loaded || snapshot.scheduler.models.find((m) => m.model_id === slot.model_id)?.pinned) && (
+                      <Badge tone="green">{t('models.pinned')}</Badge>
+                    )}
                   </div>
                   <div className="mt-0.5 flex flex-wrap gap-x-3 text-xs text-text-3">
-                    <span>{t('slot.ctx', { ctx: formatNumber(slot.preset.context_length, 0) })}</span>
-                    <span>
-                      {slot.preset.gpu_layers == null
-                        ? t('slot.gpuAll')
-                        : t('slot.gpuLayers', { layers: slot.preset.gpu_layers })}
-                    </span>
+                    {(!slot.engine || slot.engine === 'llama_cpp') && (
+                      <>
+                        <span>{t('slot.ctx', { ctx: formatNumber(slot.preset.context_length, 0) })}</span>
+                        <span>
+                          {slot.preset.gpu_layers == null
+                            ? t('slot.gpuAll')
+                            : t('slot.gpuLayers', { layers: slot.preset.gpu_layers })}
+                        </span>
+                      </>
+                    )}
                     {slot.moe_plan?.is_moe && slot.moe_plan.action !== 'none' && <span>{t('slot.moeOffload')}</span>}
                     {slot.launch_notes?.filter((note) => note in LAUNCH_NOTES).map((note) => (
                       <span key={note} title={t(LAUNCH_NOTES[note].hint)} className="cursor-help underline decoration-dotted underline-offset-2">

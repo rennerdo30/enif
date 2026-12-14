@@ -94,6 +94,7 @@ function PresetStudio() {
   const hasOwn = target !== DEFAULT_TARGET && target in config.config.model_presets
   const set = <K extends keyof LoadPreset>(key: K, value: LoadPreset[K]) => setPreset((p) => ({ ...p, [key]: value }))
   const model = snapshot.models.find((m) => m.id === target)
+  const engine = model?.engine ?? 'llama_cpp'
   const maxLayers = model?.metadata?.block_count ?? 128
   const physical = snapshot.hardware.cpu_physical_cores
   const gpuCount = snapshot.hardware.gpus.filter((g) => !g.is_integrated).length
@@ -116,10 +117,17 @@ function PresetStudio() {
       ? setPreset(saved)
       : run(() => api.post('/api/presets', { model_id: target, preset: null }), t('preset.resetDone'))
 
+  const subtitle =
+    engine === 'whisper_cpp'
+      ? t('preset.subtitle.whisper_cpp')
+      : engine === 'stable_diffusion_cpp'
+        ? t('preset.subtitle.stable_diffusion_cpp')
+        : t('preset.subtitle')
+
   return (
     <Card
       title={t('preset.title')}
-      subtitle={t('preset.subtitle')}
+      subtitle={subtitle}
       actions={
         <>
           <span className="text-xs whitespace-nowrap text-text-3">{t('preset.appliesTo')}</span>
@@ -135,7 +143,7 @@ function PresetStudio() {
           />
           {canOperate && (
             <>
-              {model && <TuneButton modelId={model.id} modelName={model.display_name} running={tuneRunning} />}
+              {model && engine === 'llama_cpp' && <TuneButton modelId={model.id} modelName={model.display_name} running={tuneRunning} />}
               <Button size="sm" variant="ghost" icon={<RotateCcw className="size-3.5" />} onClick={reset} disabled={target === DEFAULT_TARGET ? !dirty : !hasOwn}>
                 {t('preset.reset')}
               </Button>
@@ -149,7 +157,126 @@ function PresetStudio() {
     >
       {target !== DEFAULT_TARGET && !hasOwn && <p className="mb-3 text-xs text-text-3">{t('preset.inherits')}</p>}
       <fieldset disabled={!canOperate} className="grid grid-cols-1 gap-x-10 xl:grid-cols-2">
+        {engine === 'whisper_cpp' ? (
+          <>
+            <div>
+              <Row label={t('preset.residency')} hint={t('preset.residencyHint')}>
+                <Toggle checked={preset.keep_loaded ?? false} onChange={(v) => set('keep_loaded', v)} label={t('preset.keepLoaded')} />
+                <Toggle checked={preset.load_on_startup ?? false} onChange={(v) => set('load_on_startup', v)} label={t('preset.loadOnStartup')} />
+              </Row>
+              <Row label={t('preset.gpuOffload')}>
+                <Toggle checked={preset.gpu_layers !== 0} onChange={(on) => set('gpu_layers', on ? null : 0)} label={t('preset.whisperGpu')} />
+              </Row>
+              <Row label={t('preset.flashAttention')}>
+                <Toggle checked={preset.flash_attention} onChange={(v) => set('flash_attention', v)} label={t('preset.flashAttentionHint')} />
+              </Row>
+            </div>
+            <div>
+              <Row label={t('preset.whisperLanguage')} hint={t('preset.whisperLanguageHint')}>
+                <TextInput
+                  className="w-32 font-mono"
+                  placeholder="auto"
+                  value={preset.whisper_language ?? ''}
+                  onChange={(e) => set('whisper_language', e.target.value.trim() ? e.target.value.trim() : null)}
+                />
+              </Row>
+              <Row label={t('preset.threads')}>
+                <Toggle checked={preset.threads == null} onChange={(auto) => set('threads', auto ? null : physical)} label={t('preset.threadsAuto', { count: physical })} />
+                {preset.threads != null && (
+                  <NumberInput className="w-20" ariaLabel={t('preset.threads')} value={preset.threads} min={1} max={snapshot.hardware.cpu_logical_cores} onChange={(v) => set('threads', v)} />
+                )}
+              </Row>
+              <Row label={t('preset.extraArgs')}>
+                <TextInput
+                  className="font-mono"
+                  aria-label={t('preset.extraArgs')}
+                  placeholder="--vad"
+                  value={preset.extra_args.join(' ')}
+                  onChange={(e) => set('extra_args', e.target.value.split(/\s+/).filter(Boolean))}
+                />
+              </Row>
+            </div>
+          </>
+        ) : engine === 'stable_diffusion_cpp' ? (
+          <>
+            <div>
+              <Row label={t('preset.residency')} hint={t('preset.residencyHint')}>
+                <Toggle checked={preset.keep_loaded ?? false} onChange={(v) => set('keep_loaded', v)} label={t('preset.keepLoaded')} />
+                <Toggle checked={preset.load_on_startup ?? false} onChange={(v) => set('load_on_startup', v)} label={t('preset.loadOnStartup')} />
+              </Row>
+              <Row label={t('preset.sdOffload')} hint={t('preset.sdOffloadHint')}>
+                <Toggle checked={preset.sd_offload_to_cpu ?? false} onChange={(v) => set('sd_offload_to_cpu', v)} label={t('preset.sdOffload')} />
+              </Row>
+              <Row label={t('preset.sdVaeTiling')} hint={t('preset.sdVaeTilingHint')}>
+                <Toggle checked={preset.sd_vae_tiling ?? false} onChange={(v) => set('sd_vae_tiling', v)} label={t('preset.sdVaeTiling')} />
+              </Row>
+              <Row label={t('preset.flashAttention')}>
+                <Toggle checked={preset.flash_attention} onChange={(v) => set('flash_attention', v)} label={t('preset.flashAttentionHint')} />
+              </Row>
+            </div>
+            <div>
+              <Row label={t('preset.sdSteps')}>
+                <TextInput
+                  className="w-24 font-mono"
+                  inputMode="numeric"
+                  placeholder="auto"
+                  value={preset.sd_steps == null ? '' : String(preset.sd_steps)}
+                  onChange={(e) => {
+                    const v = e.target.value.trim()
+                    const n = Number.parseInt(v, 10)
+                    set('sd_steps', v === '' || Number.isNaN(n) || n <= 0 ? null : n)
+                  }}
+                />
+              </Row>
+              <Row label={t('preset.sdCfgScale')}>
+                <TextInput
+                  className="w-24 font-mono"
+                  inputMode="decimal"
+                  placeholder="auto"
+                  value={preset.sd_cfg_scale == null ? '' : String(preset.sd_cfg_scale)}
+                  onChange={(e) => {
+                    const v = e.target.value.trim()
+                    const n = Number(v)
+                    set('sd_cfg_scale', v === '' || Number.isNaN(n) || n <= 0 ? null : n)
+                  }}
+                />
+              </Row>
+              <Row label={t('preset.threads')}>
+                <Toggle checked={preset.threads == null} onChange={(auto) => set('threads', auto ? null : physical)} label={t('preset.threadsAuto', { count: physical })} />
+                {preset.threads != null && (
+                  <NumberInput className="w-20" ariaLabel={t('preset.threads')} value={preset.threads} min={1} max={snapshot.hardware.cpu_logical_cores} onChange={(v) => set('threads', v)} />
+                )}
+              </Row>
+              <Row label={t('preset.extraArgs')}>
+                <TextInput
+                  className="font-mono"
+                  aria-label={t('preset.extraArgs')}
+                  placeholder="--sampling-method euler"
+                  value={preset.extra_args.join(' ')}
+                  onChange={(e) => set('extra_args', e.target.value.split(/\s+/).filter(Boolean))}
+                />
+              </Row>
+              {model?.sd_components && (
+                <Row label={t('preset.sdComponents')}>
+                  <div className="flex flex-wrap gap-1.5 text-xs font-mono text-text-2">
+                    {model.sd_components.vae_path && <span>VAE</span>}
+                    {model.sd_components.clip_l_path && <span>CLIP-L</span>}
+                    {model.sd_components.clip_g_path && <span>CLIP-G</span>}
+                    {model.sd_components.t5xxl_path && <span>T5-XXL</span>}
+                    {model.sd_components.llm_path && <span>LLM</span>}
+                    <span className="text-text-3">({formatBytes(model.sd_components.total_bytes, 1)})</span>
+                  </div>
+                </Row>
+              )}
+            </div>
+          </>
+        ) : (
+        <>
         <div>
+          <Row label={t('preset.residency')} hint={t('preset.residencyHint')}>
+            <Toggle checked={preset.keep_loaded ?? false} onChange={(v) => set('keep_loaded', v)} label={t('preset.keepLoaded')} />
+            <Toggle checked={preset.load_on_startup ?? false} onChange={(v) => set('load_on_startup', v)} label={t('preset.loadOnStartup')} />
+          </Row>
           <Row label={t('preset.gpuOffload')} hint={t('preset.gpuOffloadHint')}>
             <Toggle checked={preset.gpu_layers == null} onChange={(all) => set('gpu_layers', all ? null : Math.min(maxLayers, 32))} label={t('preset.allLayers')} />
             {preset.gpu_layers != null && (
@@ -409,9 +536,11 @@ function PresetStudio() {
             />
           </Row>
         </div>
+        </>
+        )}
       </fieldset>
       {tuneForTarget && <TunePanel status={tuneForTarget} canOperate={canOperate} />}
-      {model && estimate.data && <BudgetBar estimate={estimate.data} />}
+      {model && engine === 'llama_cpp' && estimate.data && <BudgetBar estimate={estimate.data} />}
     </Card>
   )
 }
