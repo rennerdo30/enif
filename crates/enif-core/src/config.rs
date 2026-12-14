@@ -300,6 +300,15 @@ pub struct LoadPreset {
     pub moe_cache_cpu_share: Option<f32>,
     /// NVMe Direct I/O policy for MoE cache misses (`LLAMA_MOE_CACHE_DIRECT_IO`).
     pub moe_direct_io: MoeDirectIoMode,
+    /// VRAM budget in MiB for permanently pinned hot MoE experts (`--moe-pin-mib N`, Enif fork).
+    /// Additive with `moe_cache_mib`; `None` or `Some(0)` disables pinning.
+    pub moe_pin_mib: Option<u32>,
+    /// Tokens observed (prefill + decode) before freezing online-learned pinned experts when no
+    /// saved expert stats file exists yet (`--moe-pin-warmup N`, `None` = llama.cpp default 256).
+    pub moe_pin_warmup: Option<u32>,
+    /// Record per-layer MoE expert selection counts (`--moe-expert-stats <file>`, Enif fork) so
+    /// future loads can preload hot experts immediately. Automatically active when `moe_pin_mib > 0`.
+    pub moe_expert_stats: bool,
     /// Extra verbatim CLI arguments appended to `llama-server`.
     pub extra_args: Vec<String>,
 }
@@ -351,6 +360,9 @@ impl Default for LoadPreset {
             moe_cache_mib: None,
             moe_cache_cpu_share: None,
             moe_direct_io: MoeDirectIoMode::Auto,
+            moe_pin_mib: None,
+            moe_pin_warmup: None,
+            moe_expert_stats: false,
             extra_args: Vec::new(),
         }
     }
@@ -393,7 +405,14 @@ impl LoadPreset {
             },
             MoeOffloadMode::Off => String::new(),
         };
-        format!("{ngl} · ctx {} · {fa} · {kv}{moe}", self.context_length)
+        let pin = match self.moe_pin_mib {
+            Some(mib) if mib > 0 => format!(" · MoE-pin:{mib}M"),
+            _ => String::new(),
+        };
+        format!(
+            "{ngl} · ctx {} · {fa} · {kv}{moe}{pin}",
+            self.context_length
+        )
     }
 }
 

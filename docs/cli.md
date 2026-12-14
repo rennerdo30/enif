@@ -201,7 +201,8 @@ Loads a model on the server (`POST /enif/models/load`), waits until it is ready 
 enif load <MODEL> [--gpu-layers <N>] [--ctx <TOKENS>] [--kv-quant <f16|q8-0|q4-0>]
           [--no-flash-attention] [--moe-offload <auto|off|all-cpu|first-n>]
           [--moe-cpu-layers <N>] [--moe-cache-mib <MIB>] [--moe-cache-cpu-share <0.0-1.0>]
-          [--moe-direct-io <auto|on|off>]
+          [--moe-direct-io <auto|on|off>] [--moe-pin-mib <MIB>]
+          [--moe-pin-warmup <N>] [--moe-expert-stats]
 ```
 
 The CLI sends only the flags you give (as `overrides`, see [`POST /enif/models/load`](api.md#post-enifmodelsload)). The server applies them on top of the model's preset saved **on the server**, so settings you do not pass keep the server's saved values, also against a remote server. The changes apply to this load only; they are not saved. Use the web UI's preset studio or [`enif tune --apply`](#enif-tune) to save settings.
@@ -218,6 +219,9 @@ The CLI sends only the flags you give (as `overrides`, see [`POST /enif/models/l
 | `--moe-cache-mib <MIB>` | `moe_cache_mib` | saved preset | GPU memory for caching experts that live in RAM. `0` turns the cache off. Only used while experts are offloaded to RAM. |
 | `--moe-cache-cpu-share <F>` | `moe_cache_cpu_share` | saved preset | Share of expert cache misses computed on the CPU instead of copied to the GPU. Clamped to `0.0`-`1.0`. |
 | `--moe-direct-io <auto\|on\|off>` | `moe_direct_io` | saved preset | Direct I/O streaming of experts from NVMe (`LLAMA_MOE_CACHE_DIRECT_IO`). |
+| `--moe-pin-mib <MIB>` | `moe_pin_mib` | saved preset | GPU memory in MiB for permanently pinned hot MoE experts (Enif `llama.cpp` fork; `0` disables). |
+| `--moe-pin-warmup <N>` | `moe_pin_warmup` | saved preset | Tokens observed before freezing online-learned pinned experts when no saved stats profile exists yet. |
+| `--moe-expert-stats` | `moe_expert_stats` | saved preset | Record per-layer MoE expert selection counts under `<data dir>/moe-stats/` for future preloading. |
 
 For what these settings do and when to change them, see [Load presets](presets.md) and [MoE models](moe.md). Fields without a flag (batch sizes, threads, parallel slots, speculative decoding, sampling, extra arguments and so on) come from the server's saved preset unchanged.
 

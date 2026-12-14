@@ -362,7 +362,8 @@ Operators can edit the fields and click **Save preset**. **Reset** discards unsa
 | **Speculative decoding** | **MTP** multi-token prediction. **Automatic draft length** (on by default) leaves the draft length to llama.cpp and Enif's automatic limits; turn it off to set the number of **draft tokens** (starts at 3) |
 | **Prompt cache** | **Reuse after edits (min tokens)** and the RAM for saved prompts (**Default RAM** or a value in MiB) |
 | **Default sampling** | `temp`, `top-p`, `top-k`, `min-p`, `presence`, `repeat`; empty uses model defaults, requests can override |
-| **MoE VRAM cache (MiB)** | **Auto** or an expert cache size on the GPU |
+| **MoE VRAM cache (MiB)** | **Auto** or an expert cache size on the GPU, plus **CPU miss share** (**Auto** or a percentage) |
+| **MoE hot-expert pin (MiB)** | Permanently pin the busiest offloaded experts in GPU memory (Enif `llama.cpp` fork), optional **Warmup tokens** and **Record expert profile** |
 | **MoE direct I/O** | **Auto**, **Force on**, **Force off** for streaming experts from NVMe |
 | **Extra arguments** | Any other `llama-server` flags, for example `--seed 42` |
 

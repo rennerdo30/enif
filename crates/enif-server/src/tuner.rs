@@ -87,6 +87,9 @@ pub struct TuneTrial {
     pub moe_action: Option<MoeOffloadAction>,
     /// Expert cache in GPU memory, MiB.
     pub moe_cache_mib: Option<u32>,
+    /// Permanently pinned hot MoE experts in GPU memory, MiB (Enif fork).
+    #[serde(default)]
+    pub moe_pin_mib: Option<u32>,
     pub prefill_tps: Option<f64>,
     pub decode_tps: Option<f64>,
     pub prompt_tokens: Option<u64>,
@@ -159,6 +162,7 @@ pub enum TuneError {
 struct Measured {
     moe_action: Option<MoeOffloadAction>,
     moe_cache_mib: Option<u32>,
+    moe_pin_mib: Option<u32>,
     prefill_tps: f64,
     decode_tps: f64,
     prompt_tokens: Option<u64>,
@@ -356,6 +360,19 @@ async fn run(job: &Arc<Job>, state: &ServerState, model: &LocalModel, base: Load
             None if is_moe => job.update(|s| s.planned = s.planned.saturating_sub(1)),
             None => {}
         }
+
+        // Stage 3b: hot-expert pinning, when the active llama-server binary supports it.
+        let supports_pin = {
+            let cfg = state.config.read().await;
+            let hw = state.hardware.read().await;
+            enif_runtime::discover_runtime(&cfg, &hw).is_some_and(|rt| rt.capabilities.moe_pin)
+        };
+        if supports_pin && let Some(preset) = best_trial(job).and_then(|best| pin_variant(&best)) {
+            job.update(|s| s.planned += 1);
+            if let Some(Some(stop)) = trial(job, state, model, preset, false).await {
+                break 'search Some(stop);
+            }
+        }
         None
     };
 
@@ -409,6 +426,27 @@ fn cache_variant(best: &TuneTrial) -> Option<LoadPreset> {
     };
     let mut preset = pin_moe_plan(&best.preset, best.moe_action);
     preset.moe_cache_mib = Some(cache);
+    Some(preset)
+}
+
+/// The best trial's settings with hot-expert pinning switched: off when it pinned experts,
+/// otherwise pure pinning sized at a tenth of the experts in RAM (at least 512 MiB).
+fn pin_variant(best: &TuneTrial) -> Option<LoadPreset> {
+    if !best.moe_action.is_some_and(MoeOffloadAction::is_offloading) {
+        return None;
+    }
+    let mut preset = pin_moe_plan(&best.preset, best.moe_action);
+    match best.moe_pin_mib {
+        Some(mib) if mib > 0 => {
+            preset.moe_pin_mib = Some(0);
+        }
+        _ => {
+            let host = best.host_expert_mib?;
+            let mib = (host * TRY_CACHE_PERCENT / 100).max(MIN_TRY_CACHE_MIB);
+            preset.moe_cache_mib = Some(0);
+            preset.moe_pin_mib = Some(u32::try_from(mib).unwrap_or(u32::MAX));
+        }
+    }
     Some(preset)
 }
 
@@ -468,6 +506,7 @@ async fn trial(
             running: true,
             moe_action: None,
             moe_cache_mib: None,
+            moe_pin_mib: None,
             prefill_tps: None,
             decode_tps: None,
             prompt_tokens: None,
@@ -492,6 +531,7 @@ async fn trial(
                 if let Some(t) = s.trials.get_mut(index) {
                     t.moe_action = m.moe_action;
                     t.moe_cache_mib = m.moe_cache_mib;
+                    t.moe_pin_mib = m.moe_pin_mib;
                     t.prefill_tps = Some(m.prefill_tps);
                     t.decode_tps = Some(m.decode_tps);
                     t.prompt_tokens = m.prompt_tokens;
@@ -602,6 +642,11 @@ async fn measure(
             .as_ref()
             .filter(|p| p.action.is_offloading())
             .map(|p| p.cache_mib),
+        moe_pin_mib: slot
+            .moe_plan
+            .as_ref()
+            .filter(|p| p.action.is_offloading())
+            .map(|p| p.pin_mib),
         prefill_tps: best_pp,
         decode_tps: best_tg,
         prompt_tokens: measured_tokens,
@@ -685,6 +730,7 @@ mod tests {
             running: false,
             moe_action: None,
             moe_cache_mib: None,
+            moe_pin_mib: None,
             prefill_tps: pp,
             decode_tps: tg,
             prompt_tokens: None,
@@ -794,5 +840,16 @@ mod tests {
 
         best.moe_cache_mib = Some(4_096);
         assert_eq!(cache_variant(&best).and_then(|p| p.moe_cache_mib), Some(0));
+
+        best.host_expert_mib = Some(30_000);
+        best.moe_pin_mib = Some(0);
+        let pin_on = pin_variant(&best).expect("pin variant");
+        assert_eq!(pin_on.moe_cache_mib, Some(0));
+        assert_eq!(
+            pin_on.moe_pin_mib,
+            Some((30_000 * TRY_CACHE_PERCENT / 100) as u32)
+        );
+        best.moe_pin_mib = Some(4_096);
+        assert_eq!(pin_variant(&best).and_then(|p| p.moe_pin_mib), Some(0));
     }
 }

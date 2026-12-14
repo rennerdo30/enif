@@ -185,6 +185,9 @@ pub struct MoePlan {
     pub action: MoeOffloadAction,
     /// Resolved `--moe-cache-mib` budget (`0` = disabled).
     pub cache_mib: u32,
+    /// Resolved `--moe-pin-mib` budget for permanently pinned hot experts (`0` = disabled).
+    #[serde(default)]
+    pub pin_mib: u32,
     /// Resolved `--moe-cache-cpu-share` (`0.0..=1.0`).
     pub cpu_share: f32,
     /// Direct I/O mode configured in preset (`Auto` lets llama.cpp decide at >1.2x free RAM).
@@ -214,6 +217,9 @@ impl MoePlan {
             if self.cpu_share > 0.001 {
                 parts.push(format!("cpu {:.0}%", self.cpu_share * 100.0));
             }
+        }
+        if self.pin_mib > 0 {
+            parts.push(format!("pin {} MiB", self.pin_mib));
         }
         match self.direct_io {
             MoeDirectIoMode::ForceOn => parts.push("Direct I/O".to_string()),
@@ -365,12 +371,18 @@ pub fn resolve_moe_plan(
             {
                 // Benchmark-validated strategy: when experts fit in RAM and a meaningful share
                 // (>=20%) of MoE layers fit statically in VRAM, pin maximum whole layers on GPU
-                // via `-ncmoe` (reserving explicit cache only if the user requested one).
+                // via `-ncmoe` (reserving explicit cache/pin budgets if the user requested them).
                 let cache_reserve = preset
                     .moe_cache_mib
                     .map(|m| u64::from(m).saturating_mul(MIB))
                     .unwrap_or(0);
-                let static_budget = total_vram_headroom.saturating_sub(cache_reserve);
+                let pin_reserve = preset
+                    .moe_pin_mib
+                    .map(|m| u64::from(m).saturating_mul(MIB))
+                    .unwrap_or(0);
+                let static_budget = total_vram_headroom
+                    .saturating_sub(cache_reserve)
+                    .saturating_sub(pin_reserve);
                 let resident = (static_budget / per_layer_expert_bytes)
                     .min(u64::from(total_moe_layers.saturating_sub(1)))
                     as u32;
@@ -421,10 +433,21 @@ pub fn resolve_moe_plan(
         .saturating_add(kv_cache_bytes)
         .saturating_add(compute_overhead_bytes);
 
+    let pin_mib = if !action.is_offloading() || cpu_only {
+        0
+    } else {
+        preset.moe_pin_mib.unwrap_or(0)
+    };
+
     let cache_mib = if !action.is_offloading() || cpu_only {
         0
     } else if let Some(explicit) = preset.moe_cache_mib {
         explicit
+    } else if pin_mib > 0 {
+        // When hot-expert pinning is configured and dynamic cache is left on Auto, keep dynamic
+        // LRU off (0) so pure zero-sync pinning runs without per-token miss-upload overhead.
+        // Set an explicit `moe_cache_mib` to combine pinning + dynamic LRU (hybrid mode).
+        0
     } else if matches!(action, MoeOffloadAction::FirstNLayers(_)) {
         // Benchmark-validated on 19.8 GiB..45.2 GiB MoEs: static `-ncmoe` layer pinning with
         // native CPU evaluation for offloaded layers avoids small-cache miss thrashing on
@@ -433,7 +456,9 @@ pub fn resolve_moe_plan(
     } else {
         // Full `-cmoe` (e.g. NVMe-streaming or very low VRAM ratio): size the LRU cache
         // conservatively so large vocab/SSM trunks never OOM on 16 GiB GPUs.
-        let headroom = safe_vram_cache.saturating_sub(gpu_base);
+        let headroom = safe_vram_cache
+            .saturating_sub(gpu_base)
+            .saturating_sub(u64::from(pin_mib).saturating_mul(MIB));
         let conservative_cap = (headroom * 3) / 4;
         let useful_cap = if host_expert_bytes > 0 {
             ((host_expert_bytes as f64) * 0.85) as u64
@@ -450,8 +475,25 @@ pub fn resolve_moe_plan(
         }
     };
 
+    // High-expert-count MoEs (>=64 experts) with a cache smaller than ~40% of offloaded experts
+    // thrash PCIe uploads when cpu_share is 0 on non-CUDA backends. Defaulting to 0.95 routes
+    // most misses to CPU while keeping the hottest working set resident in VRAM. CUDA stays at
+    // 0.0 by default so CUDA in-graph cache fill stays active.
+    let auto_cpu_share = if backend != BackendPreference::Cuda
+        && metadata.and_then(|m| m.expert_count).unwrap_or(0) >= 64
+        && host_expert_bytes > 0
+        && u64::from(cache_mib).saturating_mul(MIB).saturating_mul(5)
+            < host_expert_bytes.saturating_mul(2)
+    {
+        0.95
+    } else {
+        0.0
+    };
     let cpu_share = if cache_mib > 0 {
-        preset.moe_cache_cpu_share.unwrap_or(0.0).clamp(0.0, 1.0)
+        preset
+            .moe_cache_cpu_share
+            .unwrap_or(auto_cpu_share)
+            .clamp(0.0, 1.0)
     } else {
         0.0
     };
@@ -468,7 +510,7 @@ pub fn resolve_moe_plan(
     };
 
     let estimated_vram_bytes = if action.is_offloading() {
-        gpu_base.saturating_add(u64::from(cache_mib).saturating_mul(MIB))
+        gpu_base.saturating_add((u64::from(cache_mib) + u64::from(pin_mib)).saturating_mul(MIB))
     } else {
         total_required_bytes
     };
@@ -477,6 +519,7 @@ pub fn resolve_moe_plan(
         is_moe,
         action,
         cache_mib,
+        pin_mib,
         cpu_share,
         direct_io: preset.moe_direct_io,
         expected_direct_io,
@@ -795,5 +838,54 @@ mod tests {
         let plan = est.moe_plan.expect("moe plan");
         assert_eq!(plan.action, MoeOffloadAction::None);
         assert_eq!(plan.cache_mib, 0);
+        assert_eq!(plan.pin_mib, 0);
+    }
+
+    #[test]
+    fn moe_pin_reserves_vram_and_auto_cpu_share_protects_small_caches() {
+        let gib = 1024 * 1024 * 1024u64;
+        let meta = synthetic_moe_meta(48, 512);
+
+        // Pure pinning (`moe_pin_mib` set, `moe_cache_mib` Auto): keeps cache=0 and counts pin VRAM.
+        let pin_preset = LoadPreset {
+            moe_offload: MoeOffloadMode::AllCpu,
+            moe_pin_mib: Some(6144),
+            ..Default::default()
+        };
+        let pin_plan = resolve_moe_plan(
+            45 * gib,
+            Some(&meta),
+            &pin_preset,
+            16 * gib,
+            48 * gib,
+            BackendPreference::Vulkan,
+        );
+        assert_eq!(pin_plan.pin_mib, 6144);
+        assert_eq!(pin_plan.cache_mib, 0);
+
+        // Small LRU cache on 512-expert MoE: auto cpu_share=0.95 on Vulkan, 0.0 on CUDA.
+        let cache_preset = LoadPreset {
+            moe_offload: MoeOffloadMode::AllCpu,
+            moe_cache_mib: Some(8192),
+            ..Default::default()
+        };
+        let vk_plan = resolve_moe_plan(
+            45 * gib,
+            Some(&meta),
+            &cache_preset,
+            16 * gib,
+            48 * gib,
+            BackendPreference::Vulkan,
+        );
+        assert!((vk_plan.cpu_share - 0.95).abs() < 0.001);
+        let cuda_plan = resolve_moe_plan(
+            45 * gib,
+            Some(&meta),
+            &cache_preset,
+            16 * gib,
+            48 * gib,
+            BackendPreference::Cuda,
+        );
+        assert_eq!(cuda_plan.cpu_share, 0.0);
     }
 }

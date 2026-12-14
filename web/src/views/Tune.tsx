@@ -150,7 +150,15 @@ export function TunePanel({ status, canOperate }: { status: TuneStatus; canOpera
                   {moe && <td className="px-2 py-2 text-text-2">{experts(tr)}</td>}
                   {moe && (
                     <td className="tabular px-2 py-2 text-text-2">
-                      {tr.moe_cache_mib == null ? '–' : tr.moe_cache_mib === 0 ? t('tune.cacheOff') : t('tune.cacheMib', { mib: formatNumber(tr.moe_cache_mib, 0) })}
+                      {tr.moe_pin_mib != null && tr.moe_pin_mib > 0
+                        ? tr.moe_cache_mib != null && tr.moe_cache_mib > 0
+                          ? `${t('tune.cacheMib', { mib: formatNumber(tr.moe_cache_mib, 0) })} + ${t('tune.pinMib', { mib: formatNumber(tr.moe_pin_mib, 0) })}`
+                          : t('tune.pinMib', { mib: formatNumber(tr.moe_pin_mib, 0) })
+                        : tr.moe_cache_mib == null
+                          ? '–'
+                          : tr.moe_cache_mib === 0
+                            ? t('tune.cacheOff')
+                            : t('tune.cacheMib', { mib: formatNumber(tr.moe_cache_mib, 0) })}
                     </td>
                   )}
                   <td className="px-2 py-2 text-right">

@@ -60,11 +60,16 @@ export interface Hardware {
   recommended_backend: Backend
 }
 
+export interface RuntimeCapabilities {
+  moe_pin: boolean
+}
+
 export interface RuntimeBinary {
   path: string
   backend: Backend
   source: 'custom' | 'managed' | 'system_path'
   version: string | null
+  capabilities?: RuntimeCapabilities
 }
 
 export interface RuntimeInstallStatus {
@@ -137,6 +142,9 @@ export interface LoadPreset {
   moe_cache_mib: number | null
   moe_cache_cpu_share: number | null
   moe_direct_io: MoeDirectIo
+  moe_pin_mib?: number | null
+  moe_pin_warmup?: number | null
+  moe_expert_stats?: boolean
   extra_args: string[]
 }
 
@@ -146,6 +154,7 @@ export interface MoePlan {
   is_moe: boolean
   action: MoeAction
   cache_mib: number
+  pin_mib?: number
   estimated_vram_bytes: number
   host_expert_bytes: number
 }
@@ -160,6 +169,7 @@ export interface TuneTrial {
   running: boolean
   moe_action: MoeAction | null
   moe_cache_mib: number | null
+  moe_pin_mib?: number | null
   prefill_tps: number | null
   decode_tps: number | null
   prompt_tokens: number | null
@@ -181,7 +191,12 @@ export interface TuneStatus {
 }
 
 /** A setting Enif adjusted on its own when it started the model. */
-export type LaunchNote = 'mtp_off_experts_in_ram' | 'mtp_limited_experts_in_ram' | 'more_cache_checkpoints'
+export type LaunchNote =
+  | 'mtp_off_experts_in_ram'
+  | 'mtp_limited_experts_in_ram'
+  | 'more_cache_checkpoints'
+  | 'moe_pin_unsupported'
+  | 'moe_pin_warmup'
 
 export interface Slot {
   slot_id: string

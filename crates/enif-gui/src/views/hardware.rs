@@ -23,9 +23,9 @@ use crate::widgets::{
 const DEVICES_H: f32 = 132.0;
 const RUNTIME_H: f32 = 122.0;
 const PROP_ROW_H: f32 = 36.0;
-const PROP_ROWS: usize = 7;
+const PROP_ROWS: usize = 8;
 const BUDGET_H: f32 = 104.0;
-const STUDIO_MIN_H: f32 = 454.0;
+const STUDIO_MIN_H: f32 = 490.0;
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const BUDGET_SCALE_PAD: f64 = 1.08;
 
@@ -709,25 +709,56 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
         (
             "MoE CPU share",
             Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
-                let mut pct =
-                    f64::from((preset.moe_cache_cpu_share.unwrap_or(0.0) * 100.0).round());
-                if slider(
-                    ui,
-                    "moe_cpu_share",
-                    &mut pct,
-                    0.0,
-                    100.0,
-                    5.0,
-                    (ui.available_width() - 62.0).max(80.0),
-                ) {
-                    let frac = (pct as f32 / 100.0).clamp(0.0, 1.0);
-                    preset.moe_cache_cpu_share = if frac <= 0.001 { None } else { Some(frac) };
+                let mut auto = preset.moe_cache_cpu_share.is_none();
+                if toggle(ui, &mut auto, "Auto").changed() {
+                    preset.moe_cache_cpu_share = if auto { None } else { Some(0.95) };
                 }
-                ui.label(
-                    eframe::egui::RichText::new(format!("{:.0}%", pct))
-                        .font(mono_font(type_scale::LABEL))
-                        .color(pal.text_2),
-                );
+                if let Some(share) = preset.moe_cache_cpu_share.as_mut() {
+                    let mut pct = f64::from((*share * 100.0).round());
+                    if slider(
+                        ui,
+                        "moe_cpu_share",
+                        &mut pct,
+                        0.0,
+                        100.0,
+                        5.0,
+                        (ui.available_width() - 56.0).max(64.0),
+                    ) {
+                        *share = (pct as f32 / 100.0).clamp(0.0, 1.0);
+                    }
+                    ui.label(
+                        eframe::egui::RichText::new(format!("{:.0}%", pct))
+                            .font(mono_font(type_scale::LABEL))
+                            .color(pal.text_2),
+                    );
+                } else {
+                    ui.label(
+                        eframe::egui::RichText::new("auto (95% small non-CUDA)")
+                            .font(regular_font(type_scale::LABEL))
+                            .color(pal.text_3),
+                    );
+                }
+            }),
+        ),
+        (
+            "MoE hot-expert pin",
+            Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                let mut on = preset.moe_pin_mib.unwrap_or(0) > 0;
+                if toggle(ui, &mut on, "Pin").changed() {
+                    preset.moe_pin_mib = if on { Some(4096) } else { None };
+                }
+                if let Some(mib) = preset.moe_pin_mib.as_mut().filter(|m| **m > 0) {
+                    stepper_u32(ui, "moe_pin_mib", mib, (256, 65536), 256, "", 104.0);
+                    ui.label(
+                        eframe::egui::RichText::new("MiB")
+                            .font(regular_font(type_scale::LABEL))
+                            .color(pal.text_3),
+                    );
+                }
+                let mut record = preset.moe_expert_stats || preset.moe_pin_mib.unwrap_or(0) > 0;
+                if toggle(ui, &mut record, "Profile").changed() {
+                    preset.moe_expert_stats = record;
+                }
             }),
         ),
     ];

@@ -540,11 +540,71 @@ function PresetStudio() {
               </label>
             ))}
           </Row>
-          <Row label={t('preset.moeCache')}>
+          <Row label={t('preset.moeCache')} hint={t('preset.moeCpuShareHint')}>
             <Toggle checked={preset.moe_cache_mib == null} onChange={(auto) => set('moe_cache_mib', auto ? null : 0)} label={t('preset.auto')} />
             {preset.moe_cache_mib != null && (
               <NumberInput className="w-28" ariaLabel={t('preset.moeCache')} value={preset.moe_cache_mib} min={0} max={1_048_576} onChange={(v) => set('moe_cache_mib', v)} />
             )}
+            <Toggle
+              checked={preset.moe_cache_cpu_share == null}
+              onChange={(auto) => set('moe_cache_cpu_share', auto ? null : 0.95)}
+              label={`${t('preset.moeCpuShare')}: ${t('preset.auto')}`}
+            />
+            {preset.moe_cache_cpu_share != null && (
+              <label className="flex items-center gap-1 text-xs text-text-3">
+                <NumberInput
+                  className="w-20"
+                  ariaLabel={t('preset.moeCpuShare')}
+                  value={Math.round(preset.moe_cache_cpu_share * 100)}
+                  min={0}
+                  max={100}
+                  onChange={(v) => set('moe_cache_cpu_share', Math.min(1, Math.max(0, v / 100)))}
+                />
+                %
+              </label>
+            )}
+          </Row>
+          <Row
+            label={t('preset.moePin')}
+            hint={snapshot.runtime?.capabilities?.moe_pin ? t('preset.moePinHint') : t('preset.moePinUnsupported')}
+          >
+            <Toggle
+              checked={(preset.moe_pin_mib ?? 0) > 0}
+              onChange={(on) => set('moe_pin_mib', on ? 4096 : null)}
+              label={t('preset.moePin')}
+            />
+            {(preset.moe_pin_mib ?? 0) > 0 && (
+              <>
+                <NumberInput
+                  className="w-28"
+                  ariaLabel={t('preset.moePin')}
+                  value={preset.moe_pin_mib ?? 4096}
+                  min={256}
+                  max={1_048_576}
+                  onChange={(v) => set('moe_pin_mib', v)}
+                />
+                <Toggle
+                  checked={preset.moe_pin_warmup == null}
+                  onChange={(auto) => set('moe_pin_warmup', auto ? null : 256)}
+                  label={t('preset.moePinWarmupAuto')}
+                />
+                {preset.moe_pin_warmup != null && (
+                  <NumberInput
+                    className="w-24"
+                    ariaLabel={t('preset.moePinWarmup')}
+                    value={preset.moe_pin_warmup}
+                    min={16}
+                    max={65536}
+                    onChange={(v) => set('moe_pin_warmup', v)}
+                  />
+                )}
+              </>
+            )}
+            <Toggle
+              checked={(preset.moe_expert_stats ?? false) || (preset.moe_pin_mib ?? 0) > 0}
+              onChange={(on) => set('moe_expert_stats', on)}
+              label={t('preset.moeExpertStats')}
+            />
           </Row>
           <Row label={t('preset.directIo')}>
             <Segmented<MoeDirectIo>

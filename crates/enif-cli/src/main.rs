@@ -100,6 +100,15 @@ enum Commands {
         /// Direct I/O NVMe streaming policy (`auto`, `on`, `off`) for `LLAMA_MOE_CACHE_DIRECT_IO`.
         #[arg(long, value_enum)]
         moe_direct_io: Option<CliMoeDirectIo>,
+        /// VRAM budget in MiB for permanently pinned hot MoE experts (`--moe-pin-mib`, Enif fork; `0` disables).
+        #[arg(long)]
+        moe_pin_mib: Option<u32>,
+        /// Tokens observed before freezing online-learned pinned experts (`--moe-pin-warmup`, Enif fork).
+        #[arg(long)]
+        moe_pin_warmup: Option<u32>,
+        /// Record per-layer MoE expert usage counts (`--moe-expert-stats`, Enif fork).
+        #[arg(long)]
+        moe_expert_stats: bool,
     },
     /// Unload a loaded model slot (or all slots) to release VRAM.
     Unload {
@@ -682,6 +691,9 @@ Shutting down Enif server..."
             moe_cache_mib,
             moe_cache_cpu_share,
             moe_direct_io,
+            moe_pin_mib,
+            moe_pin_warmup,
+            moe_expert_stats,
         } => {
             // Only the flags given are sent; the server applies them to the model's saved preset.
             let mut overrides = serde_json::Map::new();
@@ -725,6 +737,15 @@ Shutting down Enif server..."
                     "moe_direct_io",
                     serde_json::to_value(MoeDirectIoMode::from(dio))?,
                 );
+            }
+            if let Some(mib) = moe_pin_mib {
+                set("moe_pin_mib", serde_json::json!(mib));
+            }
+            if let Some(warmup) = moe_pin_warmup {
+                set("moe_pin_warmup", serde_json::json!(warmup));
+            }
+            if moe_expert_stats {
+                set("moe_expert_stats", serde_json::json!(true));
             }
 
             let http = control_client(api_key.as_deref())?;

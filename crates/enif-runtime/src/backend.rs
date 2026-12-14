@@ -1,8 +1,12 @@
+use std::path::{Path, PathBuf};
+
 use enif_core::{
     BackendPreference, KvCacheQuant, LoadPreset, LocalModel, MoeOffloadAction, MoePlan,
     SpeculativeMode, SplitMode, moe_layer_split, resolve_moe_plan,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::installer::RuntimeCapabilities;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LaunchSpec {
@@ -25,6 +29,10 @@ pub enum LaunchNote {
     MtpLimitedExpertsInRam,
     /// Hybrid or sliding-window model: more prompt-cache checkpoints so follow-up turns reuse the cache.
     MoreCacheCheckpoints,
+    /// Hot-expert pinning or profiling was requested, but the active `llama-server` build does not support it.
+    MoePinUnsupported,
+    /// Hot-expert pinning started in online warmup mode because no saved expert profile exists yet.
+    MoePinWarmup,
 }
 
 /// Draft tokens per step when some experts run from system RAM. Every rejected draft costs a pass
@@ -135,11 +143,32 @@ fn needs_cache_checkpoints(model: &LocalModel) -> bool {
     })
 }
 
+/// Deterministic per-model path for saved MoE expert routing profiles (`--moe-expert-stats` / `--moe-pin`).
+pub fn expert_stats_path(dir: &Path, model_id: &str) -> PathBuf {
+    let safe: String = model_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = safe.trim_matches('_');
+    let stem = if trimmed.is_empty() { "model" } else { trimmed };
+    dir.join(format!("{stem}.txt"))
+}
+
 #[derive(Debug, Clone)]
 pub struct LlamaServerBackend {
     pub backend: BackendPreference,
     /// Free memory per discrete GPU, for layer splits across several GPUs.
     pub gpu_free_bytes: Vec<u64>,
+    /// Optional capabilities probed from the active `llama-server` binary.
+    pub capabilities: RuntimeCapabilities,
+    /// Directory where per-model MoE expert stats profiles are stored.
+    pub expert_stats_dir: Option<PathBuf>,
 }
 
 impl LlamaServerBackend {
@@ -147,11 +176,23 @@ impl LlamaServerBackend {
         Self {
             backend,
             gpu_free_bytes: Vec::new(),
+            capabilities: RuntimeCapabilities::default(),
+            expert_stats_dir: None,
         }
     }
 
     pub fn with_gpus(mut self, gpu_free_bytes: Vec<u64>) -> Self {
         self.gpu_free_bytes = gpu_free_bytes;
+        self
+    }
+
+    pub fn with_capabilities(mut self, capabilities: RuntimeCapabilities) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+
+    pub fn with_expert_stats_dir(mut self, dir: PathBuf) -> Self {
+        self.expert_stats_dir = Some(dir);
         self
     }
 }
@@ -353,6 +394,49 @@ impl InferenceBackend for LlamaServerBackend {
             if plan.cpu_share > 0.001 {
                 args.push("--moe-cache-cpu-share".to_string());
                 args.push(format!("{:.2}", plan.cpu_share));
+            }
+        }
+        if plan.action.is_offloading() {
+            let wants_pin = plan.pin_mib > 0;
+            let wants_stats = preset.moe_expert_stats || wants_pin;
+            if (wants_pin || wants_stats) && !self.capabilities.moe_pin {
+                notes.push(LaunchNote::MoePinUnsupported);
+            } else if self.capabilities.moe_pin {
+                let stats_file = self
+                    .expert_stats_dir
+                    .as_deref()
+                    .map(|dir| expert_stats_path(dir, &model.id));
+                if wants_stats
+                    && let Some(ref path) = stats_file
+                    && !has_flag(&preset.extra_args, "--moe-expert-stats")
+                {
+                    args.push("--moe-expert-stats".to_string());
+                    args.push(path.to_string_lossy().to_string());
+                }
+                if wants_pin {
+                    if !has_flag(&preset.extra_args, "--moe-pin-mib") {
+                        args.push("--moe-pin-mib".to_string());
+                        args.push(plan.pin_mib.to_string());
+                    }
+                    let has_saved_profile = stats_file
+                        .as_deref()
+                        .is_some_and(|p| p.metadata().map(|m| m.len() > 0).unwrap_or(false));
+                    if has_saved_profile
+                        && let Some(ref path) = stats_file
+                        && !has_flag(&preset.extra_args, "--moe-pin")
+                    {
+                        args.push("--moe-pin".to_string());
+                        args.push(path.to_string_lossy().to_string());
+                    } else if !has_flag(&preset.extra_args, "--moe-pin") {
+                        if let Some(warmup) = preset.moe_pin_warmup
+                            && !has_flag(&preset.extra_args, "--moe-pin-warmup")
+                        {
+                            args.push("--moe-pin-warmup".to_string());
+                            args.push(warmup.max(1).to_string());
+                        }
+                        notes.push(LaunchNote::MoePinWarmup);
+                    }
+                }
             }
         }
         if let Some(dio_val) = plan.direct_io.env_value() {
@@ -618,5 +702,63 @@ mod tests {
             variant_of: None,
             source_repo: None,
         }
+    }
+
+    #[test]
+    fn moe_pin_respects_runtime_capabilities_and_saved_profiles() {
+        let model = moe_model();
+        let dir = std::env::temp_dir().join(format!("enif-moe-pin-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let preset = LoadPreset {
+            moe_offload: enif_core::MoeOffloadMode::AllCpu,
+            moe_pin_mib: Some(4096),
+            moe_pin_warmup: Some(128),
+            ..Default::default()
+        };
+
+        // 1. Official binary without moe_pin capability: never passes fork flags, emits note.
+        let official =
+            LlamaServerBackend::new(BackendPreference::Vulkan).with_expert_stats_dir(dir.clone());
+        let spec = official.build_launch_spec(&model, &preset, 49152, 16 * GIB, 48 * GIB);
+        assert!(!spec.args.iter().any(|a| a == "--moe-pin-mib"));
+        assert!(!spec.args.iter().any(|a| a == "--moe-expert-stats"));
+        assert!(spec.notes.contains(&LaunchNote::MoePinUnsupported));
+
+        // 2. Enif fork binary, no saved profile yet: online warmup + records stats for next load.
+        let fork = LlamaServerBackend::new(BackendPreference::Vulkan)
+            .with_capabilities(RuntimeCapabilities { moe_pin: true })
+            .with_expert_stats_dir(dir.clone());
+        let warmup_spec = fork.build_launch_spec(&model, &preset, 49152, 16 * GIB, 48 * GIB);
+        assert!(
+            warmup_spec
+                .args
+                .windows(2)
+                .any(|w| w == ["--moe-pin-mib", "4096"])
+        );
+        assert!(
+            warmup_spec
+                .args
+                .windows(2)
+                .any(|w| w == ["--moe-pin-warmup", "128"])
+        );
+        assert!(warmup_spec.args.iter().any(|a| a == "--moe-expert-stats"));
+        assert!(!warmup_spec.args.iter().any(|a| a == "--moe-pin"));
+        assert!(warmup_spec.notes.contains(&LaunchNote::MoePinWarmup));
+
+        // 3. Saved profile exists: preloads with `--moe-pin <file>` and drops warmup note.
+        let stats_file = expert_stats_path(&dir, &model.id);
+        std::fs::write(&stats_file, "# llama-moe-expert-stats v1\n0 0 42\n").unwrap();
+        let saved_spec = fork.build_launch_spec(&model, &preset, 49152, 16 * GIB, 48 * GIB);
+        let expected_path = stats_file.to_string_lossy().to_string();
+        assert!(
+            saved_spec
+                .args
+                .windows(2)
+                .any(|w| w == ["--moe-pin", expected_path.as_str()])
+        );
+        assert!(!saved_spec.notes.contains(&LaunchNote::MoePinWarmup));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

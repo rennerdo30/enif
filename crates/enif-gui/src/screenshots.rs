@@ -616,6 +616,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             backend: BackendPreference::Vulkan,
             version: Some("b5412".into()),
             source: RuntimeSource::Managed,
+            capabilities: Default::default(),
         }),
         runtime_install_progress: None,
         pending_load_after_install: None,

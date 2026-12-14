@@ -312,7 +312,11 @@ impl RuntimeManager {
             .filter(|g| !g.is_integrated)
             .map(|g| g.vram_free_bytes)
             .collect();
-        let backend_impl = LlamaServerBackend::new(runtime.backend).with_gpus(gpu_free);
+        let stats_dir = enif_core::default_data_dir().join("moe-stats");
+        let backend_impl = LlamaServerBackend::new(runtime.backend)
+            .with_gpus(gpu_free)
+            .with_capabilities(runtime.capabilities)
+            .with_expert_stats_dir(stats_dir.clone());
 
         let port = allocate_loopback_port()?;
         let spec = backend_impl.build_launch_spec(
@@ -322,6 +326,9 @@ impl RuntimeManager {
             hw.available_vram_bytes(),
             hw.ram_available_bytes,
         );
+        if spec.args.iter().any(|a| a == "--moe-expert-stats") {
+            let _ = std::fs::create_dir_all(&stats_dir);
+        }
         if let Some(summary) = spec.moe_plan.as_ref().and_then(MoePlan::short_summary) {
             tracing::info!(
                 "Spawning {} for '{}' on 127.0.0.1:{port} ({:?}, MoE: {summary})",

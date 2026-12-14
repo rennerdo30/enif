@@ -152,6 +152,9 @@ fn describe(trial: &TuneTrial) -> String {
         Some(mib) => parts.push(format!("expert cache {mib} MiB")),
         None => {}
     }
+    if let Some(mib) = trial.moe_pin_mib.filter(|&m| m > 0) {
+        parts.push(format!("hot-expert pin {mib} MiB"));
+    }
     parts.join(", ")
 }
 
@@ -343,6 +346,7 @@ mod tests {
             running: false,
             moe_action: Some(MoeOffloadAction::FirstNLayers(12)),
             moe_cache_mib: Some(0),
+            moe_pin_mib: None,
             prefill_tps: pp,
             decode_tps: tg,
             prompt_tokens: None,

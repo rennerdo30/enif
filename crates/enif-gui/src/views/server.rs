@@ -722,6 +722,9 @@ fn preset_pills(
         if plan.cache_mib > 0 {
             moe.push_str(&format!(" {}M", plan.cache_mib));
         }
+        if plan.pin_mib > 0 {
+            moe.push_str(&format!(" +{}M pin", plan.pin_mib));
+        }
         v.push(moe);
         if plan.expected_direct_io {
             v.push("DirectIO".into());
@@ -732,6 +735,8 @@ fn preset_pills(
             LaunchNote::MtpOffExpertsInRam => v.push("MTP off".into()),
             LaunchNote::MtpLimitedExpertsInRam => v.push("MTP ≤2".into()),
             LaunchNote::MoreCacheCheckpoints => {}
+            LaunchNote::MoePinUnsupported => v.push("Pin skipped".into()),
+            LaunchNote::MoePinWarmup => v.push("Pin warmup".into()),
         }
     }
     v

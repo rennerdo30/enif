@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use enif_core::{AppConfig, BackendPreference};
 use enif_hw::HardwareSnapshot;
@@ -42,12 +44,63 @@ pub enum RuntimeSource {
     SystemPath,
 }
 
+/// Optional capabilities probed once from `llama-server --help`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuntimeCapabilities {
+    /// Binary supports `--moe-pin-mib`, `--moe-pin`, `--moe-pin-warmup`, and `--moe-expert-stats`.
+    pub moe_pin: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeBinary {
     pub path: PathBuf,
     pub backend: BackendPreference,
     pub version: Option<String>,
     pub source: RuntimeSource,
+    #[serde(default)]
+    pub capabilities: RuntimeCapabilities,
+}
+
+/// Probes optional flags supported by `llama-server` (cached per path + mtime).
+pub fn probe_capabilities(path: &Path) -> RuntimeCapabilities {
+    type CapCache = HashMap<(PathBuf, Option<SystemTime>), RuntimeCapabilities>;
+    static CACHE: OnceLock<Mutex<CapCache>> = OnceLock::new();
+    let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let key = (path.to_path_buf(), mtime);
+    let cache = CACHE.get_or_init(Mutex::default);
+    if let Ok(guard) = cache.lock()
+        && let Some(&caps) = guard.get(&key)
+    {
+        return caps;
+    }
+
+    let mut cmd = std::process::Command::new(path);
+    cmd.arg("--help")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let caps = match cmd.output() {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let has = |flag: &str| stdout.contains(flag) || stderr.contains(flag);
+            RuntimeCapabilities {
+                moe_pin: has("--moe-pin-mib") && has("--moe-expert-stats"),
+            }
+        }
+        Err(_) => RuntimeCapabilities::default(),
+    };
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, caps);
+    }
+    caps
 }
 
 /// Per-backend install record (`<runtime_dir>/<backend>/enif-runtime-meta.json`).
@@ -107,6 +160,7 @@ pub fn discover_runtime(config: &AppConfig, hw: &HardwareSnapshot) -> Option<Run
         && custom.is_file()
     {
         return Some(RuntimeBinary {
+            capabilities: probe_capabilities(custom),
             path: custom.clone(),
             backend: resolved,
             version: None,
@@ -135,6 +189,7 @@ pub fn discover_runtime(config: &AppConfig, hw: &HardwareSnapshot) -> Option<Run
 
     if let Some(path_bin) = find_on_path(server_binary_name()) {
         return Some(RuntimeBinary {
+            capabilities: probe_capabilities(&path_bin),
             path: path_bin,
             backend: resolved,
             version: None,
@@ -159,6 +214,7 @@ fn find_managed_in(runtime_dir: &Path, backend: BackendPreference) -> Option<Run
         .and_then(|d| find_binary_recursive(&d, server_binary_name(), 3))
         .or_else(|| find_binary_recursive(&dir, server_binary_name(), 3))?;
     Some(RuntimeBinary {
+        capabilities: probe_capabilities(&exe),
         path: exe,
         backend,
         version: meta.map(|m| m.tag),
@@ -475,6 +531,7 @@ where
 
     on_progress(1, 1, "Runtime installed.");
     Ok(RuntimeBinary {
+        capabilities: probe_capabilities(&exe),
         path: exe,
         backend,
         version: Some(release.tag_name.clone()),

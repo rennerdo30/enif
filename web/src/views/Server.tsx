@@ -26,6 +26,8 @@ const LAUNCH_NOTES: Record<LaunchNote, { label: MessageKey; hint: MessageKey }> 
   mtp_off_experts_in_ram: { label: 'slot.note.mtpOff', hint: 'slot.note.mtpOffHint' },
   mtp_limited_experts_in_ram: { label: 'slot.note.mtpLimited', hint: 'slot.note.mtpLimitedHint' },
   more_cache_checkpoints: { label: 'slot.note.checkpoints', hint: 'slot.note.checkpointsHint' },
+  moe_pin_unsupported: { label: 'slot.note.moePinUnsupported', hint: 'slot.note.moePinUnsupportedHint' },
+  moe_pin_warmup: { label: 'slot.note.moePinWarmup', hint: 'slot.note.moePinWarmupHint' },
 }
 
 const MAX_TABLE_ROWS = 60
