@@ -3,6 +3,7 @@
 ## 0.1.0-beta.3
 
 - **New: cluster mode for several GPU servers.** One Enif server can load-balance `/v1` requests across other Enif servers: requests go to the server that already has the model loaded or can load it with the least waiting, busy models get a second copy on a server with free GPU memory, failed servers are skipped, and `/v1/models` lists every server's models. Add nodes and watch their GPUs, loaded models and requests on the new **Cluster** page; the request log shows which node served each request.
+- **Fixed: llama.cpp runtime installs on Linux.** Installing or updating the runtime now keeps the archive's symlinks (versioned shared libraries) and file permissions, so `llama-server` starts after an install or update from the web UI, the desktop app or the one-line installer.
 - **New logo.** A constellation mark (Enif, the bright star at the nose of Pegasus, joined to two neighbouring stars) across the desktop app, web UI, installer and website.
 - The dashboard shows waiting requests only while the queue is not empty, and models that finish their requests before a swap are marked "Finishing".
 - **New: web management UI.** `enif serve` (and the desktop app's gateway) serves a browser UI on the same port as the API: dashboard with VRAM slots, request queue, throughput and live requests; model library, Hugging Face discovery and downloads; hardware, runtime install and the load preset studio; playground; settings; users and API keys. Dark and light themes.
