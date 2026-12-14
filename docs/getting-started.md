@@ -57,7 +57,7 @@ curl http://127.0.0.1:1234/v1/chat/completions \
   -d '{"model": "Qwen3-8B-Q4_K_M", "messages": [{"role": "user", "content": "Hello"}]}'
 ```
 
-Leave out the `Authorization` header while `/v1` is open; do not send a placeholder key, because an unknown key is rejected even then.
+While `/v1` is open you can leave out the `Authorization` header; a placeholder key (for clients that insist on one) is accepted too. Once `/v1` is protected, a real key is required.
 
 ```python
 from openai import OpenAI

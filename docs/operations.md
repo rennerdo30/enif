@@ -144,12 +144,12 @@ Running `enif service install` again replaces the agent, which is also how you r
 
 ### Startup and shutdown
 
-At startup, `enif serve` reads `config.toml`, opens the account store, scans the model folders, detects the hardware, writes a new local admin token and starts listening. Command-line flags override the configuration for that run: `--host`, `--port`, `--cors <true|false>`, `--api-key`, `--jit <true|false>`, `--idle-ttl <seconds>` and `--model <id>` (pre-load a model). See [CLI](cli.md).
+At startup, `enif serve` reads `config.toml`, opens the account store, scans the model folders, detects the hardware, writes a new local admin token and starts listening. Command-line flags override the configuration for that run only and are never saved to `config.toml`: `--host`, `--port`, `--cors <true|false>`, `--api-key`, `--jit <true|false>`, `--idle-ttl <seconds>` and `--model <id>` (pre-load a model). See [CLI](cli.md#enif-serve).
 
 Two failure modes to know:
 
-- If `config.toml` cannot be parsed, Enif logs `Failed to read config at …; using defaults` and starts with default settings. Fix the file before anyone saves settings in the web UI, because saving writes the defaults back.
-- If `auth.json` exists but cannot be read (for example after it was made unreadable by `root`), `enif serve` refuses to start and names the file, so it never overwrites your accounts.
+- If `config.toml` cannot be parsed, Enif copies it to `config.invalid-YYYYMMDD-HHMMSS.toml` next to it, logs `Failed to read config at …; using defaults. The file was copied to …` and starts with default settings. Saving settings in the web UI then writes the defaults over `config.toml`; fix the copy and put it back while the server is stopped.
+- If `auth.json` exists but cannot be read (for example after a restore left it owned by `root`), `enif serve` refuses to start and names the file, so it never overwrites your accounts.
 
 On `Ctrl+C` or `SIGTERM`, Enif stops accepting requests, stops all `llama-server` processes (releasing GPU memory) and writes pending usage statistics.
 

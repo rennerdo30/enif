@@ -68,7 +68,7 @@ enif user disable alice --undo
 enif user remove alice                         # also deletes the API keys alice created
 ```
 
-The CLI edits the account store (`auth.json` in the data folder) directly, so it works whether or not the server runs; a running server picks up the change within a few seconds. Run it as the server's user with the server's `ENIF_HOME` (see [Operations](operations.md#files-and-directories)). Running it as root on a system install makes `auth.json` owned by root, and the service can then no longer read it.
+The CLI edits the account store (`auth.json` in the data folder) directly, so it works whether or not the server runs; a running server picks up the change within a few seconds. Run it with the server's `ENIF_HOME` (see [Operations](operations.md#files-and-directories)), preferably as the server's user. Running it as root is also safe: when Enif rewrites `auth.json` (or `config.toml`), the new file keeps the owner of the file it replaces, or of its folder when the file is new, so the service can still read it.
 
 Rules that always hold:
 
@@ -116,7 +116,7 @@ x-api-key: enif_...
 | Scope | `/v1` inference | Management API |
 |---|---|---|
 | `inference` | Yes | No |
-| `viewer` | No | As a viewer |
+| `viewer` | No (only while `/v1` is open, like any caller) | As a viewer |
 | `operator` | Yes | As an operator |
 | `admin` | Yes | As an admin |
 
@@ -135,6 +135,8 @@ enif apikey list
 enif apikey revoke open-webui        # by name or id
 ```
 
+Key names need not be unique. If several keys share the name you give to `enif apikey revoke`, the command refuses and revokes nothing; revoke the one you mean by its id from `enif apikey list`.
+
 With the management API, using an admin key:
 
 ```bash
@@ -152,7 +154,7 @@ The response contains the secret in `secret`. Listings only ever show the first 
 - Expiry is between 1 and 3,650 days; without one the key never expires. Expired keys are rejected.
 - A key created in the web UI never grants more than its creator currently has. If an admin who created an `admin` key is demoted to viewer, the key acts as a viewer key. Keys of disabled or deleted users stop working, and deleting a user deletes their keys.
 - Keys created with the CLI have no creator and keep their scope.
-- A key that is presented but unknown, revoked or expired is always rejected with `401`, even on an open `/v1`.
+- A key that is presented but unknown, revoked or expired is rejected with `401` on the management API and on a protected `/v1`. An open `/v1` serves such a request like one without a key.
 
 The CLI uses a key for remote commands:
 
@@ -171,11 +173,11 @@ enif load qwen3-30b-a3b
 - at least one key with the `inference` scope exists;
 - a shared key is set (below).
 
-Management keys (`viewer`, `operator`, `admin`) do not lock `/v1` on their own. While `/v1` is open, requests without any key are served. A request that sends a key Enif does not know is still rejected, so configure open-access clients to send no key at all.
+Management keys (`viewer`, `operator`, `admin`) do not lock `/v1` on their own. While `/v1` is open, every request is served: requests without a key, requests with a key Enif does not know (many clients insist on sending some placeholder value), and requests from viewer keys or viewer sessions.
 
-Once `/v1` is protected, these callers may run inference: `inference`, `operator` and `admin` keys; signed-in operators and admins (the Playground); and the shared key. Viewer accounts and viewer keys get `403`. Loopback trust before the first account never covers `/v1`.
+Once `/v1` is protected, these callers may run inference: `inference`, `operator` and `admin` keys; signed-in operators and admins (the Playground); and the shared key. An unknown, revoked or expired key gets `401`; viewer accounts and viewer keys get `403`. Loopback trust before the first account never covers `/v1`.
 
-**Shared key.** `server.api_key` in `config.toml` (also set by `enif serve --api-key <key>` and shown as **Shared API key** in Settings) is a single key from older versions. It works for `/v1` and also grants **operator** access to the management API. Prefer named keys, which you can scope, expire and revoke one by one.
+**Shared key.** `server.api_key` in `config.toml` (shown as **Shared API key** in Settings; `enif serve --api-key <key>` sets one for that run only, without saving it) is a single key from older versions. It works for `/v1` and also grants **operator** access to the management API. Prefer named keys, which you can scope, expire and revoke one by one.
 
 **CORS.** **Settings → Gateway → Allow browser apps on other origins (CORS)** (`server.cors_enabled`, on by default) lets web pages from any origin call `/v1` from a browser. The management API never sends CORS headers. Turn CORS off unless you use a browser-based client served from another address; with an open `/v1`, any web page a user on your network opens could otherwise send requests to your server.
 
@@ -245,7 +247,9 @@ Group names must match exactly. The groups claim may be a list of strings or one
 
 With **Create accounts on first sign-in** on (the default), the first sign-in creates an Enif account named after the `preferred_username` claim (falling back to `nickname`, `email`, then the subject). If the name is taken, Enif adds `-2`, `-3` and so on. The account is linked to the provider's identity (issuer and subject), so renaming the user at the provider does not create a second account. Display name and email are updated at each sign-in.
 
-With it off, only identities that already have a linked Enif account can sign in; everyone else gets "No Enif account exists for this identity". Enif cannot link an account that an admin created by hand to an identity, so to restrict who may sign in, prefer **Allowed groups**.
+**Pre-created accounts.** An admin can create an account ahead of time for someone who will sign in through single sign-on: **Users & API keys → Add user** with the same user name the identity provider sends (compared without regard to case) and **no password**. At that person's first single sign-on, Enif links the account to their identity instead of creating a new one, and keeps the role the admin chose unless group mapping decides the role. Accounts that have a password are never linked this way, so nobody can take over a local account by choosing a matching name at the provider.
+
+With **Create accounts on first sign-in** off, only identities that already have a linked Enif account, or a pre-created account as above, can sign in; everyone else gets "No Enif account exists for this identity". This lets you approve people one by one: turn `auto_create_users` off and add an account without a password for each person who may use the server. **Allowed groups** is the alternative when your provider's groups already describe who may sign in.
 
 ### Reference
 
@@ -329,7 +333,7 @@ server {
     ssl_certificate     /etc/ssl/certs/enif.example.com.pem;
     ssl_certificate_key /etc/ssl/private/enif.example.com.key;
 
-    # Requests with images or long prompts can be large.
+    # Requests with images or long prompts can be large; Enif accepts up to 64 MiB on /v1.
     client_max_body_size 64m;
 
     location / {
@@ -384,7 +388,7 @@ Each llama-server process listens on `127.0.0.1` on a random port without authen
 3. **Protect `/v1`.** Create an `inference` key for each client, or turn on **Require an API key for /v1**. An open `/v1` lets anyone who can reach the port run any model in your library, and load it on demand.
 4. **Turn off CORS** unless a browser-based client needs it.
 5. **Use HTTPS** through a reverse proxy for anything beyond a trusted LAN, and bind Enif to `127.0.0.1` behind it.
-6. **Give people the lowest role they need.** Viewers cannot run inference; operators cannot change settings or extra arguments.
+6. **Give people the lowest role they need.** Viewers cannot run inference once `/v1` is protected; operators cannot change settings or extra arguments.
 7. **Use private networks or HTTPS between cluster nodes.** Worker keys travel with every forwarded request.
 8. **Restrict file access** to the data folder. It contains `config.toml` (provider keys, worker keys, the Hugging Face token, possibly the OIDC client secret), `auth.json` and `local-admin.token`.
 

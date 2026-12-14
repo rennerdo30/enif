@@ -30,11 +30,14 @@ Roll back with **Roll back** on Hardware & Runtime or `enif runtime rollback`, t
 **macOS refuses to open the downloaded binaries.**
 The release binaries are not notarized. Remove the quarantine flag: `xattr -d com.apple.quarantine enif enif-gui`.
 
-**`enif serve` refuses to start after you used `enif user` or `enif apikey` as root.**
-The command created or rewrote `auth.json` owned by root with mode `0600`, so the service user cannot read it. Run those commands as the service user (`sudo -u enif ENIF_HOME=/var/lib/enif /opt/enif/enif user list`) or give the file back: `sudo chown enif: /var/lib/enif/auth.json`.
+**Accounts or keys created with `enif user` or `enif apikey` do not show up on the server.**
+The CLI edits the `auth.json` of the data folder it resolves for the user who runs it. Without `ENIF_HOME`, root on a system install edits root's own data folder, not the service's. Pass the service's folder: `sudo ENIF_HOME=/var/lib/enif /opt/enif/enif user list`, or run as the service user (`sudo -u enif ENIF_HOME=/var/lib/enif /opt/enif/enif user list`). Running these commands as root no longer breaks the service: a rewritten `auth.json` keeps the owner of the previous file.
+
+**`enif serve` cannot read `auth.json` or `config.toml` after a restore or a manual copy.**
+Files you copy into the data folder as root are owned by root with mode `0600`, so the service user cannot read them. Give them back: `sudo chown enif:enif /var/lib/enif/config.toml /var/lib/enif/auth.json`.
 
 **Settings were reset to defaults.**
-If `config.toml` has a syntax or type error, Enif logs `Failed to read config at …; using defaults` and starts with defaults. Fix the file before anyone saves settings in the web UI, because saving writes the defaults back. Keep a backup of `config.toml`; see [Backups](operations.md#backups).
+If `config.toml` has a syntax or type error, Enif logs `Failed to read config at …; using defaults`, copies the broken file to `config.invalid-YYYYMMDD-HHMMSS.toml` (UTC time) next to it, and starts with defaults. Saving settings later writes the defaults over `config.toml`, but the copy keeps your old settings: fix the error in the copy and put it back as `config.toml` while Enif is stopped. Keep a backup of `config.toml` anyway; see [Backups](operations.md#backups).
 
 ## Loading models
 
@@ -49,18 +52,18 @@ The error shows the last `llama-server` lines. Common causes:
 The plan includes the KV cache for the full context length, the compute buffers, the vision projector and any MTP draft. The budget bar in the preset studio shows the parts. Lower the context or quantize the KV cache. After a model has run once, Enif plans with its measured size. See [GPU memory planning](presets.md#gpu-memory-planning).
 
 **A vision model loads with the wrong projector, or without one.**
-Enif looks for `mmproj*.gguf` next to the model and in parent folders up to the model folder, and attaches the first it finds. Keep each model in its own folder with its own projector. See [Models](models.md).
+Enif looks for `mmproj*.gguf` next to the model first, then at most one folder up (a repository folder that keeps quantizations in subfolders), but never in the models folder itself unless the model file lies there too. Keep each model in its own folder with its own projector, or put the projector in the repository folder directly above the quantization folders. See [Models](models.md).
 
 **`404 model_not_found` for a model that exists.**
 A partial name only matches when exactly one model contains it. Use the full id from **Models** or `enif ls`, or a longer part of it. Routing presets and provider models are matched by their exact names.
 
 ## Requests and speed
 
-**Clients get `401` although `/v1` is open.**
-The client sends an API key that Enif does not know. While `/v1` is open, requests without any key are served, but an unknown key is always rejected. Configure the client to send no key, or create an *Inference only* key and use that. See [Protecting /v1](security.md#protecting-v1).
+**Clients suddenly get `401` or `403`.**
+`/v1` became protected: an admin turned on **Require an API key for /v1**, set a shared key, or created the first *Inference only* key. While `/v1` is open, every request is served, even with a placeholder key; once it is protected, an unknown key gets `401` and a viewer key `403`. Give each client its own *Inference only* key. See [Protecting /v1](security.md#protecting-v1).
 
 **Clients get `429` or `503`.**
-`429` means the queue is full; `503` means a request waited longer than the queue timeout, usually while a large model loaded or another model finished its requests before a swap. Raise **Max queued requests** or **Queue timeout** in Settings, allow more loaded models, or add GPU capacity. See [Scheduling](scheduling.md#what-clients-see).
+`429` means the queue is full; `503` means a request waited longer than the queue timeout, usually while a large model loaded or another model finished its requests before a swap. Both carry `Retry-After: 5`, so clients that retry wait a moment and try again. Raise **Max queued requests** or **Queue timeout** in Settings, allow more loaded models, or add GPU capacity. See [Scheduling](scheduling.md#what-clients-see).
 
 **Every follow-up turn is as slow as the first one.**
 The prompt cache only helps when the start of the prompt stays identical. The Statistics page marks clients whose cache hit rate stays below 10%. For Claude Code, set `CLAUDE_CODE_ATTRIBUTION_HEADER=0`; other clients may put timestamps or changing IDs at the start of the system prompt. See [Connecting clients](clients.md).
@@ -81,9 +84,6 @@ You built Enif from source without building the web UI first. Run `npm ci && npm
 
 **Live updates in the web UI stop behind a reverse proxy.**
 The UI uses server-sent events on `/api/events`. Turn off response buffering for that path. See the proxy examples in [Security](security.md).
-
-**Settings changed in the web UI are lost.**
-The desktop app keeps the configuration it read at startup and saves all of it when you change a setting in the app. Do not edit providers, routing presets, cluster nodes or variants in the web UI while the desktop app is open on the same machine; restart the app afterwards. See [Desktop app](desktop.md).
 
 **The taskbar still shows the old icon after an update (Windows).**
 Windows caches icons. The installer asks Explorer to refresh them; if the old icon stays, unpin and pin Enif again, or sign out and back in.

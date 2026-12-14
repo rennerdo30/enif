@@ -32,7 +32,7 @@ All modes turn into "no offload" for CPU-only loads (CPU backend, *GPU layers* `
 
 ### How Auto decides
 
-Enif plans with the GPU memory that is **free** when the model loads and the RAM that is available then. In the preset studio and on the Models page it previews the plan with total GPU memory and total RAM, so the plan at load time can differ when other models or programs use memory.
+Enif plans with the GPU memory that is **free** when the model loads and the RAM that is available then. In the preset studio and on the Models page it previews the plan with total GPU memory and the RAM available at that moment, so the plan at load time can differ when other models or programs use GPU memory.
 
 1. **Does it fit anyway?** If weights, KV cache and compute buffers fit in 95% of GPU memory, nothing is offloaded.
 2. **Room for whole expert layers.** Enif computes the GPU headroom: 88% of GPU memory minus the dense weights, the KV cache and the compute buffers. It divides the expert weights evenly over the MoE layers (all layers except leading dense ones) to get the size of one layer's experts.
@@ -111,7 +111,7 @@ Start with **Auto** and the default preset, then:
 
 1. **Size the context and KV cache first.** The KV cache competes with experts for GPU memory. A `q8_0` KV cache or a shorter context frees room for more expert layers on the GPU. See [Context length](presets.md#context-length-and-its-memory-cost).
 2. **Raise the micro-batch.** With experts in RAM, each pass over them is expensive, so processing more prompt tokens per pass speeds up prefill a lot. Try `ubatch_size` 2048 or 4096 (with `batch_size` at least as large). This costs some GPU memory for compute buffers.
-3. **Run [auto-tune](presets.md#auto-tune).** For MoE models it tries micro-batches of 512, 2048 and 4096, then two fewer and two or four more expert layers in RAM around the best placement, then the expert cache switched. Apply the result that matches your workload: *fastest replies* for chat, *fastest prompts* for long documents and agents with large contexts.
+3. **Run [auto-tune](presets.md#auto-tune).** For MoE models it tries micro-batches of 512, 2048 and 4096, then two fewer and two or four more expert layers in RAM around the best placement, then the expert cache switched: off if the best trial used one, otherwise a real cache of a tenth of the expert weights in RAM (at least 512 MiB). Apply the result that matches your workload: *fastest replies* for chat, *fastest prompts* for long documents and agents with large contexts.
 4. **Pin a placement when memory is predictable.** On a dedicated server where the model always loads into the same free memory, a fixed `first_n_layers` from auto-tune avoids surprises. On a desktop where other programs use GPU memory, keep **Auto** so the plan adapts.
 5. **Leave the expert cache off with `-ncmoe`** unless measurements show a gain; the benchmarks found small caches harmful on models with many experts.
 6. **Watch the Server page.** The measured GPU memory and the *MoE offload* and *MTP* notes tell you what was actually launched. After the first run, Enif plans with the measured size.

@@ -31,7 +31,7 @@ KEY=enif_0123456789abcdef...   # an API key created in the web UI or with `enif 
 
 Enif checks the credentials of a request in this order and uses the first one present:
 
-1. **API key** in `Authorization: Bearer <key>` (the prefix `bearer ` in lower case also works) or in `x-api-key: <key>`. If a key header is present, Enif uses only the key and ignores any session cookie. A key that does not match is an error (`401`), never treated as anonymous.
+1. **API key** in `Authorization: Bearer <key>` (the prefix `bearer ` in lower case also works) or in `x-api-key: <key>`. If a key header is present, Enif uses only the key and ignores any session cookie. A key that does not match is an error (`401`) on the management routes and on a protected `/v1`; only an open `/v1` serves it like an anonymous request (see [When /v1 needs a key](#when-v1-needs-a-key)).
    - The **local admin token** is a special key; see [Local admin token](#local-admin-token).
    - The **legacy key** `server.api_key` from `config.toml` (or `enif serve --api-key`) is also accepted here.
 2. **Session cookie** `enif_session`, set by the sign-in routes. Requests that change state also need the CSRF header; see [Browser sessions and CSRF](#browser-sessions-and-csrf).
@@ -55,7 +55,7 @@ API keys carry a **scope**. The scope decides what the key may do:
 | Scope | `/v1` inference | `/enif` and `/api` |
 |---|---|---|
 | `inference` | Yes | No (`403` on every management route) |
-| `viewer` | **No** (`403 This API key may not run inference`) | Viewer |
+| `viewer` | **No** on a protected `/v1` (`403 This API key may not run inference`); an open `/v1` serves everyone | Viewer |
 | `operator` | Yes | Operator |
 | `admin` | Yes | Admin |
 
@@ -85,8 +85,10 @@ Creating `viewer`, `operator` or `admin` keys does not close `/v1` by itself.
 While `/v1` is open:
 
 - Requests **without** credentials are accepted and counted under the client's IP address in the statistics.
-- Requests **with an invalid key are still rejected** with `401`. If a client insists on sending some key, give it a real Enif key or leave the key field empty; a placeholder such as `sk-none` does not work.
-- A signed-in browser session of a **viewer** account gets `403` on `/v1`, because the session is used instead of anonymous access.
+- Requests with an **unknown, revoked or expired key** (for example a placeholder such as `sk-none` that a client insists on sending) are served like anonymous requests and counted under the client's IP address.
+- **Viewer** keys and signed-in browser sessions of viewer accounts are served too, counted under the key name (`key:<name>`) or the account name.
+
+Once `/v1` is protected, an unknown key gets `401 Invalid or missing API key` and a viewer key or viewer session gets `403 This API key may not run inference`.
 
 `GET /enif/status` reports the current state as `auth_enabled`, and `GET /api/config` as `inference_auth_required`.
 
@@ -175,7 +177,7 @@ The `model` field decides where a request goes. Enif resolves it in this order:
 
 Each target is then resolved:
 
-- **`<provider>/<model>`**: if the part before the first `/` is the name of an enabled provider (case-insensitive), the request goes to that provider with the rest as the model id, for example `openrouter/meta-llama/llama-4-maverick`. The model does not have to be in the provider's model list; listed models only add prices and appear in `/v1/models`. One exception: if a local model has exactly this id and the provider does not list it, the local model wins (Hugging Face style ids like `org/model` stay local).
+- **`<provider>/<model>`**: if the part before the first `/` is the name of an enabled provider (case-insensitive), the request goes to that provider with the rest as the model id, for example `openrouter/meta-llama/llama-4-maverick`. If the provider has a model list, only listed models (exact id) go to it; a name with an unlisted model is not a provider model and is looked up locally instead, which usually ends in `404`. A provider with no models listed passes any model through. Listed models also carry prices and appear in `/v1/models`. If a local model has exactly this id and the provider does not list it, the local model wins (Hugging Face style ids like `org/model` stay local).
 - **Cluster** (when cluster mode is on, and the name is not empty or `default`): Enif picks the best server among online workers that offer the model and, if **serve locally** is on, this server. Workers match on the exact id, or case-insensitively on the id or display name. See [Cluster](cluster.md).
 - **This server**:
   - An empty name or `default` uses any model that is already loaded (`503 model_not_loaded` if none is).
@@ -402,14 +404,14 @@ When the target speaks the client's protocol, its own error body and status are 
 | Status | OpenAI `type` | Anthropic `type` | Typical cause |
 |---|---|---|---|
 | `400` | `invalid_request_error` | `invalid_request_error` | The backend rejected the request |
-| `401` | `authentication_error` | `authentication_error` | Missing or invalid API key |
-| `403` | `authentication_error` / `permission_error` | `permission_error` | Viewer key or viewer session; missing CSRF header with a session cookie |
+| `401` | `authentication_error` | `authentication_error` | Missing or invalid API key (protected `/v1` only) |
+| `403` | `authentication_error` / `permission_error` | `permission_error` | Viewer key or viewer session, or missing CSRF header with a session cookie (protected `/v1` only) |
 | `404` | `model_not_found` | `not_found_error` | Unknown model, or model not loaded with load on request off |
 | `429` | `rate_limit_error` | `rate_limit_error` | The model-swap queue is full (`server.max_queue_length`) |
 | `502` | `server_error` | `api_error` | Backend or provider unreachable |
 | `503` | `server_error` | `overloaded_error` | Waited longer than `server.queue_timeout_secs` for a model, model failed to load, no cluster node offers the model, preset without targets, nothing loaded for `default` |
 
-Treat `429` and `503` as temporary and retry after a few seconds.
+Treat `429` and `503` as temporary. When Enif itself produces them, the response carries `Retry-After: 5`, so clients that honour the header wait five seconds before they retry. Error answers that a target returns unchanged do not get the header added.
 
 ### CORS
 
@@ -419,7 +421,7 @@ CORS applies only to `/v1`. `/enif`, `/api` and `/health` never send CORS header
 
 ### Request size
 
-Enif does not raise the HTTP framework's default request body limit of 2 MB. Larger requests, for example with several base64 images or a very long agent conversation, are rejected with `413 Payload Too Large`.
+`/v1` accepts request bodies up to 64 MiB, enough for several base64 images or a very long agent conversation. Larger requests are rejected with `413 Payload Too Large`. If a reverse proxy sits in front of Enif, its own limit applies first; see [Running behind an HTTPS reverse proxy](security.md#running-behind-an-https-reverse-proxy).
 
 ## Health
 
@@ -489,11 +491,19 @@ The local model library with a VRAM estimate per model under its current load pr
 
 ### POST /enif/models/load
 
-Loads a model and waits until it is ready. Body: `model_id` (any name the library lookup accepts, including unique partial names) and an optional `preset` (a load preset, see [`POST /api/presets`](#post-apipresets) for the caveat about partial presets). Changing the preset's `extra_args` from the saved value requires admin. Returns the slot (see [Slot fields](#slot-fields)); errors return `500` with the reason.
+Loads a model and waits until it is ready. Body:
+
+| Field | Meaning |
+|---|---|
+| `model_id` | Any name the library lookup accepts, including unique partial names. Enif resolves it first, so the saved preset of the model it matches is used. No match, or several, gives `404 model_not_found`. |
+| `overrides` | Optional. Preset fields to change for this load only, applied on top of the model's saved preset, for example `{"context_length": 32768, "kv_cache_k": "q8_0"}`. Field names and values are those of `config.toml` (see [Load presets](presets.md)). An unknown field name or an invalid value gives `400`. |
+| `preset` | Optional. A complete load preset that replaces the saved one for this load (see [`POST /api/presets`](#post-apipresets) for the caveat about partial presets). When given, `overrides` is ignored. |
+
+Without `overrides` or `preset`, the model loads with its saved preset. Changing `extra_args` from the saved value requires admin (`403`). Returns the slot (see [Slot fields](#slot-fields)); load errors return `500` with the reason. `enif load` sends only the flags you give as `overrides`.
 
 ```bash
 curl -s -H "Authorization: Bearer $KEY" -H 'content-type: application/json' \
-  -d '{"model_id":"qwen3-30b-a3b"}' $ENIF/enif/models/load
+  -d '{"model_id":"qwen3-30b-a3b", "overrides": {"context_length": 32768}}' $ENIF/enif/models/load
 ```
 
 ### POST /enif/models/unload
@@ -776,7 +786,7 @@ Missing fields inside `preset` take the **built-in** defaults, not the model's s
 
 #### POST /api/presets/estimate
 
-Estimates GPU memory for a model with a given preset, without loading it. Body: `{"model_id": "<exact id>", "preset": {...}}`.
+Estimates GPU memory for a model with a given preset, without loading it. Body: `{"model_id": "<exact id>", "preset": {...}}`. The estimate uses the total GPU memory and the RAM available right now (like the launch planner), so `available_ram_bytes` is the free RAM, not the installed amount.
 
 ```json
 {
@@ -901,11 +911,11 @@ curl -s -H "Authorization: Bearer $KEY" -H 'content-type: application/json' \
 
 #### POST /api/runtime/install
 
-Downloads and installs a `llama-server` build. Body: `{"backend": "cuda", "build": "b13171"}`. `backend` is `auto`, `cuda`, `vulkan`, `rocm`, `metal` or `cpu`; `build` is optional (default: the pinned build, otherwise the newest). Returns `202 {"accepted": true}`; progress arrives as `runtime_install` events. `409` if an install is already running. See [Installation](installation.md) for how builds are verified and kept.
+Downloads and installs a `llama-server` build. Body: `{"backend": "cuda", "build": "b13171"}`. `backend` is `auto`, `cuda`, `vulkan`, `rocm`, `metal` or `cpu`; `auto` follows `backend_preference` from the configuration, and only when that is `auto` too the backend recommended for the hardware. On Linux x86_64, a release without a CUDA build gets its Vulkan build installed under `runtime/vulkan` instead, reported as Vulkan. `build` is optional (default: the pinned build, otherwise the newest). Returns `202 {"accepted": true}`; progress arrives as `runtime_install` events. `409` if an install is already running. See [Installation](installation.md) for how builds are verified and kept.
 
 #### POST /api/runtime/rollback
 
-Switches back to the previously installed build for a backend. Body: `{"backend": "cuda"}`. Returns `{"ok": true, "build": "b13150"}`; `400` with the reason if there is nothing to roll back to.
+Switches back to the previously installed build for a backend. Body: `{"backend": "cuda"}` (`auto` follows `backend_preference`, like install). Models loaded from then on use that build; loaded models keep theirs until they reload. Returns `{"ok": true, "build": "b13150"}`; `400` with the reason if there is nothing to roll back to.
 
 ### Users
 
@@ -981,7 +991,7 @@ Body: `{"enabled": true, "serve_locally": false}` (both required). `serve_locall
 - `PATCH /api/cluster/nodes/{name}` changes any of `url`, `api_key` (`""` removes it, absent keeps it) and `enabled`.
 - `DELETE /api/cluster/nodes/{name}` removes the node.
 
-All return `{"ok": true}`; `404` for unknown names (matched exactly).
+All return `{"ok": true}`; `404` for unknown names. Names in the path are matched ignoring case.
 
 #### POST /api/cluster/test
 
@@ -1022,9 +1032,9 @@ Keys are never returned (`has_key` instead), and of the extra `headers` only the
 |---|---|---|
 | `name` | Yes | Up to 48 ASCII letters, digits, `-`, `_` or `.` (no `/`, because clients call `<name>/<model>`); unique, case-insensitive |
 | `kind` | Yes | `open_ai` (any `/chat/completions` API), `anthropic` or `gemini` |
-| `base_url` | No | API address including the version path; defaults to `https://api.openai.com/v1`, `https://api.anthropic.com/v1` or `https://generativelanguage.googleapis.com/v1beta` |
+| `base_url` | No | API address including the version path; without one, the provider uses the official address for its kind: `https://api.openai.com/v1`, `https://api.anthropic.com/v1` or `https://generativelanguage.googleapis.com/v1beta` |
 | `api_key` | No | Sent as `Authorization: Bearer` (OpenAI), `x-api-key` (Anthropic) or `x-goog-api-key` (Gemini) |
-| `models` | No | Models to offer: `id` plus optional prices (USD per million tokens) and `context_length` |
+| `models` | No | Models to offer: `id` plus optional prices (USD per million tokens) and `context_length`. With a list, only these models can be called; without one, any `<name>/<model>` passes through |
 | `headers` | No | Extra HTTP headers sent with every request, as an object |
 
 Returns `{"ok": true}`; `409` if the name exists.
@@ -1038,7 +1048,7 @@ curl -s -H "Authorization: Bearer $KEY" -H 'content-type: application/json' \
 
 #### PATCH and DELETE /api/providers/{name}
 
-`PATCH` changes any of `base_url`, `api_key` (`""` removes it, absent keeps it), `enabled`, `models` (replaces the list) and `headers` (replaces all headers). `DELETE` removes the provider. Both return `{"ok": true}`; `404` for unknown names (matched exactly).
+`PATCH` changes any of `base_url`, `api_key` (`""` removes it, absent keeps it), `enabled`, `models` (replaces the list) and `headers` (replaces all headers). `DELETE` removes the provider. Both return `{"ok": true}`; `404` for unknown names. Names in the path are matched ignoring case.
 
 #### POST /api/providers/discover
 
@@ -1064,7 +1074,7 @@ Returns the array of presets:
 }]
 ```
 
-Rule conditions: `{"type": "long_context", "min_tokens": n}` (estimated at four characters per token), `{"type": "tools"}`, `{"type": "images"}`, `{"type": "reasoning"}` (OpenAI `reasoning_effort` or Anthropic `thinking`).
+Rule conditions: `{"type": "long_context", "min_tokens": n}` (estimated at four characters per token), `{"type": "tools"}`, `{"type": "images"}`, `{"type": "reasoning"}` (OpenAI `reasoning_effort` other than `"none"`, or Anthropic `thinking`).
 
 #### PUT /api/routing/presets
 

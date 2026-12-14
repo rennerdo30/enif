@@ -102,7 +102,7 @@ Enif parses the header of every model (GGUF versions 2 and 3) without loading th
 | Tensor table | names, types and shapes of every tensor | Exact weight and per-layer expert sizes |
 | Chat template present | `tokenizer.chat_template` | Model metadata (`has_chat_template`) |
 
-The **Models** page in the web UI shows, per model: display name and id, badges for *In memory*, *MoE* with experts × active experts (for example *MoE 128×8*), *Vision*, *Embedding* and *variant of ...*, then architecture, parameter count, quantization, size on disk and the [fit estimate](presets.md#fit-levels) for the model's preset.
+The **Models** page in the web UI shows, per model: display name and id, badges for *In memory*, *MoE* with experts × active experts (for example *MoE 128×8*), *Vision* (from the header, or because a projector file was found for it), *Embedding* and *variant of ...*, then architecture, parameter count, quantization, size on disk and the [fit estimate](presets.md#fit-levels) for the model's preset.
 
 `enif ls` prints the same from the command line:
 
@@ -124,7 +124,7 @@ Mistral-7B-Instruct-Q4_K_M                   Q4_K_M     7.2B     4.07 GiB   Full
 
 ### Search
 
-**Web UI:** **Models → Discover** (Operator role). Search by name; results are GGUF repositories sorted by downloads, with a *Gated* badge for repositories that need an access grant. Typing an exact `org/repo` looks that repository up directly. Pick a repository to see its files: one row per quantization (shards grouped), with size, quantization and a quick fit estimate.
+**Web UI:** **Models → Discover** (Operator role). Search by name; results are GGUF repositories sorted by downloads, with a *Gated* badge for repositories that need an access grant. Typing an exact `org/repo` looks that repository up directly. Pick a repository to see its files: one row per quantization (shards grouped), with size, quantization and a quick fit estimate. Vision projectors and MTP draft files are listed too, marked *Vision projector* and *MTP draft* (without a fit estimate); importance-matrix and vocabulary files are not.
 
 **CLI:**
 
@@ -141,7 +141,7 @@ Files go to `<models folder>/<org>/<repo>/<file name>`. Subfolders inside the re
 
 **Resume.** Each file downloads to `<file name>.part` first and is renamed when complete. A paused, failed or interrupted download continues where it stopped, using an HTTP range request; starting the same download again after a server restart resumes from the existing `.part` file as well. A file that already exists with the expected size is skipped. **Cancel** on a running download deletes its partial file; a paused download that you cancel keeps its `.part` file until you delete it.
 
-**SHA256 verification.** Hugging Face publishes a SHA256 hash for every file stored in Git LFS, which covers GGUF weights. Enif hashes each downloaded file and compares it before renaming it (status *Verifying*). A mismatch fails the download with both hashes in the error. Delete the `.part` file before you try again, because a resumed download would only append to the corrupt file.
+**SHA256 verification.** Hugging Face publishes a SHA256 hash for every file stored in Git LFS, which covers GGUF weights. Enif hashes each downloaded file and compares it before renaming it (status *Verifying*). A mismatch fails the download with both hashes in the error and deletes the partial file, so starting the download again begins from scratch instead of appending to the corrupt data.
 
 The list of downloads lives in memory and is empty after a restart; the files stay.
 
@@ -196,7 +196,7 @@ curl -X POST -H "Authorization: Bearer $ENIF_API_KEY" http://<enif-host>:1234/ap
 curl -X DELETE -H "Authorization: Bearer $ENIF_API_KEY" http://<enif-host>:1234/api/downloads
 ```
 
-The file list from `/api/hf/files` includes projectors and MTP drafts (marked `is_mmproj` / `is_auxiliary`), so this is how you download those onto a headless server; the web UI's Discover tab and `enif pull` only list main model files. The desktop app lists them too (marked *MMPROJ* and *AUX*).
+The file list from `/api/hf/files` includes projectors and MTP drafts (marked `is_mmproj` / `is_auxiliary`), including imatrix and vocabulary files. The web UI's Discover tab lists projectors and MTP drafts as well; `enif pull` only offers main model files. The desktop app lists them too (marked *MMPROJ* and *AUX*).
 
 ## Importing files you already have
 
@@ -230,15 +230,13 @@ Vision models need a projector file (`mmproj-*.gguf`) next to the language model
 For each model, Enif looks for a file whose name contains `mmproj`:
 
 1. in the model's own folder,
-2. then in each parent folder, up to (and including) the model folder it was found in. Hugging Face repositories often keep the projector at their root and quantizations in subfolders; this finds it.
+2. then in the folder directly above it, but only when that folder is not the models folder itself. Hugging Face repositories often keep the projector at their root and each quantization in a subfolder; this finds it.
 
-It never looks outside the model folder. Keep one projector per folder. If a folder holds several, Enif uses one of them.
+Enif goes no further up, and it never looks outside the model folder. A projector lying loose in the models folder, or in an organisation folder such as `models/bartowski/`, is not attached to models in deeper folders, so a stray file cannot turn unrelated models into vision models. It is only used by model files that lie in the same folder. Keep one projector per folder. If a folder holds several, Enif uses one of them.
 
-Do not put a projector directly in the root of a model folder unless every model below it uses that projector: models in that folder and in all subfolders without their own projector would pick it up.
+A model counts as a vision model when its GGUF header has vision keys or a vision architecture name. The web UI also shows the *Vision* badge when a projector file was found for the model. The projector's size is added to the model's planned GPU memory.
 
-A model counts as a vision model (badge *Vision*) when its GGUF header has vision keys or a vision architecture name. The projector's size is added to the model's planned GPU memory.
-
-To get a projector, download it with the desktop app or the [API](#through-the-api), or copy it into the model's folder by hand, then rescan.
+To get a projector, download it from **Models → Discover** in the web UI, with the desktop app or the [API](#through-the-api), or copy it into the model's folder by hand, then rescan.
 
 ## MTP draft models
 
@@ -248,7 +246,9 @@ For each model, Enif looks for a draft:
 
 1. in the model's own folder,
 2. in a subfolder named `MTP` (any case) of the model's folder,
-3. in each parent folder up to the model folder.
+3. in the folder directly above the model's folder, unless that is the models folder itself.
+
+Like projectors, drafts are never picked up from further up or from the models folder itself.
 
 ```text
 models/unsloth/Qwen4-35B-A3B-GGUF/

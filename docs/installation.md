@@ -151,7 +151,7 @@ Pass options after `sh -s --`. The action (`install`, `update`, `uninstall`) com
 | `--version TAG` | newest release | Install a specific release, e.g. `--version v0.2.0`. Without it the script takes the newest stable release, or the newest pre-release if no stable release exists yet. |
 | `--archive FILE` | | Install from a local release archive instead of downloading. A local archive is not checksum-verified. |
 | `--purge` | | With `uninstall`: also delete models, runtimes, accounts and settings. |
-| `--yes`, `-y` | | Do not ask questions. Every question takes its default answer, which is "no" for both the desktop app and the purge confirmation, so `uninstall --purge --yes` keeps your data. |
+| `--yes`, `-y` | | Do not ask questions. Questions take their default answer, which is "no" for the desktop app. The one exception is `uninstall --purge --yes`: asking for both is an explicit request, so it deletes the data without asking. |
 
 Examples:
 
@@ -222,6 +222,9 @@ curl -fsSL https://raw.githubusercontent.com/rennerdo30/enif/main/install.sh | s
 
 # Remove the program and all data (asks for confirmation)
 curl -fsSL https://raw.githubusercontent.com/rennerdo30/enif/main/install.sh | sudo sh -s -- uninstall --system --purge
+
+# The same without a question, for scripts: deletes all data right away
+curl -fsSL https://raw.githubusercontent.com/rennerdo30/enif/main/install.sh | sudo sh -s -- uninstall --system --purge --yes
 ```
 
 - `update` needs an existing installation of the same kind (it reads the marker file `.enif-install` in the program folder) and keeps whether the desktop app was installed. It does not touch the llama.cpp runtime or the service definition. Binaries are replaced atomically, so a running service keeps working until it is restarted.
@@ -371,7 +374,7 @@ Install a runtime in any of these ways:
 - **Installers:** `install.sh` and the Docker entrypoint install one automatically.
 
 ```bash
-enif runtime install                       # backend chosen from your hardware
+enif runtime install                       # backend from backend_preference, else your hardware
 enif runtime install --backend vulkan      # choose a backend
 enif runtime install --build b13171        # a specific llama.cpp build
 enif runtime status
@@ -379,7 +382,7 @@ enif runtime status
 
 ### Automatic backend choice
 
-With `--backend auto` (the default), Enif picks the backend from the strongest GPU it detects:
+With `--backend auto` (the default), `enif runtime install` and `enif runtime rollback` follow `backend_preference` from `config.toml`, like the server does. Only when that is `auto` too does Enif pick the backend from the strongest GPU it detects:
 
 | Hardware | Backend |
 |---|---|
@@ -390,7 +393,7 @@ With `--backend auto` (the default), Enif picks the backend from the strongest G
 | Intel GPU | Vulkan |
 | No GPU detected | CPU |
 
-`enif hw` shows the detected GPUs and the recommended backend. The web UI uses the backend selected on the Hardware & Runtime page (`backend_preference` in `config.toml`).
+`enif hw` shows the detected GPUs and the recommended backend. The web UI uses the backend selected on the Hardware & Runtime page; its install and rollback requests with *Auto* follow `backend_preference` as well.
 
 ### Builds Enif downloads
 
@@ -400,7 +403,7 @@ When you do not pin a build, Enif looks through the 15 most recent llama.cpp rel
 |---|---|---|---|---|
 | Windows x64 | `bin-win-cuda-12…` (then CUDA 13), plus the matching `cudart-…` archive | `bin-win-vulkan-x64` | `bin-win-rocm…` or `bin-win-hip…` | `bin-win-cpu-x64` |
 | Windows arm64 | `bin-win-cuda…-arm64` | `bin-win-vulkan-arm64` | | `bin-win-cpu-arm64` |
-| Linux x64 | `bin-ubuntu-cuda-12…` (then CUDA 13); falls back to the Vulkan build if the release has no CUDA build | `bin-ubuntu-vulkan-x64` | `bin-ubuntu-rocm…-x64` | `bin-ubuntu-x64` |
+| Linux x64 | `bin-ubuntu-cuda-12…` (then CUDA 13); falls back to the Vulkan build if the release has no CUDA build (installed under `runtime/vulkan/` and reported as Vulkan) | `bin-ubuntu-vulkan-x64` | `bin-ubuntu-rocm…-x64` | `bin-ubuntu-x64` |
 | Linux arm64 | `bin-ubuntu-cuda…-arm64` | `bin-ubuntu-vulkan-arm64` | | `bin-ubuntu-arm64` |
 | macOS arm64 | | | | `bin-macos-arm64` (Metal) |
 
@@ -411,9 +414,10 @@ Each backend has its own folder in the runtime directory (`<data dir>/runtime/<b
 llama.cpp publishes several builds a day, and a new build occasionally breaks or slows down a model. Pin a known-good build so that every install uses it:
 
 - **Web UI:** type the build (e.g. `b13171`) into **Hardware & Runtime → llama.cpp build** and install. The field is saved as the pin.
+- **CLI:** `enif runtime install --build b13171` installs the build and saves it as the pin. A running server picks up the new pin after a restart.
 - **Config:** set `runtime_build = "b13171"` in `config.toml`.
 
-`enif runtime install` without `--build` installs the pinned build if one is set, else the newest. `enif runtime install --build b13180` installs that build once without changing the pin. Clear the field (or remove `runtime_build`) to follow the newest build again.
+`enif runtime install` without `--build` installs the pinned build if one is set, else the newest. Clear the field (or remove `runtime_build`) to follow the newest build again.
 
 ### Verification and rollback
 
@@ -422,7 +426,7 @@ After downloading and unpacking a build, Enif runs `llama-server --version` (wit
 Enif keeps the active build and the one before it, and deletes older build folders. To switch back to the previous build:
 
 ```bash
-enif runtime rollback                    # backend chosen from your hardware
+enif runtime rollback                    # backend from backend_preference, else your hardware
 enif runtime rollback --backend cuda
 ```
 

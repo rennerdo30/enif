@@ -72,7 +72,7 @@ The top bar shows:
 - the gateway status (**Serving**, **Stopped** or **Error**) and its address,
 - an amber badge such as *"3 requests queued"* while requests wait for a model swap,
 - **VRAM** and **RAM** meters (on wide windows; they turn amber above 80 % and red above 92 %),
-- the text-size button and the theme toggle (see [Theme and text size](#theme-and-text-size)).
+- the text-size button and the theme button (see [Theme and text size](#theme-and-text-size)).
 
 Every page is a plain URL (`/stats`, `/models`, `/hardware?preset=<model-id>`, …), so you can bookmark pages and use the browser's back button. The UI updates live through a server-sent event stream; you do not need to reload. Actions report success or failure as short toasts in the corner.
 
@@ -151,7 +151,7 @@ Operators get an eject button per model, **Unload all** in the card header, and 
 
 Copy-ready snippets for **curl**, **Python** (OpenAI SDK) and **Open WebUI**, filled in with this server's address and a model that is loaded (or the first in the library). The address uses the host name you opened the UI with, so a snippet copied from `http://gpu-server-1:1234/` points at `gpu-server-1`, not `127.0.0.1`.
 
-The hint below the snippet tells you whether `/v1` needs a key. If it does, the snippets expect an Enif key with the **Inference only** scope (create one under [Users & API keys](#users--api-keys)). More clients are covered in [Clients](clients.md).
+The hint below the snippet tells you whether `/v1` needs a key. While it does not, any value works in the key field (clients that insist on a key can send a placeholder). If it does, the snippets expect an Enif key with the **Inference only** scope (create one under [Users & API keys](#users--api-keys)). More clients are covered in [Clients](clients.md).
 
 ### Throughput
 
@@ -291,7 +291,7 @@ The table lists every model Enif can serve from the models folder and the additi
 
 | Column | Shows |
 |---|---|
-| **Model** | Display name, id, and badges: **In memory**, **MoE *experts*×*active*** for mixture-of-experts models, **Vision**, **Embedding**, **variant of *model*** |
+| **Model** | Display name, id, and badges: **In memory**, **MoE *experts*×*active*** for mixture-of-experts models, **Vision** (the GGUF header says so, or a projector file was found for the model), **Embedding**, **variant of *model*** |
 | **Architecture**, **Params**, **Quant**, **Size** | From the GGUF metadata and files |
 | **Fit** | How the model fits with its current load preset: **Fits in VRAM**, **Partial offload**, **NVMe streaming**, **Too large** or **Unknown** |
 
@@ -308,7 +308,9 @@ Above the table: **Filter models**, **Import** (admins) and **Rescan** (operator
 
 Search the Hugging Face Hub for GGUF repositories, for example `Qwen3 Coder`. The result list shows each repository with download and like counts and a **Gated** badge for repositories that need an access token (set **Hugging Face token** under [Settings → Storage](#storage)).
 
-Click a repository to list its quantizations: file name, quant type, size, **N parts** for split files, a **Vision projector** badge for `mmproj` files, and a quick fit estimate against this server's GPU memory and RAM. The estimate assumes the weights plus about 15 % for KV cache and compute buffers, so treat it as a first guide; the Library's **Fit** column uses the real preset. **Download** starts the download and switches to the Downloads tab.
+Click a repository to list its files: each quantization (file name, quant type, size, **N parts** for split files) and the helper files you may want next to it, marked **Vision projector** (`mmproj` files) or **MTP draft** (`mtp-*.gguf` and similar draft files for [speculative decoding](presets.md#speculative-decoding-mtp)). Importance-matrix and vocabulary files are left out.
+
+Model files get a quick fit estimate against this server's GPU memory and total RAM: **Fits in VRAM**, **Partial offload** (fits in GPU memory plus RAM), and for files that do not fit in either, **NVMe streaming** when the name looks like a mixture-of-experts model (for example `-A3B`, `MoE`, `Mixtral`, `gpt-oss`) or **Too large** otherwise, because only MoE models can stream experts from disk. The estimate assumes the weights plus about 15 % for KV cache and compute buffers, so treat it as a first guide; the Library's **Fit** column uses the real preset. Projectors and drafts have no fit badge. **Download** starts the download and switches to the Downloads tab.
 
 ### Downloads
 
@@ -348,12 +350,12 @@ Operators can edit the fields and click **Save preset**. **Reset** discards unsa
 | **Flash attention** | Faster attention with less memory |
 | **Batch / micro-batch** | Prompt-processing batch sizes; the micro-batch is the chunk the GPU processes at once |
 | **Memory** | `mmap`, `mlock`, **Embeddings** mode |
-| **MoE offload** | Where mixture-of-experts weights go: **Auto**, **Off**, **All CPU** or **First N** layers' experts in system RAM |
+| **MoE offload** | Where mixture-of-experts weights go: **Auto**, **Off**, **All CPU** or **First N** layers' experts in system RAM (the layer count starts at 1) |
 | **KV cache K / V** | Cache quantization: `f16`, `q8_0`, `q4_0` |
 | **CPU threads** | **Auto** (physical cores) or a number |
 | **Multi-GPU split** | **Layer**, **Row** or **Single**, plus optional tensor split proportions such as `1,1,2` |
 | **Parallel slots** | **Auto** lets llama.cpp choose, or a fixed count; **Shared KV cache** lets slots share one cache |
-| **Speculative decoding** | **MTP** multi-token prediction and the number of **draft tokens** |
+| **Speculative decoding** | **MTP** multi-token prediction. **Automatic draft length** (on by default) leaves the draft length to llama.cpp and Enif's automatic limits; turn it off to set the number of **draft tokens** (starts at 3) |
 | **Prompt cache** | **Reuse after edits (min tokens)** and the RAM for saved prompts (**Default RAM** or a value in MiB) |
 | **Default sampling** | `temp`, `top-p`, `top-k`, `min-p`, `presence`, `repeat`; empty uses model defaults, requests can override |
 | **MoE VRAM cache (MiB)** | **Auto** or an expert cache size on the GPU |
@@ -368,7 +370,7 @@ Every field is explained with guidance on when to change it in [Load presets](pr
 
 Operators can let Enif find faster settings for the selected model. **Auto-tune** (next to **Applies to**) opens an explanation and **Start auto-tune**:
 
-- Enif loads the model several times with different micro-batch sizes and, for mixture-of-experts models, different numbers of expert layers in system RAM and expert cache settings. Each time it measures how fast a long prompt is processed and how fast a reply is generated.
+- Enif loads the model several times with different micro-batch sizes and, for mixture-of-experts models, different numbers of expert layers in system RAM and expert cache settings (when the best trial had no cache, it tries a real one: a tenth of the experts in RAM, at least 512 MiB). Each time it measures how fast a long prompt is processed and how fast a reply is generated.
 - A run takes about 5 to 15 minutes. The server should be idle: the run stops as soon as other requests arrive, and the model is put back as it was.
 - Your preset only changes when you apply a result.
 
@@ -479,5 +481,5 @@ Click your name at the bottom of the sidebar to open **Your account**. You can c
 
 Two buttons on the right of the top bar adjust the display for your browser only; the settings are stored in the browser's local storage and do not affect other users.
 
-- **Theme**: the sun or moon icon switches between dark and light. Until you click it, the UI follows your operating system's colour scheme and changes with it. After you click it, your choice sticks for that browser.
+- **Theme**: each click moves to the next choice: **follow the system** (monitor icon) → **dark** (moon icon) → **light** (sun icon) → back to following the system. Following the system is the default; the UI then uses your operating system's colour scheme and changes with it. Hover the icon to see the current choice.
 - **Text size**: the *Aa* icon cycles through **smaller**, **default** and **larger** (90 %, 100 % and 115 %). This comes on top of automatic scaling: text and layout already grow with the window width, from 16 px on small windows to 19 px on large monitors. Hover the icon to see the current size.

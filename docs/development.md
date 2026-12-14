@@ -194,7 +194,7 @@ cargo fmt --all
 cd web && npm run build
 ```
 
-CI does not run `cargo fmt --check`, but keep the code formatted.
+CI runs `cargo fmt --all --check` and fails on unformatted code, so run `cargo fmt --all` before you push.
 
 Tests live next to the code in `#[cfg(test)]` modules. `enif-server/src/lib.rs` has end-to-end tests that start a real gateway on an ephemeral port with a temporary auth store and `persist_config: false`, so they never touch your configuration.
 
@@ -204,7 +204,7 @@ Tests live next to the code in `#[cfg(test)]` modules. `enif-server/src/lib.rs` 
 ENIF_SCREENSHOT_DIR=./screenshots cargo test -p enif-gui --features screenshots render_all_screenshots -- --ignored --nocapture
 ```
 
-**Licences.** `cargo deny check licenses` checks dependencies against the allow list in `deny.toml`. Release builds generate `THIRD-PARTY-NOTICES.txt` with `cargo about` from `about.toml` and `about.hbs`.
+**Licences.** `cargo deny check licenses` checks dependencies against the allow list in `deny.toml` (MIT, Apache-2.0, `Apache-2.0 WITH LLVM-exception`, BSD and other permissive licences; keep it in step with the `accepted` list in `about.toml`). Release builds generate `THIRD-PARTY-NOTICES.txt` with `cargo about` from `about.toml` and `about.hbs`.
 
 ## Continuous integration
 
@@ -212,7 +212,7 @@ ENIF_SCREENSHOT_DIR=./screenshots cargo test -p enif-gui --features screenshots 
 
 | Job | What it does |
 |---|---|
-| `test` | `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace --locked` on Windows, Ubuntu and macOS, with `sccache`. |
+| `test` | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace --locked` on Windows, Ubuntu and macOS, with `sccache`. |
 | `web` | `npm ci`, `npm audit --omit=dev --audit-level=high`, and `npm run build`. |
 | `installer` | `shellcheck` on `install.sh` and `docker/entrypoint.sh`, then installs, updates and uninstalls a stub archive with `install.sh` in user mode. |
 | `deny` | `cargo deny check licenses`. |
@@ -221,7 +221,7 @@ ENIF_SCREENSHOT_DIR=./screenshots cargo test -p enif-gui --features screenshots 
 
 ## Release process
 
-Releases are built by `.github/workflows/release.yml` from a version tag.
+Releases are built by `.github/workflows/release.yml` from a version tag. The release workflow does not run the unit tests or lints; those run in `ci.yml` on every push, so make sure CI is green on the commit you tag. The release workflow itself only runs a lifecycle test of the Windows setup (install, update and uninstall, see the table below).
 
 1. **Bump the version** in `[workspace.package]` in `Cargo.toml` (all crates inherit it), and let Cargo update `Cargo.lock`.
 2. **Write the changelog.** Move the entries under `## Unreleased` in `CHANGELOG.md` to a heading with the exact version, for example `## 0.1.0-beta.5`. The workflow copies that section into the release notes.

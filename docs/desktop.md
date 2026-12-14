@@ -103,7 +103,7 @@ The desktop app runs the full Enif server, including the web UI (unless `web.ena
 
 Until the first account exists, a browser on the same PC has full admin access without signing in. If you switch the server to **Network**, other machines can reach the web UI too, but they cannot manage anything until you create an admin account. See [Web UI](web-ui.md#signing-in-and-first-run-setup).
 
-> **Restart the app after changing settings in the web UI.** The desktop window reads the configuration once at startup and saves its own copy whenever you change a setting in the window. If you change settings in the web UI (for example add a provider, a routing preset or a cluster node, or apply an auto-tune result) while the app is open, restart the app before you change anything in the window, or the older copy in the window can overwrite those changes.
+Settings changed elsewhere while the app is open (in the web UI, through the management API, or by applying an auto-tune result) are picked up by the window right away, so a later change in the window saves on top of them instead of writing an older copy back. Editing `config.toml` by hand while the app runs is different: the app does not reread the file, and its next save overwrites your edits, so close the app before you edit the file.
 
 ## How the app relates to `enif serve`
 

@@ -128,7 +128,7 @@ Each candidate gets a score. The lowest score wins; on a tie, the server with th
 
 Added to the base score:
 
-- **+0.35 for every running request** on the server (all models), plus every request the master is currently forwarding to it.
+- **+0.35 for every running request** on the server (all models). For a worker, Enif takes the larger of two numbers: the running requests the worker reported at its last poll, and the requests the master is currently forwarding to it. The worker's own count already includes the master's forwards once its next poll arrives, so adding both would count them twice; taking the larger one still covers forwards sent since the last poll.
 - **+1.0 for every queued request** on the server.
 - **−1.5 conversation affinity bonus**, see [Conversation affinity](#conversation-affinity).
 

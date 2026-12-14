@@ -222,7 +222,7 @@ Turn on **MTP** in the studio (`speculative = "mtp"`). Enif then passes:
 ```
 
 - It runs **one request at a time** (`-np 1`), so use it for single-user setups such as a personal coding agent, not for a shared server with many parallel users.
-- **Draft tokens** (`spec_draft_max`) caps the tokens drafted per step. Unset leaves llama.cpp's default. (The web UI field shows 3 as a placeholder while the value is unset.)
+- **Draft tokens** (`spec_draft_max`) caps the tokens drafted per step. Unset leaves llama.cpp's default (and Enif's automatic limits below). In the web UI, the **Automatic draft length** toggle keeps the value unset; turn it off to enter a number, which starts at 3.
 - If the model has neither a draft file nor MTP heads, the setting has no effect and the model loads normally.
 
 **Automatic limits with MoE experts in system RAM.** Every rejected draft costs a pass over the slow experts in RAM, so long drafts lose more than they gain there. Enif adapts automatically, based on where the [MoE plan](moe.md) puts the experts:
@@ -324,7 +324,7 @@ Without GGUF metadata (for example when Enif estimates a Hugging Face file befor
 
 ### Fit levels
 
-The fit badge compares the estimate with your hardware. The preset studio, the Models page and `enif ls` use **total** GPU memory and **total** system RAM; the plan at load time uses the **free** memory at that moment.
+The fit badge compares the estimate with your hardware. The preset studio and the Models page use **total** GPU memory and the system RAM **available** at that moment, like the plan at load time does for RAM; `enif ls` uses **total** GPU memory and **total** RAM. The plan at load time uses the **free** GPU memory at that moment.
 
 | Fit | Condition |
 |---|---|

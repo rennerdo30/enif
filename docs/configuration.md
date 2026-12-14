@@ -52,9 +52,9 @@ An empty `ENIF_HOME` is treated as unset.
 - **Read once at startup.** `enif serve`, the desktop app and each CLI command read the file when they start. Changes you make in an editor while the server runs are not picked up, and the server can overwrite them the next time someone saves settings in the web UI. Stop the server, edit, start it again.
 - **Everything is optional.** A missing file means all defaults. A missing section or field gets its built-in default (listed below).
 - **Unknown keys are ignored.** A misspelled field name is silently ignored and the default is used. Compare names with this page when a setting has no effect.
-- **A syntax or type error discards the whole file.** If the file cannot be parsed (bad TOML, a string where a number belongs, an unknown enum value such as `moe_offload = "first-n"`), Enif logs `Failed to read config at <path>: … ; using defaults` and starts with **all defaults**. If an admin then saves settings, the defaults overwrite your file. Check the log after editing, and keep a copy.
-- **Saving rewrites the file.** When the web UI or the desktop app saves, Enif writes the complete current configuration in its own layout. Comments and your ordering are lost. It writes atomically (temporary file, then rename) and with owner-only permissions (`0600`) on Linux and macOS.
-- **`enif serve` flags win for that run.** `--host`, `--port`, `--cors`, `--api-key`, `--jit` and `--idle-ttl` override the file while the server runs. They are saved to the file only if someone saves settings during that run. See [`enif serve`](cli.md#enif-serve).
+- **A syntax or type error discards the whole file.** If the file cannot be parsed (bad TOML, a string where a number belongs, an unknown enum value such as `moe_offload = "first-n"`), Enif copies the broken file to `config.invalid-YYYYMMDD-HHMMSS.toml` (UTC time) in the same folder, logs `Failed to read config at <path>: …; using defaults. The file was copied to <copy>` and starts with **all defaults**. If an admin then saves settings, the defaults overwrite `config.toml`, but your settings survive in the copy: fix the error there and put it back as `config.toml` while Enif is stopped. Check the log after editing.
+- **Saving rewrites the file.** When the web UI or the desktop app saves, Enif writes the complete current configuration in its own layout. Comments and your ordering are lost. It writes atomically (temporary file, then rename) and with owner-only permissions (`0600`) on Linux and macOS. The new file keeps the owner of the file it replaces (or of its folder when there was none), so a command run as root does not lock the service user out.
+- **`enif serve` flags apply to that run only.** `--host`, `--port`, `--cors`, `--api-key`, `--jit` and `--idle-ttl` override the file while the server runs and are never saved. When someone saves settings during that run, each of these fields that still holds its flag value is written with the file's value; a field that was changed after the start is written as changed. See [`enif serve`](cli.md#enif-serve).
 - **The desktop app and `enif serve` share the file** when they run as the same user without `ENIF_HOME`.
 
 TOML basics that matter here: plain keys at the top of the file belong to the top level, and every key after a `[section]` header belongs to that section until the next header. So put the [top-level settings](#top-level-settings) first. Model ids with `/`, `.` or `:` must be quoted in table names: `[model_presets."bartowski/Qwen_Qwen3-30B-A3B-GGUF/Qwen_Qwen3-30B-A3B-Q4_K_M"]`. On Windows, write paths with single quotes (`'D:\models'`) or forward slashes (`"D:/models"`); in double quotes a backslash starts an escape sequence.
@@ -74,7 +74,7 @@ These fields hold credentials. The management API never returns them; the web UI
 Recommendations:
 
 - Prefer `ENIF_OIDC_CLIENT_SECRET` over `client_secret` in the file, for example in the systemd unit (`Environment=` or an `EnvironmentFile=` readable only by root) or as a Docker secret or environment entry.
-- If you create `config.toml` yourself, restrict it: `chmod 600 config.toml` and make the service user its owner. Enif sets these permissions whenever it writes the file.
+- If you create `config.toml` yourself, restrict it: `chmod 600 config.toml` and make the service user its owner. Enif sets these permissions whenever it writes the file and keeps the existing owner.
 - Do not commit the file to version control, and leave it out of backups that other people can read.
 - Prefer named API keys (`enif apikey create`) over `server.api_key`: they can be revoked one by one and are stored only as hashes in `auth.json`.
 
@@ -111,7 +111,7 @@ The HTTP server: address, access and scheduling.
 | `max_loaded_models` | integer | `4` | Most models loaded at the same time, even when GPU memory is free. Values below 1 count as 1. |
 | `auto_start_server` | bool | `true` | Desktop app: start the API server when the app opens. `enif serve` always starts it. |
 | `vram_aware_scheduling` | bool | `true` | Load a model next to others only when its estimated GPU memory fits; otherwise queue the request and swap models when running requests finish. With `false`, only `max_loaded_models` limits loading. |
-| `queue_timeout_secs` | integer | `300` | How long a request may wait for a model swap before it fails with `503` and `Retry-After`. Minimum 1. |
+| `queue_timeout_secs` | integer | `300` | How long a request may wait for a model swap before it fails with `503` and `Retry-After: 5`. Minimum 1. |
 | `max_queue_length` | integer | `128` | Most requests waiting for a model swap; more get `429`. Minimum 1. |
 
 Changing `host`, `port` or `cors_enabled` in the web UI needs a gateway restart, which the UI offers. See [Scheduling](scheduling.md) for how the queue and swaps work.
@@ -162,12 +162,12 @@ Single sign-on with any OpenID Connect provider (GitLab, Keycloak, Authentik, Mi
 | `allowed_groups` | list of strings | `[]` | Only members of at least one of these groups may sign in. Empty allows everyone the provider authenticates. |
 | `admin_groups` | list of strings | `[]` | Members get the admin role. |
 | `operator_groups` | list of strings | `[]` | Members get the operator role (if not admin). |
-| `auto_create_users` | bool | `true` | Create an account on first sign-in. With `false`, only users already linked to this provider may sign in. |
+| `auto_create_users` | bool | `true` | Create an account on first sign-in. With `false`, only users already linked to this provider may sign in, plus accounts an admin created without a password under the same user name, which are linked at their first sign-in. See [Security](security.md#accounts-created-by-single-sign-on). |
 | `default_role` | `"viewer"`, `"operator"`, `"admin"` | `"viewer"` | Role for new users, and for users in no mapped group. |
 
 How roles work: as soon as `admin_groups` or `operator_groups` is non-empty, the provider decides the role at every sign-in (admin group, else operator group, else `default_role`), so removing someone from a group demotes them. With both lists empty, new users get `default_role` and an admin can change roles in Enif afterwards. Group names are compared exactly; GitLab sends group paths such as `ml-team/admins`.
 
-Accounts are linked to the provider by its subject id. A first sign-in never takes over an existing local account with the same name; it gets a free name like `alice-2`.
+Accounts are linked to the provider by its subject id. At a first sign-in, an account an admin created **without a password** under the same user name (ignoring case) and not yet linked is linked to the identity; this is how you pre-approve people with `auto_create_users = false`. An account that has a password is never taken over: with `auto_create_users = true` the new identity gets a free name like `alice-2` instead.
 
 Register `<public_url>/api/auth/oidc/callback` as the redirect URI at the provider. Without `public_url`, Enif builds the URL from the address the browser used.
 
@@ -278,13 +278,13 @@ External model APIs that Enif can route requests to, next to your own GPUs. Clie
 |---|---|---|---|
 | `name` | string | `""` | Unique name, used as the prefix in model names. The web UI allows letters, digits, `-`, `_` and `.`, up to 48 characters. |
 | `kind` | `"open_ai"`, `"anthropic"`, `"gemini"` | `"open_ai"` | Wire protocol. `open_ai` covers any `/chat/completions` API (OpenAI, OpenRouter, DeepSeek, Groq, Mistral, Together, Ollama and others). |
-| `base_url` | string | `"https://api.openai.com/v1"` | API base URL including the version path, for example `"https://openrouter.ai/api/v1"`, `"https://api.anthropic.com/v1"` or `"https://generativelanguage.googleapis.com/v1beta"`. |
+| `base_url` | string | official address for `kind` | API base URL including the version path, for example `"https://openrouter.ai/api/v1"`. Empty or left out uses `"https://api.openai.com/v1"`, `"https://api.anthropic.com/v1"` or `"https://generativelanguage.googleapis.com/v1beta"` depending on `kind`. |
 | `api_key` | string, **secret** | none | The provider's API key. |
 | `enabled` | bool | `true` | With `false` the provider's models are not offered or used. |
 | `models` | list of tables | `[]` | Models offered to clients (see below). |
 | `headers` | table of strings | `{}` | Extra HTTP headers sent with every request, for example attribution headers some gateways want. |
 
-**Always set `base_url` when you write a provider by hand.** The default is the OpenAI address regardless of `kind`; the web UI fills in the right address for each kind, but a hand-written `kind = "anthropic"` entry without `base_url` would send requests to OpenAI.
+A hand-written entry for OpenAI, Anthropic or Gemini itself can leave out `base_url`; set it for every other service (OpenRouter, Ollama, a self-hosted gateway).
 
 Each entry in `models` (`[[providers.models]]`):
 
@@ -296,7 +296,7 @@ Each entry in `models` (`[[providers.models]]`):
 | `cached_price_per_mtok` | float | input price | US dollars per million cached input tokens. |
 | `context_length` | integer | none | Context length shown to clients. |
 
-Listed models appear in `/v1/models` and get prices in the statistics. A request for `<provider>/<id>` also works for a model that is not listed, unless a local model has exactly that name.
+Listed models appear in `/v1/models` and get prices in the statistics. When `models` is not empty, only these models can be called: a request for `<provider>/<id>` with an unlisted id is not sent to the provider. When `models` is empty, any `<provider>/<id>` is passed through, unless a local model has exactly that name.
 
 ## [[presets]] (routing presets)
 
@@ -318,7 +318,7 @@ Each rule has `when` (the condition) and `targets` (its own fallback list). The 
 | `{ type = "long_context", min_tokens = 60000 }` | The prompt is estimated at `min_tokens` or more (about 4 characters per token). |
 | `{ type = "tools" }` | The request offers tools (function calling). |
 | `{ type = "images" }` | A message contains an image. |
-| `{ type = "reasoning" }` | The client asks for reasoning (Anthropic `thinking` or OpenAI `reasoning_effort`). |
+| `{ type = "reasoning" }` | The client asks for reasoning (Anthropic `thinking`, or OpenAI `reasoning_effort` with any value except `"none"`). |
 
 ```toml
 [[presets]]

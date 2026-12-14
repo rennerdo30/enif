@@ -42,13 +42,13 @@ x-api-key: enif_…
 | Key scope | `/v1` inference | Management API |
 |---|---|---|
 | Inference only | Yes | No |
-| Viewer | No (`403`) | Read-only |
+| Viewer | Only while `/v1` is open (`403` once it is protected) | Read-only |
 | Operator | Yes | Yes, operator actions |
 | Admin | Yes | Yes, everything |
 
 A key created by a user never grants more than that user's current role.
 
-**Placeholder keys do not work.** Even while `/v1` is open, Enif rejects any key it does not know with `401 Invalid or missing API key`. Leave the key out entirely on an open server, or, simpler, create an *Inference only* key and use it everywhere. Many SDKs refuse to start without a key, so in practice every client gets one.
+**Placeholder keys are fine on an open server.** Many SDKs refuse to start without a key. While `/v1` is open, Enif serves a request with a key it does not know (such as `sk-none` or `not-needed`) like a request without a key. Once `/v1` is protected, an unknown key gets `401 Invalid or missing API key`, so give each client a real *Inference only* key before you protect the server.
 
 Give each application its own key. The Statistics page groups requests by client: the account name, `key:<name>` for API keys, or the client's IP address for requests without a key.
 
@@ -275,12 +275,14 @@ Errors come back in the client's protocol: an OpenAI `error` object (`message`, 
 
 | Status | Typical cause |
 |---|---|
-| `401` | Missing, unknown or revoked key |
-| `403` | The key's scope may not run inference (Viewer key) |
+| `401` | Missing, unknown or revoked key (only once `/v1` is protected) |
+| `403` | The key's scope may not run inference (Viewer key, only once `/v1` is protected) |
 | `404` | Unknown model name, or not loaded with load-on-request off |
 | `429` | Too many requests waiting for a model swap |
 | `502` | A cluster worker or provider could not be reached |
 | `503` | Timed out waiting for a model load, the model failed to load, or no model is loaded for an empty model name |
+
+`429` and `503` are temporary. Enif sends `Retry-After: 5` with the ones it produces itself, which many SDKs honour when they retry.
 
 See [Scheduling and queueing](scheduling.md#what-clients-see) and [Troubleshooting](troubleshooting.md).
 

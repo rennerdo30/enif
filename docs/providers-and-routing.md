@@ -34,7 +34,7 @@ Later, **Choose models** on the provider's card changes the selection (it reload
 ### Names, addresses and keys
 
 - **Name** becomes the prefix of the provider's models: `openrouter` offers `openrouter/<model id>`. Names use letters, digits, `-`, `_` and `.`, up to 48 characters, and must be unique (ignoring case). They cannot contain `/`.
-- **API address** is the base URL including the version path. Enif appends the endpoint itself:
+- **API address** is the base URL including the version path. A provider without one (for example a hand-written `config.toml` entry without `base_url`) uses the official address for its kind: `https://api.openai.com/v1`, `https://api.anthropic.com/v1` or `https://generativelanguage.googleapis.com/v1beta`. Enif appends the endpoint itself:
 
   | API type | Requests go to | Key sent as |
   |---|---|---|
@@ -59,10 +59,12 @@ Only ticked models appear in `/v1/models` and in the target suggestions of the R
 
 Clients use `<provider>/<model id>` as the model name, for example `openrouter/meta-llama/llama-4-maverick` or `anthropic/claude-sonnet-4-5`. Everything after the first `/` is the provider's model id, so ids that contain slashes work.
 
-Two details of name resolution:
+Details of name resolution:
 
-- A name is treated as a provider model whenever the part before the first `/` is the name of an enabled provider, **even if that model is not ticked**. Ticking controls what is listed, not what can be called (see [Security notes](#security-notes)).
-- If a local model has exactly the same id (for example a local model named `openrouter/x`), the local model wins unless the provider lists that model.
+- The provider name before the first `/` is matched ignoring case; the model id after it must match a ticked model exactly.
+- **A provider with ticked models serves only those models.** `openrouter/<model>` for a model that is not ticked is not a provider model; Enif then looks the whole name up as a local or cluster model, which usually ends in `404 model_not_found`. This keeps clients from running paid models you did not choose.
+- **A provider with no models ticked passes any model through.** That suits Ollama or another self-hosted server whose models change often: every `<provider>/<model>` name is sent to it.
+- If a local model has exactly the same id (for example a local model named `ollama/x`), the local model wins unless the provider lists that model.
 
 If the part before the `/` matches no provider, the whole name is looked up as a local or cluster model.
 
@@ -194,14 +196,14 @@ Aliases let clients with hard-coded model names use your routing. A preset name 
 | the prompt is long | `long_context` with `min_tokens` | The estimated prompt length is at least `min_tokens` tokens (UI default 32,000). |
 | the request uses tools | `tools` | The request has a non-empty `tools` list. |
 | the request has images | `images` | Any message contains an image part. |
-| reasoning is requested | `reasoning` | The request contains `reasoning_effort` (OpenAI) or `thinking` with `type: "enabled"` (Anthropic). |
+| reasoning is requested | `reasoning` | The request contains `reasoning_effort` other than `"none"` (OpenAI) or `thinking` with `type: "enabled"` (Anthropic). |
 
 Exact semantics:
 
 - **Long prompt estimate.** Enif counts the characters (bytes of UTF-8 text) of all message contents, tool calls in earlier turns, and the `prompt`, `input` and `tools` fields, and divides by 4. Content parts that are not plain strings are counted as their JSON text, so base64 images count toward the estimate, and non-Latin text counts higher than its real token count. Treat `min_tokens` as a rough threshold and leave some margin below the context length of the default target.
 - **Tools.** Anthropic tool definitions without an `input_schema` (built-in server tools) are not carried over and do not count.
 - **Images.** Images inside Anthropic tool results are not carried over and do not count.
-- **Reasoning.** The presence of the `reasoning_effort` field is enough, whatever its value.
+- **Reasoning.** Any `reasoning_effort` value counts except `"none"` (which turns reasoning off) and `null`.
 
 Rules are checked on the request as Enif sees it in OpenAI format, so they behave the same for OpenAI and Anthropic clients.
 
@@ -266,6 +268,6 @@ In the request log, **Model** shows the target that actually answered (for examp
 
 ## Security notes
 
-- Anyone who may call `/v1` can use every enabled provider, and can call any model of that provider by name, not only the ticked ones. Provider usage is billed to your account. Require API keys for `/v1` (see [Security](security.md)) and pause providers you do not want to offer.
+- Anyone who may call `/v1` can use every enabled provider. For a provider with ticked models that means only those models; a provider with no models ticked passes any model name through, so tick models for every paid provider. Provider usage is billed to your account. Require API keys for `/v1` (see [Security](security.md)) and pause providers you do not want to offer.
 - Provider keys are stored in `config.toml`. Protect that file and its backups like the keys themselves.
 - Requests to providers leave your network. Do not route confidential prompts to a provider whose terms you have not accepted for that data.

@@ -118,9 +118,9 @@ enif serve [--host <HOST>] [--port <PORT>] [--cors <true|false>] [--api-key <KEY
 | `--api-key <KEY>` | `server.api_key` | none | Shared API key. While it is set, `/v1` requires a key, and this key also works for control commands with operator rights. Prefer named keys from `enif apikey create`. |
 | `--jit <true\|false>` | `server.jit_load` | `true` | Load a model automatically when a request names it. With `false`, requests only reach models that are already loaded. |
 | `--idle-ttl <SECONDS>` | `server.idle_ttl_secs` | `1800` | Unload a model after it has been idle this long. `0` never unloads. |
-| `--model <MODEL>` | - | none | Load this model at startup with its saved preset. Picks the first model, in id order, whose id equals the text (ignoring case) or contains it (case-sensitive), so give the full id when names overlap. Prints a warning and keeps running if nothing matches; exits with an error if the model is found but fails to load. |
+| `--model <MODEL>` | - | none | Load this model at startup with its saved preset. Matched like the `model` field of a `/v1` request: the exact id, the id or display name ignoring case, or a part of the id that matches exactly one model (see [Models](models.md#model-ids)). Prints a warning and keeps running if nothing matches, several models match, or the load fails. |
 
-The flags change the settings for this run only. They are not written to `config.toml` by themselves, but if an admin saves settings in the web UI while the server runs, the values currently in effect, including your flag values, are saved.
+The flags `--host`, `--port`, `--cors`, `--api-key`, `--jit` and `--idle-ttl` apply to this run only and are never written to `config.toml`. If an admin saves settings in the web UI while the server runs, a field that still holds its flag value is saved with the value from the file; a field someone changed after the start is saved as changed.
 
 At startup `serve` prints the hardware, the llama.cpp runtime it found, the number of local models and the URLs:
 
@@ -204,28 +204,27 @@ enif load <MODEL> [--gpu-layers <N>] [--ctx <TOKENS>] [--kv-quant <f16|q8-0|q4-0
           [--moe-direct-io <auto|on|off>]
 ```
 
-The CLI starts from the model's preset in **this machine's** `config.toml` (`[model_presets."<MODEL>"]`, else `[default_preset]`), applies the flags you give, and sends the whole preset with the request. Settings you do not pass keep the preset's value. The changes apply to this load only; they are not saved. Use the web UI's preset studio or [`enif tune --apply`](#enif-tune) to save settings.
+The CLI sends only the flags you give (as `overrides`, see [`POST /enif/models/load`](api.md#post-enifmodelsload)). The server applies them on top of the model's preset saved **on the server**, so settings you do not pass keep the server's saved values, also against a remote server. The changes apply to this load only; they are not saved. Use the web UI's preset studio or [`enif tune --apply`](#enif-tune) to save settings.
 
 | Flag | Preset field | Default | Meaning |
 |---|---|---|---|
-| `<MODEL>` | - | required | Model id. The server also accepts the display name or a part of the id that matches exactly one model, but see the note below. |
-| `--gpu-layers <N>` | `gpu_layers` | preset (all layers) | Number of layers on the GPU (`-ngl`). `0` runs on the CPU only. |
-| `--ctx <TOKENS>` | `context_length` | preset (`8192`) | Context length (`-c`). |
-| `--kv-quant <f16\|q8-0\|q4-0>` | `kv_cache_k`, `kv_cache_v` | preset (`f16`) | KV cache type for both keys and values. Note the hyphen: `q8-0`, not `q8_0`. |
-| `--no-flash-attention` | `flash_attention` | preset (on) | Turns flash attention off. |
-| `--moe-offload <auto\|off\|all-cpu\|first-n>` | `moe_offload` | preset (`auto`) | Where MoE expert weights live. `all-cpu` keeps all of them in system RAM (`-cmoe`), `first-n` the first N layers (`-ncmoe`). |
-| `--moe-cpu-layers <N>` | `moe_cpu_layers` | preset | Number of layers whose experts stay in RAM with `first-n`. |
-| `--moe-cache-mib <MIB>` | `moe_cache_mib` | preset (sized automatically) | GPU memory for caching experts that live in RAM. `0` turns the cache off. Only used while experts are offloaded to RAM. |
-| `--moe-cache-cpu-share <F>` | `moe_cache_cpu_share` | preset | Share of expert cache misses computed on the CPU instead of copied to the GPU. Clamped to `0.0`-`1.0`. |
-| `--moe-direct-io <auto\|on\|off>` | `moe_direct_io` | preset (`auto`) | Direct I/O streaming of experts from NVMe (`LLAMA_MOE_CACHE_DIRECT_IO`). |
+| `<MODEL>` | - | required | Model id. The server also accepts the display name or a part of the id that matches exactly one model, and uses that model's saved preset. |
+| `--gpu-layers <N>` | `gpu_layers` | saved preset | Number of layers on the GPU (`-ngl`). `0` runs on the CPU only. |
+| `--ctx <TOKENS>` | `context_length` | saved preset | Context length (`-c`). |
+| `--kv-quant <f16\|q8-0\|q4-0>` | `kv_cache_k`, `kv_cache_v` | saved preset | KV cache type for both keys and values. `q8_0` and `q4_0` (the `config.toml` spelling) are accepted too. |
+| `--no-flash-attention` | `flash_attention` | saved preset | Turns flash attention off. |
+| `--moe-offload <auto\|off\|all-cpu\|first-n>` | `moe_offload` | saved preset | Where MoE expert weights live. `all-cpu` keeps all of them in system RAM (`-cmoe`), `first-n` the first N layers (`-ncmoe`). The `config.toml` spellings `all_cpu` and `first_n_layers` (and `first_n`) are accepted too. |
+| `--moe-cpu-layers <N>` | `moe_cpu_layers` | saved preset | Number of layers whose experts stay in RAM with `first-n`. |
+| `--moe-cache-mib <MIB>` | `moe_cache_mib` | saved preset | GPU memory for caching experts that live in RAM. `0` turns the cache off. Only used while experts are offloaded to RAM. |
+| `--moe-cache-cpu-share <F>` | `moe_cache_cpu_share` | saved preset | Share of expert cache misses computed on the CPU instead of copied to the GPU. Clamped to `0.0`-`1.0`. |
+| `--moe-direct-io <auto\|on\|off>` | `moe_direct_io` | saved preset | Direct I/O streaming of experts from NVMe (`LLAMA_MOE_CACHE_DIRECT_IO`). |
 
-For what these settings do and when to change them, see [Load presets](presets.md) and [MoE models](moe.md). Fields without a flag (batch sizes, threads, parallel slots, speculative decoding, sampling, extra arguments and so on) come from the preset unchanged.
+For what these settings do and when to change them, see [Load presets](presets.md) and [MoE models](moe.md). Fields without a flag (batch sizes, threads, parallel slots, speculative decoding, sampling, extra arguments and so on) come from the server's saved preset unchanged.
 
 Things to know:
 
-- **Pass the full model id.** The CLI looks up the preset under the exact text you type. With a partial name the server still finds the model, but the CLI sends `[default_preset]` instead of the model's own preset.
-- **Against a remote server, the preset comes from your local config.** The CLI does not fetch the server's saved preset. If your machine has no preset for that model, the server loads it with your local `[default_preset]` (or the built-in defaults). For remote loads that should use the server's saved preset, use the web UI, or let the model load on demand with a request.
-- **Extra llama-server arguments** can only be changed by admins. If the server's saved preset has `extra_args` and yours differs, a non-admin key gets `403 Only admins may change extra llama-server arguments`.
+- **Partial names work.** The server resolves the name first and then uses the saved preset of the model it matched. A name that matches no model, or several, fails with a "No local model matches" error; use the full id then.
+- **Extra llama-server arguments** can only be changed by admins. `enif load` never sends them, so it keeps whatever the server's saved preset has.
 
 ```bash
 # Load with the saved preset
@@ -425,12 +424,14 @@ enif runtime install [--backend <auto|cuda|vulkan|rocm|metal|cpu>] [--build <TAG
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--backend <…>` | `auto` | Backend to install. `auto` uses the backend recommended for the detected hardware (see `enif hw`). |
-| `--build <TAG>` | `runtime_build` from `config.toml`, else the newest release | llama.cpp build to install, for example `b13171`. |
+| `--backend <…>` | `auto` | Backend to install. `auto` follows `backend_preference` from `config.toml`; when that is `auto` too, it uses the backend recommended for the detected hardware (see `enif hw`). |
+| `--build <TAG>` | `runtime_build` from `config.toml`, else the newest release | llama.cpp build to install, for example `b13171`. Also saves the tag as `runtime_build` (the pin), like the build field in the web UI. |
 
 Each build goes into its own folder, `<runtime_dir>/<backend>/<tag>/`. The new build becomes active only after `llama-server --version` runs successfully; if it cannot start on this system (for example because the system C library is too old), the previously active build stays active and the command fails with the reason. The build that was active before is kept for rollback; older builds are removed.
 
 Models that are already loaded keep running on the build they started with. Unload and reload them, or restart `enif serve`, to switch them over.
+
+On Linux x86_64, some llama.cpp releases have no CUDA build. `--backend cuda` then installs the release's Vulkan build (it runs on NVIDIA GPUs too) into `<runtime_dir>/vulkan/<tag>/`, logs a warning, and reports the runtime as Vulkan.
 
 ```bash
 enif runtime install
@@ -438,7 +439,7 @@ enif runtime install --backend vulkan
 enif runtime install --backend cuda --build b13171
 ```
 
-To pin a build for the web UI's install button as well, set `runtime_build` in [`config.toml`](configuration.md#top-level-settings).
+`--build` pins the build: the command saves it as `runtime_build` in [`config.toml`](configuration.md#top-level-settings) and prints `Pinned build <tag>`. Later installs without `--build`, and the web UI's install button, then install that build until you change or clear the pin. A server that is already running reads the pin only after a restart.
 
 ### enif runtime rollback
 
@@ -450,13 +451,13 @@ enif runtime rollback [--backend <auto|cuda|vulkan|rocm|metal|cpu>]
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--backend <…>` | `auto` | Backend whose build to roll back. `auto` uses the recommended backend for this hardware. |
+| `--backend <…>` | `auto` | Backend whose build to roll back. `auto` follows `backend_preference` from `config.toml`, else the recommended backend for this hardware. |
 
-Restart `enif serve` afterwards so every model runs on the restored build.
+The command prints `Active <backend> runtime is now <tag>. Models loaded from now on use it; loaded models keep their build until they reload.` Unload and reload loaded models (or restart `enif serve`) to move them to the restored build.
 
 ## enif user
 
-Manages the accounts that sign in to the web UI and management API. The commands edit `auth.json` in the data directory directly, so they also work when the server is stopped or the web UI is unreachable. A running server notices the change within about two seconds. Run them as the user that owns the data directory, with the same `ENIF_HOME` as the server.
+Manages the accounts that sign in to the web UI and management API. The commands edit `auth.json` in the data directory directly, so they also work when the server is stopped or the web UI is unreachable. A running server notices the change within about two seconds. Run them with the same `ENIF_HOME` as the server, preferably as the user that owns the data directory. Running them as root on a system install is safe too: a rewritten `auth.json` keeps the owner of the previous file (or of its folder), so the service can still read it.
 
 Roles: `viewer` (read-only), `operator` (also loads models, downloads and inference) and `admin` (everything, including settings, users and keys). Role names are case-insensitive. See [Security](security.md) for the full permission list.
 
@@ -559,7 +560,7 @@ Manages API keys. Clients send a key as `Authorization: Bearer enif_…` or `x-a
 | Scope | Allows |
 |---|---|
 | `inference` | Only the `/v1` API (chat, completions, embeddings, messages). Use it for applications. |
-| `viewer` | `/v1` is not allowed; read-only management access (status, models, logs). |
+| `viewer` | Read-only management access (status, models, logs). `/v1` only while it is open to everyone. |
 | `operator` | `/v1` plus loading, unloading, downloads, presets and auto-tune. |
 | `admin` | Everything, including settings, users and keys. |
 
@@ -602,7 +603,7 @@ enif apikey create migration --scope admin --expires-days 7
 
 ### enif apikey revoke
 
-Deletes a key by id or by name. If several keys have the same name, the first one listed is revoked; use the id to be precise.
+Deletes a key by id or by name. Names need not be unique: if several keys have the name you give, the command revokes nothing and fails with ``<n> keys are named '<name>'; revoke one by its id (see `enif apikey list`)``.
 
 ```text
 enif apikey revoke <ID-OR-NAME>
@@ -681,7 +682,7 @@ enif service status [--user]
 |---|---|---|
 | `--user` | off | Linux: show the per-user service. |
 
-On Linux the command exits `0` whenever `systemctl` could be run, even if the service is stopped; read the output, or use `systemctl is-active enif` in scripts.
+On Linux the command exits with code `1` and the message `the Enif service is not running` when `systemctl status` reports the service as not running, so scripts can check the exit code.
 
 ## Data directory and ENIF_HOME
 

@@ -172,7 +172,7 @@ More slots give more throughput when several clients use the same model, at the 
 
 Clients of `/v1/messages` get the same status codes in the Anthropic error format (`rate_limit_error` for 429, `overloaded_error` for 503, `not_found_error` for 404).
 
-Enif does not retry these for the client, except that a [routing preset](providers-and-routing.md#routing-presets) moves on to its next target. Clients that retry on `429` and `503` ride out short bursts on their own. If you see many `429`s, raise **Max queued requests** or add capacity; if you see `503` timeouts on cold loads, raise **Queue timeout**.
+Enif does not retry these for the client, except that a [routing preset](providers-and-routing.md#routing-presets) moves on to its next target. Every `429` and `503` in this table carries `Retry-After: 5`, and clients that retry on these statuses (many SDKs do) ride out short bursts on their own. If you see many `429`s, raise **Max queued requests** or add capacity; if you see `503` timeouts on cold loads, raise **Queue timeout**.
 
 ### Queue time in logs and statistics
 
