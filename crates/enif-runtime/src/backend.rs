@@ -388,7 +388,9 @@ impl InferenceBackend for LlamaServerBackend {
                 args.push(n.to_string());
             }
         }
+        let mut moe_cache_or_pin_active = false;
         if plan.action.is_offloading() && plan.cache_mib > 0 {
+            moe_cache_or_pin_active = true;
             args.push("--moe-cache-mib".to_string());
             args.push(plan.cache_mib.to_string());
             if plan.cpu_share > 0.001 {
@@ -414,6 +416,7 @@ impl InferenceBackend for LlamaServerBackend {
                     args.push(path.to_string_lossy().to_string());
                 }
                 if wants_pin {
+                    moe_cache_or_pin_active = true;
                     if !has_flag(&preset.extra_args, "--moe-pin-mib") {
                         args.push("--moe-pin-mib".to_string());
                         args.push(plan.pin_mib.to_string());
@@ -438,6 +441,16 @@ impl InferenceBackend for LlamaServerBackend {
                     }
                 }
             }
+        }
+        // On ARM64 / Apple Silicon Metal, llama.cpp automatically repacks host MoE experts into
+        // `CPU_REPACK` buffers unless `--no-repack` is passed, which silently disables the MoE
+        // GPU cache, hot-expert pinning, and Direct I/O while burning ~100s repacking into swap.
+        if moe_cache_or_pin_active
+            && (self.backend == BackendPreference::Metal || cfg!(target_arch = "aarch64"))
+            && !has_flag(&preset.extra_args, "--no-repack")
+            && !has_flag(&preset.extra_args, "-nr")
+        {
+            args.push("--no-repack".to_string());
         }
         if let Some(dio_val) = plan.direct_io.env_value() {
             env.push(("LLAMA_MOE_CACHE_DIRECT_IO".to_string(), dio_val.to_string()));
@@ -759,6 +772,14 @@ mod tests {
                 .any(|w| w == ["--moe-pin", expected_path.as_str()])
         );
         assert!(!saved_spec.notes.contains(&LaunchNote::MoePinWarmup));
+
+        // 4. Apple Silicon Metal adds `--no-repack` when MoE cache or pinning is active so ARM64
+        // `CPU_REPACK` does not silently disable the GPU MoE cache / pinning.
+        let metal = LlamaServerBackend::new(BackendPreference::Metal)
+            .with_capabilities(RuntimeCapabilities { moe_pin: true })
+            .with_expert_stats_dir(dir.clone());
+        let metal_spec = metal.build_launch_spec(&model, &preset, 49152, 24 * GIB, 32 * GIB);
+        assert!(metal_spec.args.iter().any(|a| a == "--no-repack"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

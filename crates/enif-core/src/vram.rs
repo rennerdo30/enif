@@ -476,10 +476,11 @@ pub fn resolve_moe_plan(
     };
 
     // High-expert-count MoEs (>=64 experts) with a cache smaller than ~40% of offloaded experts
-    // thrash PCIe uploads when cpu_share is 0 on non-CUDA backends. Defaulting to 0.95 routes
-    // most misses to CPU while keeping the hottest working set resident in VRAM. CUDA stays at
-    // 0.0 by default so CUDA in-graph cache fill stays active.
-    let auto_cpu_share = if backend != BackendPreference::Cuda
+    // thrash PCIe uploads when cpu_share is 0 on discrete non-CUDA backends (Vulkan/ROCm).
+    // Defaulting to 0.95 routes most misses to CPU while keeping the hottest working set in VRAM.
+    // CUDA stays at 0.0 so in-graph fills remain active; Metal (Apple Silicon unified memory) has
+    // zero PCIe copy overhead and runs uploaded experts faster on GPU at 0.0.
+    let auto_cpu_share = if !matches!(backend, BackendPreference::Cuda | BackendPreference::Metal)
         && metadata.and_then(|m| m.expert_count).unwrap_or(0) >= 64
         && host_expert_bytes > 0
         && u64::from(cache_mib).saturating_mul(MIB).saturating_mul(5)
@@ -887,5 +888,14 @@ mod tests {
             BackendPreference::Cuda,
         );
         assert_eq!(cuda_plan.cpu_share, 0.0);
+        let metal_plan = resolve_moe_plan(
+            45 * gib,
+            Some(&meta),
+            &cache_preset,
+            24 * gib,
+            32 * gib,
+            BackendPreference::Metal,
+        );
+        assert_eq!(metal_plan.cpu_share, 0.0);
     }
 }

@@ -43,10 +43,10 @@ Also: a **browser management UI** with the same views for headless servers; Open
 - **Smart request queue:** When a requested model doesn't fit next to the loaded ones (slot count and estimated VRAM), requests wait instead of failing. Busy models finish their running requests before they're swapped out, every request waiting for a model runs in the same load, concurrent requests share one load, and the oldest request decides the next swap so no model starves.
 - **Cluster mode for several GPU servers:** One Enif server load-balances `/v1` across others. Each request goes to the server that already has the model loaded or can load it with the least waiting; a busy model gets a second copy on a server with free GPU memory, failed servers are skipped, and `/v1/models` lists every server's models. Add nodes and watch their GPUs, loaded models and requests on the web UI's Cluster page ([guide](docs/cluster.md)).
 - **Providers and routing presets:** Use OpenAI-compatible, Anthropic and Gemini APIs next to your local models, and define model names such as `coder` that try local models first and fall back to the cloud, with rules for long prompts, tools, images and reasoning. Streams, tools and usage are translated between protocols, and `/v1/messages` serves coding agents that speak the Anthropic API ([guide](docs/providers-and-routing.md)).
-- **Usage statistics:** Requests, tokens, prompt cache hits, latency percentiles, generation and prefill speed, failures and cost over up to 90 days, by model, client, server and preset.
+- **Usage & GPU statistics:** Requests, tokens, prompt cache hits, latency percentiles, generation and prefill speed, failures and cost over up to 90 days—by model, client, server and preset—plus continuous per-GPU utilization, VRAM, temperature and power history over time.
 - **Web UI and multi-user access:** Manage a headless server from the browser: dashboard, cluster nodes, models, Hugging Face downloads, runtime install, load presets, playground, settings. Local accounts, OpenID Connect single sign-on (GitLab, Keycloak, Authentik, Entra ID, Google) with group-to-role mapping, reverse-proxy authentication, viewer/operator/admin roles and scoped API keys.
-- **Hardware-native runtimes:** Auto-detects discrete & integrated GPUs, live VRAM/RAM usage, and installs the matching official `llama.cpp` prebuilt binary (CUDA, Vulkan, ROCm, Metal, CPU) or lets you point to any custom `llama-server` executable.
-- **Oversized MoE hosting:** Parses GGUF Mixture-of-Experts metadata (`expert_count`, `expert_used_count`, `expert_feed_forward_length`, `leading_dense_block_count`, `attention.{key,value}_length`) to automatically configure `-ncmoe` / `-cmoe`, `--moe-cache-mib`, `--moe-cache-cpu-share`, and `LLAMA_MOE_CACHE_DIRECT_IO` NVMe streaming when a model exceeds VRAM or host RAM.
+- **Hardware-native runtimes:** Auto-detects discrete & integrated GPUs (live load, VRAM, temperature, power, clocks, PCIe link, driver and VBIOS/firmware), installs matching official `llama.cpp` prebuilt binaries (CUDA, Vulkan, ROCm, Metal, CPU), or points to custom builds (including the `rennerdo30/llama.cpp` `enif` fork with automatic capability detection).
+- **Oversized MoE hosting & auto-tune:** Parses GGUF Mixture-of-Experts metadata (`expert_count`, `expert_used_count`, `expert_feed_forward_length`, `leading_dense_block_count`, `attention.{key,value}_length`) to automatically configure `-ncmoe` / `-cmoe`, `--moe-cache-mib`, `--moe-cache-cpu-share`, `--moe-pin-mib` / `--moe-expert-stats` hot-expert pinning, `--no-repack` on Apple Silicon/ARM64, and `LLAMA_MOE_CACHE_DIRECT_IO` NVMe streaming—plus `enif tune` to benchmark and apply the fastest settings per model.
 - **Zero lock-in GGUF library:** Link any existing folder of `.gguf` files, import individual files, or pull straight from Hugging Face Hub with pre-download VRAM fit estimates and SHA-256 verification.
 - **CLI parity:** Run headless servers, inspect hardware, search/pull models, manage loaded slots, accounts, API keys and the background service (systemd or launchd) from any terminal with `enif`.
 
@@ -90,18 +90,102 @@ enif service install --host 0.0.0.0 --port 1234
 enif --server-url http://gpu-server:1234 --api-key enif_… ps
 ```
 
-## Benchmarks: Oversized MoE Models on a 16 GiB GPU
+## Benchmarks
 
-All three models below **exceed 16 GiB VRAM** (spanning **1.24× to 3.65× VRAM** and pushing past free host RAM into NVMe Direct I/O). Measured on **AMD Radeon RX 9070 XT (16 GiB, `Vulkan0`) + AMD Ryzen 9 9950X3D2 + 64 GiB DDR5** with `llama.cpp b13070` (`-fa on -c 4096 --temp 0 --seed 42`, single stream).
+### Apple M6 Mac Mini (32 GB Unified Memory · Metal 4)
+
+Measured on a quiet **Mac mini (`Mac18,5`, Apple M6 12-core CPU / 12-core GPU, 32 GB Unified Memory, `25,559 MiB` Metal working set)** running Enif (`2d42a2b`) and the `rennerdo30/llama.cpp` `enif` fork (`8430853`, Metal 4 + Accelerate + ARM SME). All runs greedy (`--temp 0 --seed 42`, `-fa on`, single stream `-np 1`, 192 output tokens).
+
+![Enif Hosting Features on Apple M6 Mac Mini](docs/benchmarks/mac-mini-features.svg)
+
+![Oversized MoE Strategies on Apple M6 Mac Mini](docs/benchmarks/mac-mini-moe-oversized.svg)
+
+<details>
+<summary>Full Apple M6 Mac Mini benchmark tables (Auto-Tune, KV quant, Prompt cache, MTP &amp; 80B MoE)</summary>
+
+#### 1. Auto-Tune (`enif tune`) End-to-End — `Qwen3.5-35B-A3B-UD-Q4_K_M` (`21.07 GiB` · 256×8 hybrid MoE)
+
+Enif probed `capabilities.moe_pin: true` and ran 8 trials automatically across micro-batch sizes, `-ncmoe` layer counts, dynamic expert cache (`cpu 95%`), and hot-expert pinning (with ~18.2 GiB free unified VRAM reported):
+
+| Trial | Settings | Prompt (`pp`) | Reply (`tg`) | Winner |
+|---:|---|---:|---:|---|
+| 1 | `ub 512`, `-ncmoe 13`, cache off | 279 tok/s | 38.8 tok/s | Baseline |
+| 2 | `ub 2048`, `-ncmoe 12`, cache off | 278 tok/s | 39.2 tok/s | |
+| 3 | `ub 4096`, `-ncmoe 12`, cache off | 269 tok/s | 39.1 tok/s | |
+| **4** | **`ub 2048`, `-ncmoe 10`, cache off** | **310 tok/s (+11%)** | **39.8 tok/s (+3%)** | **Best overall & fastest prompts** |
+| 5 | `ub 2048`, `-ncmoe 14`, cache off | 245 tok/s | 38.2 tok/s | |
+| 6 | `ub 2048`, `-ncmoe 16`, cache off | 218 tok/s | 37.7 tok/s | |
+| **7** | **`ub 2048`, `-ncmoe 10`, cache 512 MiB** | **304 tok/s (+9%)** | **40.0 tok/s (+3%)** | **Fastest replies** |
+
+#### 2. KV Cache Quantization — `Qwen3.5-35B-A3B` (`-ngl 999 -c 32768 -ub 2048`)
+
+| KV Type | KV Buffer | Context Total (KV + recurrent) | Load | Prefill (`pp`) | Decode (`tg`) |
+|---|---:|---:|---:|---:|---:|
+| `f16` | 640.0 MiB | 702 MiB | 2.05 s | 1,031.2 tok/s | **46.05 tok/s** |
+| `q8_0` | 340.0 MiB (**-47%**) | 405 MiB | 1.53 s | 1,017.1 tok/s | 45.74 tok/s |
+| **`q4_0`** | **180.0 MiB (-72%)** | **245 MiB** | **1.28 s** | **1,035.1 tok/s** | 45.66 tok/s |
+
+#### 3. Prompt Cache Reuse — `Qwen3.5-35B-A3B` (`2,943`-token system prefix, `--ctx-checkpoints 64`)
+
+| Turn | Evaluated (`prompt_n`) | Reused (`cache_n`) | Prompt Eval | TTFT Speedup | Decode (`tg`) |
+|---|---:|---:|---:|---:|---:|
+| Cold (`cache_prompt=false`) | 2,943 | 0 | 3,170.5 ms | 1.0× | 45.13 tok/s |
+| **Follow-up turn (new user msg)** | **24** | **2,918** | **161.9 ms** | **19.6×** | **45.07 tok/s** |
+| Same prefix (`cache_prompt=true`) | 4 | 2,939 | 43.5 ms | 72.9× | 44.91 tok/s |
+
+#### 4. Speculative Decoding (Built-in MTP) — `Qwen3.5-35B-A3B` (`-ngl 999 -c 16384 -ub 2048`)
+
+| Config | Flags | Draft Acceptance | Prefill (`pp`) | Decode (`tg`) | Speedup |
+|---|---|---:|---:|---:|---:|
+| MTP Off | *(none)* | — | 1,019.0 tok/s | 46.09 tok/s | 1.00× |
+| MTP Tuned | `--spec-type draft-mtp --spec-draft-n-max 2 --spec-draft-p-min 0.7` | 94.9% (`112/118`) | 907.6 tok/s | 61.70 tok/s | 1.34× |
+| **MTP Default** | **`--spec-type draft-mtp`** | **83.4% (`136/163`)** | **851.0 tok/s** | **69.05 tok/s** | **1.50×** |
+
+#### 5. Oversized 80B MoE — `Qwen3-Coder-Next-Q4_K_M` (`45.20 GiB` · 1.41× total RAM · 48L · 512×10 MoE · `-c 4096 -ub 2048`)
+
+All active cache/pin rows pass `--no-repack` (`-nr`, now automatic in Enif on Apple Silicon/ARM64 whenever MoE cache or pinning is active).
+
+| Strategy | Key Flags / Env | Load | Prefill (`pp`, best) | Decode (`tg`, Turn 1 → Turn 2) |
+|---|---|---:|---:|---:|
+| Without `-nr` *(ARM64 repack bug)* | `-cmoe --moe-cache-mib 8192` | 107.9 s | 10.4 tok/s | 4.28 → 6.01 tok/s |
+| Static layers `-ncmoe 34` | `-nr -ncmoe 34` (14L GPU) | 15.8 s | 21.1 tok/s | 6.25 → 6.29 tok/s |
+| Static layers `-ncmoe 38` | `-nr -ncmoe 38` (10L GPU) | 18.9 s | 21.7 tok/s | 7.81 → 7.17 tok/s |
+| Baseline `-cmoe` | `-nr -cmoe` (cache 0) | 16.3 s | 25.4 tok/s | 10.60 → 9.07 tok/s |
+| Direct I/O OFF (`mmap`) | `LLAMA_MOE_CACHE_DIRECT_IO=0` + LRU 8 GiB (`cs 0.95`) | 17.9 s | 28.6 tok/s | 5.48 → 8.86 tok/s |
+| Direct I/O ON (NVMe) | `LLAMA_MOE_CACHE_DIRECT_IO=1` + LRU 8 GiB (`cs 0.95`) | **15.6 s** | 91.9 tok/s | 6.01 → 11.60 tok/s |
+| Dynamic LRU 8 GiB (`cs 0.95`) | `-nr -cmoe --moe-cache-mib 8192 --moe-cache-cpu-share 0.95` | 16.1 s | 92.1 tok/s | 6.03 → 11.55 tok/s |
+| **Hybrid Pin 6 GiB + LRU 2 GiB (`cs 0.0`)** | **`--moe-pin <stats> --moe-pin-mib 6144 --moe-cache-mib 2048`** | **16.6 s** | **96.0 tok/s** | **15.28 → 15.53 tok/s** |
+| **Dynamic LRU 8 GiB (`cs 0.0`)** | **`-nr -cmoe --moe-cache-mib 8192 --moe-cache-cpu-share 0.0`** | **16.1 s** | **90.5 tok/s** | **15.51 → 16.53 tok/s** |
+| **Online Warmup Pin 8 GiB** | **`-nr -cmoe --moe-pin-mib 8192 --moe-pin-warmup 256`** | **18.4 s** | **63.7 tok/s** | **10.46 → 18.81 tok/s** |
+| **Static Hot-Expert Pin 8 GiB** | **`-nr -cmoe --moe-pin <stats> --moe-pin-mib 8192`** | **18.6 s** | **88.1 tok/s** | **6.87 → 18.85 tok/s** |
+
+</details>
+
+---
+
+### Desktop 16 GiB GPU (`AMD Radeon RX 9070 XT` · Vulkan0)
+
+Measured on **AMD Radeon RX 9070 XT (16 GiB, `Vulkan0`) + AMD Ryzen 9 9950X3D2 + 64 GiB DDR5** (`-fa on -c 4096 --temp 0 --seed 42`, single stream). All three models **exceed 16 GiB VRAM** (**1.24× to 3.65× VRAM**).
 
 ![Oversized MoE Inference Benchmarks on a 16 GiB GPU](docs/benchmarks/moe-oversized-comparison.svg)
 
 ![Static Layer Pinning (-ncmoe) Scaling on Qwen4-35B-A3B](docs/benchmarks/moe-ncmoe-scaling.svg)
 
 <details>
-<summary>Full benchmark tables</summary>
+<summary>Full 16 GiB GPU benchmark tables (including hot-expert pinning &amp; cpu-share 0.95)</summary>
 
-#### 1. `Qwen4-35B-A3B` (`UD-IQ1_S` · **19.8 GiB** · 1.24× VRAM · 41L · 256×8 MoE)
+#### 1. `Qwen3-Coder-Next` (`Q4_K_M` · **45.2 GiB** · 2.82× VRAM · 48L · 512×10 MoE) — `enif` Fork Hot-Expert Pinning &amp; `cpu-share` (`-cmoe`, 8 GiB VRAM budget, held-out Prompt A 459 tok / Prompt B 251 tok)
+
+| Configuration | Prompt A `pp` | Prompt A `tg` | Prompt B `pp` | Prompt B `tg` | Notes |
+|---|---:|---:|---:|---:|---|
+| Baseline (`-cmoe`, cache 0) | 4.85 tok/s | 5.81 tok/s | 4.89 tok/s | 9.15 tok/s | All experts on CPU |
+| LRU 8 GiB (`cpu-share 0.0`) | 5.60 tok/s | 2.69 tok/s | 5.32 tok/s | 3.14 tok/s | PCIe miss-upload thrashing on 512 experts |
+| Hybrid 2 GiB LRU + 6 GiB Pin (`cs 0.0`) | 6.07 tok/s | 4.35 tok/s | 9.20 tok/s | 4.87 tok/s | +55–62% decode vs LRU (`cs 0.0`) |
+| **Pin 8 GiB Static (`--moe-pin`, zero-sync)** | **6.46 tok/s** | **6.40 tok/s** | **16.12 tok/s** | **9.11 tok/s** | +138–190% decode vs LRU (`cs 0.0`), 98 vs 146 graph splits |
+| Pin 8 GiB Online Warmup (`--moe-pin-warmup 256`) | 5.33 tok/s | 3.21 tok/s* | 7.73 tok/s | 8.99 tok/s | *Includes one-time 8 GiB preload; Prompt B matches static |
+| **LRU 8 GiB (`cpu-share 0.95`)** | **5.31 tok/s** | **8.69 tok/s** | **24.94 tok/s** | **14.63 tok/s** | Adaptive cache + 95% misses on CPU (Enif Auto on Vulkan) |
+
+#### 2. `Qwen4-35B-A3B` (`UD-IQ1_S` · **19.8 GiB** · 1.24× VRAM · 41L · 256×8 MoE · `llama.cpp b13070`)
 
 | Strategy | Load | Prefill (`pp`) | Decode (`tg`) |
 |---|---:|---:|---:|
@@ -113,17 +197,17 @@ All three models below **exceed 16 GiB VRAM** (spanning **1.24× to 3.65× VRAM*
 | `-ncmoe 16` (cache `0`, 25L GPU) | 3.1 s | 109.26 tok/s | 62.01 tok/s |
 | **`-ncmoe 14` + `--moe-cache-mib 1024` (27L GPU)** | **3.4 s** | **126.94 tok/s** | **65.16 tok/s** |
 
-#### 2. `Qwen3-Coder-Next` (`Q4_K_M` · **45.2 GiB** · 2.82× VRAM · 48L · 512×10 MoE)
+#### 3. `Qwen3-Coder-Next` (`Q4_K_M` · **45.2 GiB** · `-ncmoe` vs `-ngl` · `llama.cpp b13070`)
 
 | Strategy | Load | Prefill (`pp`) | Decode (`tg`) |
 |---|---:|---:|---:|
 | Naive layer offload (`-ngl 12`) | 65.8 s | 1.66 tok/s | 6.29 tok/s |
 | `-cmoe` (cache `0`) | 41.4 s | 1.89 tok/s | 8.04 tok/s |
-| `-cmoe` + `--moe-cache-mib 4096` | 48.8 s | 2.64 tok/s | 1.59 tok/s |
-| `-ncmoe 37` + `--moe-cache-mib 1024` | 67.7 s | **3.22 tok/s** | 1.21 tok/s |
+| `-cmoe` + `--moe-cache-mib 4096` (`cs 0.0`) | 48.8 s | 2.64 tok/s | 1.59 tok/s |
+| `-ncmoe 37` + `--moe-cache-mib 1024` (`cs 0.0`) | 67.7 s | **3.22 tok/s** | 1.21 tok/s |
 | **`-ncmoe 36` (cache `0`, 12L GPU)** | **68.4 s** | 1.62 tok/s | **8.44 tok/s** |
 
-#### 3. `gpt-oss-120b` (`Q4_K_M` · **58.5 GiB** · 3.65× VRAM · 36L · 128×4 MoE · >free RAM)
+#### 4. `gpt-oss-120b` (`Q4_K_M` · **58.5 GiB** · 3.65× VRAM · 36L · 128×4 MoE · >free RAM · `llama.cpp b13070`)
 
 | Strategy | Load | Prefill (`pp`) | Decode (`tg`) |
 |---|---:|---:|---:|
@@ -137,9 +221,12 @@ All three models below **exceed 16 GiB VRAM** (spanning **1.24× to 3.65× VRAM*
 
 ### Key Takeaways (Why Enif's `Auto` Planner Works This Way)
 
-- **Pinning whole MoE layers statically (`-ncmoe`) dominates when experts fit in RAM:** Keeping 25–27 layers of `Qwen4-35B-A3B` in 16 GiB VRAM reaches **65.2 tok/s** (**+57% decode / +40% prefill** over naive `-ngl 26`). On 45.2 GiB `Qwen3-Coder-Next`, `-ncmoe 36` hits **8.44 tok/s** (**+34%** over naive `-ngl 12`).
-- **Avoid tiny VRAM expert caches on 256–512 expert models:** On `Qwen3-Coder-Next` (512×10 experts), a 1–4 GiB GPU cache holds too small a slice of active experts—decode drops from **8.44 → 1.21 tok/s** due to per-token cache-miss uploads, whereas evaluating offloaded layers directly on the CPU (`--moe-cache-mib 0`) avoids thrashing. Enif's `Auto` mode defaults to static `-ncmoe` (`cache 0`) for RAM-resident MoEs and reserves `--moe-cache-mib` for explicit tuning or full `-cmoe` NVMe streaming.
-- **Direct I/O vs mmap when models spill past RAM:** On 58.5 GiB `gpt-oss-120b` (>free RAM), `LLAMA_MOE_CACHE_DIRECT_IO=1` speeds up parallel prefill by **+67%** (`1.32` vs `0.79 tok/s`), while `mmap` (`DIRECT_IO=0`) keeps hot pages in OS RAM for **+45%** faster decode (`1.76` vs `1.21 tok/s`). Both modes are one click away in Enif's Load Preset Studio and `enif load --moe-direct-io`.
+- **Discrete PCIe GPUs vs Apple Silicon Unified Memory need different MoE cache defaults:**
+  - On **discrete PCIe GPUs (Vulkan/ROCm)**, uploading every cache miss over PCIe thrashes 256–512-expert MoEs (`2.69 tok/s` at `cpu-share 0.0` vs **`14.63 tok/s`** at `cpu-share 0.95`). Enif's `Auto` planner uses static `-ncmoe` when ≥20% of MoE layers fit in VRAM, and automatically sets `--moe-cache-cpu-share 0.95` when a small dynamic cache (<40% of offloaded experts) runs on discrete non-CUDA GPUs (CUDA stays at `0.0` so in-graph fills remain active).
+  - On **Apple Silicon (Metal Unified Memory)**, there is no PCIe copy penalty: `cpu-share 0.0` beats `0.95` by **+43% warmed / 2.57× on Turn 1** (`15.5–16.5 tok/s` vs `6.0–11.6 tok/s`), and Enif automatically passes `--no-repack` (`-nr`) whenever MoE cache or pinning is active on ARM64/Metal so `CPU_REPACK` never silently disables the GPU cache (**7.3× faster load, 6.8× faster prefill, 2.8× faster decode**).
+- **Hot-expert pinning (`--moe-pin-mib`) shines on skewed MoE routing:** On 80B `Qwen3-Coder-Next`, both static profiling (`--moe-pin`) and zero-setup online warmup (`--moe-pin-warmup 256`) reach **`18.85 tok/s`** on Apple M6 (**+78% over `-cmoe`, 2.4–3.0× over `-ncmoe`**) and **+138–190%** over `cpu-share 0.0` LRU on Vulkan. Enif automatically probes `llama-server --help` and uses pinning only when supported.
+- **KV quant, Prompt Cache & MTP deliver massive free wins:** On Apple M6 `Qwen3.5-35B-A3B`, `q4_0` KV cuts 32K context memory by **-72%** with <1% speed change, Enif's automatic `--ctx-checkpoints 64` delivers **19.6× faster TTFT** on multi-turn hybrid conversations, and built-in `draft-mtp` boosts decode by **+50%** (`46.1 → 69.1 tok/s`).
+- **NVMe Direct I/O when models exceed system RAM:** On Apple M6 (`45.2 GiB` on `32 GB` RAM), `LLAMA_MOE_CACHE_DIRECT_IO=1` speeds up prefill by **3.2–6.5×** (`14.1 → 91.9 tok/s`) and decode by **+31%** (`8.86 → 11.60 tok/s`). On `58.5 GiB` `gpt-oss-120b` on desktop Vulkan, Direct I/O speeds up prefill by **+67%** while `mmap` keeps hot pages in OS RAM for **+45%** faster decode. Both modes are one click away in Enif's Load Preset Studio and `enif load --moe-direct-io`.
 
 ## Workspace Layout
 

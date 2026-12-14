@@ -733,9 +733,11 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
                     );
                 } else {
                     ui.label(
-                        eframe::egui::RichText::new("auto (95% small non-CUDA)")
-                            .font(regular_font(type_scale::LABEL))
-                            .color(pal.text_3),
+                        eframe::egui::RichText::new(
+                            "auto (95% discrete Vulkan/ROCm, 0% CUDA/Metal)",
+                        )
+                        .font(regular_font(type_scale::LABEL))
+                        .color(pal.text_3),
                     );
                 }
             }),

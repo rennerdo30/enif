@@ -618,7 +618,7 @@ const en = {
   'preset.repeatPenalty': 'repeat',
   'preset.moeCache': 'MoE VRAM cache (MiB)',
   'preset.moeCpuShare': 'CPU miss share',
-  'preset.moeCpuShareHint': 'Auto uses 95 % for small caches on large non-CUDA MoEs to avoid PCIe thrashing.',
+  'preset.moeCpuShareHint': 'Auto uses 95 % for small caches on discrete non-CUDA GPUs (Vulkan/ROCm); CUDA and Metal stay at 0 %.',
   'preset.moePin': 'MoE hot-expert pin (MiB)',
   'preset.moePinHint': 'Permanently pin the busiest offloaded experts in VRAM (Enif llama.cpp fork).',
   'preset.moePinUnsupported': 'Needs the Enif llama.cpp fork (--moe-pin-mib); ignored on official builds.',

@@ -241,7 +241,7 @@ The full explanation of each field, with advice on when to change it, is in [Loa
 | `moe_offload` | `"auto"`, `"off"`, `"all_cpu"`, `"first_n_layers"` | `"auto"` | `-cmoe` / `-ncmoe` | Where MoE expert weights live. Note the spelling differs from the CLI flag values. |
 | `moe_cpu_layers` | integer | none | `-ncmoe N` | Layers whose experts stay in system RAM with `first_n_layers`. |
 | `moe_cache_mib` | integer | none (sized automatically) | `--moe-cache-mib` | GPU memory for caching experts held in RAM; `0` turns it off. |
-| `moe_cache_cpu_share` | float `0.0`-`1.0` | none (auto) | `--moe-cache-cpu-share` | Share of expert cache misses computed on the CPU. Auto picks `0.95` for small caches on large non-CUDA MoEs, `0.0` otherwise. |
+| `moe_cache_cpu_share` | float `0.0`-`1.0` | none (auto) | `--moe-cache-cpu-share` | Share of expert cache misses computed on the CPU. Auto picks `0.95` for small caches on discrete non-CUDA GPUs (Vulkan/ROCm), `0.0` on CUDA and Apple Silicon Metal. |
 | `moe_direct_io` | `"auto"`, `"force_on"`, `"force_off"` | `"auto"` | `LLAMA_MOE_CACHE_DIRECT_IO` | Direct I/O streaming of experts from NVMe. |
 | `moe_pin_mib` | integer | none (off) | `--moe-pin-mib` | GPU memory in MiB for permanently pinned hot MoE experts (Enif `llama.cpp` fork; ignored on official builds). |
 | `moe_pin_warmup` | integer | none (`256`) | `--moe-pin-warmup` | Tokens observed before locking online-learned pinned experts when no saved profile exists yet. |
