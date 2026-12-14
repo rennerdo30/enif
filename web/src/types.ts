@@ -106,6 +106,8 @@ export interface LoadPreset {
   presence_penalty?: number | null
   repeat_penalty?: number | null
   context_warning_above?: number | null
+  cache_reuse?: number | null
+  prompt_cache_ram_mib?: number | null
   moe_offload: MoeOffloadMode
   moe_cpu_layers: number | null
   moe_cache_mib: number | null
@@ -126,6 +128,9 @@ export interface MoePlan {
 
 export type SlotStatus = 'loading' | 'ready' | 'unloading' | { error: string }
 
+/** A setting Enif adjusted on its own when it started the model. */
+export type LaunchNote = 'mtp_off_experts_in_ram' | 'mtp_limited_experts_in_ram' | 'more_cache_checkpoints'
+
 export interface Slot {
   slot_id: string
   model_id: string
@@ -135,6 +140,7 @@ export interface Slot {
   backend: Backend
   preset: LoadPreset
   moe_plan: MoePlan | null
+  launch_notes?: LaunchNote[]
   estimated_vram_bytes: number
   vram_breakdown?: { weights_bytes: number; kv_cache_bytes: number; compute_bytes: number } | null
   measured_vram_bytes?: number | null

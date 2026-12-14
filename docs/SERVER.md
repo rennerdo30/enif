@@ -150,6 +150,7 @@ How a request is routed:
 - A server that already has the model loaded wins, then one that is loading it, then one where it fits next to the loaded models, then one that has to swap.
 - Running and queued requests count against a server, so traffic spreads out. When a model is busy (four or more running requests), a second copy is loaded on a server with free GPU memory instead of piling up.
 - Model names are matched by id or display name; the worker gets its own model id.
+- Follow-up turns of a conversation go back to the server that answered the earlier turns, as long as it still has the model loaded and isn't much busier than the others. That server's prompt cache already holds the conversation, so only the new turn has to be processed. A conversation is recognized by its model, tools, system prompt and first user message, and stays tied to its server for 15 minutes after the last turn.
 - If a worker doesn't answer, the request goes to the next best server (up to two retries) and the worker is marked offline until its next health check (every 3 seconds).
 - `/v1/models` on the master lists the models of all servers; the request log shows which node served each request.
 
@@ -160,7 +161,8 @@ Each worker still queues and swaps models for its own GPUs, so the rules in [Mod
 Each model has a load preset (Hardware & Runtime → Load preset studio). Beyond GPU layers, context and KV cache type it covers:
 
 - **Parallel slots**: *Auto* leaves `-np` to llama.cpp, which then shares one KV cache between the slots so a single request can use the whole context. A fixed number splits the context between the slots unless **Shared KV cache** (`--kv-unified`) is on.
-- **Speculative decoding (MTP)**: uses a multi-token-prediction draft (`mtp-*.gguf` next to the model or in an `MTP/` folder) or MTP heads inside the model file (`--spec-type draft-mtp`). It typically speeds up decoding by 30–70% and runs one request at a time.
+- **Speculative decoding (MTP)**: uses a multi-token-prediction draft (`mtp-*.gguf` next to the model or in an `MTP/` folder) or MTP heads inside the model file (`--spec-type draft-mtp`). It typically speeds up decoding by 30–70% and runs one request at a time. With MoE experts in system RAM, a rejected draft costs a pass over the slow experts, so Enif adapts it: with all experts in RAM (`-cmoe`) MTP stays off; with some in RAM (`-ncmoe`) drafts are limited to 2 tokens with at least 70% confidence (`--spec-draft-n-max 2 --spec-draft-p-min 0.7`), unless the preset sets a draft length. The Server page shows *MTP off* or *MTP limited* on the model when this happens.
+- **Prompt cache**: llama.cpp keeps each conversation's processed prompt, so a follow-up turn only processes the new text, just like prompt caching at Anthropic or OpenAI. For hybrid and sliding-window models (Qwen3-Next, Gemma 3, gpt-oss and similar) Enif raises the cache checkpoints to 64 (`--ctx-checkpoints`), because their cache can only be restored from checkpoints and the default of 32 runs out in long agent sessions. **Reuse after edits** (`--cache-reuse N`, off by default; 256 is a good start) also reuses the cache when text earlier in the prompt changed. It has no effect on hybrid and sliding-window models. **RAM for saved prompts** (`--cache-ram`, default 8 GiB) sets how much system memory llama.cpp may use to keep conversations it had to move out of the GPU.
 - **Default sampling** (temperature, top-p, top-k, min-p, presence and repeat penalty): the model vendor's recommended values; requests can still override them.
 - **Context warning**: warns when the context is set above a length where a model or llama.cpp build is known to slow down or lose quality. Contexts beyond the model's trained length are always flagged.
 
@@ -192,7 +194,10 @@ Presets and provider models appear in `/v1/models`, and the Statistics page brea
 export ANTHROPIC_BASE_URL=http://<enif-host>:1234
 export ANTHROPIC_AUTH_TOKEN=<enif inference key>
 export ANTHROPIC_MODEL=coder        # a routing preset
+export CLAUDE_CODE_ATTRIBUTION_HEADER=0
 ```
+
+The last line matters for speed. Without it, Claude Code puts a value at the start of the system prompt that changes with every request, so the local prompt cache never matches and every turn reprocesses the whole conversation. The Statistics page marks clients whose cache hit rate stays below 10%.
 
 ## Connecting Open WebUI and other clients
 

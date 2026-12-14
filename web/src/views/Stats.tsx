@@ -20,6 +20,10 @@ import type { StatsBreakdown, StatsRange, StatsReport } from '../types'
 const RANGES: StatsRange[] = ['24h', '7d', '30d', '90d']
 const REFRESH_MS = 15_000
 const ERROR_RATE_WARN = 0.05
+/** A client this rarely served from the prompt cache likely changes the start of every prompt. */
+const CACHE_HIT_WARN = 0.1
+/** Requests before a low cache hit rate counts as a pattern, not a cold start. */
+const CACHE_WARN_MIN_REQUESTS = 20
 const ROWS_PER_TABLE = 8
 
 /** Last path segment of a model id (`org/repo/file` → `file`); the full id shows on hover. */
@@ -165,7 +169,7 @@ function Report({ report }: { report: StatsReport }) {
 
       <div className="grid gap-[0.875rem] lg:grid-cols-2">
         <BreakdownCard title={t('stats.byModel')} rows={report.by_model} labelOf={shortModel} />
-        <BreakdownCard title={t('stats.byClient')} rows={report.by_client} />
+        <BreakdownCard title={t('stats.byClient')} rows={report.by_client} flagLowCache />
         <BreakdownCard title={t('stats.byRoute')} rows={report.by_route} labelOf={(k) => (k === 'local' ? t('stats.thisServer') : k)} />
         {report.by_preset.length > 0 ? (
           <BreakdownCard title={t('stats.byPreset')} rows={report.by_preset} />
@@ -184,11 +188,14 @@ function BreakdownCard({
   rows,
   labelOf = (k) => k,
   mono,
+  flagLowCache,
 }: {
   title: string
   rows: StatsBreakdown[]
   labelOf?: (key: string) => string
   mono?: boolean
+  /** Mark rows whose prompts rarely come from the cache (useful per client). */
+  flagLowCache?: boolean
 }) {
   const showCost = rows.some((r) => r.cost_usd > 0)
   const showCache = rows.some((r) => r.cache_hit_rate != null)
@@ -215,11 +222,16 @@ function BreakdownCard({
                 </td>
                 <td className="tabular px-2 py-2 text-right text-text">{formatNumber(r.requests, 0)}</td>
                 <td className="tabular px-2 py-2 text-right text-text-2">{formatCompact(r.prompt_tokens + r.completion_tokens)}</td>
-                {showCache && (
-                  <td className="tabular px-2 py-2 text-right text-text-2">
-                    {r.cache_hit_rate != null ? formatPercent(r.cache_hit_rate) : '–'}
-                  </td>
-                )}
+                {showCache &&
+                  (flagLowCache && r.cache_hit_rate != null && r.cache_hit_rate < CACHE_HIT_WARN && r.requests >= CACHE_WARN_MIN_REQUESTS ? (
+                    <td className="tabular cursor-help px-2 py-2 text-right text-amber" title={t('stats.lowCacheHint')}>
+                      {formatPercent(r.cache_hit_rate)}
+                    </td>
+                  ) : (
+                    <td className="tabular px-2 py-2 text-right text-text-2">
+                      {r.cache_hit_rate != null ? formatPercent(r.cache_hit_rate) : '–'}
+                    </td>
+                  ))}
                 <td className="tabular px-2 py-2 text-right text-text-2">
                   {r.latency_p95_ms != null ? formatDuration(r.latency_p95_ms) : '–'}
                 </td>

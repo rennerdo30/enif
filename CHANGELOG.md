@@ -6,6 +6,10 @@
 - `enif service install` on macOS no longer prints a launchd error on a first install.
 - **Fixed: old icon on the taskbar after updating.** The Windows installer recreates the Start menu shortcut with an explicit icon and tells Explorer to reload cached icons, so pinned taskbar buttons pick up the new icon.
 - **Changed: the web UI scales with the screen.** Text and layout grow on large monitors, and a text-size button in the top bar makes it smaller or larger.
+- **Changed: MTP adapts to MoE experts in system RAM.** With all experts in RAM, speculative decoding stays off, because drafts would cost more than they save. With some experts in RAM, drafts are limited to 2 tokens with at least 70% confidence. The Server page shows *MTP off* or *MTP limited* on the model.
+- **New: prompt reuse across cluster nodes.** Follow-up turns of a conversation go back to the server whose prompt cache already holds it, unless that server is much busier.
+- **New: prompt cache settings.** Hybrid and sliding-window models get 64 cache checkpoints instead of 32, so long agent sessions keep reusing the cache. Load presets can turn on reuse after edits (`--cache-reuse`) and set the RAM for saved prompts (`--cache-ram`).
+- **New: low cache hit rates are flagged.** The Statistics page marks clients whose prompts rarely come from the cache, and the docs explain the Claude Code setting that fixes it (`CLAUDE_CODE_ATTRIBUTION_HEADER=0`).
 
 ## 0.1.0-beta.4
 

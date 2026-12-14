@@ -4,7 +4,7 @@ pub mod installer;
 pub mod manager;
 pub mod scheduler;
 
-pub use backend::{InferenceBackend, LaunchSpec, LlamaServerBackend};
+pub use backend::{InferenceBackend, LaunchNote, LaunchSpec, LlamaServerBackend};
 pub use installer::{
     InstallError, RuntimeBinary, RuntimeSource, discover_runtime, install_llama_cpp,
     rollback_runtime, server_binary_name,

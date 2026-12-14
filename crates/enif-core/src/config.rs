@@ -283,6 +283,12 @@ pub struct LoadPreset {
     /// Warn when the context is set above this many tokens (known quality or speed problems of a
     /// model or llama.cpp build beyond a length).
     pub context_warning_above: Option<u32>,
+    /// Reuse cached prompt chunks of at least this many tokens even after earlier text changed
+    /// (`--cache-reuse N`); `None` = off. Ignored for hybrid and sliding-window models, whose
+    /// cache cannot be shifted.
+    pub cache_reuse: Option<u32>,
+    /// System RAM for saved prompt caches in MiB (`--cache-ram N`); `None` = llama.cpp default.
+    pub prompt_cache_ram_mib: Option<u32>,
     /// Mixture-of-Experts routed expert offload policy (`-cmoe` / `-ncmoe`).
     pub moe_offload: MoeOffloadMode,
     /// Number of leading MoE layers to offload to host when `moe_offload == FirstNLayers` (`-ncmoe N`).
@@ -338,6 +344,8 @@ impl Default for LoadPreset {
             presence_penalty: None,
             repeat_penalty: None,
             context_warning_above: None,
+            cache_reuse: None,
+            prompt_cache_ram_mib: None,
             moe_offload: MoeOffloadMode::Auto,
             moe_cpu_layers: None,
             moe_cache_mib: None,

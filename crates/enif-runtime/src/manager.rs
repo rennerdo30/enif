@@ -15,7 +15,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
-use crate::backend::{InferenceBackend, LlamaServerBackend};
+use crate::backend::{InferenceBackend, LaunchNote, LaunchSpec, LlamaServerBackend};
 use crate::installer::{RuntimeBinary, discover_runtime};
 
 const MAX_SLOT_LOGS: usize = 80;
@@ -86,6 +86,9 @@ pub struct LoadedSlotInfo {
     pub preset: LoadPreset,
     #[serde(default)]
     pub moe_plan: Option<MoePlan>,
+    /// Settings Enif adjusted on its own for this launch.
+    #[serde(default)]
+    pub launch_notes: Vec<LaunchNote>,
     pub estimated_vram_bytes: u64,
     /// What the planned GPU memory consists of.
     #[serde(default)]
@@ -380,7 +383,7 @@ impl RuntimeManager {
         let (planned_vram_bytes, vram_breakdown) = slot_vram_plan(
             model,
             &preset,
-            spec.moe_plan.as_ref(),
+            &spec,
             hw.available_vram_bytes(),
             hw.ram_available_bytes,
         );
@@ -399,6 +402,7 @@ impl RuntimeManager {
             backend: runtime.backend,
             preset: preset.clone(),
             moe_plan: spec.moe_plan,
+            launch_notes: spec.notes,
             estimated_vram_bytes,
             vram_breakdown: Some(vram_breakdown),
             measured_vram_bytes: None,
@@ -518,7 +522,7 @@ pub fn estimate_slot_vram_bytes(
     slot_vram_plan(
         model,
         preset,
-        spec.moe_plan.as_ref(),
+        &spec,
         available_vram_bytes,
         available_ram_bytes,
     )
@@ -527,8 +531,8 @@ pub fn estimate_slot_vram_bytes(
 
 /// Extra GPU memory for a separate MTP draft model when speculative decoding uses one: its weights
 /// plus a little for its cache.
-fn draft_vram_bytes(model: &LocalModel, preset: &LoadPreset) -> u64 {
-    if crate::backend::speculative_args(model, preset).is_empty() || model.draft_path.is_none() {
+fn draft_vram_bytes(model: &LocalModel, speculative: bool) -> u64 {
+    if !speculative || model.draft_path.is_none() {
         return 0;
     }
     model.draft_bytes + model.draft_bytes * DRAFT_CACHE_PERCENT / PERCENT
@@ -538,7 +542,7 @@ fn draft_vram_bytes(model: &LocalModel, preset: &LoadPreset) -> u64 {
 fn slot_vram_plan(
     model: &LocalModel,
     preset: &LoadPreset,
-    moe_plan: Option<&MoePlan>,
+    spec: &LaunchSpec,
     available_vram_bytes: u64,
     available_ram_bytes: u64,
 ) -> (u64, VramBreakdown) {
@@ -549,11 +553,13 @@ fn slot_vram_plan(
         available_vram_bytes,
         available_ram_bytes,
     );
-    let total = moe_plan
+    let total = spec
+        .moe_plan
+        .as_ref()
         .filter(|p| p.action.is_offloading())
         .map_or(estimate.total_required_bytes, |p| p.estimated_vram_bytes)
         .saturating_add(model.mmproj_bytes)
-        .saturating_add(draft_vram_bytes(model, preset));
+        .saturating_add(draft_vram_bytes(model, spec.speculative));
     let fixed = estimate
         .kv_cache_bytes
         .saturating_add(estimate.compute_overhead_bytes);

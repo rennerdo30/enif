@@ -654,11 +654,14 @@ pub(crate) struct Upstream {
 }
 
 /// Picks this server or a worker for `requested_model` (cluster mode), then admits locally if
-/// this server wins. `exclude` lists workers that already failed for this request.
+/// this server wins. `exclude` lists workers that already failed for this request. A conversation
+/// goes back to the node that served its earlier turns while that node still has the model ready,
+/// so its prompt cache is reused.
 pub(crate) async fn resolve_upstream(
     state: &ServerState,
     requested_model: &str,
     exclude: &[String],
+    conversation: Option<u64>,
 ) -> Result<Upstream, Response> {
     let requested = requested_model.trim();
     let cfg = state.config.read().await.clone();
@@ -669,7 +672,12 @@ pub(crate) async fn resolve_upstream(
         {
             candidates.push(local);
         }
-        match cluster::choose(&candidates).map(|c| c.route.clone()) {
+        state.cluster.apply_affinity(conversation, &mut candidates);
+        let chosen = cluster::choose(&candidates).map(|c| c.route.clone());
+        if let Some(route) = &chosen {
+            state.cluster.remember_affinity(conversation, route);
+        }
+        match chosen {
             Some(Route::Node {
                 name,
                 url,
@@ -744,6 +752,7 @@ async fn local_candidate(state: &ServerState, cfg: &AppConfig, model: &str) -> O
         queued,
         fits,
         latency_ms: 0,
+        affinity: false,
     })
 }
 
@@ -856,7 +865,6 @@ fn find_local_model<'a>(models: &'a [LocalModel], query: &str) -> Option<&'a Loc
             matches.next().is_none().then_some(first)
         })
 }
-
 
 fn openai_error(status: StatusCode, message: &str, err_type: &str) -> Response {
     (

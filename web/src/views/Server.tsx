@@ -17,9 +17,16 @@ import {
   cx,
 } from '../components/ui'
 import { formatBytes, formatDuration, formatNumber, formatTime, t } from '../i18n'
+import type { MessageKey } from '../i18n'
 import { contextWarnings } from './Hardware'
 import { run, useAppData, useCan } from '../state'
-import type { ModelPhase, RequestLog, Slot } from '../types'
+import type { LaunchNote, ModelPhase, RequestLog, Slot } from '../types'
+
+const LAUNCH_NOTES: Record<LaunchNote, { label: MessageKey; hint: MessageKey }> = {
+  mtp_off_experts_in_ram: { label: 'slot.note.mtpOff', hint: 'slot.note.mtpOffHint' },
+  mtp_limited_experts_in_ram: { label: 'slot.note.mtpLimited', hint: 'slot.note.mtpLimitedHint' },
+  more_cache_checkpoints: { label: 'slot.note.checkpoints', hint: 'slot.note.checkpointsHint' },
+}
 
 const MAX_TABLE_ROWS = 60
 const RECENT_FOR_STATS = 20
@@ -240,6 +247,11 @@ function SlotsCard() {
                         : t('slot.gpuLayers', { layers: slot.preset.gpu_layers })}
                     </span>
                     {slot.moe_plan?.is_moe && slot.moe_plan.action !== 'none' && <span>{t('slot.moeOffload')}</span>}
+                    {slot.launch_notes?.filter((note) => note in LAUNCH_NOTES).map((note) => (
+                      <span key={note} title={t(LAUNCH_NOTES[note].hint)} className="cursor-help underline decoration-dotted underline-offset-2">
+                        {t(LAUNCH_NOTES[note].label)}
+                      </span>
+                    ))}
                     <span>{t('slot.served', { count: slot.requests_served })}</span>
                   </div>
                   {slot.vram_breakdown && (

@@ -7,7 +7,7 @@ use eframe::egui::{
     StrokeKind, Ui, pos2, vec2,
 };
 use enif_core::format_bytes;
-use enif_runtime::{ModelPhase, SlotStatus};
+use enif_runtime::{LaunchNote, ModelPhase, SlotStatus};
 use enif_server::RequestLogEntry;
 
 use super::{format_ms, short_model_name, slot_index};
@@ -565,7 +565,8 @@ fn draw_models_panel(app: &mut EnifApp, ui: &mut Ui) {
                     let mut px = tx + 12.0;
                     painter.galley(pos2(px, y2 - sg.size().y / 2.0), sg.clone(), status_col);
                     px += sg.size().x + 10.0;
-                    let pills = preset_pills(&slot.preset, slot.moe_plan.as_ref());
+                    let pills =
+                        preset_pills(&slot.preset, slot.moe_plan.as_ref(), &slot.launch_notes);
                     for pill in pills {
                         let g = painter.layout_no_wrap(
                             pill,
@@ -691,6 +692,7 @@ fn draw_models_panel(app: &mut EnifApp, ui: &mut Ui) {
 fn preset_pills(
     preset: &enif_core::LoadPreset,
     moe_plan: Option<&enif_core::MoePlan>,
+    notes: &[LaunchNote],
 ) -> Vec<String> {
     let mut v = Vec::new();
     v.push(match preset.gpu_layers {
@@ -723,6 +725,13 @@ fn preset_pills(
         v.push(moe);
         if plan.expected_direct_io {
             v.push("DirectIO".into());
+        }
+    }
+    for note in notes {
+        match note {
+            LaunchNote::MtpOffExpertsInRam => v.push("MTP off".into()),
+            LaunchNote::MtpLimitedExpertsInRam => v.push("MTP ≤2".into()),
+            LaunchNote::MoreCacheCheckpoints => {}
         }
     }
     v

@@ -2,12 +2,48 @@ use enif_core::{
     BackendPreference, KvCacheQuant, LoadPreset, LocalModel, MoeOffloadAction, MoePlan,
     SpeculativeMode, SplitMode, moe_layer_split, resolve_moe_plan,
 };
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LaunchSpec {
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
     pub moe_plan: Option<MoePlan>,
+    /// Speculative decoding is actually switched on for this launch.
+    pub speculative: bool,
+    /// Settings Enif adjusted automatically, shown next to the loaded model.
+    pub notes: Vec<LaunchNote>,
+}
+
+/// A setting Enif chose or changed on its own when starting a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchNote {
+    /// MTP was asked for but every expert runs from system RAM, where drafts cost more than they save.
+    MtpOffExpertsInRam,
+    /// Some experts run from system RAM, so MTP drafts are kept short and confident.
+    MtpLimitedExpertsInRam,
+    /// Hybrid or sliding-window model: more prompt-cache checkpoints so follow-up turns reuse the cache.
+    MoreCacheCheckpoints,
+}
+
+/// Draft tokens per step when some experts run from system RAM. Every rejected draft costs a pass
+/// over the slow layers, so long drafts lose more than they gain.
+const OFFLOADED_DRAFT_MAX: u32 = 2;
+/// Minimum draft probability when some experts run from system RAM.
+const OFFLOADED_DRAFT_P_MIN: &str = "0.7";
+const DRAFT_P_MIN_FLAG: &str = "--spec-draft-p-min";
+/// Prompt-cache checkpoints for hybrid and sliding-window models. Their cache cannot be cut back to
+/// an arbitrary position, so llama.cpp restores from checkpoints; the default runs out quickly in
+/// long agent conversations.
+const HYBRID_CTX_CHECKPOINTS: u32 = 64;
+const CTX_CHECKPOINTS_FLAG: &str = "--ctx-checkpoints";
+
+/// Speculative-decoding arguments and why they differ from the preset, if they do.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SpeculativeArgs {
+    pub args: Vec<String>,
+    pub note: Option<LaunchNote>,
 }
 
 /// Abstraction over a local inference runtime backend so future engines can be swapped cleanly.
@@ -26,26 +62,77 @@ pub trait InferenceBackend: Send + Sync {
 
 /// `llama-server` arguments for multi-token-prediction speculative decoding, if the preset asks
 /// for it and the model has a draft file (`mtp-*.gguf`) or MTP heads inside the model.
-pub fn speculative_args(model: &LocalModel, preset: &LoadPreset) -> Vec<String> {
+///
+/// MoE experts in system RAM change the trade-off: with all experts there (`-cmoe`) MTP is left
+/// off, with some there (`-ncmoe`) drafts are capped at two tokens and need 70 % confidence,
+/// unless the preset sets these itself.
+pub fn speculative_args(
+    model: &LocalModel,
+    preset: &LoadPreset,
+    offload: MoeOffloadAction,
+) -> SpeculativeArgs {
     if preset.speculative == SpeculativeMode::Off {
-        return Vec::new();
+        return SpeculativeArgs::default();
+    }
+    let has_mtp_heads = model
+        .metadata
+        .as_ref()
+        .and_then(|m| m.nextn_predict_layers)
+        .is_some_and(|n| n > 0);
+    if model.draft_path.is_none() && !has_mtp_heads {
+        return SpeculativeArgs::default();
+    }
+    if offload == MoeOffloadAction::AllCpu {
+        return SpeculativeArgs {
+            args: Vec::new(),
+            note: Some(LaunchNote::MtpOffExpertsInRam),
+        };
     }
     let mut args = Vec::new();
     if let Some(draft) = &model.draft_path {
         args.extend(["-md".to_string(), draft.to_string_lossy().to_string()]);
-    } else if !model
-        .metadata
-        .as_ref()
-        .and_then(|m| m.nextn_predict_layers)
-        .is_some_and(|n| n > 0)
-    {
-        return Vec::new();
     }
     args.extend(["--spec-type".to_string(), "draft-mtp".to_string()]);
-    if let Some(n) = preset.spec_draft_max {
-        args.extend(["--spec-draft-n-max".to_string(), n.max(1).to_string()]);
+    let partly_offloaded = offload.is_offloading();
+    let draft_max = match preset.spec_draft_max {
+        Some(n) => Some(n.max(1)),
+        None if partly_offloaded => Some(OFFLOADED_DRAFT_MAX),
+        None => None,
+    };
+    if let Some(n) = draft_max {
+        args.extend(["--spec-draft-n-max".to_string(), n.to_string()]);
     }
-    args
+    let mut note = None;
+    if partly_offloaded && preset.spec_draft_max.is_none() {
+        note = Some(LaunchNote::MtpLimitedExpertsInRam);
+        if !has_flag(&preset.extra_args, DRAFT_P_MIN_FLAG) {
+            args.extend([
+                DRAFT_P_MIN_FLAG.to_string(),
+                OFFLOADED_DRAFT_P_MIN.to_string(),
+            ]);
+        }
+    }
+    SpeculativeArgs { args, note }
+}
+
+/// Whether the user's extra arguments already set `flag` (as `--flag value` or `--flag=value`).
+fn has_flag(extra_args: &[String], flag: &str) -> bool {
+    extra_args.iter().any(|arg| {
+        arg.split_whitespace().any(|part| {
+            part == flag
+                || part
+                    .strip_prefix(flag)
+                    .is_some_and(|rest| rest.starts_with('='))
+        })
+    })
+}
+
+/// Hybrid (recurrent + attention) and sliding-window models keep a cache that cannot be trimmed to
+/// any position, so prompt reuse depends on checkpoints.
+fn needs_cache_checkpoints(model: &LocalModel) -> bool {
+    model.metadata.as_ref().is_some_and(|m| {
+        m.full_attention_interval.is_some_and(|n| n > 1) || m.sliding_window.is_some()
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -104,14 +191,41 @@ impl InferenceBackend for LlamaServerBackend {
             "--metrics".to_string(),
         ];
 
+        // Where MoE experts live decides how speculative decoding is set up, so plan that first.
+        let plan = resolve_moe_plan(
+            model.total_bytes,
+            model.metadata.as_ref(),
+            preset,
+            available_vram_bytes,
+            available_ram_bytes,
+            self.backend,
+        );
+        let mut notes = Vec::new();
+
         // `-np` only when set: left alone, llama.cpp picks the slot count and shares one KV cache.
         // Speculative decoding runs with a single slot.
-        let speculative = speculative_args(model, preset);
-        if !speculative.is_empty() {
+        let speculative = speculative_args(model, preset, plan.action);
+        notes.extend(speculative.note);
+        let speculative_on = !speculative.args.is_empty();
+        if speculative_on {
             args.extend(["-np".to_string(), "1".to_string()]);
-            args.extend(speculative);
+            args.extend(speculative.args);
         } else if let Some(slots) = preset.parallel_slots {
             args.extend(["-np".to_string(), slots.max(1).to_string()]);
+        }
+        let checkpointed = needs_cache_checkpoints(model);
+        if checkpointed && !has_flag(&preset.extra_args, CTX_CHECKPOINTS_FLAG) {
+            args.extend([
+                CTX_CHECKPOINTS_FLAG.to_string(),
+                HYBRID_CTX_CHECKPOINTS.to_string(),
+            ]);
+            notes.push(LaunchNote::MoreCacheCheckpoints);
+        }
+        if let Some(chunk) = preset.cache_reuse.filter(|n| *n > 0 && !checkpointed) {
+            args.extend(["--cache-reuse".to_string(), chunk.to_string()]);
+        }
+        if let Some(mib) = preset.prompt_cache_ram_mib {
+            args.extend(["--cache-ram".to_string(), mib.to_string()]);
         }
         if preset.kv_unified {
             args.push("--kv-unified".to_string());
@@ -199,14 +313,6 @@ impl InferenceBackend for LlamaServerBackend {
             args.push(mmproj.to_string_lossy().to_string());
         }
 
-        let plan = resolve_moe_plan(
-            model.total_bytes,
-            model.metadata.as_ref(),
-            preset,
-            available_vram_bytes,
-            available_ram_bytes,
-            self.backend,
-        );
         let explicit_split = preset
             .tensor_split
             .as_deref()
@@ -264,6 +370,8 @@ impl InferenceBackend for LlamaServerBackend {
             args,
             env,
             moe_plan,
+            speculative: speculative_on,
+            notes,
         }
     }
 }
@@ -309,12 +417,154 @@ mod tests {
         assert!(!args.contains(&"-cmoe".to_string()));
     }
 
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    fn has_pair(args: &[String], flag: &str, value: &str) -> bool {
+        args.windows(2).any(|w| w[0] == flag && w[1] == value)
+    }
+
+    #[test]
+    fn mtp_follows_where_moe_experts_live() {
+        use enif_core::MoeOffloadMode;
+
+        let mut model = moe_model();
+        if let Some(meta) = model.metadata.as_mut() {
+            meta.nextn_predict_layers = Some(1);
+        }
+        let backend = LlamaServerBackend::new(BackendPreference::Vulkan);
+        let mtp = LoadPreset {
+            speculative: SpeculativeMode::Mtp,
+            ..Default::default()
+        };
+
+        // Everything on the GPU: plain MTP, one slot.
+        let on_gpu = LoadPreset {
+            moe_offload: MoeOffloadMode::Off,
+            ..mtp.clone()
+        };
+        let spec = backend.build_launch_spec(&model, &on_gpu, 1, 64 * GIB, 64 * GIB);
+        assert!(spec.speculative);
+        assert!(has_pair(&spec.args, "--spec-type", "draft-mtp"));
+        assert!(has_pair(&spec.args, "-np", "1"));
+        assert!(!spec.args.iter().any(|a| a == "--spec-draft-n-max"));
+        assert!(spec.notes.is_empty());
+
+        // All experts in RAM: MTP stays off and the slot count is left to llama.cpp.
+        let all_cpu = LoadPreset {
+            moe_offload: MoeOffloadMode::AllCpu,
+            ..mtp.clone()
+        };
+        let spec = backend.build_launch_spec(&model, &all_cpu, 1, 16 * GIB, 64 * GIB);
+        assert!(!spec.speculative);
+        assert!(!spec.args.iter().any(|a| a == "--spec-type" || a == "-np"));
+        assert_eq!(spec.notes, vec![LaunchNote::MtpOffExpertsInRam]);
+
+        // Some experts in RAM: short, confident drafts.
+        let some_cpu = LoadPreset {
+            moe_offload: MoeOffloadMode::FirstNLayers,
+            moe_cpu_layers: Some(10),
+            ..mtp.clone()
+        };
+        let spec = backend.build_launch_spec(&model, &some_cpu, 1, 16 * GIB, 64 * GIB);
+        assert!(spec.speculative);
+        assert!(has_pair(&spec.args, "--spec-draft-n-max", "2"));
+        assert!(has_pair(&spec.args, "--spec-draft-p-min", "0.7"));
+        assert_eq!(spec.notes, vec![LaunchNote::MtpLimitedExpertsInRam]);
+
+        // The preset's own draft length wins.
+        let explicit = LoadPreset {
+            spec_draft_max: Some(4),
+            ..some_cpu
+        };
+        let spec = backend.build_launch_spec(&model, &explicit, 1, 16 * GIB, 64 * GIB);
+        assert!(has_pair(&spec.args, "--spec-draft-n-max", "4"));
+        assert!(!spec.args.iter().any(|a| a == "--spec-draft-p-min"));
+        assert!(spec.notes.is_empty());
+    }
+
+    #[test]
+    fn hybrid_and_sliding_window_models_get_more_cache_checkpoints() {
+        let backend = LlamaServerBackend::new(BackendPreference::Vulkan);
+        let mut hybrid = moe_model();
+        if let Some(meta) = hybrid.metadata.as_mut() {
+            meta.full_attention_interval = Some(4);
+        }
+        let spec =
+            backend.build_launch_spec(&hybrid, &LoadPreset::default(), 1, 64 * GIB, 64 * GIB);
+        assert!(has_pair(&spec.args, "--ctx-checkpoints", "64"));
+        assert!(spec.notes.contains(&LaunchNote::MoreCacheCheckpoints));
+
+        let own = LoadPreset {
+            extra_args: vec!["--ctx-checkpoints=8".into()],
+            ..Default::default()
+        };
+        let spec = backend.build_launch_spec(&hybrid, &own, 1, 64 * GIB, 64 * GIB);
+        assert_eq!(
+            spec.args
+                .iter()
+                .filter(|a| a.starts_with("--ctx-checkpoints"))
+                .count(),
+            1
+        );
+
+        let plain = moe_model();
+        let spec = backend.build_launch_spec(&plain, &LoadPreset::default(), 1, 64 * GIB, 64 * GIB);
+        assert!(!spec.args.iter().any(|a| a == "--ctx-checkpoints"));
+    }
+
     #[test]
     fn auto_wires_moe_offload_and_cache_for_oversized_moe() {
-        use enif_core::{GgufMetadata, MoeDirectIoMode, MoeOffloadMode};
+        use enif_core::{MoeDirectIoMode, MoeOffloadMode};
 
-        let gib = 1024 * 1024 * 1024u64;
-        let model = LocalModel {
+        let gib = GIB;
+        let model = moe_model();
+        let backend = LlamaServerBackend::new(BackendPreference::Vulkan);
+        let auto_spec =
+            backend.build_launch_spec(&model, &LoadPreset::default(), 49152, 16 * gib, 48 * gib);
+        assert!(auto_spec.args.contains(&"-ncmoe".to_string()));
+        assert!(!auto_spec.args.contains(&"--moe-cache-mib".to_string()));
+        assert!(auto_spec.env.is_empty());
+
+        // When host experts exceed RAM (NVMe streaming), auto switches to `-cmoe` + conservative VRAM cache.
+        let nvme_spec =
+            backend.build_launch_spec(&model, &LoadPreset::default(), 49152, 16 * gib, 12 * gib);
+        assert!(nvme_spec.args.contains(&"-cmoe".to_string()));
+        assert!(nvme_spec.args.contains(&"--moe-cache-mib".to_string()));
+
+        let explicit = LoadPreset {
+            moe_offload: MoeOffloadMode::FirstNLayers,
+            moe_cpu_layers: Some(24),
+            moe_cache_mib: Some(4096),
+            moe_cache_cpu_share: Some(0.25),
+            moe_direct_io: MoeDirectIoMode::ForceOn,
+            ..Default::default()
+        };
+        let explicit_spec = backend.build_launch_spec(&model, &explicit, 49152, 16 * gib, 48 * gib);
+        assert!(explicit_spec.args.windows(2).any(|w| w == ["-ncmoe", "24"]));
+        assert!(
+            explicit_spec
+                .args
+                .windows(2)
+                .any(|w| w == ["--moe-cache-mib", "4096"])
+        );
+        assert!(
+            explicit_spec
+                .args
+                .windows(2)
+                .any(|w| w == ["--moe-cache-cpu-share", "0.25"])
+        );
+        assert!(
+            explicit_spec
+                .env
+                .contains(&("LLAMA_MOE_CACHE_DIRECT_IO".to_string(), "1".to_string()))
+        );
+    }
+
+    fn moe_model() -> LocalModel {
+        use enif_core::GgufMetadata;
+
+        let gib = GIB;
+        LocalModel {
             id: "unsloth/Qwen4-35B-A3B-UD-IQ1_S".into(),
             display_name: "Qwen4-35B-A3B".into(),
             path: PathBuf::from("models/qwen4.gguf"),
@@ -367,47 +617,6 @@ mod tests {
             draft_bytes: 0,
             variant_of: None,
             source_repo: None,
-        };
-
-        let backend = LlamaServerBackend::new(BackendPreference::Vulkan);
-        let auto_spec =
-            backend.build_launch_spec(&model, &LoadPreset::default(), 49152, 16 * gib, 48 * gib);
-        assert!(auto_spec.args.contains(&"-ncmoe".to_string()));
-        assert!(!auto_spec.args.contains(&"--moe-cache-mib".to_string()));
-        assert!(auto_spec.env.is_empty());
-
-        // When host experts exceed RAM (NVMe streaming), auto switches to `-cmoe` + conservative VRAM cache.
-        let nvme_spec =
-            backend.build_launch_spec(&model, &LoadPreset::default(), 49152, 16 * gib, 12 * gib);
-        assert!(nvme_spec.args.contains(&"-cmoe".to_string()));
-        assert!(nvme_spec.args.contains(&"--moe-cache-mib".to_string()));
-
-        let explicit = LoadPreset {
-            moe_offload: MoeOffloadMode::FirstNLayers,
-            moe_cpu_layers: Some(24),
-            moe_cache_mib: Some(4096),
-            moe_cache_cpu_share: Some(0.25),
-            moe_direct_io: MoeDirectIoMode::ForceOn,
-            ..Default::default()
-        };
-        let explicit_spec = backend.build_launch_spec(&model, &explicit, 49152, 16 * gib, 48 * gib);
-        assert!(explicit_spec.args.windows(2).any(|w| w == ["-ncmoe", "24"]));
-        assert!(
-            explicit_spec
-                .args
-                .windows(2)
-                .any(|w| w == ["--moe-cache-mib", "4096"])
-        );
-        assert!(
-            explicit_spec
-                .args
-                .windows(2)
-                .any(|w| w == ["--moe-cache-cpu-share", "0.25"])
-        );
-        assert!(
-            explicit_spec
-                .env
-                .contains(&("LLAMA_MOE_CACHE_DIRECT_IO".to_string(), "1".to_string()))
-        );
+        }
     }
 }

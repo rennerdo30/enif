@@ -348,6 +348,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             backend: BackendPreference::Vulkan,
             preset: qwen_preset,
             moe_plan: None,
+            launch_notes: Vec::new(),
             estimated_vram_bytes: 9_920_000_000,
             vram_breakdown: Some(enif_runtime::VramBreakdown {
                 weights_bytes: 8_980_000_000,
@@ -371,6 +372,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             backend: BackendPreference::Vulkan,
             preset: embed_preset,
             moe_plan: None,
+            launch_notes: Vec::new(),
             estimated_vram_bytes: 1_240_000_000,
             vram_breakdown: Some(enif_runtime::VramBreakdown {
                 weights_bytes: 150_000_000,

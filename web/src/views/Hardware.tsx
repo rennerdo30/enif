@@ -26,6 +26,10 @@ const BACKENDS: Backend[] = ['auto', 'cuda', 'vulkan', 'rocm', 'metal', 'cpu']
 const CONTEXT_PRESETS = [4096, 8192, 16384, 32768, 65536, 131072]
 const DEFAULT_TARGET = '__default__'
 const MAX_CONTEXT = 1_048_576
+/** Smallest reusable chunk when cache reuse is switched on (llama.cpp's own presets use 256). */
+const DEFAULT_CACHE_REUSE = 256
+/** llama.cpp's default RAM for saved prompt caches, as the starting value when set by hand. */
+const DEFAULT_PROMPT_CACHE_MIB = 8192
 
 export function HardwareView() {
   const { snapshot } = useAppData()
@@ -410,6 +414,27 @@ function PresetStudio() {
               <>
                 <span className="text-xs text-text-3">{t('preset.draftMax')}</span>
                 <NumberInput className="w-16" ariaLabel={t('preset.draftMax')} value={preset.spec_draft_max ?? 3} min={1} max={16} onChange={(v) => set('spec_draft_max', v)} />
+              </>
+            )}
+          </Row>
+          <Row label={t('preset.promptCache')} hint={t('preset.promptCacheHint')}>
+            <Toggle
+              checked={preset.cache_reuse != null}
+              onChange={(on) => set('cache_reuse', on ? DEFAULT_CACHE_REUSE : null)}
+              label={t('preset.cacheReuse')}
+            />
+            {preset.cache_reuse != null && (
+              <NumberInput className="w-20" ariaLabel={t('preset.cacheReuse')} value={preset.cache_reuse} min={1} max={8192} onChange={(v) => set('cache_reuse', v)} />
+            )}
+            <Toggle
+              checked={preset.prompt_cache_ram_mib == null}
+              onChange={(auto) => set('prompt_cache_ram_mib', auto ? null : DEFAULT_PROMPT_CACHE_MIB)}
+              label={t('preset.cacheRamAuto')}
+            />
+            {preset.prompt_cache_ram_mib != null && (
+              <>
+                <NumberInput className="w-24" ariaLabel={t('preset.cacheRam')} value={preset.prompt_cache_ram_mib} min={0} max={1_048_576} onChange={(v) => set('prompt_cache_ram_mib', v)} />
+                <span className="text-xs text-text-3">MiB</span>
               </>
             )}
           </Row>

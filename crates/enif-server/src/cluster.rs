@@ -11,6 +11,7 @@
 //! own scheduler still queues and swaps for its GPUs.
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,7 @@ use enif_core::{AppConfig, ClusterNode};
 use enif_hw::HardwareSnapshot;
 use enif_runtime::{LoadedSlotInfo, ModelPhase, SchedulerSnapshot};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::sync::RwLock;
 
 use crate::gateway::EnifStatusResponse;
@@ -38,6 +40,16 @@ const PENALTY_PER_QUEUED: f64 = 1.0;
 /// Share of total VRAM a node plans with (mirrors the scheduler budget).
 const VRAM_BUDGET_PERCENT: u64 = 95;
 const PERCENT: u64 = 100;
+/// Score bonus for the node that last served a conversation and still has the model ready: its
+/// prompt cache holds the conversation, so only the new turn needs prefill. Worth about four
+/// running requests, or one and a half queued ones.
+const SCORE_AFFINITY_BONUS: f64 = 1.5;
+/// How long a conversation stays tied to the node that served it.
+const AFFINITY_TTL: Duration = Duration::from_secs(15 * 60);
+/// Conversations remembered for routing; the oldest are dropped beyond this.
+const MAX_AFFINITY_ENTRIES: usize = 8192;
+/// Characters of a plain-completion prompt that identify a conversation.
+const PROMPT_KEY_CHARS: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -105,10 +117,21 @@ pub struct Candidate {
     pub queued: usize,
     pub fits: bool,
     pub latency_ms: u64,
+    /// This node served the same conversation recently, so its prompt cache likely holds it.
+    pub affinity: bool,
 }
 
 impl Candidate {
     pub fn score(&self) -> f64 {
+        let bonus = if self.affinity && self.phase == Some(ModelPhase::Ready) {
+            SCORE_AFFINITY_BONUS
+        } else {
+            0.0
+        };
+        self.load_score() - bonus
+    }
+
+    fn load_score(&self) -> f64 {
         let base = match self.phase {
             Some(ModelPhase::Ready) if self.running_on_model >= REPLICA_THRESHOLD => {
                 SCORE_READY + SCORE_BUSY_REPLICA
@@ -131,6 +154,42 @@ pub fn choose(candidates: &[Candidate]) -> Option<&Candidate> {
             .total_cmp(&b.score())
             .then(a.latency_ms.cmp(&b.latency_ms))
     })
+}
+
+/// Identifies a conversation by what stays the same across its turns: the model, the tools, and
+/// the messages up to and including the first user message (system prompt plus opening request).
+/// Requests with the same key share a prompt prefix that a node's cache can reuse.
+pub fn conversation_key(model: &str, body: &Value) -> Option<u64> {
+    let mut hasher = std::hash::DefaultHasher::new();
+    model.hash(&mut hasher);
+    if let Some(messages) = body.get("messages").and_then(Value::as_array) {
+        let first_user = messages
+            .iter()
+            .position(|m| m.get("role").and_then(Value::as_str) == Some("user"))?;
+        for message in &messages[..=first_user] {
+            message.to_string().hash(&mut hasher);
+        }
+        body.get("tools").map(Value::to_string).hash(&mut hasher);
+    } else {
+        let prompt = body
+            .get("prompt")
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty())?;
+        prompt
+            .chars()
+            .take(PROMPT_KEY_CHARS)
+            .collect::<String>()
+            .hash(&mut hasher);
+    }
+    Some(hasher.finish())
+}
+
+/// The node name of a route, `None` for this server.
+fn route_node(route: &Route) -> Option<&str> {
+    match route {
+        Route::Local => None,
+        Route::Node { name, .. } => Some(name),
+    }
 }
 
 /// Facts about a model on a node, derived from its scheduler snapshot.
@@ -186,6 +245,8 @@ struct ClusterInner {
     http: reqwest::Client,
     nodes: RwLock<HashMap<String, NodeState>>,
     forwarding: Mutex<HashMap<String, usize>>,
+    /// Conversation key → node that last served it (`None` = this server) and when.
+    affinity: Mutex<HashMap<u64, (Option<String>, Instant)>>,
 }
 
 #[derive(Clone)]
@@ -209,8 +270,43 @@ impl ClusterManager {
                     .unwrap_or_else(|_| reqwest::Client::new()),
                 nodes: RwLock::new(HashMap::new()),
                 forwarding: Mutex::new(HashMap::new()),
+                affinity: Mutex::new(HashMap::new()),
             }),
         }
+    }
+
+    /// Marks the candidates that recently served the conversation `key`.
+    pub fn apply_affinity(&self, key: Option<u64>, candidates: &mut [Candidate]) {
+        let Some(key) = key else { return };
+        let Ok(map) = self.inner.affinity.lock() else {
+            return;
+        };
+        let Some((node, at)) = map.get(&key) else {
+            return;
+        };
+        if at.elapsed() > AFFINITY_TTL {
+            return;
+        }
+        for c in candidates.iter_mut() {
+            c.affinity = route_node(&c.route) == node.as_deref();
+        }
+    }
+
+    /// Remembers which node served the conversation `key`.
+    pub fn remember_affinity(&self, key: Option<u64>, route: &Route) {
+        let Some(key) = key else { return };
+        let Ok(mut map) = self.inner.affinity.lock() else {
+            return;
+        };
+        if map.len() >= MAX_AFFINITY_ENTRIES {
+            map.retain(|_, (_, at)| at.elapsed() <= AFFINITY_TTL);
+            if map.len() >= MAX_AFFINITY_ENTRIES
+                && let Some(oldest) = map.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| *k)
+            {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(key, (route_node(route).map(str::to_string), Instant::now()));
     }
 
     /// Polls all configured workers forever (configuration is re-read every round).
@@ -377,6 +473,7 @@ impl ClusterManager {
                     queued,
                     fits,
                     latency_ms: s.view.latency_ms.unwrap_or(u64::MAX),
+                    affinity: false,
                 })
             })
             .collect()
@@ -515,6 +612,7 @@ mod tests {
             queued,
             fits,
             latency_ms: 5,
+            affinity: false,
         }
     }
 
@@ -573,5 +671,69 @@ mod tests {
         assert!(!fits);
         let (phase, on_model, ..) = candidate_facts(&snapshot, None, "big", 20 * GIB);
         assert_eq!((phase, on_model), (Some(ModelPhase::Ready), 2));
+    }
+
+    #[test]
+    fn follow_up_turns_share_a_conversation_key() {
+        let turn1 = serde_json::json!({
+            "messages": [
+                { "role": "system", "content": "You are terse." },
+                { "role": "user", "content": "Fix the bug in main.rs" }
+            ],
+            "tools": [{ "type": "function", "function": { "name": "read" } }]
+        });
+        let mut turn2 = turn1.clone();
+        if let Some(messages) = turn2["messages"].as_array_mut() {
+            messages.push(serde_json::json!({ "role": "assistant", "content": "Done." }));
+            messages.push(serde_json::json!({ "role": "user", "content": "Thanks" }));
+        }
+        let other = serde_json::json!({
+            "messages": [{ "role": "user", "content": "Something else" }]
+        });
+        let k1 = conversation_key("m", &turn1);
+        assert!(k1.is_some());
+        assert_eq!(k1, conversation_key("m", &turn2));
+        assert_ne!(k1, conversation_key("m", &other));
+        assert_ne!(k1, conversation_key("other-model", &turn1));
+        assert_eq!(
+            conversation_key("m", &serde_json::json!({ "input": "x" })),
+            None
+        );
+    }
+
+    #[test]
+    fn conversation_sticks_to_its_node_unless_that_node_is_much_busier() {
+        let manager = ClusterManager::new();
+        let key = Some(42);
+        let mut c = vec![
+            cand("a", Some(ModelPhase::Ready), 1, 1, 0, false),
+            cand("b", Some(ModelPhase::Ready), 0, 0, 0, false),
+        ];
+        assert_eq!(name(choose(&c)), "b");
+        manager.remember_affinity(key, &c[0].route);
+        manager.apply_affinity(key, &mut c);
+        assert_eq!(
+            name(choose(&c)),
+            "a",
+            "cache holder wins despite one more request"
+        );
+
+        let mut busy = vec![
+            cand("a", Some(ModelPhase::Ready), 2, 2, 3, false),
+            cand("b", Some(ModelPhase::Ready), 0, 0, 0, false),
+        ];
+        manager.apply_affinity(key, &mut busy);
+        assert_eq!(name(choose(&busy)), "b", "a queue outweighs the cache");
+
+        let mut unloaded = vec![
+            cand("a", None, 0, 0, 0, true),
+            cand("b", Some(ModelPhase::Ready), 0, 0, 0, false),
+        ];
+        manager.apply_affinity(key, &mut unloaded);
+        assert_eq!(
+            name(choose(&unloaded)),
+            "b",
+            "no bonus once the model is gone"
+        );
     }
 }

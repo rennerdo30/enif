@@ -401,8 +401,9 @@ async fn try_provider(
 /// This server or a cluster node, with node failover.
 async fn try_enif(state: &ServerState, call: &InferenceCall, target: &str) -> Attempt {
     let mut failed: Vec<String> = Vec::new();
+    let conversation = cluster::conversation_key(target, &call.openai_body);
     loop {
-        let upstream = match resolve_upstream(state, target, &failed).await {
+        let upstream = match resolve_upstream(state, target, &failed, conversation).await {
             Ok(u) => u,
             Err(resp) => {
                 let status = resp.status();
