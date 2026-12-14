@@ -28,7 +28,7 @@ const MIN_PASSWORD = 8
 
 export function AccessView() {
   return (
-    <div className="mx-auto flex max-w-[1200px] flex-col gap-[14px]">
+    <div className="mx-auto flex max-w-[75rem] flex-col gap-[0.875rem]">
       <h1 className="text-2xl font-semibold">{t('nav.access')}</h1>
       <UsersCard />
       <KeysCard />
@@ -65,7 +65,7 @@ function UsersCard() {
       }
     >
       {users.isError && (
-        <div className="p-[18px]">
+        <div className="p-[1.125rem]">
           <ErrorNote>{errorMessage(users.error)}</ErrorNote>
         </div>
       )}
@@ -76,14 +76,14 @@ function UsersCard() {
       )}
       {users.data && users.data.users.length > 0 && (
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-[13px]">
-            <thead className="text-[10.5px] tracking-wider text-text-3 uppercase">
+          <table className="w-full text-left text-[0.8125rem]">
+            <thead className="text-[0.6562rem] tracking-wider text-text-3 uppercase">
               <tr className="border-b border-line-soft">
-                <th className="px-[18px] py-2 font-semibold">{t('access.colUser')}</th>
+                <th className="px-[1.125rem] py-2 font-semibold">{t('access.colUser')}</th>
                 <th className="px-2 py-2 font-semibold">{t('access.colRole')}</th>
                 <th className="px-2 py-2 font-semibold">{t('access.colSignIn')}</th>
                 <th className="px-2 py-2 font-semibold">{t('access.colLast')}</th>
-                <th className="py-2 pr-[18px] pl-2 text-right font-semibold">
+                <th className="py-2 pr-[1.125rem] pl-2 text-right font-semibold">
                   <span className="sr-only">{t('common.actions')}</span>
                 </th>
               </tr>
@@ -93,7 +93,7 @@ function UsersCard() {
                 const self = u.id === me.user?.id
                 return (
                   <tr key={u.id} className="border-b border-line-soft last:border-0">
-                    <td className="px-[18px] py-2.5">
+                    <td className="px-[1.125rem] py-2.5">
                       <div className="flex items-center gap-2">
                         <span className="font-medium">{u.display_name || u.username}</span>
                         {self && <Badge tone="accent">{t('access.you')}</Badge>}
@@ -119,7 +119,7 @@ function UsersCard() {
                       </div>
                     </td>
                     <td className="px-2 py-2.5 text-xs text-text-2">{u.last_login_at ? formatDate(u.last_login_at) : t('access.never')}</td>
-                    <td className="py-2.5 pr-[18px] pl-2">
+                    <td className="py-2.5 pr-[1.125rem] pl-2">
                       <div className="flex justify-end gap-1.5">
                         <Button size="sm" variant="ghost" icon={<KeyRound className="size-3.5" />} onClick={() => setResetting(u)}>
                           {t('access.setPassword')}
@@ -266,7 +266,7 @@ function KeysCard() {
       {keys.data && keys.data.keys.length > 0 && (
         <ul>
           {keys.data.keys.map((k) => (
-            <li key={k.id} className="flex items-center gap-4 border-b border-line-soft px-[18px] py-2.5 last:border-0">
+            <li key={k.id} className="flex items-center gap-4 border-b border-line-soft px-[1.125rem] py-2.5 last:border-0">
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2">
                   <span className="font-medium">{k.name}</span>

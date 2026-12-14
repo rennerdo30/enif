@@ -115,12 +115,19 @@ body,
   height: 100%;
 }
 
+/* Every size is in rem, so this one value scales the whole UI: it grows with the window width
+   (16px on a laptop, up to 19px on wide monitors) times the user's text-size choice. */
+html {
+  --ui-scale: 1;
+  font-size: calc(var(--ui-scale) * clamp(16px, 12.5px + 0.3vw, 19px));
+}
+
 body {
   margin: 0;
   background: var(--canvas);
   color: var(--text);
   font-family: var(--font-sans);
-  font-size: 13px;
+  font-size: 0.8125rem;
   line-height: 1.45;
   -webkit-font-smoothing: antialiased;
 }

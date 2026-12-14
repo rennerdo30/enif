@@ -65,7 +65,7 @@ export function SetupView({ status }: { status: AuthStatus }) {
         <Button type="submit" variant="primary" className="mt-1 h-9 w-full" busy={busy} disabled={!valid}>
           {t('setup.create')}
         </Button>
-        <p className="text-center text-[11px] text-text-3">{t('setup.cliHint')}</p>
+        <p className="text-center text-[0.6875rem] text-text-3">{t('setup.cliHint')}</p>
       </form>
     </AuthCard>
   )

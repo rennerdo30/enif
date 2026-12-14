@@ -43,7 +43,7 @@ export function ModelsView() {
   const [tab, setTab] = useState<Tab>('library')
   const active = snapshot.downloads.filter((d) => d.status === 'downloading' || d.status === 'queued' || d.status === 'verifying').length
   return (
-    <div className="mx-auto flex max-w-[1500px] flex-col gap-[14px]">
+    <div className="mx-auto flex max-w-[93.75rem] flex-col gap-[0.875rem]">
       <div className="flex flex-wrap items-center gap-4">
         <h1 className="text-2xl font-semibold">{t('nav.models')}</h1>
         <Segmented
@@ -132,16 +132,16 @@ function Library() {
         </EmptyState>
       ) : (
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-[13px]">
-            <thead className="text-[10.5px] tracking-wider text-text-3 uppercase">
+          <table className="w-full text-left text-[0.8125rem]">
+            <thead className="text-[0.6562rem] tracking-wider text-text-3 uppercase">
               <tr className="border-b border-line-soft">
-                <th className="px-[18px] py-2 font-semibold">{t('models.colModel')}</th>
+                <th className="px-[1.125rem] py-2 font-semibold">{t('models.colModel')}</th>
                 <th className="px-2 py-2 font-semibold">{t('models.colArch')}</th>
                 <th className="px-2 py-2 text-right font-semibold">{t('models.colParams')}</th>
                 <th className="px-2 py-2 font-semibold">{t('models.colQuant')}</th>
                 <th className="px-2 py-2 text-right font-semibold">{t('models.colSize')}</th>
                 <th className="px-2 py-2 font-semibold">{t('models.colFit')}</th>
-                <th className="py-2 pr-[18px] pl-2 text-right font-semibold">
+                <th className="py-2 pr-[1.125rem] pl-2 text-right font-semibold">
                   <span className="sr-only">{t('common.actions')}</span>
                 </th>
               </tr>
@@ -153,7 +153,7 @@ function Library() {
                 const moe = meta?.expert_count && meta.expert_count > 1
                 return (
                   <tr key={m.id} className="border-b border-line-soft last:border-0 hover:bg-hover">
-                    <td className="max-w-[420px] px-[18px] py-2.5">
+                    <td className="max-w-[26.25rem] px-[1.125rem] py-2.5">
                       <div className="flex items-center gap-2">
                         <span className="truncate font-medium" title={m.id}>
                           {m.display_name}
@@ -175,7 +175,7 @@ function Library() {
                     <td className="px-2 py-2.5">
                       <ModelFit model={m} />
                     </td>
-                    <td className="py-2.5 pr-[18px] pl-2">
+                    <td className="py-2.5 pr-[1.125rem] pl-2">
                       <div className="flex justify-end gap-1.5">
                         <Button
                           size="sm"
@@ -246,8 +246,8 @@ function ImportForm({ onDone }: { onDone: () => void }) {
     if (ok) onDone()
   }
   return (
-    <form onSubmit={submit} className="flex flex-wrap items-end gap-3 border-b border-line-soft bg-raised/40 px-[18px] py-3">
-      <label className="flex min-w-[280px] flex-1 flex-col gap-1.5">
+    <form onSubmit={submit} className="flex flex-wrap items-end gap-3 border-b border-line-soft bg-raised/40 px-[1.125rem] py-3">
+      <label className="flex min-w-[17.5rem] flex-1 flex-col gap-1.5">
         <span className="text-xs font-medium text-text-2">{t('models.importPath')}</span>
         <TextInput className="font-mono" placeholder="/srv/models/model-Q4_K_M.gguf" value={path} onChange={(e) => setPath(e.target.value)} />
       </label>
@@ -289,10 +289,10 @@ function Discover({ onStarted }: { onStarted: () => void }) {
     run(() => api.post('/api/downloads', { option }), t('models.downloadStarted', { name: option.display_name })).then((ok) => ok && onStarted())
 
   return (
-    <div className="grid grid-cols-1 gap-[14px] xl:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)]">
+    <div className="grid grid-cols-1 gap-[0.875rem] xl:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)]">
       <Card title={t('discover.title')} subtitle={t('discover.subtitle')} bodyClassName="p-0">
         <form
-          className="flex gap-2 border-b border-line-soft px-[18px] py-3"
+          className="flex gap-2 border-b border-line-soft px-[1.125rem] py-3"
           onSubmit={(e) => {
             e.preventDefault()
             setSubmitted(query.trim())
@@ -305,19 +305,19 @@ function Discover({ onStarted }: { onStarted: () => void }) {
           </Button>
         </form>
         {search.isError && (
-          <div className="p-[18px]">
+          <div className="p-[1.125rem]">
             <ErrorNote>{errorMessage(search.error)}</ErrorNote>
           </div>
         )}
         {!submitted && <EmptyState icon={<Search className="size-6" />} title={t('discover.prompt')} />}
         {search.data && search.data.results.length === 0 && <EmptyState title={t('discover.noResults')} />}
-        <ul className="max-h-[560px] overflow-y-auto">
+        <ul className="max-h-[35rem] overflow-y-auto">
           {search.data?.results.map((r) => (
             <li key={r.id}>
               <button
                 onClick={() => setRepo(r.id)}
                 className={cx(
-                  'flex w-full items-center gap-3 border-b border-line-soft px-[18px] py-2.5 text-left hover:bg-hover',
+                  'flex w-full items-center gap-3 border-b border-line-soft px-[1.125rem] py-2.5 text-left hover:bg-hover',
                   repo === r.id && 'bg-raised',
                 )}
               >
@@ -346,7 +346,7 @@ function Discover({ onStarted }: { onStarted: () => void }) {
         {!repo && <EmptyState title={t('discover.pickRepo')} />}
         {files.isFetching && <EmptyState title={t('common.loading')} />}
         {files.isError && (
-          <div className="p-[18px]">
+          <div className="p-[1.125rem]">
             <ErrorNote>{errorMessage(files.error)}</ErrorNote>
           </div>
         )}
@@ -355,7 +355,7 @@ function Discover({ onStarted }: { onStarted: () => void }) {
             {files.data.files
               .filter((f) => !f.is_auxiliary)
               .map((f) => (
-                <li key={f.display_name} className="flex items-center gap-3 border-b border-line-soft px-[18px] py-2.5 last:border-0">
+                <li key={f.display_name} className="flex items-center gap-3 border-b border-line-soft px-[1.125rem] py-2.5 last:border-0">
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
                       <span className="truncate font-medium">{f.display_name}</span>
@@ -417,7 +417,7 @@ function Downloads({ downloads }: { downloads: Download[] }) {
             const st = downloadStatus(d)
             const running = d.status === 'downloading' || d.status === 'queued'
             return (
-              <li key={d.id} className="flex items-center gap-4 border-b border-line-soft px-[18px] py-3 last:border-0">
+              <li key={d.id} className="flex items-center gap-4 border-b border-line-soft px-[1.125rem] py-3 last:border-0">
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
                     <span className="truncate font-medium">{d.display_name}</span>

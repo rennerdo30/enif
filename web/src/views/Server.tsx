@@ -61,16 +61,16 @@ export function ServerView() {
   const gw = snapshot.gateway
 
   return (
-    <div className="mx-auto flex max-w-[1500px] flex-col gap-[14px]">
+    <div className="mx-auto flex max-w-[93.75rem] flex-col gap-[0.875rem]">
       <div className="flex flex-wrap items-end gap-x-8 gap-y-4">
         <div className="min-w-0 flex-1">
-          <div className="text-[10.5px] font-semibold tracking-wider text-text-3 uppercase">{t('server.overline')}</div>
+          <div className="text-[0.6562rem] font-semibold tracking-wider text-text-3 uppercase">{t('server.overline')}</div>
           <div className="mt-1 flex flex-wrap items-center gap-3">
             <StatusDot tone={gw.running ? 'green' : 'red'} />
             <h1 className="text-2xl font-semibold">{gw.running ? t('server.serving') : t('server.stopped')}</h1>
             {gw.endpoint && (
               <>
-                <code className="rounded-md border border-line bg-input px-2.5 py-1 font-mono text-[13px]">{gw.endpoint}</code>
+                <code className="rounded-md border border-line bg-input px-2.5 py-1 font-mono text-[0.8125rem]">{gw.endpoint}</code>
                 <CopyButton value={gw.endpoint} />
               </>
             )}
@@ -89,7 +89,7 @@ export function ServerView() {
         </div>
       </div>
 
-      <div className="grid grid-cols-1 gap-[14px] xl:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]">
+      <div className="grid grid-cols-1 gap-[0.875rem] xl:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]">
         <SlotsCard />
         <ConnectCard />
       </div>
@@ -170,7 +170,7 @@ function SlotsCard() {
             {snapshot.slots.map((s, i) => (
               <span key={s.slot_id} className="inline-flex items-center gap-1.5">
                 <span className="slot-swatch size-2 rounded-sm" style={{ background: slotColor(i) }} />
-                <span className="max-w-[220px] truncate text-text-2">{s.display_name}</span>
+                <span className="max-w-[13.75rem] truncate text-text-2">{s.display_name}</span>
                 <span className="tabular">{formatBytes(slotBytes(s), 1)}</span>
               </span>
             ))}
@@ -410,12 +410,12 @@ function RequestsCard({ logs }: { logs: RequestLog[] }) {
       {rows.length === 0 ? (
         <EmptyState title={t('requests.empty')}>{t('requests.emptyHint')}</EmptyState>
       ) : (
-        <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_340px]">
-          <div className="max-h-[420px] overflow-auto">
+        <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_21.25rem]">
+          <div className="max-h-[26.25rem] overflow-auto">
             <table className="w-full text-left text-xs whitespace-nowrap">
-              <thead className="sticky top-0 bg-surface text-[10.5px] tracking-wider text-text-3 uppercase">
+              <thead className="sticky top-0 bg-surface text-[0.6562rem] tracking-wider text-text-3 uppercase">
                 <tr>
-                  <th className="px-[18px] py-2 font-semibold">{t('requests.time')}</th>
+                  <th className="px-[1.125rem] py-2 font-semibold">{t('requests.time')}</th>
                   <th className="px-2 py-2 font-semibold">{t('requests.status')}</th>
                   <th className="px-2 py-2 font-semibold">{t('requests.endpoint')}</th>
                   <th className="px-2 py-2 font-semibold">{t('requests.model')}</th>
@@ -423,7 +423,7 @@ function RequestsCard({ logs }: { logs: RequestLog[] }) {
                   <th className="px-2 py-2 text-right font-semibold">{t('requests.queue')}</th>
                   <th className="px-2 py-2 text-right font-semibold">{t('requests.ttft')}</th>
                   <th className="px-2 py-2 text-right font-semibold">{t('requests.speed')}</th>
-                  <th className="py-2 pr-[18px] pl-2 text-right font-semibold">{t('requests.tokens')}</th>
+                  <th className="py-2 pr-[1.125rem] pl-2 text-right font-semibold">{t('requests.tokens')}</th>
                 </tr>
               </thead>
               <tbody>
@@ -433,7 +433,7 @@ function RequestsCard({ logs }: { logs: RequestLog[] }) {
                     onClick={() => setSelectedId(r.id)}
                     className={cx('cursor-pointer border-t border-line-soft hover:bg-hover', selected?.id === r.id && 'bg-raised')}
                   >
-                    <td className="tabular px-[18px] py-2 font-mono text-text-2">{formatTime(r.timestamp)}</td>
+                    <td className="tabular px-[1.125rem] py-2 font-mono text-text-2">{formatTime(r.timestamp)}</td>
                     <td className="px-2 py-2">
                       <span className="inline-flex items-center gap-1.5">
                         <StatusDot tone={r.status < 400 ? 'green' : r.status === 429 || r.status === 503 ? 'amber' : 'red'} />
@@ -441,14 +441,14 @@ function RequestsCard({ logs }: { logs: RequestLog[] }) {
                       </span>
                     </td>
                     <td className="px-2 py-2 font-mono text-text">{r.path}</td>
-                    <td className="max-w-[220px] truncate px-2 py-2 text-text-2" title={r.model}>
+                    <td className="max-w-[13.75rem] truncate px-2 py-2 text-text-2" title={r.model}>
                       {r.model}
                     </td>
                     {hasNodes && <td className="px-2 py-2 text-text-2">{r.node ?? t('requests.thisServer')}</td>}
                     <td className="tabular px-2 py-2 text-right text-text-3">{r.queue_ms ? formatDuration(r.queue_ms) : '–'}</td>
                     <td className="tabular px-2 py-2 text-right text-text-2">{r.ttft_ms != null ? `${formatNumber(r.ttft_ms, 0)} ${t('units.ms')}` : '–'}</td>
                     <td className="tabular px-2 py-2 text-right text-text">{r.tokens_per_sec != null ? formatNumber(r.tokens_per_sec, 1) : '–'}</td>
-                    <td className="tabular py-2 pr-[18px] pl-2 text-right text-text-2">
+                    <td className="tabular py-2 pr-[1.125rem] pl-2 text-right text-text-2">
                       {r.prompt_tokens != null || r.completion_tokens != null
                         ? `${formatNumber(r.prompt_tokens ?? 0, 0)} → ${formatNumber(r.completion_tokens ?? 0, 0)}`
                         : '–'}
@@ -467,7 +467,7 @@ function RequestsCard({ logs }: { logs: RequestLog[] }) {
 
 function RequestDetail({ log }: { log: RequestLog }) {
   return (
-    <div className="border-t border-line-soft p-[18px] lg:border-t-0 lg:border-l">
+    <div className="border-t border-line-soft p-[1.125rem] lg:border-t-0 lg:border-l">
       <div className="flex items-center gap-2">
         <Badge tone="accent">{log.method}</Badge>
         <span className="min-w-0 flex-1 truncate font-mono text-xs">{log.path}</span>
@@ -485,9 +485,9 @@ function RequestDetail({ log }: { log: RequestLog }) {
         </div>
       </dl>
       {log.error && <div className="mt-3 rounded bg-red-soft px-2 py-1.5 text-xs text-red">{log.error}</div>}
-      <div className="mt-3 text-[10.5px] font-semibold tracking-wider text-text-3 uppercase">{t('requests.prompt')}</div>
+      <div className="mt-3 text-[0.6562rem] font-semibold tracking-wider text-text-3 uppercase">{t('requests.prompt')}</div>
       <p className="mt-1 max-h-24 overflow-auto text-xs break-words text-text-2">{log.request_preview || '–'}</p>
-      <div className="mt-3 text-[10.5px] font-semibold tracking-wider text-text-3 uppercase">{t('requests.response')}</div>
+      <div className="mt-3 text-[0.6562rem] font-semibold tracking-wider text-text-3 uppercase">{t('requests.response')}</div>
       <p className="mt-1 max-h-32 overflow-auto text-xs break-words text-text-2">{log.response_preview || '–'}</p>
     </div>
   )

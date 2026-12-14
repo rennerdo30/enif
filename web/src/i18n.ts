@@ -16,6 +16,10 @@ const en = {
   'common.networkError': 'Cannot reach the Enif server. Check that it is running.',
   'common.of': 'of',
   'common.toggleTheme': 'Switch between dark and light theme',
+  'common.textSize': 'Text size: {size} (click to change)',
+  'common.textSize.smaller': 'smaller',
+  'common.textSize.default': 'default',
+  'common.textSize.larger': 'larger',
 
   'units.ms': 'ms',
   'units.tps': 'tok/s',

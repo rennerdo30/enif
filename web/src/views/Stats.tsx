@@ -53,11 +53,11 @@ export function StatsView() {
     }, t('stats.cleared'))
 
   return (
-    <div className="mx-auto flex max-w-[1200px] flex-col gap-[14px]">
+    <div className="mx-auto flex max-w-[75rem] flex-col gap-[0.875rem]">
       <div className="flex flex-wrap items-center gap-3">
         <div className="mr-auto">
           <h1 className="text-2xl font-semibold">{t('stats.title')}</h1>
-          <p className="text-[13px] text-text-3">{t('stats.subtitle')}</p>
+          <p className="text-[0.8125rem] text-text-3">{t('stats.subtitle')}</p>
         </div>
         <Segmented
           ariaLabel={t('stats.range')}
@@ -154,7 +154,7 @@ function Report({ report }: { report: StatsReport }) {
         )}
       </Card>
 
-      <div className="grid gap-[14px] lg:grid-cols-2">
+      <div className="grid gap-[0.875rem] lg:grid-cols-2">
         <Card title={t('stats.requestsOverTime')} actions={<Legend series={REQUEST_SERIES} />}>
           <StackedBars points={points} series={REQUEST_SERIES} format={formatCompact} ariaLabel={t('stats.requestsOverTime')} />
         </Card>
@@ -163,7 +163,7 @@ function Report({ report }: { report: StatsReport }) {
         </Card>
       </div>
 
-      <div className="grid gap-[14px] lg:grid-cols-2">
+      <div className="grid gap-[0.875rem] lg:grid-cols-2">
         <BreakdownCard title={t('stats.byModel')} rows={report.by_model} labelOf={shortModel} />
         <BreakdownCard title={t('stats.byClient')} rows={report.by_client} />
         <BreakdownCard title={t('stats.byRoute')} rows={report.by_route} labelOf={(k) => (k === 'local' ? t('stats.thisServer') : k)} />
@@ -196,21 +196,21 @@ function BreakdownCard({
     <Card title={title} bodyClassName="p-0">
       <div className="overflow-x-auto">
         <table className="w-full text-left text-xs whitespace-nowrap">
-          <thead className="text-[10.5px] tracking-wider text-text-3 uppercase">
+          <thead className="text-[0.6562rem] tracking-wider text-text-3 uppercase">
             <tr className="border-b border-line-soft">
-              <th className="px-[18px] py-2 font-semibold">{t('stats.colName')}</th>
+              <th className="px-[1.125rem] py-2 font-semibold">{t('stats.colName')}</th>
               <th className="px-2 py-2 text-right font-semibold">{t('stats.colRequests')}</th>
               <th className="px-2 py-2 text-right font-semibold">{t('stats.colTokens')}</th>
               {showCache && <th className="px-2 py-2 text-right font-semibold">{t('stats.colCache')}</th>}
               <th className="px-2 py-2 text-right font-semibold">{t('stats.colP95')}</th>
-              <th className={`py-2 text-right font-semibold ${showCost ? 'px-2' : 'pr-[18px] pl-2'}`}>{t('stats.colFailed')}</th>
-              {showCost && <th className="py-2 pr-[18px] pl-2 text-right font-semibold">{t('stats.colCost')}</th>}
+              <th className={`py-2 text-right font-semibold ${showCost ? 'px-2' : 'pr-[1.125rem] pl-2'}`}>{t('stats.colFailed')}</th>
+              {showCost && <th className="py-2 pr-[1.125rem] pl-2 text-right font-semibold">{t('stats.colCost')}</th>}
             </tr>
           </thead>
           <tbody>
             {rows.slice(0, ROWS_PER_TABLE).map((r) => (
               <tr key={r.key} className="border-b border-line-soft last:border-0">
-                <td className={`w-full max-w-0 truncate px-[18px] py-2 text-text ${mono ? 'font-mono' : ''}`} title={r.key}>
+                <td className={`w-full max-w-0 truncate px-[1.125rem] py-2 text-text ${mono ? 'font-mono' : ''}`} title={r.key}>
                   {labelOf(r.key)}
                 </td>
                 <td className="tabular px-2 py-2 text-right text-text">{formatNumber(r.requests, 0)}</td>
@@ -224,12 +224,12 @@ function BreakdownCard({
                   {r.latency_p95_ms != null ? formatDuration(r.latency_p95_ms) : '–'}
                 </td>
                 <td
-                  className={`tabular py-2 text-right ${showCost ? 'px-2' : 'pr-[18px] pl-2'} ${r.error_rate > ERROR_RATE_WARN ? 'text-red' : 'text-text-3'}`}
+                  className={`tabular py-2 text-right ${showCost ? 'px-2' : 'pr-[1.125rem] pl-2'} ${r.error_rate > ERROR_RATE_WARN ? 'text-red' : 'text-text-3'}`}
                 >
                   {r.errors > 0 ? formatPercent(r.error_rate) : '–'}
                 </td>
                 {showCost && (
-                  <td className="tabular py-2 pr-[18px] pl-2 text-right text-text-2">{r.cost_usd > 0 ? formatCost(r.cost_usd) : '–'}</td>
+                  <td className="tabular py-2 pr-[1.125rem] pl-2 text-right text-text-2">{r.cost_usd > 0 ? formatCost(r.cost_usd) : '–'}</td>
                 )}
               </tr>
             ))}
@@ -260,32 +260,32 @@ function FailuresCard({ report }: { report: StatsReport }) {
       }
     >
       {report.failures.length > 0 && (
-        <div className="max-h-[320px] overflow-auto">
+        <div className="max-h-[20rem] overflow-auto">
           <table className="w-full text-left text-xs">
-            <thead className="sticky top-0 bg-surface text-[10.5px] tracking-wider text-text-3 uppercase">
+            <thead className="sticky top-0 bg-surface text-[0.6562rem] tracking-wider text-text-3 uppercase">
               <tr>
-                <th className="px-[18px] py-2 font-semibold">{t('requests.time')}</th>
+                <th className="px-[1.125rem] py-2 font-semibold">{t('requests.time')}</th>
                 <th className="px-2 py-2 font-semibold">{t('requests.status')}</th>
                 <th className="px-2 py-2 font-semibold">{t('requests.model')}</th>
                 <th className="px-2 py-2 font-semibold">{t('stats.colClient')}</th>
-                <th className="px-2 py-2 pr-[18px] font-semibold">{t('stats.colError')}</th>
+                <th className="px-2 py-2 pr-[1.125rem] font-semibold">{t('stats.colError')}</th>
               </tr>
             </thead>
             <tbody>
               {report.failures.map((f, i) => (
                 <tr key={`${f.timestamp}-${i}`} className="border-t border-line-soft align-top">
-                  <td className="tabular px-[18px] py-2 font-mono whitespace-nowrap text-text-2">{formatTime(f.timestamp)}</td>
+                  <td className="tabular px-[1.125rem] py-2 font-mono whitespace-nowrap text-text-2">{formatTime(f.timestamp)}</td>
                   <td className="px-2 py-2 whitespace-nowrap">
                     <span className="inline-flex items-center gap-1.5">
                       <StatusDot tone={f.status === 429 || f.status === 503 ? 'amber' : 'red'} />
                       <span className="tabular font-mono">{f.status}</span>
                     </span>
                   </td>
-                  <td className="max-w-[220px] truncate px-2 py-2 text-text-2" title={f.model}>
+                  <td className="max-w-[13.75rem] truncate px-2 py-2 text-text-2" title={f.model}>
                     {shortModel(f.model)}
                   </td>
                   <td className="px-2 py-2 whitespace-nowrap text-text-2">{f.client}</td>
-                  <td className="px-2 py-2 pr-[18px] text-text">{f.error}</td>
+                  <td className="px-2 py-2 pr-[1.125rem] text-text">{f.error}</td>
                 </tr>
               ))}
             </tbody>

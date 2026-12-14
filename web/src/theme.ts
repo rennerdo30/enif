@@ -32,6 +32,40 @@ media.addEventListener('change', () => {
   listeners.forEach((l) => l())
 })
 
+/** Text size on top of the automatic, window-width based scaling. */
+export type TextSize = 'smaller' | 'default' | 'larger'
+
+const TEXT_SIZE_KEY = 'enif.textSize'
+const TEXT_SCALE: Record<TextSize, number> = { smaller: 0.9, default: 1, larger: 1.15 }
+export const TEXT_SIZES: TextSize[] = ['smaller', 'default', 'larger']
+const sizeListeners = new Set<() => void>()
+
+function storedTextSize(): TextSize {
+  const v = window.localStorage.getItem(TEXT_SIZE_KEY)
+  return v === 'smaller' || v === 'larger' ? v : 'default'
+}
+
+export function applyTextSize() {
+  document.documentElement.style.setProperty('--ui-scale', String(TEXT_SCALE[storedTextSize()]))
+}
+
+export function setTextSize(size: TextSize) {
+  if (size === 'default') window.localStorage.removeItem(TEXT_SIZE_KEY)
+  else window.localStorage.setItem(TEXT_SIZE_KEY, size)
+  applyTextSize()
+  sizeListeners.forEach((l) => l())
+}
+
+export function useTextSize(): TextSize {
+  return useSyncExternalStore(
+    (cb) => {
+      sizeListeners.add(cb)
+      return () => sizeListeners.delete(cb)
+    },
+    storedTextSize,
+  )
+}
+
 export function useTheme(): 'dark' | 'light' {
   return useSyncExternalStore(
     (cb) => {

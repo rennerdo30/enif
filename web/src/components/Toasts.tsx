@@ -6,13 +6,13 @@ import { cx } from './ui'
 export function Toasts() {
   const toasts = useToasts()
   return (
-    <div aria-live="polite" className="pointer-events-none fixed right-4 bottom-4 z-[60] flex w-[360px] max-w-[calc(100vw-2rem)] flex-col gap-2">
+    <div aria-live="polite" className="pointer-events-none fixed right-4 bottom-4 z-[60] flex w-[22.5rem] max-w-[calc(100vw-2rem)] flex-col gap-2">
       {toasts.map((item) => (
         <div
           key={item.id}
           role={item.isError ? 'alert' : 'status'}
           className={cx(
-            'pointer-events-auto flex items-start gap-2.5 rounded-lg border bg-surface px-3 py-2.5 text-[13px] shadow-panel',
+            'pointer-events-auto flex items-start gap-2.5 rounded-lg border bg-surface px-3 py-2.5 text-[0.8125rem] shadow-panel',
             item.isError ? 'border-red/40' : 'border-line',
           )}
         >

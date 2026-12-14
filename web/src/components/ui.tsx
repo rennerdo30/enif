@@ -22,17 +22,17 @@ export function Card({
   bodyClassName?: string
 }) {
   return (
-    <section className={cx('flex min-w-0 flex-col rounded-[10px] border border-line bg-surface', className)}>
+    <section className={cx('flex min-w-0 flex-col rounded-[0.625rem] border border-line bg-surface', className)}>
       {(title || actions) && (
-        <header className="flex min-h-12 items-center gap-3 border-b border-line-soft px-[18px] py-2.5">
+        <header className="flex min-h-12 items-center gap-3 border-b border-line-soft px-[1.125rem] py-2.5">
           <div className="flex min-w-0 flex-1 items-baseline gap-2">
-            {title && <h2 className="truncate text-[15px] font-semibold text-text">{title}</h2>}
+            {title && <h2 className="truncate text-[0.9375rem] font-semibold text-text">{title}</h2>}
             {subtitle && <span className="truncate text-xs text-text-3">{subtitle}</span>}
           </div>
           {actions && <div className="flex shrink-0 items-center gap-2">{actions}</div>}
         </header>
       )}
-      <div className={cx('min-w-0 flex-1 p-[18px]', bodyClassName)}>{children}</div>
+      <div className={cx('min-w-0 flex-1 p-[1.125rem]', bodyClassName)}>{children}</div>
     </section>
   )
 }
@@ -76,7 +76,7 @@ export function Button({
       disabled={disabled || busy}
       className={cx(
         'inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-md border font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50',
-        size === 'sm' ? 'h-[26px] px-2.5 text-xs' : 'h-[30px] px-3 text-[13px]',
+        size === 'sm' ? 'h-[1.625rem] px-2.5 text-xs' : 'h-[1.875rem] px-3 text-[0.8125rem]',
         styles[variant],
         className,
       )}
@@ -103,7 +103,7 @@ export function Badge({ tone = 'neutral', children, title }: { tone?: Tone; chil
     <span
       title={title}
       className={cx(
-        'inline-flex h-5 shrink-0 items-center gap-1 whitespace-nowrap rounded border px-1.5 text-[11px] font-semibold',
+        'inline-flex h-5 shrink-0 items-center gap-1 whitespace-nowrap rounded border px-1.5 text-[0.6875rem] font-semibold',
         toneClass[tone],
       )}
     >
@@ -155,12 +155,12 @@ export function Toggle({
         <span
           className={cx(
             'absolute top-1/2 size-3.5 -translate-y-1/2 rounded-full transition-all',
-            checked ? 'left-[18px] bg-on-accent' : 'left-[3px] bg-text-3',
+            checked ? 'left-[1.125rem] bg-on-accent' : 'left-[0.1875rem] bg-text-3',
           )}
         />
       </button>
       <label htmlFor={id} className="min-w-0 cursor-pointer">
-        <span className="block text-[13px] text-text">{label}</span>
+        <span className="block text-[0.8125rem] text-text">{label}</span>
         {description && <span className="block text-xs text-text-3">{description}</span>}
       </label>
     </div>
@@ -191,7 +191,7 @@ export function Segmented<T extends string | number>({
           disabled={disabled}
           onClick={() => onChange(o.value)}
           className={cx(
-            'h-[24px] whitespace-nowrap rounded px-2.5 text-xs font-medium transition-colors disabled:opacity-50',
+            'h-[1.5rem] whitespace-nowrap rounded px-2.5 text-xs font-medium transition-colors disabled:opacity-50',
             o.value === value ? 'bg-raised text-text shadow-sm' : 'text-text-3 hover:text-text',
           )}
         >
@@ -223,7 +223,7 @@ export function Field({
 }
 
 export const inputClass =
-  'h-[30px] min-w-0 rounded-md border border-line bg-input px-2.5 text-[13px] text-text placeholder:text-text-4 focus:border-accent focus:outline-none disabled:opacity-60'
+  'h-[1.875rem] min-w-0 rounded-md border border-line bg-input px-2.5 text-[0.8125rem] text-text placeholder:text-text-4 focus:border-accent focus:outline-none disabled:opacity-60'
 
 /** Inputs fill their container unless the caller sets an explicit width class. */
 function widthOf(className?: string) {
@@ -392,15 +392,15 @@ export function Modal({
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
       onMouseDown={(e) => e.target === e.currentTarget && onClose()}
     >
-      <div role="dialog" aria-modal className={cx('w-full rounded-[10px] border border-line bg-surface shadow-panel', width)}>
-        <header className="flex items-center gap-3 border-b border-line-soft px-[18px] py-3">
-          <h2 className="flex-1 text-[15px] font-semibold">{title}</h2>
+      <div role="dialog" aria-modal className={cx('w-full rounded-[0.625rem] border border-line bg-surface shadow-panel', width)}>
+        <header className="flex items-center gap-3 border-b border-line-soft px-[1.125rem] py-3">
+          <h2 className="flex-1 text-[0.9375rem] font-semibold">{title}</h2>
           <button aria-label={t('common.close')} onClick={onClose} className="rounded p-1 text-text-3 hover:bg-hover hover:text-text">
             <X className="size-4" />
           </button>
         </header>
-        <div className="max-h-[70vh] overflow-y-auto p-[18px]">{children}</div>
-        {footer && <footer className="flex justify-end gap-2 border-t border-line-soft px-[18px] py-3">{footer}</footer>}
+        <div className="max-h-[70vh] overflow-y-auto p-[1.125rem]">{children}</div>
+        {footer && <footer className="flex justify-end gap-2 border-t border-line-soft px-[1.125rem] py-3">{footer}</footer>}
       </div>
     </div>
   )
@@ -410,7 +410,7 @@ export function EmptyState({ icon, title, children }: { icon?: ReactNode; title:
   return (
     <div className="flex flex-col items-center justify-center gap-2 px-6 py-10 text-center">
       {icon && <div className="text-text-4">{icon}</div>}
-      <p className="text-[13px] font-medium text-text-2">{title}</p>
+      <p className="text-[0.8125rem] font-medium text-text-2">{title}</p>
       {children && <div className="max-w-md text-xs text-text-3">{children}</div>}
     </div>
   )
@@ -419,9 +419,9 @@ export function EmptyState({ icon, title, children }: { icon?: ReactNode; title:
 export function Stat({ label, value, unit, hint }: { label: ReactNode; value: ReactNode; unit?: ReactNode; hint?: ReactNode }) {
   return (
     <div className="min-w-0">
-      <div className="truncate text-[10.5px] font-semibold tracking-wider text-text-3 uppercase">{label}</div>
+      <div className="truncate text-[0.6562rem] font-semibold tracking-wider text-text-3 uppercase">{label}</div>
       <div className="mt-1 flex items-baseline gap-1.5">
-        <span className="tabular text-[22px] leading-none font-semibold text-text">{value}</span>
+        <span className="tabular text-[1.375rem] leading-none font-semibold text-text">{value}</span>
         {unit && <span className="truncate text-xs text-text-3">{unit}</span>}
       </div>
       {hint && <div className="mt-1 truncate text-xs text-text-3">{hint}</div>}
@@ -430,7 +430,7 @@ export function Stat({ label, value, unit, hint }: { label: ReactNode; value: Re
 }
 
 export function Overline({ children }: { children: ReactNode }) {
-  return <div className="text-[10.5px] font-semibold tracking-wider text-text-3 uppercase">{children}</div>
+  return <div className="text-[0.6562rem] font-semibold tracking-wider text-text-3 uppercase">{children}</div>
 }
 
 export function ErrorNote({ children }: { children: ReactNode }) {

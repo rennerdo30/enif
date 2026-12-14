@@ -80,7 +80,7 @@ export function SettingsView() {
   const callback = `${(draft.web.public_url || window.location.origin).replace(/\/$/, '')}/api/auth/oidc/callback`
 
   return (
-    <div className="mx-auto flex max-w-[1100px] flex-col gap-[14px] pb-16">
+    <div className="mx-auto flex max-w-[68.75rem] flex-col gap-[0.875rem] pb-16">
       <div className="flex flex-wrap items-center gap-3">
         <h1 className="flex-1 text-2xl font-semibold">{t('nav.settings')}</h1>
         <Button variant="primary" icon={<Save className="size-3.5" />} onClick={save} busy={busy} disabled={!dirty}>
@@ -328,7 +328,7 @@ function SubSection({ title, badge, children }: { title: string; badge?: string;
   return (
     <div className="flex flex-col gap-4 border-t border-line-soft pt-4">
       <div className="flex items-center gap-2">
-        <h3 className="text-[13px] font-semibold">{title}</h3>
+        <h3 className="text-[0.8125rem] font-semibold">{title}</h3>
         {badge && <Badge tone="green">{badge}</Badge>}
       </div>
       {children}

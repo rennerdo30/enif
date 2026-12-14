@@ -31,7 +31,7 @@ export function HardwareView() {
   const { snapshot } = useAppData()
   const hw = snapshot.hardware
   return (
-    <div className="mx-auto flex max-w-[1500px] flex-col gap-[14px]">
+    <div className="mx-auto flex max-w-[93.75rem] flex-col gap-[0.875rem]">
       <div>
         <h1 className="text-2xl font-semibold">{t('nav.hardware')}</h1>
         <p className="text-xs text-text-3">
@@ -42,13 +42,13 @@ export function HardwareView() {
           })}
         </p>
       </div>
-      <div className="grid grid-cols-[repeat(auto-fit,minmax(300px,1fr))] gap-[14px]">
+      <div className="grid grid-cols-[repeat(auto-fit,minmax(18.75rem,1fr))] gap-[0.875rem]">
         {hw.gpus.map((g) => (
           <Card key={g.index}>
             <Overline>
               {t('hardware.gpuIndex', { index: g.index })} · {g.is_integrated ? t('hardware.integrated') : t('hardware.discrete')} · {g.vendor.toUpperCase()}
             </Overline>
-            <div className="mt-1 truncate text-[15px] font-semibold" title={g.name}>
+            <div className="mt-1 truncate text-[0.9375rem] font-semibold" title={g.name}>
               {g.name}
             </div>
             <UsageRow used={g.vram_used_bytes} total={g.vram_total_bytes} unit={t('hardware.vram')} />
@@ -61,7 +61,7 @@ export function HardwareView() {
         ))}
         <Card>
           <Overline>{t('hardware.cpuCores', { physical: hw.cpu_physical_cores, logical: hw.cpu_logical_cores })}</Overline>
-          <div className="mt-1 truncate text-[15px] font-semibold" title={hw.cpu_brand}>
+          <div className="mt-1 truncate text-[0.9375rem] font-semibold" title={hw.cpu_brand}>
             {hw.cpu_brand}
           </div>
           <UsageRow used={hw.ram_used_bytes} total={hw.ram_total_bytes} unit={t('hardware.ram')} extra={t('hardware.cpuUsage', { pct: formatNumber(hw.cpu_usage_percent, 0) })} />
@@ -79,7 +79,7 @@ function UsageRow({ used, total, unit, extra }: { used: number; total: number; u
     <div className="mt-3">
       <div className="flex items-baseline justify-between gap-2">
         <span className="tabular">
-          <span className="text-[22px] font-semibold">{formatNumber(used / 2 ** 30, 1)}</span>
+          <span className="text-[1.375rem] font-semibold">{formatNumber(used / 2 ** 30, 1)}</span>
           <span className="text-xs text-text-3"> / {formatBytes(total, 1)} {unit}</span>
         </span>
         <span className="tabular text-sm font-semibold text-accent">{extra ?? `${formatNumber(ratio * 100, 0)} %`}</span>
@@ -215,10 +215,10 @@ function RuntimeCard() {
 
 function Row({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
   return (
-    <div className="flex min-h-[34px] flex-wrap items-center gap-x-4 gap-y-1.5 py-1">
+    <div className="flex min-h-[2.125rem] flex-wrap items-center gap-x-4 gap-y-1.5 py-1">
       <div className="w-44 shrink-0">
-        <div className="text-[13px] text-text">{label}</div>
-        {hint && <div className="text-[11px] text-text-3">{hint}</div>}
+        <div className="text-[0.8125rem] text-text">{label}</div>
+        {hint && <div className="text-[0.6875rem] text-text-3">{hint}</div>}
       </div>
       <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">{children}</div>
     </div>
@@ -483,7 +483,7 @@ function BudgetBar({ estimate }: { estimate: VramEstimate }) {
         </span>
         <FitBadge fit={estimate.fit} />
       </div>
-      <div className="relative mt-2 flex h-3 gap-[2px] overflow-hidden rounded bg-raised">
+      <div className="relative mt-2 flex h-3 gap-[0.125rem] overflow-hidden rounded bg-raised">
         {parts.map((p) => (
           <div key={p.label} className="slot-swatch h-full" style={{ width: `${(p.bytes / cap) * 100}%`, background: p.color }} title={`${p.label}: ${formatBytes(p.bytes, 2)}`} />
         ))}

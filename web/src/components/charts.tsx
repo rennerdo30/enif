@@ -30,7 +30,7 @@ export function VramBar({
   const scale = (b: number) => (total > 0 ? Math.max(0, (b / total) * 100) : 0)
   return (
     <div className="relative">
-      <div className="flex h-3 w-full gap-[2px] overflow-hidden rounded bg-raised" role="img" aria-label={t('server.vramBarLabel')}>
+      <div className="flex h-3 w-full gap-[0.125rem] overflow-hidden rounded bg-raised" role="img" aria-label={t('server.vramBarLabel')}>
         {segments.map((s) => (
           <div
             key={s.key}
@@ -43,7 +43,7 @@ export function VramBar({
       </div>
       {budget != null && budget > 0 && budget < total && (
         <div
-          className="pointer-events-none absolute -top-1 -bottom-1 w-[2px] rounded bg-text-2"
+          className="pointer-events-none absolute -top-1 -bottom-1 w-[0.125rem] rounded bg-text-2"
           style={{ left: `${scale(budget)}%` }}
           title={t('server.budgetMarker')}
         />

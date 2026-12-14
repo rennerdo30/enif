@@ -8,6 +8,7 @@ import {
   Layers,
   LogOut,
   Moon,
+  ALargeSmall,
   Network,
   Server,
   Settings,
@@ -19,7 +20,7 @@ import { api } from '../api'
 import { formatBytes, t } from '../i18n'
 import { navigate, routeOf, usePath, type Route } from '../router'
 import { AUTH_KEY, STATE_KEY, queryClient, run, useAppData, useCan } from '../state'
-import { setTheme, useTheme } from '../theme'
+import { TEXT_SIZES, setTextSize, setTheme, useTextSize, useTheme } from '../theme'
 import { AccessView } from '../views/Access'
 import { ClusterView } from '../views/Cluster'
 import { StatsView } from '../views/Stats'
@@ -103,10 +104,10 @@ export function Shell() {
 
   return (
     <div className="flex h-full min-h-0">
-      <aside className="flex w-[212px] shrink-0 flex-col border-r border-line bg-chrome">
+      <aside className="flex w-[13.25rem] shrink-0 flex-col border-r border-line bg-chrome">
         <div className="flex h-12 items-center gap-2.5 px-4">
           <img src="/favicon.svg" alt="" className="size-6" />
-          <span className="text-[15px] font-semibold tracking-tight">Enif</span>
+          <span className="text-[0.9375rem] font-semibold tracking-tight">Enif</span>
         </div>
         <nav className="flex flex-1 flex-col gap-5 overflow-y-auto px-2.5 pt-3" aria-label={t('nav.label')}>
           <NavGroup label={t('nav.groupHosting')} items={hosting} route={route} />
@@ -135,7 +136,7 @@ export function Shell() {
 function NavGroup({ label, items, route }: { label: string; items: NavItem[]; route: Route }) {
   return (
     <div>
-      <div className="px-2.5 pb-1.5 text-[10.5px] font-semibold tracking-wider text-text-3 uppercase">{label}</div>
+      <div className="px-2.5 pb-1.5 text-[0.6562rem] font-semibold tracking-wider text-text-3 uppercase">{label}</div>
       <ul className="flex flex-col gap-0.5">
         {items.map((item) => {
           const active = item.route === route
@@ -149,11 +150,11 @@ function NavGroup({ label, items, route }: { label: string; items: NavItem[]; ro
                 }}
                 aria-current={active ? 'page' : undefined}
                 className={cx(
-                  'relative flex h-9 items-center gap-2.5 rounded-md px-2.5 text-[13px] transition-colors',
+                  'relative flex h-9 items-center gap-2.5 rounded-md px-2.5 text-[0.8125rem] transition-colors',
                   active ? 'bg-raised font-medium text-text' : 'text-text-2 hover:bg-hover hover:text-text',
                 )}
               >
-                {active && <span className="absolute top-2 bottom-2 -left-2.5 w-[3px] rounded-r bg-accent" />}
+                {active && <span className="absolute top-2 bottom-2 -left-2.5 w-[0.1875rem] rounded-r bg-accent" />}
                 <span className={active ? 'text-accent' : 'text-text-3'}>{item.icon}</span>
                 <span className="flex-1 truncate">{item.label}</span>
                 {item.badge ? <Badge tone={active ? 'accent' : 'neutral'}>{item.badge}</Badge> : null}
@@ -173,7 +174,7 @@ function RuntimeFooter() {
   return (
     <div className="border-t border-line px-4 py-3">
       <div className="flex items-center justify-between">
-        <span className="text-[10.5px] font-semibold tracking-wider text-text-3 uppercase">{t('nav.runtime')}</span>
+        <span className="text-[0.6562rem] font-semibold tracking-wider text-text-3 uppercase">{t('nav.runtime')}</span>
         <StatusDot tone={runtime ? 'green' : 'amber'} />
       </div>
       <div className="mt-1 truncate text-xs font-semibold text-text">
@@ -182,7 +183,7 @@ function RuntimeFooter() {
           : t('nav.runtimeMissing')}
       </div>
       <div className="truncate text-xs text-text-3">{gpu?.name ?? t('hardware.cpuOnly')}</div>
-      <div className="mt-1 text-[11px] text-text-4">v{snapshot.version}</div>
+      <div className="mt-1 text-[0.6875rem] text-text-4">v{snapshot.version}</div>
     </div>
   )
 }
@@ -207,7 +208,7 @@ function UserFooter({ username, role, local }: { username: string; role: string 
         <UserRound className="size-4 shrink-0 text-text-3" aria-hidden />
         <span className="min-w-0">
           <span className="block truncate text-xs font-medium text-text">{local ? t('auth.localTrust') : username}</span>
-          <span className="block truncate text-[11px] text-text-3">{role ? t(`role.${role as 'admin'}`) : ''}</span>
+          <span className="block truncate text-[0.6875rem] text-text-3">{role ? t(`role.${role as 'admin'}`) : ''}</span>
         </span>
       </button>
       {!local && (
@@ -223,6 +224,7 @@ function UserFooter({ username, role, local }: { username: string; role: string 
 function TopBar() {
   const { snapshot } = useAppData()
   const theme = useTheme()
+  const textSize = useTextSize()
   const hw = snapshot.hardware
   const discrete = hw.gpus.filter((g) => !g.is_integrated)
   const gpus = discrete.length > 0 ? discrete : hw.gpus
@@ -232,7 +234,7 @@ function TopBar() {
   const queued = snapshot.scheduler.queue.length
   return (
     <header className="flex h-12 shrink-0 items-center gap-4 border-b border-line bg-chrome px-5">
-      <div className="flex h-[30px] items-center gap-2 rounded-full border border-line bg-surface pr-3 pl-2.5">
+      <div className="flex h-[1.875rem] items-center gap-2 rounded-full border border-line bg-surface pr-3 pl-2.5">
         <StatusDot tone={gw.running ? 'green' : gw.error ? 'red' : 'neutral'} />
         <span className="text-xs font-semibold">
           {gw.running ? t('server.serving') : gw.error ? t('server.error') : t('server.stopped')}
@@ -243,6 +245,14 @@ function TopBar() {
       <div className="flex-1" />
       {vramTotal > 0 && <TopMeter label={t('hardware.vram')} used={vramUsed} total={vramTotal} />}
       <TopMeter label={t('hardware.ram')} used={hw.ram_used_bytes} total={hw.ram_total_bytes} />
+      <button
+        aria-label={t('common.textSize', { size: t(`common.textSize.${textSize}`) })}
+        title={t('common.textSize', { size: t(`common.textSize.${textSize}`) })}
+        onClick={() => setTextSize(TEXT_SIZES[(TEXT_SIZES.indexOf(textSize) + 1) % TEXT_SIZES.length])}
+        className="rounded-md p-1.5 text-text-3 hover:bg-hover hover:text-text"
+      >
+        <ALargeSmall className="size-4" />
+      </button>
       <button
         aria-label={t('common.toggleTheme')}
         title={t('common.toggleTheme')}
@@ -259,7 +269,7 @@ function TopMeter({ label, used, total }: { label: string; used: number; total: 
   const ratio = total > 0 ? used / total : 0
   return (
     <div className="hidden w-40 lg:block">
-      <div className="flex items-baseline justify-between text-[11px]">
+      <div className="flex items-baseline justify-between text-[0.6875rem]">
         <span className="font-semibold tracking-wider text-text-3 uppercase">{label}</span>
         <span className="tabular text-text-2">
           {formatBytes(used, 1)} / {formatBytes(total, 1)}

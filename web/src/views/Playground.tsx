@@ -116,15 +116,15 @@ export function PlaygroundView() {
   }
 
   return (
-    <div className="mx-auto flex h-full max-w-[1200px] flex-col gap-[14px]">
+    <div className="mx-auto flex h-full max-w-[75rem] flex-col gap-[0.875rem]">
       <div className="flex flex-wrap items-center gap-3">
         <h1 className="text-2xl font-semibold">{t('nav.playground')}</h1>
         <span className="text-xs text-text-3">{t('playground.subtitle')}</span>
       </div>
       {!canInfer && <InfoNote tone="amber">{t('playground.viewerNote')}</InfoNote>}
-      <div className="grid min-h-0 flex-1 grid-cols-1 gap-[14px] lg:grid-cols-[minmax(0,1fr)_300px]">
+      <div className="grid min-h-0 flex-1 grid-cols-1 gap-[0.875rem] lg:grid-cols-[minmax(0,1fr)_22rem]">
         <Card
-          className="min-h-[420px]"
+          className="min-h-[26.25rem]"
           bodyClassName="flex min-h-0 flex-col p-0"
           title={t('playground.chat')}
           actions={
@@ -133,13 +133,13 @@ export function PlaygroundView() {
             </Button>
           }
         >
-          <div className="min-h-0 flex-1 overflow-y-auto px-[18px] py-4">
+          <div className="min-h-0 flex-1 overflow-y-auto px-[1.125rem] py-4">
             {messages.length === 0 ? (
               <EmptyState title={t('playground.empty')}>{t('playground.emptyHint')}</EmptyState>
             ) : (
               <div className="flex flex-col gap-3">
                 {messages.map((m, i) => (
-                  <div key={i} className={cx('max-w-[85%] rounded-lg px-3 py-2 text-[13px] whitespace-pre-wrap', m.role === 'user' ? 'self-end bg-accent-soft text-text' : 'self-start bg-raised text-text')}>
+                  <div key={i} className={cx('max-w-[85%] rounded-lg px-3 py-2 text-[0.8125rem] whitespace-pre-wrap', m.role === 'user' ? 'self-end bg-accent-soft text-text' : 'self-start bg-raised text-text')}>
                     {m.content || (busy && i === messages.length - 1 ? '…' : '')}
                   </div>
                 ))}
@@ -161,7 +161,7 @@ export function PlaygroundView() {
                 }
               }}
               rows={2}
-              className={cx(inputClass, 'h-auto min-h-[52px] w-full resize-y py-2')}
+              className={cx(inputClass, 'h-auto min-h-[3.25rem] w-full resize-y py-2')}
             />
             {busy ? (
               <Button variant="secondary" icon={<Square className="size-3.5" />} onClick={() => abort.current?.abort()}>
@@ -197,11 +197,11 @@ export function PlaygroundView() {
               <div className="grid grid-cols-2 gap-3 border-t border-line-soft pt-3 text-xs">
                 <div>
                   <div className="text-text-3">{t('requests.ttft')}</div>
-                  <div className="tabular text-[15px] font-semibold">{stats.ttft != null ? `${formatNumber(stats.ttft, 0)} ${t('units.ms')}` : '–'}</div>
+                  <div className="tabular text-[0.9375rem] font-semibold">{stats.ttft != null ? `${formatNumber(stats.ttft, 0)} ${t('units.ms')}` : '–'}</div>
                 </div>
                 <div>
                   <div className="text-text-3">{t('requests.speed')}</div>
-                  <div className="tabular text-[15px] font-semibold">{stats.tps != null ? `${formatNumber(stats.tps, 1)} ${t('units.tps')}` : '–'}</div>
+                  <div className="tabular text-[0.9375rem] font-semibold">{stats.tps != null ? `${formatNumber(stats.tps, 1)} ${t('units.tps')}` : '–'}</div>
                 </div>
               </div>
             )}

@@ -43,11 +43,11 @@ export function ProvidersView() {
   const [editing, setEditing] = useState<ProviderView | null>(null)
 
   return (
-    <div className="mx-auto flex max-w-[1200px] flex-col gap-[14px]">
+    <div className="mx-auto flex max-w-[75rem] flex-col gap-[0.875rem]">
       <div className="flex items-start gap-3">
         <div className="mr-auto">
           <h1 className="text-2xl font-semibold">{t('providers.title')}</h1>
-          <p className="text-[13px] text-text-3">{t('providers.subtitle')}</p>
+          <p className="text-[0.8125rem] text-text-3">{t('providers.subtitle')}</p>
         </div>
         {isAdmin && (
           <Button variant="primary" icon={<Plus className="size-3.5" />} onClick={() => setAdding(true)}>
@@ -122,29 +122,29 @@ function ProviderCard({ provider: p, isAdmin, onEditModels }: { provider: Provid
       }
     >
       {p.models.length === 0 ? (
-        <p className="px-[18px] py-3 text-xs text-text-3">{t('providers.noModels')}</p>
+        <p className="px-[1.125rem] py-3 text-xs text-text-3">{t('providers.noModels')}</p>
       ) : (
         <table className="w-full text-left text-xs">
-          <thead className="text-[10.5px] tracking-wider text-text-3 uppercase">
+          <thead className="text-[0.6562rem] tracking-wider text-text-3 uppercase">
             <tr className="border-b border-line-soft">
-              <th className="px-[18px] py-2 font-semibold">{t('providers.colModel')}</th>
+              <th className="px-[1.125rem] py-2 font-semibold">{t('providers.colModel')}</th>
               {showPrices && <th className="px-2 py-2 text-right font-semibold">{t('providers.colInput')}</th>}
               {showPrices && <th className="px-2 py-2 text-right font-semibold">{t('providers.colOutput')}</th>}
               <th className="px-2 py-2 text-right font-semibold">{t('providers.colContext')}</th>
-              {isAdmin && <th className="py-2 pr-[18px] pl-2"><span className="sr-only">{t('common.actions')}</span></th>}
+              {isAdmin && <th className="py-2 pr-[1.125rem] pl-2"><span className="sr-only">{t('common.actions')}</span></th>}
             </tr>
           </thead>
           <tbody>
             {p.models.map((m) => (
               <tr key={m.id} className="border-b border-line-soft last:border-0">
-                <td className="px-[18px] py-1.5 font-mono text-text">
+                <td className="px-[1.125rem] py-1.5 font-mono text-text">
                   {p.name}/{m.id}
                 </td>
                 {showPrices && <td className="tabular px-2 py-1.5 text-right text-text-2">{m.input_price_per_mtok != null ? formatCost(m.input_price_per_mtok) : '–'}</td>}
                 {showPrices && <td className="tabular px-2 py-1.5 text-right text-text-2">{m.output_price_per_mtok != null ? formatCost(m.output_price_per_mtok) : '–'}</td>}
                 <td className="tabular px-2 py-1.5 text-right text-text-2">{m.context_length ? formatCompact(m.context_length) : '–'}</td>
                 {isAdmin && (
-                  <td className="py-1.5 pr-[18px] pl-2 text-right">
+                  <td className="py-1.5 pr-[1.125rem] pl-2 text-right">
                     <Button size="sm" variant="ghost" title={t('providers.removeModel')} icon={<Trash2 className="size-3.5" />} onClick={() => removeModel(m.id)}>
                       <span className="sr-only">{t('providers.removeModel')}</span>
                     </Button>
@@ -192,7 +192,7 @@ function ModelPicker({
         <TextInput placeholder={t('providers.filterModels')} value={filter} onChange={(e) => setFilter(e.target.value)} />
         <span className="shrink-0 text-xs text-text-3">{t('providers.selectedCount', { count: selected.size })}</span>
       </div>
-      <ul className="max-h-[300px] overflow-y-auto rounded-md border border-line">
+      <ul className="max-h-[18.75rem] overflow-y-auto rounded-md border border-line">
         {shown.map((m) => (
           <li key={m.id}>
             <label className="flex cursor-pointer items-center gap-2 border-b border-line-soft px-3 py-1.5 text-xs last:border-0 hover:bg-hover">

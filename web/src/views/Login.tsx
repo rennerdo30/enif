@@ -10,13 +10,13 @@ import type { AuthStatus, Me } from '../types'
 export function AuthCard({ title, subtitle, children }: { title: string; subtitle?: string; children: ReactNode }) {
   return (
     <div className="flex min-h-full items-center justify-center bg-canvas p-6">
-      <div className="w-full max-w-[380px]">
+      <div className="w-full max-w-[23.75rem]">
         <div className="mb-6 flex items-center justify-center gap-2.5">
           <img src="/favicon.svg" alt="" className="size-9" />
           <span className="text-xl font-semibold tracking-tight">Enif</span>
         </div>
-        <div className="rounded-[10px] border border-line bg-surface p-6 shadow-panel">
-          <h1 className="text-[17px] font-semibold">{title}</h1>
+        <div className="rounded-[0.625rem] border border-line bg-surface p-6 shadow-panel">
+          <h1 className="text-[1.0625rem] font-semibold">{title}</h1>
           {subtitle && <p className="mt-1 text-xs text-text-3">{subtitle}</p>}
           <div className="mt-5">{children}</div>
         </div>
@@ -70,7 +70,7 @@ export function LoginView({ status }: { status: AuthStatus }) {
           </Button>
         )}
         {status.oidc && status.local_login && (
-          <div className="flex items-center gap-3 text-[11px] text-text-4">
+          <div className="flex items-center gap-3 text-[0.6875rem] text-text-4">
             <span className="h-px flex-1 bg-line" />
             {t('auth.or')}
             <span className="h-px flex-1 bg-line" />

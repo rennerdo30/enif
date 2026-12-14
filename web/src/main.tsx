@@ -4,9 +4,10 @@ import { QueryClientProvider } from '@tanstack/react-query'
 import './index.css'
 import { App } from './App'
 import { queryClient } from './state'
-import { applyTheme } from './theme'
+import { applyTextSize, applyTheme } from './theme'
 
 applyTheme()
+applyTextSize()
 
 const root = document.getElementById('root')
 if (root) {

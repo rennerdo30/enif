@@ -68,10 +68,10 @@ export function ClusterView() {
   const online = cluster.nodes.filter((n) => n.health === 'online').length
 
   return (
-    <div className="mx-auto flex max-w-[1200px] flex-col gap-[14px]">
+    <div className="mx-auto flex max-w-[75rem] flex-col gap-[0.875rem]">
       <div>
         <h1 className="text-2xl font-semibold">{t('cluster.title')}</h1>
-        <p className="text-[13px] text-text-3">{t('cluster.subtitle')}</p>
+        <p className="text-[0.8125rem] text-text-3">{t('cluster.subtitle')}</p>
       </div>
 
       <Card>
@@ -106,15 +106,15 @@ export function ClusterView() {
         }
       >
         {!cluster.enabled && cluster.nodes.length > 0 && (
-          <div className="border-b border-line-soft px-[18px] py-2.5">
+          <div className="border-b border-line-soft px-[1.125rem] py-2.5">
             <InfoNote tone="amber">{t('cluster.offHint')}</InfoNote>
           </div>
         )}
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-[13px] whitespace-nowrap">
-            <thead className="text-[10.5px] tracking-wider text-text-3 uppercase">
+          <table className="w-full text-left text-[0.8125rem] whitespace-nowrap">
+            <thead className="text-[0.6562rem] tracking-wider text-text-3 uppercase">
               <tr className="border-b border-line-soft">
-                <th className="px-[18px] py-2 font-semibold">{t('cluster.colNode')}</th>
+                <th className="px-[1.125rem] py-2 font-semibold">{t('cluster.colNode')}</th>
                 <th className="px-2 py-2 font-semibold">{t('cluster.colStatus')}</th>
                 <th className="px-2 py-2 font-semibold">{t('cluster.colGpus')}</th>
                 <th className="px-2 py-2 font-semibold">{t('cluster.colVram')}</th>
@@ -122,7 +122,7 @@ export function ClusterView() {
                 <th className="px-2 py-2 font-semibold">{t('cluster.colLoad')}</th>
                 <th className="px-2 py-2 text-right font-semibold">{t('cluster.colLatency')}</th>
                 {isAdmin && (
-                  <th className="py-2 pr-[18px] pl-2 text-right font-semibold">
+                  <th className="py-2 pr-[1.125rem] pl-2 text-right font-semibold">
                     <span className="sr-only">{t('common.actions')}</span>
                   </th>
                 )}
@@ -169,7 +169,7 @@ function NodeRow({ row, isAdmin, dimmed }: { row: Row; isAdmin: boolean; dimmed:
 
   return (
     <tr className={`border-b border-line-soft align-top last:border-0 ${dimmed ? 'opacity-50' : ''}`}>
-      <td className="px-[18px] py-2.5">
+      <td className="px-[1.125rem] py-2.5">
         <div className="font-medium text-text">{row.name}</div>
         {row.url && <div className="font-mono text-xs text-text-3">{row.url.replace(/\/v1$/, '')}</div>}
       </td>
@@ -179,13 +179,13 @@ function NodeRow({ row, isAdmin, dimmed }: { row: Row; isAdmin: boolean; dimmed:
           {t(`cluster.health.${row.health}`)}
         </span>
         {row.error && row.health !== 'online' && (
-          <div className="max-w-[220px] truncate text-xs text-red" title={row.error}>
+          <div className="max-w-[13.75rem] truncate text-xs text-red" title={row.error}>
             {row.error}
           </div>
         )}
       </td>
       <td className="px-2 py-2.5 text-text-2">{reachable || row.hardware ? gpuSummary(gpus) : '–'}</td>
-      <td className="w-[170px] px-2 py-2.5">
+      <td className="w-[10.625rem] px-2 py-2.5">
         {vramTotal > 0 ? (
           <>
             <div className="tabular text-text-2">
@@ -207,10 +207,10 @@ function NodeRow({ row, isAdmin, dimmed }: { row: Row; isAdmin: boolean; dimmed:
         {row.scheduler.models.length === 0 ? (
           <span className="text-text-3">{reachable ? t('cluster.nothingLoaded') : '–'}</span>
         ) : (
-          <div className="flex max-w-[340px] flex-wrap gap-1">
+          <div className="flex max-w-[21.25rem] flex-wrap gap-1">
             {row.scheduler.models.slice(0, MAX_MODEL_BADGES).map((m) => (
               <Badge key={m.model_id} tone={m.phase === 'ready' ? 'accent' : 'amber'} title={m.model_id}>
-                <span className="max-w-[320px] truncate">{shortName(m.model_id)}</span>
+                <span className="max-w-[20rem] truncate">{shortName(m.model_id)}</span>
               </Badge>
             ))}
             {row.scheduler.models.length > MAX_MODEL_BADGES && <Badge>+{row.scheduler.models.length - MAX_MODEL_BADGES}</Badge>}
@@ -234,7 +234,7 @@ function NodeRow({ row, isAdmin, dimmed }: { row: Row; isAdmin: boolean; dimmed:
         {row.latencyMs != null && reachable ? `${formatNumber(row.latencyMs, 0)} ${t('units.ms')}` : '–'}
       </td>
       {isAdmin && (
-        <td className="py-2.5 pr-[18px] pl-2">
+        <td className="py-2.5 pr-[1.125rem] pl-2">
           {node && (
             <div className="flex justify-end gap-1.5">
               <Button

@@ -62,11 +62,11 @@ export function RoutingView() {
   }
 
   return (
-    <div className="mx-auto flex max-w-[1200px] flex-col gap-[14px]">
+    <div className="mx-auto flex max-w-[75rem] flex-col gap-[0.875rem]">
       <div className="flex items-start gap-3">
         <div className="mr-auto">
           <h1 className="text-2xl font-semibold">{t('routing.title')}</h1>
-          <p className="text-[13px] text-text-3">{t('routing.subtitle')}</p>
+          <p className="text-[0.8125rem] text-text-3">{t('routing.subtitle')}</p>
         </div>
         {isAdmin && (
           <>

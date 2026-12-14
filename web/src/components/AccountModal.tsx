@@ -44,7 +44,7 @@ export function AccountModal({ onClose }: { onClose: () => void }) {
       }
     >
       <div className="flex flex-col gap-4">
-        <div className="text-[13px]">
+        <div className="text-[0.8125rem]">
           <div className="font-semibold">{me.user?.display_name || me.username}</div>
           <div className="text-xs text-text-3">
             {me.user?.email ?? me.username} · {me.role ? t(`role.${me.role}`) : ''}
