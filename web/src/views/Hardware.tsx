@@ -1,12 +1,13 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { Download, RotateCcw, Save } from 'lucide-react'
+import { Download, RotateCcw, Save, Undo2 } from 'lucide-react'
 import { api } from '../api'
 import {
   Badge,
   Button,
   Card,
   ErrorNote,
+  Field,
   Meter,
   NumberInput,
   Overline,
@@ -17,7 +18,7 @@ import {
 } from '../components/ui'
 import { formatBytes, formatNumber, t } from '../i18n'
 import { searchParam } from '../router'
-import { run, useAppData, useCan } from '../state'
+import { run, toast, useAppData, useCan } from '../state'
 import type { Backend, KvQuant, LoadPreset, MoeDirectIo, MoeOffloadMode, SplitMode, VramEstimate } from '../types'
 import { FitBadge } from './Models'
 
@@ -95,7 +96,18 @@ function RuntimeCard() {
   const runtime = snapshot.runtime
   const install = snapshot.runtime_install
   const [backend, setBackend] = useState<Backend>(config.config.backend_preference)
+  const pinned = config.config.runtime_build ?? ''
+  const [build, setBuild] = useState(pinned)
   const pct = install.total > 0 ? (install.downloaded / install.total) * 100 : 0
+  // The build field is the pin: a changed value is saved first, so later installs (and the CLI) use it.
+  const installRuntime = () =>
+    run(async () => {
+      const value = build.trim()
+      if (value !== pinned) {
+        await api.put('/api/config', { config: { ...config.config, runtime_build: value || null }, secrets: {} })
+      }
+      await api.post('/api/runtime/install', { backend, build: value || null })
+    })
   return (
     <Card
       title={t('runtime.title')}
@@ -141,15 +153,34 @@ function RuntimeCard() {
           )}
           {install.error && <ErrorNote>{install.error}</ErrorNote>}
           {isAdmin && (
-            <div>
-              <Button
-                variant="primary"
-                icon={<Download className="size-3.5" />}
-                busy={install.active}
-                onClick={() => run(() => api.post('/api/runtime/install', { backend }))}
-              >
-                {runtime ? t('runtime.update') : t('runtime.install')}
-              </Button>
+            <div className="flex flex-col gap-2">
+              <Field label={t('runtime.build')} hint={t('runtime.buildHint')}>
+                <TextInput
+                  className="w-40 font-mono"
+                  value={build}
+                  placeholder={t('runtime.buildLatest')}
+                  onChange={(e) => setBuild(e.target.value)}
+                />
+              </Field>
+              <div className="flex flex-wrap gap-2">
+                <Button variant="primary" icon={<Download className="size-3.5" />} busy={install.active} onClick={installRuntime}>
+                  {runtime ? t('runtime.update') : t('runtime.install')}
+                </Button>
+                {runtime?.source === 'managed' && (
+                  <Button
+                    icon={<Undo2 className="size-3.5" />}
+                    disabled={install.active}
+                    onClick={() =>
+                      run(async () => {
+                        const res = await api.post<{ build: string }>('/api/runtime/rollback', { backend })
+                        toast(t('runtime.rolledBack', { build: res.build }))
+                      })
+                    }
+                  >
+                    {t('runtime.rollback')}
+                  </Button>
+                )}
+              </div>
             </div>
           )}
         </div>

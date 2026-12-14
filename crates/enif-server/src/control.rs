@@ -582,6 +582,17 @@ impl Controller {
             .unwrap_or_default()
     }
 
+    /// Switches `backend` back to the llama.cpp build that was active before the last install.
+    pub async fn rollback_runtime(&self, backend: BackendPreference) -> Result<String, String> {
+        let cfg = self.config().await;
+        let hw = self.state().hardware.read().await.clone();
+        let resolved = hw.resolve_backend(backend);
+        let tag = enif_runtime::rollback_runtime(&cfg.runtime_dir, resolved)
+            .map_err(|e| e.to_string())?;
+        self.emit(ControlEvent::Runtime(discover_runtime(&cfg, &hw)));
+        Ok(tag)
+    }
+
     fn update_install(&self, f: impl FnOnce(&mut RuntimeInstallStatus)) {
         let snapshot = {
             let Ok(mut guard) = self.inner.install.lock() else {
@@ -593,9 +604,10 @@ impl Controller {
         self.emit(ControlEvent::RuntimeInstall(snapshot));
     }
 
-    /// Downloads and installs llama.cpp for `backend` in the background. Returns `false` if an
+    /// Downloads and installs llama.cpp for `backend` in the background: `build` (e.g. `b13171`),
+    /// else the pinned build from the configuration, else the newest one. Returns `false` if an
     /// install is already running.
-    pub async fn install_runtime(&self, backend: BackendPreference) -> bool {
+    pub async fn install_runtime(&self, backend: BackendPreference, build: Option<String>) -> bool {
         if self.runtime_install_status().active {
             return false;
         }
@@ -613,15 +625,20 @@ impl Controller {
         let this = self.clone();
         tokio::spawn(async move {
             let progress = this.clone();
-            let result =
-                install_llama_cpp(resolved, &cfg.runtime_dir, move |downloaded, total, msg| {
+            let build = build.or_else(|| cfg.runtime_build.clone());
+            let result = install_llama_cpp(
+                resolved,
+                &cfg.runtime_dir,
+                build.as_deref(),
+                move |downloaded, total, msg| {
                     progress.update_install(|s| {
                         s.downloaded = downloaded;
                         s.total = total;
                         s.message = msg.to_string();
                     });
-                })
-                .await;
+                },
+            )
+            .await;
             match result {
                 Ok(bin) => {
                     this.update_install(|s| {

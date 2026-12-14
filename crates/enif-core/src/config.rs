@@ -735,6 +735,8 @@ pub struct AppConfig {
     pub extra_model_dirs: Vec<PathBuf>,
     pub runtime_dir: PathBuf,
     pub custom_llama_server_path: Option<PathBuf>,
+    /// llama.cpp build to install (e.g. `b13171`); `None` installs the newest one.
+    pub runtime_build: Option<String>,
     pub backend_preference: BackendPreference,
     pub server: ServerConfig,
     pub default_preset: LoadPreset,
@@ -758,6 +760,7 @@ impl Default for AppConfig {
             extra_model_dirs: Vec::new(),
             runtime_dir: default_runtime_dir(),
             custom_llama_server_path: None,
+            runtime_build: None,
             backend_preference: BackendPreference::Auto,
             server: ServerConfig::default(),
             default_preset: LoadPreset::default(),

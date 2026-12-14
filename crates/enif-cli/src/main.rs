@@ -12,7 +12,7 @@ use enif_core::{
 };
 use enif_hf::{HfClient, download_option_blocking};
 use enif_hw::detect_hardware;
-use enif_runtime::{discover_runtime, install_llama_cpp};
+use enif_runtime::{discover_runtime, install_llama_cpp, rollback_runtime};
 use enif_server::auth::AuthService;
 use enif_server::{Controller, ControllerOptions, EnifStatusResponse};
 use tracing_subscriber::Layer as _;
@@ -148,8 +148,16 @@ enum Commands {
 enum RuntimeAction {
     /// Inspect discovered llama-server runtime binaries.
     Status,
-    /// Download and install the latest official llama.cpp prebuilt runtime for this OS & GPU.
+    /// Download and install an official llama.cpp prebuilt runtime for this OS & GPU.
     Install {
+        #[arg(long, value_enum, default_value_t = CliBackend::Auto)]
+        backend: CliBackend,
+        /// llama.cpp build to install (e.g. b13171); default: the pinned build, else the newest.
+        #[arg(long)]
+        build: Option<String>,
+    },
+    /// Switch back to the build that was active before the last install.
+    Rollback {
         #[arg(long, value_enum, default_value_t = CliBackend::Auto)]
         backend: CliBackend,
     },
@@ -848,26 +856,41 @@ Shutting down Enif server..."
                     }
                     Ok(())
                 }
-                RuntimeAction::Install { backend } => {
+                RuntimeAction::Rollback { backend } => {
+                    let pref = hw.resolve_backend(BackendPreference::from(backend));
+                    let tag = rollback_runtime(&config.runtime_dir, pref)?;
+                    println!(
+                        "Active {} runtime is now {tag}. Restart `enif serve` to use it.",
+                        pref.label()
+                    );
+                    Ok(())
+                }
+                RuntimeAction::Install { backend, build } => {
                     let pref = hw.resolve_backend(BackendPreference::from(backend));
                     println!(
                         "Installing official llama.cpp runtime ({}) into {}...",
                         pref.label(),
                         config.runtime_dir.display()
                     );
-                    let bin = install_llama_cpp(pref, &config.runtime_dir, |done, total, msg| {
-                        if total > 0 {
-                            let pct = (done as f64 / total as f64) * 100.0;
-                            print!(
-                                "\r  {msg} {pct:5.1}% ({} / {})   ",
-                                format_bytes(done),
-                                format_bytes(total)
-                            );
-                        } else {
-                            print!("\r  {msg}   ");
-                        }
-                        let _ = std::io::stdout().flush();
-                    })
+                    let build = build.or_else(|| config.runtime_build.clone());
+                    let bin = install_llama_cpp(
+                        pref,
+                        &config.runtime_dir,
+                        build.as_deref(),
+                        |done, total, msg| {
+                            if total > 0 {
+                                let pct = (done as f64 / total as f64) * 100.0;
+                                print!(
+                                    "\r  {msg} {pct:5.1}% ({} / {})   ",
+                                    format_bytes(done),
+                                    format_bytes(total)
+                                );
+                            } else {
+                                print!("\r  {msg}   ");
+                            }
+                            let _ = std::io::stdout().flush();
+                        },
+                    )
                     .await?;
                     println!(
                         "\nInstalled {} ({})",

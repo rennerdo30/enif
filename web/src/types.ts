@@ -317,6 +317,7 @@ export interface AppConfig {
   extra_model_dirs: string[]
   runtime_dir: string
   custom_llama_server_path: string | null
+  runtime_build?: string | null
   backend_preference: Backend
   server: {
     host: string

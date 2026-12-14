@@ -10,3 +10,6 @@
 Thumbs.db
 /web/node_modules/
 /web/dist/
+
+# Prebuilt server binaries staged for release container builds
+docker/bin/

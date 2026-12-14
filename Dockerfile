@@ -7,6 +7,11 @@
 #
 # All state (config, accounts, models, llama.cpp runtime, logs) lives in /var/lib/enif.
 # On first start the matching llama.cpp runtime is downloaded unless ENIF_AUTO_RUNTIME=off.
+#
+# By default the binary is compiled here. Release builds pass --build-arg ENIF_BIN=prebuilt and put
+# the natively built server binaries in docker/bin/<amd64|arm64>/enif, which avoids compiling
+# under emulation for other architectures.
+ARG ENIF_BIN=build
 
 FROM node:26-bookworm-slim AS web
 WORKDIR /src/web
@@ -22,13 +27,20 @@ COPY --from=web /src/web/dist web/dist
 RUN cargo build --release --locked -p enif-cli \
     && install -m 755 target/release/enif /usr/local/bin/enif
 
+FROM debian:bookworm-slim AS prebuilt
+ARG TARGETARCH
+COPY docker/bin/${TARGETARCH}/enif /usr/local/bin/enif
+RUN chmod 755 /usr/local/bin/enif
+
+FROM ${ENIF_BIN} AS bin
+
 FROM nvidia/cuda:12.9.2-runtime-ubuntu24.04 AS cuda
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates libgomp1 \
     && rm -rf /var/lib/apt/lists/* \
     && (userdel -r ubuntu 2>/dev/null || true) \
     && useradd --uid 1000 --create-home --home-dir /var/lib/enif --shell /usr/sbin/nologin enif
-COPY --from=build /usr/local/bin/enif /usr/local/bin/enif
+COPY --from=bin /usr/local/bin/enif /usr/local/bin/enif
 COPY docker/entrypoint.sh /usr/local/bin/enif-entrypoint
 ENV ENIF_HOME=/var/lib/enif \
     ENIF_AUTO_RUNTIME=cuda \
@@ -47,7 +59,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates libgomp1 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --uid 1000 --create-home --home-dir /var/lib/enif --shell /usr/sbin/nologin enif
-COPY --from=build /usr/local/bin/enif /usr/local/bin/enif
+COPY --from=bin /usr/local/bin/enif /usr/local/bin/enif
 COPY docker/entrypoint.sh /usr/local/bin/enif-entrypoint
 ENV ENIF_HOME=/var/lib/enif \
     ENIF_AUTO_RUNTIME=cpu

@@ -25,7 +25,11 @@ The installer picks the right archive for your CPU (x86_64 or aarch64), verifies
 | `--version v0.2.0` | Install a specific release |
 | `update` / `uninstall [--purge]` | Update in place (restarts the service) / remove (keeps data unless `--purge`) |
 
-The headless Linux binaries need glibc 2.35 or newer (Ubuntu 22.04+, Debian 12+, RHEL 10+). The host only needs GPU drivers; for NVIDIA that's the driver, with no CUDA toolkit required.
+The Enif binaries need glibc 2.35 or newer (Ubuntu 22.04+, Debian 12+, RHEL 10+). The host only needs GPU drivers; for NVIDIA that's the driver, with no CUDA toolkit required (the CUDA runtime libraries are installed next to `llama-server`).
+
+The official llama.cpp builds that Enif downloads are built on newer Ubuntu releases and need a newer glibc (2.38+ at the time of writing), so on Debian 12 or Ubuntu 22.04 they do not start natively. Enif runs every newly installed build once (`llama-server --version`) and keeps the previous build active if it fails, with the reason. On such systems use the Docker image, or build llama.cpp yourself and set it as the custom `llama-server` path in Settings.
+
+**Choosing the llama.cpp build:** llama.cpp publishes several builds a day. Pin one with `enif runtime install --build b13171` (or the build field on Hardware & Runtime); the pinned build is also used by the web UI's install button. Each build lives in its own folder; the previous one is kept, and `enif runtime rollback` (or **Roll back**) switches back to it.
 
 ### Docker
 

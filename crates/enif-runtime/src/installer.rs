@@ -11,6 +11,8 @@ use tokio::io::AsyncWriteExt;
 
 const LLAMA_CPP_RELEASES_API: &str =
     "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15";
+const LLAMA_CPP_RELEASE_BY_TAG_API: &str =
+    "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/";
 
 #[derive(Debug, Error)]
 pub enum InstallError {
@@ -28,6 +30,8 @@ pub enum InstallError {
     },
     #[error("GitHub API returned status {0}: {1}")]
     ApiStatus(u16, String),
+    #[error("The downloaded llama-server does not start on this system: {0}")]
+    Verify(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,11 +50,41 @@ pub struct RuntimeBinary {
     pub source: RuntimeSource,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+/// Per-backend install record (`<runtime_dir>/<backend>/enif-runtime-meta.json`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct RuntimeMeta {
+    /// Active llama.cpp build (`b13171`).
     tag: String,
     backend: BackendPreference,
     asset: String,
+    /// Build that was active before `tag`, kept for rollback.
+    #[serde(default)]
+    previous: Option<String>,
+}
+
+const META_FILE: &str = "enif-runtime-meta.json";
+/// Seconds `llama-server --version` may take when a new build is verified.
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(20);
+/// Lines of `llama-server` output quoted when verification fails.
+const VERIFY_ERROR_LINES: usize = 4;
+
+fn read_meta(backend_dir: &Path) -> Option<RuntimeMeta> {
+    std::fs::read_to_string(backend_dir.join(META_FILE))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+}
+
+fn write_meta(backend_dir: &Path, meta: &RuntimeMeta) -> std::io::Result<()> {
+    let json = serde_json::to_string_pretty(meta).map_err(std::io::Error::other)?;
+    std::fs::write(backend_dir.join(META_FILE), json)
+}
+
+/// Only plain build tags (`b13171`) name runtime folders.
+fn valid_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 pub fn server_binary_name() -> &'static str {
@@ -116,10 +150,14 @@ fn find_managed_in(runtime_dir: &Path, backend: BackendPreference) -> Option<Run
     if !dir.is_dir() {
         return None;
     }
-    let exe = find_binary_recursive(&dir, server_binary_name(), 3)?;
-    let meta = std::fs::read_to_string(dir.join("enif-runtime-meta.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<RuntimeMeta>(&s).ok());
+    let meta = read_meta(&dir);
+    // Versioned layout: `<backend>/<tag>/…`; older installs extracted straight into `<backend>/`.
+    let exe = meta
+        .as_ref()
+        .map(|m| dir.join(&m.tag))
+        .filter(|d| d.is_dir())
+        .and_then(|d| find_binary_recursive(&d, server_binary_name(), 3))
+        .or_else(|| find_binary_recursive(&dir, server_binary_name(), 3))?;
     Some(RuntimeBinary {
         path: exe,
         backend,
@@ -172,24 +210,111 @@ struct GhAsset {
     size: u64,
 }
 
-/// Downloads and extracts the latest official `ggml-org/llama.cpp` prebuilt binary for the
-/// requested OS, architecture, and accelerator backend.
+/// Downloads `url` to `dest`, reporting progress.
+async fn download<F>(
+    http: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    size: u64,
+    label: &str,
+    on_progress: &mut F,
+) -> Result<(), InstallError>
+where
+    F: FnMut(u64, u64, &str),
+{
+    let resp = http.get(url).send().await?;
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(InstallError::ApiStatus(code, body));
+    }
+    let total = resp.content_length().unwrap_or(size);
+    let mut file = tokio::fs::File::create(dest).await?;
+    let mut stream = resp.bytes_stream();
+    let mut done = 0u64;
+    on_progress(0, total, label);
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        file.write_all(&chunk).await?;
+        done = done.saturating_add(chunk.len() as u64);
+        on_progress(done, total, label);
+    }
+    file.flush().await?;
+    Ok(())
+}
+
+/// Runs `llama-server --version` so a build that cannot start on this system (too old a C
+/// library, missing shared libraries) is caught before it replaces a working one.
+async fn verify_runtime(exe: &Path) -> Result<(), InstallError> {
+    let mut cmd = tokio::process::Command::new(exe);
+    cmd.arg("--version")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let output = match tokio::time::timeout(VERIFY_TIMEOUT, cmd.output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(err)) => return Err(InstallError::Verify(err.to_string())),
+        Err(_) => {
+            return Err(InstallError::Verify(
+                "llama-server --version did not finish".into(),
+            ));
+        }
+    };
+    if output.status.success() {
+        return Ok(());
+    }
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let detail: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(VERIFY_ERROR_LINES)
+        .collect();
+    let hint = if text.contains("GLIBC_") {
+        " This llama.cpp build needs a newer C library (glibc) than this system has: use the \
+         Docker image, or build llama.cpp yourself and set it as the custom llama-server path."
+    } else if text.contains("shared libraries") || text.contains("cannot open shared object") {
+        " A shared library is missing (for CUDA builds: the CUDA runtime or driver)."
+    } else {
+        ""
+    };
+    Err(InstallError::Verify(format!(
+        "{}.{hint}",
+        detail.join(" / ")
+    )))
+}
+
+/// Downloads, verifies and activates an official `ggml-org/llama.cpp` prebuilt binary for this
+/// OS, architecture and backend: the newest build, or `build` (e.g. `b13171`) when pinned.
+///
+/// Each build gets its own folder (`<runtime_dir>/<backend>/<tag>/`). The new build only becomes
+/// active once `llama-server --version` runs; the previously active build is kept for
+/// [`rollback_runtime`], older ones are removed.
 pub async fn install_llama_cpp<F>(
     backend: BackendPreference,
     runtime_dir: &Path,
+    build: Option<&str>,
     mut on_progress: F,
 ) -> Result<RuntimeBinary, InstallError>
 where
     F: FnMut(u64, u64, &str),
 {
     let http = reqwest::Client::builder()
-        .user_agent("enif/0.1.0")
+        .user_agent(concat!("enif/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(15))
         .build()?;
 
-    on_progress(0, 0, "Fetching latest llama.cpp releases from GitHub...");
+    let build = build.map(str::trim).filter(|b| !b.is_empty());
+    on_progress(0, 0, "Fetching llama.cpp releases from GitHub...");
+    let url = match build {
+        Some(tag) => format!("{LLAMA_CPP_RELEASE_BY_TAG_API}{tag}"),
+        None => LLAMA_CPP_RELEASES_API.to_string(),
+    };
     let resp = http
-        .get(LLAMA_CPP_RELEASES_API)
+        .get(url)
         .header("Accept", "application/vnd.github+json")
         .send()
         .await?;
@@ -198,8 +323,11 @@ where
         let body = resp.text().await.unwrap_or_default();
         return Err(InstallError::ApiStatus(code, body));
     }
-
-    let releases: Vec<GhRelease> = resp.json().await?;
+    let releases: Vec<GhRelease> = if build.is_some() {
+        vec![resp.json().await?]
+    } else {
+        resp.json().await?
+    };
     let (release, asset) = releases
         .iter()
         .find_map(|rel| {
@@ -216,122 +344,202 @@ where
             arch: std::env::consts::ARCH,
             backend,
         })?;
+    if !valid_tag(&release.tag_name) {
+        return Err(InstallError::Archive(format!(
+            "Unexpected release tag {}",
+            release.tag_name
+        )));
+    }
 
-    let install_dir = runtime_dir.join(backend.short_name());
-    tokio::fs::create_dir_all(&install_dir).await?;
-    let archive_path = install_dir.join(&asset.name);
-
-    on_progress(
-        0,
+    let backend_dir = runtime_dir.join(backend.short_name());
+    let build_dir = backend_dir.join(&release.tag_name);
+    // A fresh folder per build; a half-finished earlier attempt is discarded.
+    if build_dir.exists() {
+        tokio::fs::remove_dir_all(&build_dir).await?;
+    }
+    tokio::fs::create_dir_all(&build_dir).await?;
+    let label = format!("Downloading {} ({})...", asset.name, release.tag_name);
+    let archive_path = backend_dir.join(&asset.name);
+    download(
+        &http,
+        &asset.browser_download_url,
+        &archive_path,
         asset.size,
-        &format!("Downloading {} ({})...", asset.name, release.tag_name),
-    );
-    let dl_resp = http.get(&asset.browser_download_url).send().await?;
-    if !dl_resp.status().is_success() {
-        let code = dl_resp.status().as_u16();
-        let body = dl_resp.text().await.unwrap_or_default();
-        return Err(InstallError::ApiStatus(code, body));
-    }
+        &label,
+        &mut on_progress,
+    )
+    .await?;
 
-    let total = dl_resp.content_length().unwrap_or(asset.size);
-    let mut file = tokio::fs::File::create(&archive_path).await?;
-    let mut stream = dl_resp.bytes_stream();
-    let mut downloaded = 0u64;
-
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        file.write_all(&chunk).await?;
-        downloaded = downloaded.saturating_add(chunk.len() as u64);
-        on_progress(
-            downloaded,
-            total,
-            &format!("Downloading {} ({})...", asset.name, release.tag_name),
-        );
-    }
-    file.flush().await?;
-    drop(file);
-
-    on_progress(total, total, "Extracting runtime archive...");
-    let archive_clone = archive_path.clone();
-    let dest_clone = install_dir.clone();
-    tokio::task::spawn_blocking(move || extract_archive(&archive_clone, &dest_clone))
-        .await
-        .map_err(|e| InstallError::Archive(e.to_string()))??;
-
+    on_progress(1, 1, "Extracting runtime archive...");
+    let (archive_clone, dest_clone) = (archive_path.clone(), build_dir.clone());
+    let extracted =
+        tokio::task::spawn_blocking(move || extract_archive(&archive_clone, &dest_clone))
+            .await
+            .map_err(|e| InstallError::Archive(e.to_string()));
     let _ = tokio::fs::remove_file(&archive_path).await;
+    extracted??;
 
-    // For CUDA builds, also grab the companion cudart runtime DLLs/libs if published in the same release.
-    if backend == BackendPreference::Cuda
-        && let Some(cudart) = select_cudart_companion(&release.assets, &asset.name)
-    {
-        let cudart_path = install_dir.join(&cudart.name);
-        on_progress(
-            0,
-            cudart.size,
-            &format!("Downloading CUDA runtime {}...", cudart.name),
-        );
-        if let Ok(c_resp) = http.get(&cudart.browser_download_url).send().await
-            && c_resp.status().is_success()
-        {
-            let c_total = c_resp.content_length().unwrap_or(cudart.size);
-            let mut c_file = tokio::fs::File::create(&cudart_path).await?;
-            let mut c_stream = c_resp.bytes_stream();
-            let mut c_done = 0u64;
-            while let Some(chunk) = c_stream.next().await {
-                let chunk = chunk?;
-                c_file.write_all(&chunk).await?;
-                c_done = c_done.saturating_add(chunk.len() as u64);
-                on_progress(
-                    c_done,
-                    c_total,
-                    &format!("Downloading CUDA runtime {}...", cudart.name),
-                );
-            }
-            c_file.flush().await?;
-            drop(c_file);
-            on_progress(c_total, c_total, "Extracting CUDA runtime libraries...");
-            let c_clone = cudart_path.clone();
-            let d_clone = install_dir.clone();
-            let _ = tokio::task::spawn_blocking(move || extract_archive(&c_clone, &d_clone)).await;
-            let _ = tokio::fs::remove_file(&cudart_path).await;
-        }
-    }
-
-    let exe = find_binary_recursive(&install_dir, server_binary_name(), 4).ok_or_else(|| {
+    let exe = find_binary_recursive(&build_dir, server_binary_name(), 4).ok_or_else(|| {
         InstallError::Archive(format!(
             "{} not found inside downloaded archive {}",
             server_binary_name(),
             asset.name
         ))
     })?;
+    let exe_dir = exe
+        .parent()
+        .map_or_else(|| build_dir.clone(), Path::to_path_buf);
+
+    // CUDA builds: the CUDA runtime libraries go next to llama-server, where it looks for them
+    // (RUNPATH=$ORIGIN on Linux, the executable's folder on Windows).
+    if backend == BackendPreference::Cuda
+        && let Some(cudart) = select_cudart_companion(&release.assets, &asset.name)
+    {
+        let cudart_path = backend_dir.join(&cudart.name);
+        let label = format!("Downloading CUDA runtime {}...", cudart.name);
+        match download(
+            &http,
+            &cudart.browser_download_url,
+            &cudart_path,
+            cudart.size,
+            &label,
+            &mut on_progress,
+        )
+        .await
+        {
+            Ok(()) => {
+                on_progress(1, 1, "Extracting CUDA runtime libraries...");
+                let staging = backend_dir.join(format!(".{}-cudart", release.tag_name));
+                let (c_clone, s_clone, d_clone) =
+                    (cudart_path.clone(), staging.clone(), exe_dir.clone());
+                let merged = tokio::task::spawn_blocking(move || -> Result<(), InstallError> {
+                    extract_archive(&c_clone, &s_clone)?;
+                    merge_libraries(&s_clone, &d_clone)?;
+                    let _ = std::fs::remove_dir_all(&s_clone);
+                    Ok(())
+                })
+                .await
+                .map_err(|e| InstallError::Archive(e.to_string()))?;
+                if let Err(err) = merged {
+                    tracing::warn!("CUDA runtime libraries could not be installed: {err}");
+                }
+            }
+            Err(err) => tracing::warn!("CUDA runtime download failed: {err}"),
+        }
+        let _ = tokio::fs::remove_file(&cudart_path).await;
+    }
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         if let Ok(meta) = std::fs::metadata(&exe) {
             let mut perms = meta.permissions();
-            perms.set_mode(0o755);
+            perms.set_mode(perms.mode() | 0o755);
             let _ = std::fs::set_permissions(&exe, perms);
         }
     }
 
+    on_progress(1, 1, "Checking that llama-server starts...");
+    if let Err(err) = verify_runtime(&exe).await {
+        let _ = tokio::fs::remove_dir_all(&build_dir).await;
+        return Err(err);
+    }
+
+    let old = read_meta(&backend_dir);
+    let previous = old
+        .as_ref()
+        .map(|m| m.tag.clone())
+        .filter(|t| *t != release.tag_name && backend_dir.join(t).is_dir());
     let meta = RuntimeMeta {
         tag: release.tag_name.clone(),
         backend,
         asset: asset.name.clone(),
+        previous: previous.clone(),
     };
-    if let Ok(json) = serde_json::to_string_pretty(&meta) {
-        let _ = tokio::fs::write(install_dir.join("enif-runtime-meta.json"), json).await;
-    }
+    write_meta(&backend_dir, &meta)?;
+    prune_builds(
+        &backend_dir,
+        &[Some(release.tag_name.as_str()), previous.as_deref()],
+    );
 
-    on_progress(total, total, "Runtime installed.");
-
+    on_progress(1, 1, "Runtime installed.");
     Ok(RuntimeBinary {
         path: exe,
         backend,
         version: Some(release.tag_name.clone()),
         source: RuntimeSource::Managed,
     })
+}
+
+/// Copies the files of an extracted companion archive (flattened) into `dest`.
+fn merge_libraries(from: &Path, dest: &Path) -> Result<(), InstallError> {
+    let mut stack = vec![from.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)?.flatten() {
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                stack.push(path);
+            } else if let Some(name) = path.file_name() {
+                let target = dest.join(name);
+                if std::fs::symlink_metadata(&target).is_ok() {
+                    std::fs::remove_file(&target)?;
+                }
+                #[cfg(unix)]
+                if kind.is_symlink() {
+                    let link = std::fs::read_link(&path)?;
+                    std::os::unix::fs::symlink(link, &target)?;
+                    continue;
+                }
+                std::fs::copy(&path, &target)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Removes build folders other than `keep` (the active and the previous build).
+fn prune_builds(backend_dir: &Path, keep: &[Option<&str>]) {
+    let Ok(entries) = std::fs::read_dir(backend_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let is_build =
+            path.is_dir() && name.starts_with('b') && name[1..].chars().all(|c| c.is_ascii_digit());
+        if is_build
+            && !keep.contains(&Some(name))
+            && let Err(err) = std::fs::remove_dir_all(&path)
+        {
+            tracing::warn!("Cannot remove old runtime {}: {err}", path.display());
+        }
+    }
+}
+
+/// Switches back to the build that was active before the last install.
+pub fn rollback_runtime(
+    runtime_dir: &Path,
+    backend: BackendPreference,
+) -> Result<String, InstallError> {
+    let backend_dir = runtime_dir.join(backend.short_name());
+    let meta = read_meta(&backend_dir).ok_or_else(|| {
+        InstallError::Archive("No managed runtime is installed for this backend".into())
+    })?;
+    let previous = meta
+        .previous
+        .clone()
+        .filter(|p| backend_dir.join(p).is_dir())
+        .ok_or_else(|| InstallError::Archive("No previous runtime build to roll back to".into()))?;
+    let rolled = RuntimeMeta {
+        tag: previous.clone(),
+        previous: Some(meta.tag.clone()),
+        ..meta
+    };
+    write_meta(&backend_dir, &rolled)?;
+    Ok(previous)
 }
 
 fn select_cudart_companion<'a>(assets: &'a [GhAsset], main_name: &str) -> Option<&'a GhAsset> {
@@ -711,6 +919,45 @@ mod tests {
             tar::EntryType::Symlink,
         );
         b.into_inner().unwrap().finish().unwrap();
+    }
+
+    #[test]
+    fn versioned_builds_resolve_roll_back_and_prune() {
+        let root = std::env::temp_dir().join(format!("enif-runtime-{}", uuid_like()));
+        let backend_dir = root.join(BackendPreference::Cuda.short_name());
+        for tag in ["b100", "b101", "b099"] {
+            let bin = backend_dir.join(tag).join("build").join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::write(bin.join(server_binary_name()), tag).unwrap();
+        }
+        let meta = RuntimeMeta {
+            tag: "b101".into(),
+            backend: BackendPreference::Cuda,
+            asset: "x".into(),
+            previous: Some("b100".into()),
+        };
+        write_meta(&backend_dir, &meta).unwrap();
+
+        let found = find_managed_in(&root, BackendPreference::Cuda).unwrap();
+        assert_eq!(found.version.as_deref(), Some("b101"));
+        assert_eq!(std::fs::read_to_string(&found.path).unwrap(), "b101");
+
+        assert_eq!(
+            rollback_runtime(&root, BackendPreference::Cuda).unwrap(),
+            "b100"
+        );
+        let found = find_managed_in(&root, BackendPreference::Cuda).unwrap();
+        assert_eq!(std::fs::read_to_string(&found.path).unwrap(), "b100");
+        assert_eq!(
+            read_meta(&backend_dir).unwrap().previous.as_deref(),
+            Some("b101")
+        );
+
+        prune_builds(&backend_dir, &[Some("b100"), Some("b101")]);
+        assert!(!backend_dir.join("b099").exists());
+        assert!(backend_dir.join("b101").exists());
+        assert!(!valid_tag("../evil") && valid_tag("b13171"));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

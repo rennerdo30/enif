@@ -68,6 +68,7 @@ pub fn routes(controller: Controller) -> Router {
         )
         .route("/api/downloads/{id}/{action}", post(download_action))
         .route("/api/runtime/install", post(install_runtime))
+        .route("/api/runtime/rollback", post(rollback_runtime))
         .route("/api/users", get(list_users).post(create_user))
         .route("/api/users/{id}", patch(update_user).delete(delete_user))
         .route("/api/keys", get(list_keys).post(create_key))
@@ -871,6 +872,25 @@ async fn clear_usage_stats(
     Ok(ok())
 }
 
+#[derive(Deserialize)]
+struct RollbackRequest {
+    backend: BackendPreference,
+}
+
+async fn rollback_runtime(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Json(req): Json<RollbackRequest>,
+) -> ApiResult<Json<Value>> {
+    p.require(Role::Admin)?;
+    let tag = c
+        .rollback_runtime(req.backend)
+        .await
+        .map_err(ApiError::bad_request)?;
+    tracing::info!("'{}' rolled the runtime back to {tag}", p.username);
+    Ok(Json(json!({ "ok": true, "build": tag })))
+}
+
 // ---------------------------------------------------------------------------
 // Hugging Face, downloads, runtime
 // ---------------------------------------------------------------------------
@@ -955,6 +975,9 @@ async fn clear_downloads(State(c): State<Controller>, Authed(p): Authed) -> ApiR
 #[derive(Deserialize)]
 struct InstallRequest {
     backend: BackendPreference,
+    /// llama.cpp build such as `b13171` (default: the pinned build, else the newest).
+    #[serde(default)]
+    build: Option<String>,
 }
 
 async fn install_runtime(
@@ -963,7 +986,10 @@ async fn install_runtime(
     Json(req): Json<InstallRequest>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     p.require(Role::Admin)?;
-    if !c.install_runtime(req.backend).await {
+    if !c
+        .install_runtime(req.backend, req.build.filter(|b| !b.trim().is_empty()))
+        .await
+    {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "A runtime install is already running",

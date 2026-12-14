@@ -12,6 +12,10 @@ services:
     image: ghcr.io/rennerdo30/enif:cuda
     # build: { context: ., target: cuda }   # or build the image locally
     restart: unless-stopped
+    # The image runs as UID/GID 1000. If that is a real account on this host and you bind-mount
+    # a host folder instead of the named volume, run as a dedicated user and give it the folder:
+    #   sudo useradd --system --no-create-home enif && sudo chown -R enif:enif /srv/enif
+    # user: "999:994"   # the uid:gid of that user (see `id enif`)
     ports:
       - "1234:1234"
     volumes:
