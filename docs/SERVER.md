@@ -43,7 +43,7 @@ Unpack the `enif-<version>-linux-<arch>-server.tar.gz` archive anywhere and run:
 ENIF_HOME=/srv/enif enif serve --host 0.0.0.0 --port 1234
 ```
 
-`ENIF_HOME` keeps config, accounts, models, runtimes and logs in one directory; without it Enif uses the per-user OS directories. `enif service install [--user]` writes a systemd unit for you.
+`ENIF_HOME` keeps config, accounts, models, runtimes and logs in one directory; without it Enif uses the per-user OS directories. `enif service install [--user]` writes a systemd unit for you; on macOS, `enif service install` adds a launchd agent that starts Enif when you log in (logs in `~/Library/Logs/Enif`).
 
 ## First-run setup
 

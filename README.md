@@ -48,7 +48,7 @@ Also: a **browser management UI** with the same views for headless servers; Open
 - **Hardware-native runtimes:** Auto-detects discrete & integrated GPUs, live VRAM/RAM usage, and installs the matching official `llama.cpp` prebuilt binary (CUDA, Vulkan, ROCm, Metal, CPU) or lets you point to any custom `llama-server` executable.
 - **Oversized MoE hosting:** Parses GGUF Mixture-of-Experts metadata (`expert_count`, `expert_used_count`, `expert_feed_forward_length`, `leading_dense_block_count`, `attention.{key,value}_length`) to automatically configure `-ncmoe` / `-cmoe`, `--moe-cache-mib`, `--moe-cache-cpu-share`, and `LLAMA_MOE_CACHE_DIRECT_IO` NVMe streaming when a model exceeds VRAM or host RAM.
 - **Zero lock-in GGUF library:** Link any existing folder of `.gguf` files, import individual files, or pull straight from Hugging Face Hub with pre-download VRAM fit estimates and SHA-256 verification.
-- **CLI parity:** Run headless servers, inspect hardware, search/pull models, manage loaded slots, accounts, API keys and the systemd service from any terminal with `enif`.
+- **CLI parity:** Run headless servers, inspect hardware, search/pull models, manage loaded slots, accounts, API keys and the background service (systemd or launchd) from any terminal with `enif`.
 
 ## CLI Quick Reference
 

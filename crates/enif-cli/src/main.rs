@@ -137,7 +137,7 @@ enum Commands {
         #[command(subcommand)]
         action: accounts::KeyAction,
     },
-    /// Install Enif as a systemd service (Linux).
+    /// Run Enif as a background service (systemd on Linux, launchd on macOS).
     Service {
         #[command(subcommand)]
         action: service::ServiceAction,
