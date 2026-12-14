@@ -419,12 +419,178 @@ fn select_release_asset<'a>(
     None
 }
 
+/// Permission bits kept from archive entries (no setuid/setgid/sticky).
+#[cfg(unix)]
+const PERMISSION_MASK: u32 = 0o777;
+/// Resolution passes for links that point at other links.
+const LINK_PASSES: usize = 4;
+
+/// A symlink or hard link created after all regular files are extracted.
+struct PendingLink {
+    /// Where the link goes.
+    path: PathBuf,
+    /// Target as written in the archive (relative for symlinks).
+    raw_target: PathBuf,
+    /// Target resolved inside the install directory.
+    resolved: PathBuf,
+    /// Symlinks become real symlinks on Unix; hard links (and everything on Windows) are copies.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    symlink: bool,
+}
+
+/// `true` if `rel` is a plain relative path (no `..`, root or drive prefix).
+fn is_contained(rel: &Path) -> bool {
+    rel.components().all(|c| {
+        matches!(
+            c,
+            std::path::Component::Normal(_) | std::path::Component::CurDir
+        )
+    })
+}
+
+/// Lexically normalizes `path`; `None` if it climbs above its root.
+fn normalize(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    Some(out)
+}
+
+/// Builds a pending link; `None` (skipped with a warning) if its target leaves `dest_dir`.
+fn pending_link(
+    dest_dir: &Path,
+    out_path: &Path,
+    target: &Path,
+    symlink: bool,
+) -> Option<PendingLink> {
+    let resolved = if symlink {
+        if target.is_absolute() {
+            None
+        } else {
+            out_path.parent().and_then(|p| normalize(&p.join(target)))
+        }
+    } else if is_contained(target) {
+        Some(dest_dir.join(target))
+    } else {
+        None
+    };
+    match resolved.filter(|r| r.starts_with(dest_dir)) {
+        Some(resolved) => Some(PendingLink {
+            path: out_path.to_path_buf(),
+            raw_target: target.to_path_buf(),
+            resolved,
+            symlink,
+        }),
+        None => {
+            tracing::warn!(
+                "Skipping archive link {} -> {} (target outside the install directory)",
+                out_path.display(),
+                target.display()
+            );
+            None
+        }
+    }
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: Option<u32>) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(mode) = mode.map(|m| m & PERMISSION_MASK).filter(|m| *m != 0)
+        && let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+    {
+        tracing::warn!("Cannot set permissions on {}: {err}", path.display());
+    }
+}
+
+#[cfg(not(unix))]
+fn set_mode(_path: &Path, _mode: Option<u32>) {}
+
+fn write_entry(
+    out_path: &Path,
+    reader: &mut impl Read,
+    mode: Option<u32>,
+) -> Result<(), InstallError> {
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // Replace whatever an older runtime left there (including a symlink).
+    if std::fs::symlink_metadata(out_path).is_ok() {
+        std::fs::remove_file(out_path)?;
+    }
+    let mut out = std::fs::File::create(out_path)?;
+    std::io::copy(reader, &mut out)?;
+    drop(out);
+    set_mode(out_path, mode);
+    Ok(())
+}
+
+/// Creates the links once their targets exist: real symlinks on Unix, copies elsewhere
+/// (Windows needs extra privileges for symlinks) and for hard links.
+fn create_links(mut pending: Vec<PendingLink>) -> Result<(), InstallError> {
+    // Files an older runtime left at link paths must not stand in for link targets.
+    for link in &pending {
+        if std::fs::symlink_metadata(&link.path).is_ok_and(|m| !m.is_dir()) {
+            std::fs::remove_file(&link.path)?;
+        }
+    }
+    for _ in 0..LINK_PASSES {
+        if pending.is_empty() {
+            break;
+        }
+        let waiting: std::collections::HashSet<PathBuf> =
+            pending.iter().map(|l| l.path.clone()).collect();
+        let mut next = Vec::new();
+        for link in pending {
+            // A target that is itself a link still to be created waits for the next pass.
+            if !link.resolved.exists() || waiting.contains(&link.resolved) {
+                next.push(link);
+                continue;
+            }
+            if let Some(parent) = link.path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            if std::fs::symlink_metadata(&link.path).is_ok() {
+                std::fs::remove_file(&link.path)?;
+            }
+            #[cfg(unix)]
+            if link.symlink {
+                std::os::unix::fs::symlink(&link.raw_target, &link.path)?;
+                continue;
+            }
+            if link.resolved.is_dir() {
+                tracing::warn!("Skipping link to directory {}", link.path.display());
+                continue;
+            }
+            std::fs::copy(&link.resolved, &link.path)?;
+        }
+        pending = next;
+    }
+    for link in pending {
+        tracing::warn!(
+            "Archive link {} points at missing {}",
+            link.path.display(),
+            link.raw_target.display()
+        );
+    }
+    Ok(())
+}
+
 fn extract_archive(archive_path: &Path, dest_dir: &Path) -> Result<(), InstallError> {
     let name = archive_path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
+    let mut links = Vec::new();
 
     if name.ends_with(".zip") {
         let file = std::fs::File::open(archive_path)?;
@@ -440,15 +606,20 @@ fn extract_archive(archive_path: &Path, dest_dir: &Path) -> Result<(), InstallEr
             let out_path = dest_dir.join(enclosed);
             if entry.is_dir() {
                 std::fs::create_dir_all(&out_path)?;
+            } else if entry.is_symlink() {
+                let mut target = String::new();
+                entry.read_to_string(&mut target)?;
+                links.extend(pending_link(
+                    dest_dir,
+                    &out_path,
+                    Path::new(target.trim()),
+                    true,
+                ));
             } else {
-                if let Some(parent) = out_path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                let mut out = std::fs::File::create(&out_path)?;
-                std::io::copy(&mut entry, &mut out)?;
+                let mode = entry.unix_mode();
+                write_entry(&out_path, &mut entry, mode)?;
             }
         }
-        Ok(())
     } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
         let file = std::fs::File::open(archive_path)?;
         let gz = flate2::read::GzDecoder::new(file);
@@ -456,39 +627,140 @@ fn extract_archive(archive_path: &Path, dest_dir: &Path) -> Result<(), InstallEr
         for entry in archive.entries()? {
             let mut entry = entry?;
             let rel = entry.path()?.into_owned();
-            // Guard against path traversal.
-            if rel.components().any(|c| {
-                matches!(
-                    c,
-                    std::path::Component::ParentDir | std::path::Component::RootDir
-                )
-            }) {
+            if !is_contained(&rel) {
+                tracing::warn!(
+                    "Skipping archive entry outside the install directory: {}",
+                    rel.display()
+                );
                 continue;
             }
-            let out_path = dest_dir.join(rel);
-            if entry.header().entry_type().is_dir() {
+            let out_path = dest_dir.join(&rel);
+            let kind = entry.header().entry_type();
+            if kind.is_dir() {
                 std::fs::create_dir_all(&out_path)?;
-            } else if entry.header().entry_type().is_file() {
-                if let Some(parent) = out_path.parent() {
-                    std::fs::create_dir_all(parent)?;
+            } else if kind.is_symlink() || kind.is_hard_link() {
+                if let Some(target) = entry.link_name()? {
+                    links.extend(pending_link(
+                        dest_dir,
+                        &out_path,
+                        &target,
+                        kind.is_symlink(),
+                    ));
                 }
-                let mut out = std::fs::File::create(&out_path)?;
-                let mut buf = Vec::new();
-                entry.read_to_end(&mut buf)?;
-                std::io::Write::write_all(&mut out, &buf)?;
+            } else if kind.is_file() {
+                let mode = entry.header().mode().ok();
+                write_entry(&out_path, &mut entry, mode)?;
             }
         }
-        Ok(())
     } else {
-        Err(InstallError::Archive(format!(
+        return Err(InstallError::Archive(format!(
             "Unsupported archive format: {name}"
-        )))
+        )));
     }
+    create_links(links)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Archive shaped like the llama.cpp Linux releases: versioned shared libraries behind
+    /// symlink chains, plus a hard link and a link that tries to escape.
+    fn build_tar_gz(path: &Path) {
+        let file = std::fs::File::create(path).unwrap();
+        let gz = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        let mut b = tar::Builder::new(gz);
+        let add_file = |b: &mut tar::Builder<_>, name: &str, mode: u32, data: &[u8]| {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(mode);
+            h.set_entry_type(tar::EntryType::Regular);
+            b.append_data(&mut h, name, data).unwrap();
+        };
+        add_file(&mut b, "build/bin/llama-server", 0o755, b"#!/bin/sh\n");
+        add_file(&mut b, "build/bin/libllama.so.0.0.1", 0o644, b"lib");
+        let link = |b: &mut tar::Builder<_>, name: &str, target: &str, kind: tar::EntryType| {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(0);
+            h.set_entry_type(kind);
+            b.append_link(&mut h, name, target).unwrap();
+        };
+        // Chain declared before its target exists in the archive order.
+        link(
+            &mut b,
+            "build/bin/libllama.so",
+            "libllama.so.0",
+            tar::EntryType::Symlink,
+        );
+        link(
+            &mut b,
+            "build/bin/libllama.so.0",
+            "libllama.so.0.0.1",
+            tar::EntryType::Symlink,
+        );
+        link(
+            &mut b,
+            "build/bin/llama-cli",
+            "build/bin/llama-server",
+            tar::EntryType::Link,
+        );
+        link(
+            &mut b,
+            "build/bin/evil",
+            "../../../outside",
+            tar::EntryType::Symlink,
+        );
+        b.into_inner().unwrap().finish().unwrap();
+    }
+
+    #[test]
+    fn extracts_symlink_chains_hard_links_and_modes() {
+        let dir = std::env::temp_dir().join(format!("enif-extract-{}", uuid_like()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("llama-test-bin-ubuntu-x64.tar.gz");
+        build_tar_gz(&archive);
+        let dest = dir.join("out");
+        // A stale file from an older runtime must not block the link.
+        std::fs::create_dir_all(dest.join("build/bin")).unwrap();
+        std::fs::write(dest.join("build/bin/libllama.so.0"), b"old").unwrap();
+
+        extract_archive(&archive, &dest).unwrap();
+
+        let bin = dest.join("build/bin");
+        assert_eq!(std::fs::read(bin.join("libllama.so")).unwrap(), b"lib");
+        assert_eq!(std::fs::read(bin.join("libllama.so.0")).unwrap(), b"lib");
+        assert_eq!(
+            std::fs::read(bin.join("llama-cli")).unwrap(),
+            b"#!/bin/sh\n"
+        );
+        assert!(!bin.join("evil").exists(), "escaping link is skipped");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert!(
+                std::fs::symlink_metadata(bin.join("libllama.so"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            let mode = std::fs::metadata(bin.join("llama-server"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o755);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn uuid_like() -> String {
+        format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        )
+    }
 
     fn sample_assets() -> Vec<GhAsset> {
         [
