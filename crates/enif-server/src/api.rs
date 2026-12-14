@@ -70,6 +70,13 @@ pub fn routes(controller: Controller) -> Router {
         .route("/api/users/{id}", patch(update_user).delete(delete_user))
         .route("/api/keys", get(list_keys).post(create_key))
         .route("/api/keys/{id}", delete(revoke_key))
+        .route("/api/cluster", get(cluster_view).put(cluster_settings))
+        .route("/api/cluster/nodes", post(add_node))
+        .route(
+            "/api/cluster/nodes/{name}",
+            patch(update_node).delete(remove_node),
+        )
+        .route("/api/cluster/test", post(test_node))
         .with_state(controller)
 }
 
@@ -568,6 +575,9 @@ fn redacted_config(cfg: &AppConfig, c: &Controller) -> Value {
         oidc_client_secret: clean.auth.oidc.effective_client_secret().is_some(),
     };
     clean.auth.oidc.client_secret = None;
+    for node in &mut clean.cluster.nodes {
+        node.api_key = None;
+    }
     json!({
         "config": clean,
         "secrets": flags,
@@ -617,6 +627,8 @@ async fn put_config(
         update.secrets.oidc_client_secret,
         current.auth.oidc.client_secret.clone(),
     );
+    // Nodes (and their keys) are managed through /api/cluster, never through the settings form.
+    cfg.cluster.nodes = current.cluster.nodes.clone();
     if !cfg.auth.local_login && !cfg.auth.oidc.enabled && !cfg.auth.proxy.enabled {
         return Err(ApiError::bad_request(
             "Enable at least one sign-in method (local accounts, single sign-on or proxy)",
@@ -1062,4 +1074,205 @@ async fn revoke_key(
     c.auth().write(|d| d.revoke_api_key(id))?;
     tracing::info!("'{}' revoked API key {id}", p.username);
     Ok(ok())
+}
+
+// ---------------------------------------------------------------------------
+// Cluster
+// ---------------------------------------------------------------------------
+
+const MAX_NODE_NAME_CHARS: usize = 48;
+
+async fn cluster_view(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+) -> ApiResult<Json<crate::cluster::ClusterView>> {
+    p.require(Role::Viewer)?;
+    let cfg = c.config().await;
+    Ok(Json(c.state().cluster.view(&cfg).await))
+}
+
+#[derive(Deserialize)]
+struct ClusterSettings {
+    enabled: bool,
+    serve_locally: bool,
+}
+
+async fn cluster_settings(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Json(req): Json<ClusterSettings>,
+) -> ApiResult<Json<Value>> {
+    p.require(Role::Admin)?;
+    let mut cfg = c.config().await;
+    cfg.cluster.enabled = req.enabled;
+    cfg.cluster.serve_locally = req.serve_locally;
+    c.update_config(cfg)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    tracing::info!(
+        "'{}' set cluster mode {} (serve locally: {})",
+        p.username,
+        if req.enabled { "on" } else { "off" },
+        req.serve_locally
+    );
+    Ok(ok())
+}
+
+#[derive(Deserialize)]
+struct NodeRequest {
+    name: String,
+    url: String,
+    #[serde(default)]
+    api_key: Option<String>,
+}
+
+fn validate_node(name: &str, url: &str) -> ApiResult<()> {
+    let name_ok = !name.is_empty()
+        && name.chars().count() <= MAX_NODE_NAME_CHARS
+        && name
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.'));
+    if !name_ok {
+        return Err(ApiError::bad_request(
+            "Node names use letters, digits, '-', '_' or '.' (up to 48)",
+        ));
+    }
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|_| ApiError::bad_request("Enter the worker URL, e.g. http://gpu-2:1234"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(ApiError::bad_request(
+            "Enter the worker URL, e.g. http://gpu-2:1234",
+        ));
+    }
+    Ok(())
+}
+
+async fn add_node(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Json(req): Json<NodeRequest>,
+) -> ApiResult<Json<Value>> {
+    p.require(Role::Admin)?;
+    let name = req.name.trim().to_string();
+    let url = req.url.trim().trim_end_matches('/').to_string();
+    validate_node(&name, &url)?;
+    let mut cfg = c.config().await;
+    if cfg
+        .cluster
+        .nodes
+        .iter()
+        .any(|n| n.name.eq_ignore_ascii_case(&name))
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            format!("A node named '{name}' already exists"),
+        ));
+    }
+    cfg.cluster.nodes.push(enif_core::ClusterNode {
+        name: name.clone(),
+        url,
+        api_key: req
+            .api_key
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty()),
+        enabled: true,
+    });
+    c.update_config(cfg)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    tracing::info!("'{}' added cluster node '{name}'", p.username);
+    Ok(ok())
+}
+
+#[derive(Deserialize)]
+struct NodeUpdate {
+    #[serde(default)]
+    url: Option<String>,
+    /// `""` removes the key; absent keeps it.
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
+async fn update_node(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Path(name): Path<String>,
+    Json(req): Json<NodeUpdate>,
+) -> ApiResult<Json<Value>> {
+    p.require(Role::Admin)?;
+    let mut cfg = c.config().await;
+    let node = cfg
+        .cluster
+        .nodes
+        .iter_mut()
+        .find(|n| n.name == name)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Node not found"))?;
+    if let Some(url) = req.url {
+        let url = url.trim().trim_end_matches('/').to_string();
+        validate_node(&name, &url)?;
+        node.url = url;
+    }
+    if let Some(key) = req.api_key {
+        node.api_key = Some(key.trim().to_string()).filter(|k| !k.is_empty());
+    }
+    if let Some(enabled) = req.enabled {
+        node.enabled = enabled;
+    }
+    c.update_config(cfg)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(ok())
+}
+
+async fn remove_node(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Path(name): Path<String>,
+) -> ApiResult<Json<Value>> {
+    p.require(Role::Admin)?;
+    let mut cfg = c.config().await;
+    let before = cfg.cluster.nodes.len();
+    cfg.cluster.nodes.retain(|n| n.name != name);
+    if cfg.cluster.nodes.len() == before {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "Node not found"));
+    }
+    c.update_config(cfg)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    tracing::info!("'{}' removed cluster node '{name}'", p.username);
+    Ok(ok())
+}
+
+#[derive(Deserialize)]
+struct TestNodeRequest {
+    url: String,
+    #[serde(default)]
+    api_key: Option<String>,
+}
+
+async fn test_node(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Json(req): Json<TestNodeRequest>,
+) -> ApiResult<Json<Value>> {
+    p.require(Role::Admin)?;
+    let url = req.url.trim().trim_end_matches('/').to_string();
+    validate_node("test", &url)?;
+    match c
+        .state()
+        .cluster
+        .test_node(&url, req.api_key.as_deref())
+        .await
+    {
+        Ok((status, models)) => Ok(Json(json!({
+            "ok": true,
+            "gpus": status.hardware.gpus.iter().filter(|g| !g.is_integrated).map(|g| g.name.clone()).collect::<Vec<_>>(),
+            "vram_total_bytes": status.hardware.total_vram_bytes(),
+            "models": models.len(),
+            "loaded": status.slots.len(),
+        }))),
+        Err(error) => Ok(Json(json!({ "ok": false, "error": error }))),
+    }
 }

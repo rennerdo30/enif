@@ -24,6 +24,7 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::auth::AuthService;
+use crate::cluster::ClusterView;
 use crate::gateway::{RequestLogEntry, ServerState};
 use crate::{ServerHandle, start_server};
 
@@ -66,6 +67,7 @@ pub enum ControlEvent {
     },
     Logs(Vec<RequestLogEntry>),
     Downloads(Vec<DownloadTaskInfo>),
+    Cluster(ClusterView),
     ConfigChanged,
     Toast {
         message: String,
@@ -100,6 +102,7 @@ pub struct ControlSnapshot {
     pub scheduler: SchedulerSnapshot,
     pub logs: Vec<RequestLogEntry>,
     pub downloads: Vec<DownloadTaskInfo>,
+    pub cluster: ClusterView,
 }
 
 struct Inner {
@@ -180,6 +183,7 @@ impl Controller {
         state
             .scheduler
             .spawn_idle_reaper(Arc::clone(&state.idle_ttl_secs));
+        state.cluster.spawn_poller(Arc::clone(&state.config));
         let this = self.clone();
         tokio::spawn(async move { this.telemetry_loop().await });
     }
@@ -202,6 +206,10 @@ impl Controller {
             }
             self.emit(ControlEvent::Slots(self.state().runtime.list_slots().await));
             self.emit(ControlEvent::Scheduler(self.state().scheduler.snapshot()));
+            let cfg = self.config().await;
+            if cfg.cluster.enabled || !cfg.cluster.nodes.is_empty() {
+                self.emit(ControlEvent::Cluster(self.state().cluster.view(&cfg).await));
+            }
 
             let logs = self.state().recent_logs();
             let head = logs.first().map(|l| l.id);
@@ -264,6 +272,7 @@ impl Controller {
             scheduler: self.state().scheduler.snapshot(),
             logs: self.state().recent_logs(),
             downloads: self.inner.downloads.snapshot(),
+            cluster: self.state().cluster.view(&cfg).await,
         }
     }
 

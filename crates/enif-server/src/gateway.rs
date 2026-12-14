@@ -20,7 +20,7 @@ use enif_core::{AppConfig, LoadPreset, LocalModel, Role};
 use enif_hw::HardwareSnapshot;
 use enif_runtime::{
     Lease, LoadedSlotInfo, RuntimeBinary, RuntimeManager, ScheduleError, Scheduler,
-    SchedulerSnapshot, SlotStatus,
+    SchedulerSnapshot, SlotStatus, estimate_slot_vram_bytes,
 };
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -30,12 +30,15 @@ use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
 use crate::auth::{AuthError, AuthService, AuthSource, ClientInfo, Principal};
+use crate::cluster::{self, Candidate, ClusterManager, NodeModel, Route};
 
 const MAX_REQUEST_LOGS: usize = 250;
 const LOG_CHANNEL_CAPACITY: usize = 128;
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Seconds clients are told to wait after a queue timeout or a full queue.
 const RETRY_AFTER_SECS: &str = "5";
+/// Other nodes tried after a worker fails to answer before the client sees an error.
+const MAX_FAILOVERS: usize = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestLogEntry {
@@ -57,6 +60,9 @@ pub struct RequestLogEntry {
     pub request_preview: String,
     pub response_preview: String,
     pub error: Option<String>,
+    /// Cluster node that served the request (`None` = this server).
+    #[serde(default)]
+    pub node: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,6 +110,7 @@ pub struct ServerState {
     pub log_tx: broadcast::Sender<RequestLogEntry>,
     pub idle_ttl_secs: Arc<AtomicU64>,
     pub auth: Arc<AuthService>,
+    pub cluster: ClusterManager,
 }
 
 impl ServerState {
@@ -131,6 +138,7 @@ impl ServerState {
             log_tx,
             idle_ttl_secs: ttl,
             auth,
+            cluster: ClusterManager::new(),
         }
     }
 
@@ -221,6 +229,7 @@ pub fn control_routes(state: ServerState) -> Router {
     Router::new()
         .route("/enif/status", get(handle_status))
         .route("/enif/logs", get(handle_logs))
+        .route("/enif/models", get(handle_models))
         .route("/enif/models/load", post(handle_load_model))
         .route("/enif/models/unload", post(handle_unload_model))
         .route_layer(middleware::from_fn_with_state(
@@ -324,6 +333,34 @@ async fn handle_logs(State(state): State<ServerState>) -> Json<Vec<RequestLogEnt
     Json(state.recent_logs())
 }
 
+/// Local model library with estimated VRAM per model (polled by cluster masters).
+async fn handle_models(State(state): State<ServerState>) -> Json<Vec<NodeModel>> {
+    let cfg = state.config.read().await.clone();
+    let hw = state.hardware.read().await.clone();
+    let backend = state
+        .runtime
+        .discover(&cfg, &hw)
+        .map_or(hw.recommended_backend, |r| r.backend);
+    let models = state.models.read().await;
+    Json(
+        models
+            .iter()
+            .map(|m| NodeModel {
+                id: m.id.clone(),
+                display_name: m.display_name.clone(),
+                total_bytes: m.total_bytes,
+                estimated_vram_bytes: estimate_slot_vram_bytes(
+                    m,
+                    &cfg.preset_for(&m.id),
+                    backend,
+                    hw.total_vram_bytes(),
+                    hw.ram_available_bytes,
+                ),
+            })
+            .collect(),
+    )
+}
+
 async fn handle_load_model(
     State(state): State<ServerState>,
     Extension(principal): Extension<Principal>,
@@ -402,6 +439,21 @@ async fn handle_list_models(State(state): State<ServerState>) -> Json<Value> {
         }
     }
 
+    if state.config.read().await.cluster.enabled {
+        for (id, nodes) in state.cluster.remote_models().await {
+            if !data.iter().any(|d| d["id"] == id.as_str()) {
+                data.push(json!({
+                    "id": id,
+                    "object": "model",
+                    "created": 0,
+                    "owned_by": "enif",
+                    "enif_state": "cluster",
+                    "enif_nodes": nodes,
+                }));
+            }
+        }
+    }
+
     Json(json!({
         "object": "list",
         "data": data,
@@ -448,11 +500,18 @@ async fn shim_chat(
 ) -> Result<ShimReply, Response> {
     let started = Instant::now();
     let req_preview = preview_request(payload);
-    let (lease, queue_ms) = resolve_or_jit_load(state, model).await?;
-    let resolved_model = lease.model_id().to_string();
-    state.runtime.touch_slot(&resolved_model).await;
-    let url = format!("{}/v1/chat/completions", lease.upstream_base_url());
-    let resp = match state.http.post(&url).json(&chat_body).send().await {
+    let upstream = resolve_upstream(state, model, &[]).await?;
+    let resolved_model = upstream.model_id.clone();
+    let queue_ms = upstream.queue_ms;
+    let node = upstream.node.clone();
+    let mut chat_body = chat_body;
+    chat_body["model"] = Value::String(resolved_model.clone());
+    let resp = match upstream
+        .request(&state.http, "/v1/chat/completions")
+        .json(&chat_body)
+        .send()
+        .await
+    {
         Ok(r) => r,
         Err(err) => {
             return Err(record_and_return_err(
@@ -481,7 +540,7 @@ async fn shim_chat(
             ));
         }
     };
-    drop(lease);
+    drop(upstream);
 
     let text = body
         .pointer("/choices/0/message/content")
@@ -513,6 +572,7 @@ async fn shim_chat(
         request_preview: req_preview,
         response_preview: truncate_preview(&text, 360),
         error: (!status.is_success()).then(|| format!("Upstream HTTP {}", status.as_u16())),
+        node,
     });
 
     Ok(ShimReply {
@@ -676,45 +736,6 @@ async fn proxy_inference_request(
     let req_preview = preview_request(&payload);
     let started = Instant::now();
 
-    let (lease, queue_ms) = match resolve_or_jit_load(&state, &requested_model).await {
-        Ok(v) => v,
-        Err(resp) => {
-            let status = resp.status();
-            state.record_log(RequestLogEntry {
-                id: Uuid::new_v4(),
-                timestamp: Utc::now(),
-                method: "POST".into(),
-                path: path.into(),
-                model: if requested_model.is_empty() {
-                    "(none)".into()
-                } else {
-                    requested_model
-                },
-                status: status.as_u16(),
-                streaming,
-                duration_ms: elapsed_ms(started),
-                ttft_ms: None,
-                queue_ms: None,
-                prompt_tokens: None,
-                completion_tokens: None,
-                tokens_per_sec: None,
-                request_preview: req_preview,
-                response_preview: String::new(),
-                error: Some(
-                    status
-                        .canonical_reason()
-                        .unwrap_or("Model unavailable")
-                        .to_string(),
-                ),
-            });
-            return resp;
-        }
-    };
-    let resolved_model = lease.model_id().to_string();
-    let upstream_base = lease.upstream_base_url().to_string();
-
-    state.runtime.touch_slot(&resolved_model).await;
-
     // Request usage stats on SSE streams so we capture exact token counts when upstream supports it.
     let mut forward_payload = payload;
     if streaming
@@ -725,21 +746,78 @@ async fn proxy_inference_request(
             .or_insert_with(|| json!({ "include_usage": true }));
     }
 
-    let url = format!("{upstream_base}{path}");
-    let upstream_resp = match state.http.post(&url).json(&forward_payload).send().await {
-        Ok(r) => r,
-        Err(err) => {
-            return record_and_return_err(
-                &state,
-                path,
-                &resolved_model,
-                started,
-                req_preview,
-                StatusCode::BAD_GATEWAY,
-                &format!("Failed to reach model backend: {err}"),
-            );
+    let mut failed_nodes: Vec<String> = Vec::new();
+    let (upstream, upstream_resp) = loop {
+        let upstream = match resolve_upstream(&state, &requested_model, &failed_nodes).await {
+            Ok(u) => u,
+            Err(resp) => {
+                let status = resp.status();
+                state.record_log(RequestLogEntry {
+                    id: Uuid::new_v4(),
+                    timestamp: Utc::now(),
+                    method: "POST".into(),
+                    path: path.into(),
+                    model: if requested_model.is_empty() {
+                        "(none)".into()
+                    } else {
+                        requested_model
+                    },
+                    status: status.as_u16(),
+                    streaming,
+                    duration_ms: elapsed_ms(started),
+                    ttft_ms: None,
+                    queue_ms: None,
+                    prompt_tokens: None,
+                    completion_tokens: None,
+                    tokens_per_sec: None,
+                    request_preview: req_preview,
+                    response_preview: String::new(),
+                    error: Some(
+                        status
+                            .canonical_reason()
+                            .unwrap_or("Model unavailable")
+                            .to_string(),
+                    ),
+                    node: None,
+                });
+                return resp;
+            }
+        };
+        let mut body = forward_payload.clone();
+        if let Some(obj) = body.as_object_mut()
+            && obj.contains_key("model")
+        {
+            obj.insert("model".into(), Value::String(upstream.model_id.clone()));
+        }
+        match upstream.request(&state.http, path).json(&body).send().await {
+            Ok(resp) => break (upstream, resp),
+            Err(err) => {
+                if let Some(node) = upstream.node.clone()
+                    && failed_nodes.len() < MAX_FAILOVERS
+                {
+                    tracing::warn!("Cluster node '{node}' failed ({err}); trying another node");
+                    state
+                        .cluster
+                        .mark_failed(&node, &cluster::describe_send_error(&err))
+                        .await;
+                    failed_nodes.push(node);
+                    continue;
+                }
+                return record_and_return_err(
+                    &state,
+                    path,
+                    &upstream.model_id,
+                    started,
+                    req_preview,
+                    StatusCode::BAD_GATEWAY,
+                    &format!("Failed to reach model backend: {err}"),
+                );
+            }
         }
     };
+    let resolved_model = upstream.model_id.clone();
+    let queue_ms = upstream.queue_ms;
+    let node = upstream.node.clone();
 
     let status = upstream_resp.status();
     let content_type = upstream_resp
@@ -761,7 +839,7 @@ async fn proxy_inference_request(
 
         tokio::spawn(async move {
             // The slot stays busy (not evictable) until the stream ends.
-            let _lease = lease;
+            let _upstream = upstream;
             let mut stream = upstream_resp.bytes_stream();
             let mut ttft_ms: Option<u64> = None;
             let mut preview = String::new();
@@ -848,6 +926,7 @@ async fn proxy_inference_request(
                 request_preview: req_preview,
                 response_preview: truncate_preview(&preview, 360),
                 error: stream_err,
+                node,
             });
         });
 
@@ -859,7 +938,7 @@ async fn proxy_inference_request(
     }
 
     let bytes = upstream_resp.bytes().await;
-    drop(lease);
+    drop(upstream);
     let bytes = match bytes {
         Ok(b) => b,
         Err(err) => {
@@ -915,11 +994,128 @@ async fn proxy_inference_request(
         request_preview: req_preview,
         response_preview: resp_preview,
         error: (!status.is_success()).then(|| format!("Upstream HTTP {}", status.as_u16())),
+        node,
     });
 
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, content_type);
     (status, headers, bytes).into_response()
+}
+
+/// Where a request is sent: a local `llama-server` slot (holding a scheduler lease) or a cluster
+/// worker (counted as forwarding). Dropping it releases the slot or the forwarding count.
+struct Upstream {
+    base: String,
+    model_id: String,
+    bearer: Option<String>,
+    node: Option<String>,
+    queue_ms: Option<u64>,
+    _lease: Option<Lease>,
+    _forwarding: Option<cluster::Forwarding>,
+}
+
+impl Upstream {
+    fn request(&self, http: &reqwest::Client, path: &str) -> reqwest::RequestBuilder {
+        let req = http.post(format!("{}{path}", self.base));
+        match &self.bearer {
+            Some(key) if !key.trim().is_empty() => req.bearer_auth(key.trim()),
+            _ => req,
+        }
+    }
+}
+
+/// Picks this server or a worker for `requested_model` (cluster mode), then admits locally if
+/// this server wins. `exclude` lists workers that already failed for this request.
+async fn resolve_upstream(
+    state: &ServerState,
+    requested_model: &str,
+    exclude: &[String],
+) -> Result<Upstream, Response> {
+    let requested = requested_model.trim();
+    let cfg = state.config.read().await.clone();
+    if cfg.cluster.enabled && !requested.is_empty() && requested != "default" {
+        let mut candidates = state.cluster.node_candidates(requested, exclude).await;
+        if cfg.cluster.serve_locally
+            && let Some(local) = local_candidate(state, &cfg, requested).await
+        {
+            candidates.push(local);
+        }
+        match cluster::choose(&candidates).map(|c| c.route.clone()) {
+            Some(Route::Node {
+                name,
+                url,
+                api_key,
+                model_id,
+            }) => {
+                return Ok(Upstream {
+                    base: url,
+                    model_id,
+                    bearer: api_key,
+                    _forwarding: Some(state.cluster.begin_forwarding(&name)),
+                    node: Some(name),
+                    queue_ms: None,
+                    _lease: None,
+                });
+            }
+            Some(Route::Local) => {}
+            None if !cfg.cluster.serve_locally => {
+                return Err(openai_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &format!("No online cluster node offers model '{requested}'."),
+                    "model_not_found",
+                ));
+            }
+            None => {}
+        }
+    }
+    let (lease, queue_ms) = resolve_or_jit_load(state, requested_model).await?;
+    state.runtime.touch_slot(lease.model_id()).await;
+    Ok(Upstream {
+        base: lease.upstream_base_url().to_string(),
+        model_id: lease.model_id().to_string(),
+        bearer: None,
+        node: None,
+        queue_ms,
+        _lease: Some(lease),
+        _forwarding: None,
+    })
+}
+
+/// This server as a routing candidate, if it has the model.
+async fn local_candidate(state: &ServerState, cfg: &AppConfig, model: &str) -> Option<Candidate> {
+    let local = {
+        let models = state.models.read().await;
+        find_local_model(&models, model).cloned()
+    }?;
+    let hw = state.hardware.read().await.clone();
+    let backend = state
+        .runtime
+        .discover(cfg, &hw)
+        .map_or(hw.recommended_backend, |r| r.backend);
+    let vram = estimate_slot_vram_bytes(
+        &local,
+        &cfg.preset_for(&local.id),
+        backend,
+        hw.total_vram_bytes(),
+        hw.ram_available_bytes,
+    );
+    let mut snapshot = state.scheduler.snapshot();
+    snapshot.max_loaded_models = cfg.server.max_loaded_models;
+    if !cfg.server.vram_aware_scheduling {
+        snapshot.vram_budget_bytes = None;
+    }
+    let hardware = cfg.server.vram_aware_scheduling.then_some(&hw);
+    let (phase, running_on_model, running_total, queued, fits) =
+        cluster::candidate_facts(&snapshot, hardware, &local.id, vram);
+    Some(Candidate {
+        route: Route::Local,
+        phase,
+        running_on_model,
+        running_total,
+        queued,
+        fits,
+        latency_ms: 0,
+    })
 }
 
 /// Admits the request to a slot for `requested_model`, loading or swapping models through the
@@ -1054,6 +1250,7 @@ fn record_and_return_err(
         request_preview: req_preview,
         response_preview: String::new(),
         error: Some(msg.to_string()),
+        node: None,
     });
     openai_error(status, msg, "server_error")
 }

@@ -292,9 +292,10 @@ function RequestsCard({ logs }: { logs: RequestLog[] }) {
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const rows = useMemo(() => {
     const f = filter.trim().toLowerCase()
-    return (f ? logs.filter((l) => l.model.toLowerCase().includes(f) || l.path.includes(f)) : logs).slice(0, MAX_TABLE_ROWS)
+    return (f ? logs.filter((l) => l.model.toLowerCase().includes(f) || l.path.includes(f) || (l.node ?? '').toLowerCase().includes(f)) : logs).slice(0, MAX_TABLE_ROWS)
   }, [logs, filter])
   const selected = rows.find((r) => r.id === selectedId) ?? rows[0]
+  const hasNodes = useMemo(() => logs.some((l) => l.node), [logs])
 
   return (
     <Card
@@ -327,6 +328,7 @@ function RequestsCard({ logs }: { logs: RequestLog[] }) {
                   <th className="px-2 py-2 font-semibold">{t('requests.status')}</th>
                   <th className="px-2 py-2 font-semibold">{t('requests.endpoint')}</th>
                   <th className="px-2 py-2 font-semibold">{t('requests.model')}</th>
+                  {hasNodes && <th className="px-2 py-2 font-semibold">{t('requests.node')}</th>}
                   <th className="px-2 py-2 text-right font-semibold">{t('requests.queue')}</th>
                   <th className="px-2 py-2 text-right font-semibold">{t('requests.ttft')}</th>
                   <th className="px-2 py-2 text-right font-semibold">{t('requests.speed')}</th>
@@ -351,6 +353,7 @@ function RequestsCard({ logs }: { logs: RequestLog[] }) {
                     <td className="max-w-[220px] truncate px-2 py-2 text-text-2" title={r.model}>
                       {r.model}
                     </td>
+                    {hasNodes && <td className="px-2 py-2 text-text-2">{r.node ?? t('requests.thisServer')}</td>}
                     <td className="tabular px-2 py-2 text-right text-text-3">{r.queue_ms ? formatDuration(r.queue_ms) : '–'}</td>
                     <td className="tabular px-2 py-2 text-right text-text-2">{r.ttft_ms != null ? `${formatNumber(r.ttft_ms, 0)} ${t('units.ms')}` : '–'}</td>
                     <td className="tabular px-2 py-2 text-right text-text">{r.tokens_per_sec != null ? formatNumber(r.tokens_per_sec, 1) : '–'}</td>

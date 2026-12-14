@@ -562,6 +562,51 @@ impl Default for AuthConfig {
     }
 }
 
+/// Another Enif server this one forwards requests to when acting as a cluster master.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClusterNode {
+    /// Unique display name.
+    pub name: String,
+    /// Base URL of the worker, e.g. `http://gpu-2:1234`.
+    pub url: String,
+    /// API key created on the worker (Operator scope: inference plus status).
+    pub api_key: Option<String>,
+    /// Temporarily exclude the node from routing without deleting it.
+    pub enabled: bool,
+}
+
+impl Default for ClusterNode {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            url: String::new(),
+            api_key: None,
+            enabled: true,
+        }
+    }
+}
+
+/// Master mode: load-balance `/v1` requests across this server and worker nodes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClusterConfig {
+    pub enabled: bool,
+    /// Also run models on this server's own GPUs (otherwise it only routes).
+    pub serve_locally: bool,
+    pub nodes: Vec<ClusterNode>,
+}
+
+impl Default for ClusterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            serve_locally: true,
+            nodes: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -578,6 +623,7 @@ pub struct AppConfig {
     pub run_at_login: bool,
     pub web: WebConfig,
     pub auth: AuthConfig,
+    pub cluster: ClusterConfig,
 }
 
 impl Default for AppConfig {
@@ -596,6 +642,7 @@ impl Default for AppConfig {
             run_at_login: false,
             web: WebConfig::default(),
             auth: AuthConfig::default(),
+            cluster: ClusterConfig::default(),
         }
     }
 }

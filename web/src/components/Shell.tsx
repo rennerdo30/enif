@@ -5,6 +5,7 @@ import {
   Layers,
   LogOut,
   Moon,
+  Network,
   Server,
   Settings,
   Sun,
@@ -17,6 +18,7 @@ import { navigate, routeOf, usePath, type Route } from '../router'
 import { AUTH_KEY, STATE_KEY, queryClient, run, useAppData, useCan } from '../state'
 import { setTheme, useTheme } from '../theme'
 import { AccessView } from '../views/Access'
+import { ClusterView } from '../views/Cluster'
 import { HardwareView } from '../views/Hardware'
 import { ModelsView } from '../views/Models'
 import { PlaygroundView } from '../views/Playground'
@@ -45,6 +47,13 @@ export function Shell() {
 
   const hosting: NavItem[] = [
     { route: 'server', path: '/', label: t('nav.server'), icon: <Server className="size-4" />, badge: ready },
+    {
+      route: 'cluster',
+      path: '/cluster',
+      label: t('nav.cluster'),
+      icon: <Network className="size-4" />,
+      badge: snapshot.cluster.enabled ? snapshot.cluster.nodes.filter((n) => n.health === 'online').length : 0,
+    },
     { route: 'models', path: '/models', label: t('nav.models'), icon: <Layers className="size-4" />, badge: activeDownloads },
     { route: 'hardware', path: '/hardware', label: t('nav.hardware'), icon: <Cpu className="size-4" /> },
   ]
@@ -60,6 +69,8 @@ export function Shell() {
 
   const view = (() => {
     switch (route) {
+      case 'cluster':
+        return <ClusterView />
       case 'models':
         return <ModelsView />
       case 'hardware':

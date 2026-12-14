@@ -132,6 +132,25 @@ Enif loads models on demand when a request names one ("Load models on request").
 
 The Local Server page shows the live queue and which models are loading or finishing requests. On multi-GPU servers, the load preset's **Multi-GPU split** (layer/row, with optional proportions like `1,1,1`) controls how one model spreads across cards.
 
+## Several GPU servers (cluster)
+
+One Enif server can act as the **master** for others. Clients talk only to the master's `/v1`; the master sends each request to the server where it runs best. The other servers (**workers**) are ordinary Enif installs with their own models, GPUs and queue.
+
+1. Install Enif on every GPU server and download the models each one should serve.
+2. On each worker, create an API key with the **Operator** scope (**Users & API keys**, or `enif apikey create cluster-master --scope operator`).
+3. On the master, open **Cluster**, choose **Add node**, enter the worker's address (e.g. `http://gpu-2:1234`) and key, and use **Test connection**.
+4. Turn on **Load-balance across nodes**. Turn off **Also run models on this server** if the master only routes.
+
+How a request is routed:
+
+- A server that already has the model loaded wins, then one that is loading it, then one where it fits next to the loaded models, then one that has to swap.
+- Running and queued requests count against a server, so traffic spreads out. When a model is busy (four or more running requests), a second copy is loaded on a server with free GPU memory instead of piling up.
+- Model names are matched by id or display name; the worker gets its own model id.
+- If a worker doesn't answer, the request goes to the next best server (up to two retries) and the worker is marked offline until its next health check (every 3 seconds).
+- `/v1/models` on the master lists the models of all servers; the request log shows which node served each request.
+
+Each worker still queues and swaps models for its own GPUs, so the rules in [Model scheduling and queueing](#model-scheduling-and-queueing) apply per server. Worker keys are stored in the master's `config.toml` and are never returned by the API. Use HTTPS or a private network between master and workers.
+
 ## Connecting Open WebUI and other clients
 
 Open WebUI: **Admin Settings → Connections → OpenAI API → +**

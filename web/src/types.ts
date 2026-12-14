@@ -157,6 +157,7 @@ export interface RequestLog {
   request_preview: string
   response_preview: string
   error: string | null
+  node?: string | null
 }
 
 export type DownloadStatus =
@@ -217,6 +218,37 @@ export interface Snapshot {
   scheduler: SchedulerSnapshot
   logs: RequestLog[]
   downloads: Download[]
+  cluster: ClusterView
+}
+
+export type NodeHealth = 'online' | 'offline' | 'unauthorized' | 'disabled' | 'pending'
+
+export interface NodeModel {
+  id: string
+  display_name: string
+  total_bytes: number
+  estimated_vram_bytes: number
+}
+
+export interface ClusterNode {
+  name: string
+  url: string
+  enabled: boolean
+  health: NodeHealth
+  error: string | null
+  latency_ms: number | null
+  last_seen: string | null
+  hardware: Hardware | null
+  slots: Slot[]
+  scheduler: SchedulerSnapshot
+  models: NodeModel[]
+  forwarding: number
+}
+
+export interface ClusterView {
+  enabled: boolean
+  serve_locally: boolean
+  nodes: ClusterNode[]
 }
 
 export interface PublicUser {
@@ -359,5 +391,6 @@ export type ControlEvent =
   | { type: 'model_load_finished'; data: { model_id: string; error: string | null } }
   | { type: 'logs'; data: RequestLog[] }
   | { type: 'downloads'; data: Download[] }
+  | { type: 'cluster'; data: ClusterView }
   | { type: 'config_changed'; data?: undefined }
   | { type: 'toast'; data: { message: string; is_error: boolean } }

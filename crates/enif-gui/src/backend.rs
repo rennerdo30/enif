@@ -157,7 +157,7 @@ impl EventMapper {
             ControlEvent::Toast { message, is_error } => BackendEvent::Toast { message, is_error },
             // Runtime-install failures already surface through RuntimeInstalled(Err).
             ControlEvent::Scheduler(snapshot) => BackendEvent::SchedulerUpdated(snapshot),
-            ControlEvent::ConfigChanged => return,
+            ControlEvent::ConfigChanged | ControlEvent::Cluster(_) => return,
         };
         let _ = self.event_tx.send(mapped);
     }

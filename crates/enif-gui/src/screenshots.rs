@@ -341,6 +341,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             request_preview: "Write a clean Rust function using tokio::select! to race a graceful shutdown signal against an axum server.".into(),
             response_preview: "Here is a concise pattern using `tokio::sync::oneshot` and `axum::serve(...).with_graceful_shutdown(...)` so connections drain cleanly...".into(),
             error: None,
+            node: None,
         },
         RequestLogEntry {
             id: Uuid::new_v4(),
@@ -359,6 +360,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             request_preview: "Local OpenAI-compatible GGUF model hosting server telemetry".into(),
             response_preview: "[0.0142, -0.0391, 0.0884, ... (768 dims)]".into(),
             error: None,
+            node: None,
         },
         RequestLogEntry {
             id: Uuid::new_v4(),
@@ -377,6 +379,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             request_preview: "Summarize the GGUF v3 binary header layout and metadata value type tags.".into(),
             response_preview: "GGUF v3 begins with magic bytes `GGUF`, a u32 version (3), u64 tensor_count, and u64 metadata_kv_count...".into(),
             error: None,
+            node: None,
         },
         RequestLogEntry {
             id: Uuid::new_v4(),
@@ -395,6 +398,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             request_preview: "Explain Vulkan cooperative matrix acceleration in llama.cpp.".into(),
             response_preview: "Cooperative matrix extensions allow subgroup-level matrix multiply-accumulate operations...".into(),
             error: None,
+            node: None,
         },
         RequestLogEntry {
             id: Uuid::new_v4(),
@@ -413,6 +417,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             request_preview: "Generate a Cargo workspace deny.toml allowing MIT and Apache-2.0.".into(),
             response_preview: "Here is a clean deny.toml license allowlist...".into(),
             error: None,
+            node: None,
         },
     ];
 

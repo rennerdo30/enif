@@ -89,6 +89,8 @@ function applyEvent(event: ControlEvent) {
       return patchSnapshot((s) => ({ ...s, logs: event.data }))
     case 'downloads':
       return patchSnapshot((s) => ({ ...s, downloads: event.data }))
+    case 'cluster':
+      return patchSnapshot((s) => ({ ...s, cluster: event.data }))
     case 'config_changed':
       return void queryClient.invalidateQueries({ queryKey: STATE_KEY })
     case 'toast':
