@@ -36,6 +36,8 @@ pub const CSRF_HEADER: &str = "x-csrf-token";
 const STORE_RELOAD_INTERVAL: Duration = Duration::from_secs(2);
 const LOGIN_FAILURE_LIMIT: u32 = 10;
 const LOGIN_FAILURE_WINDOW: Duration = Duration::from_secs(15 * 60);
+/// Upper bound on tracked client addresses for rate limiting.
+const MAX_TRACKED_CLIENTS: usize = 10_000;
 const SECONDS_PER_HOUR: i64 = 3600;
 
 #[derive(Debug, Error)]
@@ -113,6 +115,10 @@ pub struct ClientInfo {
     pub https: bool,
     /// The TCP peer is a configured trusted proxy.
     pub via_trusted_proxy: bool,
+    /// The request carries no `Origin`, or its origin is this server (Host or public URL).
+    /// Browsers always send `Origin` on cross-site requests, so this blocks CSRF for callers
+    /// without a session cookie (loopback trust, proxy identities).
+    pub same_origin: bool,
 }
 
 impl ClientInfo {
@@ -127,16 +133,29 @@ impl ClientInfo {
             .filter_map(|p| p.trim().parse::<IpAddr>().ok())
             .any(|p| p.to_canonical() == peer_ip);
         let trust_headers = web.trust_proxy_headers && via_trusted_proxy;
+        let trusted: Vec<IpAddr> = web
+            .trusted_proxies
+            .iter()
+            .filter_map(|p| p.trim().parse::<IpAddr>().ok())
+            .map(|p| p.to_canonical())
+            .collect();
+        // Walk X-Forwarded-For from the right: the first hop not added by a trusted proxy is the
+        // client. Left-most entries are client-controlled and must not be believed.
         let ip = if trust_headers {
             headers
                 .get("x-forwarded-for")
                 .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.split(',').next())
-                .and_then(|v| v.trim().parse::<IpAddr>().ok())
+                .and_then(|v| {
+                    v.rsplit(',')
+                        .filter_map(|hop| hop.trim().parse::<IpAddr>().ok())
+                        .map(|hop| hop.to_canonical())
+                        .find(|hop| !trusted.contains(hop))
+                })
                 .unwrap_or(peer_ip)
         } else {
             peer_ip
         };
+        let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
         let forwarded_https = trust_headers
             && headers
                 .get("x-forwarded-proto")
@@ -146,13 +165,51 @@ impl ClientInfo {
             .public_url
             .as_deref()
             .is_some_and(|u| u.trim().to_ascii_lowercase().starts_with("https://"));
+        let same_origin = match headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+            None => true,
+            Some(origin) => {
+                let authority = origin_authority(origin);
+                authority.is_some_and(|a| {
+                    host.is_some_and(|h| h.eq_ignore_ascii_case(a))
+                        || web
+                            .public_url
+                            .as_deref()
+                            .and_then(origin_authority)
+                            .is_some_and(|p| p.eq_ignore_ascii_case(a))
+                })
+            }
+        };
         Self {
             ip,
-            direct_loopback: peer_ip.is_loopback() && !forwarded,
+            // A loopback peer is only "local" when it also addressed us by a loopback name:
+            // a DNS-rebinding page reaches 127.0.0.1 but sends its own domain as Host.
+            direct_loopback: peer_ip.is_loopback()
+                && !forwarded
+                && host.is_some_and(is_loopback_host),
             https: forwarded_https || public_https,
             via_trusted_proxy,
+            same_origin,
         }
     }
+}
+
+/// `host[:port]` part of an origin or URL (`https://example.com:8443/x` → `example.com:8443`).
+fn origin_authority(url: &str) -> Option<&str> {
+    let rest = url.trim().split_once("://")?.1;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    (!authority.is_empty()).then_some(authority)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or_default()
+    } else {
+        host.rsplit_once(':').map_or(host, |(name, _)| name)
+    };
+    name.eq_ignore_ascii_case("localhost")
+        || name
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical().is_loopback())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -205,6 +262,9 @@ pub struct AuthService {
     setup_token: Mutex<Option<String>>,
     login_failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
     oidc: oidc::OidcClient,
+    /// Set when the store file could not be read: nothing is written (so accounts on disk are
+    /// never overwritten), first-run setup and loopback trust are disabled.
+    locked: bool,
 }
 
 impl AuthService {
@@ -222,16 +282,17 @@ impl AuthService {
             setup_token: Mutex::new(setup_token),
             login_failures: Mutex::new(HashMap::new()),
             oidc: oidc::OidcClient::new(),
+            locked: false,
         })
     }
 
-    /// Store at the default location; falls back to an in-memory store (with a warning)
-    /// if the file is unreadable, so the gateway still starts.
+    /// Store at the default location. If the file is unreadable the service starts *locked*:
+    /// no sign-in, no setup, no writes. Check [`Self::is_locked`] to refuse to serve instead.
     pub fn open_default() -> Self {
         let path = store::default_store_path();
         Self::open(path.clone()).unwrap_or_else(|err| {
             tracing::error!(
-                "Auth store {} unreadable ({err}); starting with an empty store",
+                "Auth store {} is unreadable ({err}); management sign-in is disabled until it is fixed",
                 path.display()
             );
             Self {
@@ -241,11 +302,16 @@ impl AuthService {
                 }),
                 path,
                 data: RwLock::new(AuthData::default()),
-                setup_token: Mutex::new(Some(random_token())),
+                setup_token: Mutex::new(None),
                 login_failures: Mutex::new(HashMap::new()),
                 oidc: oidc::OidcClient::new(),
+                locked: true,
             }
         })
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.locked
     }
 
     pub fn path(&self) -> &Path {
@@ -254,8 +320,7 @@ impl AuthService {
 
     /// One-time token for remote first-run setup; `None` once an account exists.
     pub fn setup_token(&self) -> Option<String> {
-        self.reload_if_changed();
-        if self.read(AuthData::has_users) {
+        if self.has_users() {
             return None;
         }
         self.setup_token.lock().ok().and_then(|t| t.clone())
@@ -296,6 +361,9 @@ impl AuthService {
         &self,
         f: impl FnOnce(&mut AuthData) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
+        if self.locked {
+            return Err(StoreError::Locked);
+        }
         self.reload_if_changed();
         let mut guard = self.data.write().unwrap_or_else(|p| p.into_inner());
         let out = f(&mut guard)?;
@@ -306,8 +374,9 @@ impl AuthService {
         Ok(out)
     }
 
+    /// A locked store counts as having users, so loopback trust and setup stay off.
     pub fn has_users(&self) -> bool {
-        self.read(AuthData::has_users)
+        self.locked || self.read(AuthData::has_users)
     }
 
     /// `/v1` needs credentials when the operator asked for it or any key that grants inference exists.
@@ -343,14 +412,21 @@ impl AuthService {
             return Ok(Some(principal));
         }
 
+        let cross_site_write = !is_safe_method(method) && !client.same_origin;
         if cfg.auth.proxy.enabled
             && client.via_trusted_proxy
             && let Some(principal) = self.proxy_principal(headers, cfg)?
         {
+            if cross_site_write {
+                return Err(AuthError::Csrf);
+            }
             return Ok(Some(principal));
         }
 
         if client.direct_loopback && !self.has_users() && !cfg.auth.proxy.enabled {
+            if !client.same_origin {
+                return Err(AuthError::Csrf);
+            }
             return Ok(Some(Principal {
                 user_id: None,
                 username: "local".to_string(),
@@ -374,13 +450,26 @@ impl AuthService {
                 csrf_token: None,
             });
         }
-        let key = self
-            .read(|d| d.find_api_key(secret).cloned())
+        let (key, creator) = self
+            .read(|d| {
+                d.find_api_key(secret)
+                    .cloned()
+                    .map(|k| (k.clone(), k.created_by.map(|id| d.user(id).cloned())))
+            })
             .ok_or(AuthError::InvalidApiKey)?;
+        // A key never grants more than its creator currently has; keys of disabled or deleted
+        // users stop working. Keys created with the CLI (no creator) keep their scope.
+        let role = match creator {
+            None => key.scope.management_role(),
+            Some(Some(user)) if !user.disabled => {
+                key.scope.management_role().map(|r| r.min(user.role))
+            }
+            Some(_) => return Err(AuthError::InvalidApiKey),
+        };
         Ok(Principal {
             user_id: key.created_by,
             username: format!("key:{}", key.name),
-            role: key.scope.management_role(),
+            role,
             source: AuthSource::ApiKey,
             csrf_token: None,
         })
@@ -425,7 +514,12 @@ impl AuthService {
         let groups: Vec<String> = header_str(&proxy.groups_header)
             .map(|g| g.split(',').map(|s| s.trim().to_string()).collect())
             .unwrap_or_default();
-        let mapped = map_groups(&groups, &proxy.admin_groups, &proxy.operator_groups);
+        let mapped = mapped_role(
+            &groups,
+            &proxy.admin_groups,
+            &proxy.operator_groups,
+            proxy.default_role,
+        );
         let email = header_str(&proxy.email_header);
         let to_principal = |u: User| {
             (!u.disabled).then_some(Principal {
@@ -473,25 +567,30 @@ impl AuthService {
         Ok(user.and_then(to_principal))
     }
 
-    fn check_rate_limit(&self, ip: IpAddr) -> Result<(), AuthError> {
-        let mut failures = self
+    /// Counts an attempt before the credentials are checked (check and count are one step, so
+    /// parallel attempts cannot exceed the limit). A successful sign-in clears the counter.
+    fn begin_attempt(&self, ip: IpAddr) -> Result<(), AuthError> {
+        let mut attempts = self
             .login_failures
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        failures.retain(|_, (_, since)| since.elapsed() < LOGIN_FAILURE_WINDOW);
-        match failures.get(&ip) {
-            Some((count, _)) if *count >= LOGIN_FAILURE_LIMIT => Err(AuthError::RateLimited),
-            _ => Ok(()),
+        attempts.retain(|_, (_, since)| since.elapsed() < LOGIN_FAILURE_WINDOW);
+        if attempts.len() >= MAX_TRACKED_CLIENTS {
+            attempts.retain(|_, (count, _)| *count >= LOGIN_FAILURE_LIMIT);
         }
+        let entry = attempts.entry(ip).or_insert((0, Instant::now()));
+        if entry.0 >= LOGIN_FAILURE_LIMIT {
+            return Err(AuthError::RateLimited);
+        }
+        entry.0 += 1;
+        Ok(())
     }
 
-    fn record_failure(&self, ip: IpAddr) {
-        let mut failures = self
-            .login_failures
+    fn clear_attempts(&self, ip: IpAddr) {
+        self.login_failures
             .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let entry = failures.entry(ip).or_insert((0, Instant::now()));
-        entry.0 += 1;
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&ip);
     }
 
     pub fn login_password(
@@ -504,7 +603,7 @@ impl AuthService {
         if !cfg.auth.local_login {
             return Err(AuthError::LocalLoginDisabled);
         }
-        self.check_rate_limit(client.ip)?;
+        self.begin_attempt(client.ip)?;
         let user = self.read(|d| d.user_by_name(username).cloned());
         let valid = user.as_ref().is_some_and(|u| {
             !u.disabled
@@ -513,7 +612,6 @@ impl AuthService {
                     .is_some_and(|h| store::verify_password(password, h))
         });
         let Some(user) = user.filter(|_| valid) else {
-            self.record_failure(client.ip);
             tracing::warn!(
                 "Failed sign-in for '{}' from {}",
                 username.trim(),
@@ -521,6 +619,7 @@ impl AuthService {
             );
             return Err(AuthError::BadCredentials);
         };
+        self.clear_attempts(client.ip);
         let session = self.start_session(user.id, cfg)?;
         tracing::info!("User '{}' signed in from {}", user.username, client.ip);
         Ok((PublicUser::from(&user), session))
@@ -539,12 +638,11 @@ impl AuthService {
             return Err(AuthError::SetupComplete);
         }
         if !client.direct_loopback {
-            self.check_rate_limit(client.ip)?;
+            self.begin_attempt(client.ip)?;
             let expected = self.setup_token().unwrap_or_default();
             if !setup_token
                 .is_some_and(|t| !expected.is_empty() && constant_time_eq(t.trim(), &expected))
             {
-                self.record_failure(client.ip);
                 return Err(AuthError::BadSetupToken);
             }
         }
@@ -651,10 +749,11 @@ impl AuthService {
         {
             return Err(OidcError::NotAllowed.into());
         }
-        let mapped = map_groups(
+        let mapped = mapped_role(
             &identity.groups,
             &oidc_cfg.admin_groups,
             &oidc_cfg.operator_groups,
+            oidc_cfg.default_role,
         );
         let user = self.write(|d| {
             let linked = d
@@ -720,16 +819,26 @@ fn is_safe_method(method: &Method) -> bool {
     matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
 }
 
-/// Highest role granted by group membership, if any mapping matches.
-fn map_groups(groups: &[String], admin: &[String], operator: &[String]) -> Option<Role> {
-    let member = |list: &[String]| groups.iter().any(|g| list.iter().any(|l| l == g));
-    if member(admin) {
-        Some(Role::Admin)
-    } else if member(operator) {
-        Some(Role::Operator)
-    } else {
-        None
+/// Role from group membership. With any group mapping configured the identity provider is
+/// authoritative: users in no mapped group get `default` (so removal from a group demotes).
+/// Without mappings, `None` keeps the role an admin assigned in Enif.
+fn mapped_role(
+    groups: &[String],
+    admin: &[String],
+    operator: &[String],
+    default: Role,
+) -> Option<Role> {
+    if admin.is_empty() && operator.is_empty() {
+        return None;
     }
+    let member = |list: &[String]| groups.iter().any(|g| list.iter().any(|l| l == g));
+    Some(if member(admin) {
+        Role::Admin
+    } else if member(operator) {
+        Role::Operator
+    } else {
+        default
+    })
 }
 
 pub fn presented_api_key(headers: &HeaderMap) -> Option<String> {
@@ -789,6 +898,7 @@ mod tests {
             direct_loopback: loopback,
             https: false,
             via_trusted_proxy: false,
+            same_origin: true,
         }
     }
 
@@ -901,6 +1011,117 @@ mod tests {
             Err(AuthError::InvalidApiKey)
         ));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn request_headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in pairs {
+            headers.insert(*name, HeaderValue::from_str(value).expect("header"));
+        }
+        headers
+    }
+
+    #[test]
+    fn loopback_trust_rejects_rebinding_and_cross_site_writes() {
+        let web = AppConfig::default().web;
+        let peer: SocketAddr = "127.0.0.1:50000".parse().expect("addr");
+        let local =
+            ClientInfo::from_request(peer, &request_headers(&[("host", "127.0.0.1:1234")]), &web);
+        assert!(local.direct_loopback && local.same_origin);
+        let rebound = ClientInfo::from_request(
+            peer,
+            &request_headers(&[("host", "evil.example:1234")]),
+            &web,
+        );
+        assert!(
+            !rebound.direct_loopback,
+            "DNS rebinding sends a foreign Host"
+        );
+        let cross = ClientInfo::from_request(
+            peer,
+            &request_headers(&[
+                ("host", "localhost:1234"),
+                ("origin", "https://evil.example"),
+            ]),
+            &web,
+        );
+        assert!(cross.direct_loopback && !cross.same_origin);
+        let (auth, dir) = service();
+        let cfg = AppConfig::default();
+        assert!(matches!(
+            auth.authenticate(&Method::POST, &HeaderMap::new(), &cross, &cfg),
+            Err(AuthError::Csrf)
+        ));
+        let v6 = ClientInfo::from_request(peer, &request_headers(&[("host", "[::1]:1234")]), &web);
+        assert!(v6.direct_loopback);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn forwarded_for_is_read_from_the_right() {
+        let mut web = AppConfig::default().web;
+        web.trust_proxy_headers = true;
+        let proxy: SocketAddr = "127.0.0.1:50000".parse().expect("addr");
+        let info = ClientInfo::from_request(
+            proxy,
+            &request_headers(&[
+                ("host", "enif.example"),
+                ("x-forwarded-for", "6.6.6.6, 10.0.0.7"),
+            ]),
+            &web,
+        );
+        assert_eq!(
+            info.ip,
+            IpAddr::from([10, 0, 0, 7]),
+            "left-most entry is client-controlled"
+        );
+    }
+
+    #[test]
+    fn keys_are_bounded_by_their_creator() {
+        let (auth, dir) = service();
+        let cfg = AppConfig::default();
+        let user = auth
+            .write(|d| d.create_user("ops", Some("password123"), Role::Admin))
+            .expect("user");
+        let (_, secret) = auth
+            .write(|d| Ok(d.create_api_key("k", KeyScope::Admin, Some(user.id), None)))
+            .expect("key");
+        auth.write(|d| d.create_user("other", Some("password123"), Role::Admin))
+            .expect("second admin");
+        auth.write(|d| d.update_user(user.id, Some(Role::Viewer), None, None))
+            .expect("demote");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {secret}")).expect("hdr"),
+        );
+        let p = auth
+            .authenticate(&Method::GET, &headers, &client(false), &cfg)
+            .expect("ok")
+            .expect("principal");
+        assert_eq!(p.role, Some(Role::Viewer));
+        auth.write(|d| d.update_user(user.id, None, Some(true), None))
+            .expect("disable");
+        assert!(matches!(
+            auth.authenticate(&Method::GET, &headers, &client(false), &cfg),
+            Err(AuthError::InvalidApiKey)
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn group_mapping_demotes_users_who_left_the_group() {
+        let admin = vec!["admins".to_string()];
+        assert_eq!(
+            mapped_role(&["admins".into()], &admin, &[], Role::Viewer),
+            Some(Role::Admin)
+        );
+        assert_eq!(
+            mapped_role(&["devs".into()], &admin, &[], Role::Viewer),
+            Some(Role::Viewer)
+        );
+        assert_eq!(mapped_role(&["devs".into()], &[], &[], Role::Viewer), None);
     }
 
     #[test]

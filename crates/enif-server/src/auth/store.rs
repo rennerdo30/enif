@@ -39,6 +39,8 @@ pub enum StoreError {
     WeakPassword,
     #[error("At least one enabled admin must remain")]
     LastAdmin,
+    #[error("The auth store could not be read at startup; fix or remove it and restart Enif")]
+    Locked,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

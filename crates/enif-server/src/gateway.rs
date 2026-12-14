@@ -13,7 +13,7 @@ use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use enif_core::{AppConfig, LoadPreset, LocalModel, Role};
@@ -194,9 +194,15 @@ impl ServerState {
     }
 }
 
-/// Routes of the inference gateway and CLI control API (CORS is applied by the caller).
-pub fn gateway_routes(state: ServerState) -> Router {
-    let api = Router::new()
+/// Verbatim `llama-server` arguments can write files or rebind the backend, so only admins may
+/// change them; operators may load with the extra arguments an admin already saved.
+pub fn extra_args_allowed(role: Option<Role>, saved: &LoadPreset, requested: &LoadPreset) -> bool {
+    role.is_some_and(|r| r >= Role::Admin) || requested.extra_args == saved.extra_args
+}
+
+/// OpenAI-compatible inference routes (`/v1`); the caller may add CORS to these only.
+pub fn inference_routes(state: ServerState) -> Router {
+    Router::new()
         .route("/v1/models", get(handle_list_models))
         .route("/v1/chat/completions", post(handle_chat_completions))
         .route("/v1/completions", post(handle_completions))
@@ -206,9 +212,13 @@ pub fn gateway_routes(state: ServerState) -> Router {
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             inference_auth_middleware,
-        ));
+        ))
+        .with_state(state)
+}
 
-    let control = Router::new()
+/// Health check and the `/enif/*` control routes used by the CLI (never CORS-enabled).
+pub fn control_routes(state: ServerState) -> Router {
+    Router::new()
         .route("/enif/status", get(handle_status))
         .route("/enif/logs", get(handle_logs))
         .route("/enif/models/load", post(handle_load_model))
@@ -216,12 +226,8 @@ pub fn gateway_routes(state: ServerState) -> Router {
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             control_auth_middleware,
-        ));
-
-    Router::new()
+        ))
         .route("/health", get(handle_health))
-        .merge(api)
-        .merge(control)
         .with_state(state)
 }
 
@@ -261,7 +267,7 @@ async fn inference_auth_middleware(
 async fn control_auth_middleware(
     State(state): State<ServerState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    req: Request<Body>,
+    mut req: Request<Body>,
     next: Next,
 ) -> Response {
     let min_role = if req.method() == axum::http::Method::GET {
@@ -270,7 +276,10 @@ async fn control_auth_middleware(
         Role::Operator
     };
     match state.principal(req.method(), req.headers(), peer).await {
-        Ok((p, _)) if p.require(min_role).is_ok() => next.run(req).await,
+        Ok((p, _)) if p.require(min_role).is_ok() => {
+            req.extensions_mut().insert(p);
+            next.run(req).await
+        }
         Ok(_) => openai_error(
             StatusCode::FORBIDDEN,
             "Your role does not allow this action",
@@ -317,8 +326,19 @@ async fn handle_logs(State(state): State<ServerState>) -> Json<Vec<RequestLogEnt
 
 async fn handle_load_model(
     State(state): State<ServerState>,
+    Extension(principal): Extension<Principal>,
     Json(req): Json<LoadModelRequest>,
 ) -> Response {
+    if let Some(preset) = &req.preset {
+        let saved = state.config.read().await.preset_for(&req.model_id);
+        if !extra_args_allowed(principal.role, &saved, preset) {
+            return openai_error(
+                StatusCode::FORBIDDEN,
+                "Only admins may change extra llama-server arguments",
+                "permission_error",
+            );
+        }
+    }
     match state.load_model(&req.model_id, req.preset).await {
         Ok(slot) => (StatusCode::OK, Json(slot)).into_response(),
         Err(err) => openai_error(StatusCode::INTERNAL_SERVER_ERROR, &err, "server_error"),

@@ -26,6 +26,7 @@ use crate::auth::{
     cookie_value, set_cookie,
 };
 use crate::control::{ControlEvent, Controller};
+use crate::gateway::extra_args_allowed;
 
 /// Signed-in event streams re-check their credentials this often.
 const SSE_REAUTH_INTERVAL: Duration = Duration::from_secs(30);
@@ -129,6 +130,7 @@ impl From<StoreErrorRef<'_>> for ApiError {
             StoreError::InvalidUsername | StoreError::WeakPassword | StoreError::LastAdmin => {
                 StatusCode::BAD_REQUEST
             }
+            StoreError::Locked => StatusCode::SERVICE_UNAVAILABLE,
             StoreError::Io(_) | StoreError::Parse(_) | StoreError::Hash => {
                 tracing::error!("Auth store error: {err}");
                 StatusCode::INTERNAL_SERVER_ERROR
@@ -354,8 +356,17 @@ async fn auth_password(
 }
 
 /// Only same-site relative paths are allowed as post-login destinations.
+/// Allows only plain same-site paths: a leading single `/` and URL-safe characters. Control
+/// characters (which browsers strip, turning `/\t/evil` into `//evil`) and backslashes are refused.
 fn safe_next(next: Option<String>) -> Option<String> {
-    next.filter(|n| n.starts_with('/') && !n.starts_with("//") && !n.contains('\\'))
+    next.filter(|n| {
+        n.starts_with('/')
+            && !n.starts_with("//")
+            && n.chars().all(|c| {
+                c.is_ascii_alphanumeric()
+                    || matches!(c, '/' | '-' | '_' | '.' | '~' | '?' | '=' | '&' | '#' | '%')
+            })
+    })
 }
 
 fn external_base_url(cfg: &AppConfig, headers: &HeaderMap, client: &ClientInfo) -> String {
@@ -688,6 +699,12 @@ async fn load_model(
             format!("Model '{}' not found", req.model_id),
         ));
     }
+    if let Some(preset) = &req.preset {
+        let cfg = c.config().await;
+        if !extra_args_allowed(p.role, &cfg.preset_for(&req.model_id), preset) {
+            return Err(AuthError::Forbidden.into());
+        }
+    }
     tracing::info!("'{}' requested load of '{}'", p.username, req.model_id);
     c.load_model_in_background(req.model_id, req.preset);
     Ok((StatusCode::ACCEPTED, Json(json!({ "accepted": true }))))
@@ -736,6 +753,16 @@ async fn save_preset(
     Json(req): Json<PresetRequest>,
 ) -> ApiResult<Json<Value>> {
     p.require(Role::Operator)?;
+    if let Some(preset) = &req.preset {
+        let cfg = c.config().await;
+        let saved = req
+            .model_id
+            .as_deref()
+            .map_or_else(|| cfg.default_preset.clone(), |id| cfg.preset_for(id));
+        if !extra_args_allowed(p.role, &saved, preset) {
+            return Err(AuthError::Forbidden.into());
+        }
+    }
     match req.model_id {
         Some(id) => c.set_model_preset(&id, req.preset).await,
         None => {

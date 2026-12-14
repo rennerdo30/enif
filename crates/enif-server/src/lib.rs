@@ -61,18 +61,19 @@ pub fn management_routes(controller: Controller) -> Router {
 
 /// Gateway routes (CORS-enabled when requested) merged with optional management routes.
 pub fn build_router(state: ServerState, cors_enabled: bool, management: Option<Router>) -> Router {
-    let mut gateway = gateway::gateway_routes(state);
+    let mut inference = gateway::inference_routes(state.clone());
     if cors_enabled {
-        gateway = gateway.layer(
+        inference = inference.layer(
             CorsLayer::new()
                 .allow_origin(Any)
                 .allow_methods([Method::GET, Method::POST, Method::OPTIONS, Method::DELETE])
                 .allow_headers(Any),
         );
     }
+    let router = inference.merge(gateway::control_routes(state));
     match management {
-        Some(m) => gateway.merge(m),
-        None => gateway,
+        Some(m) => router.merge(m),
+        None => router,
     }
 }
 

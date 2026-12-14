@@ -370,6 +370,13 @@ async fn run(
             }
 
             let auth = Arc::new(AuthService::open_default());
+            if auth.is_locked() {
+                return Err(format!(
+                    "the account store {} cannot be read; fix or move it away, then start again",
+                    auth.path().display()
+                )
+                .into());
+            }
             let controller = Controller::new(
                 config.clone(),
                 Arc::clone(&auth),

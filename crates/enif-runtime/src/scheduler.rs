@@ -173,6 +173,25 @@ pub struct Scheduler {
     inner: Arc<Inner>,
 }
 
+/// Removes a queued ticket when its request stops waiting for any reason, including the request
+/// future being dropped because the client disconnected.
+struct TicketGuard {
+    inner: Arc<Inner>,
+    id: Option<u64>,
+}
+
+impl Drop for TicketGuard {
+    fn drop(&mut self) {
+        let Some(id) = self.id.take() else {
+            return;
+        };
+        self.inner.lock().queue.retain(|t| t.id != id);
+        if tokio::runtime::Handle::try_current().is_ok() {
+            self.inner.plan_and_notify();
+        }
+    }
+}
+
 /// Admission of one request to a loaded model. The slot counts as busy until the lease drops;
 /// keep it alive for the whole request, including streamed responses.
 pub struct Lease {
@@ -270,7 +289,10 @@ impl Scheduler {
         };
         let model_id = model.id.clone();
         let deadline = Instant::now() + limits.queue_timeout;
-        let mut ticket: Option<u64> = None;
+        let mut ticket = TicketGuard {
+            inner: Arc::clone(&self.inner),
+            id: None,
+        };
 
         loop {
             let notified = self.inner.notify.notified();
@@ -281,14 +303,14 @@ impl Scheduler {
                 let mut st = self.inner.lock();
                 st.limits = limits;
                 if let Some(lease) = self.inner.admit(&mut st, &model_id) {
-                    if let Some(id) = ticket {
+                    if let Some(id) = ticket.id.take() {
                         st.queue.retain(|t| t.id != id);
                     }
                     drop(st);
                     self.inner.plan_and_notify();
                     return Ok(lease);
                 }
-                match ticket {
+                match ticket.id {
                     None => {
                         if st.queue.len() >= limits.max_queue {
                             return Err(ScheduleError::QueueFull(st.queue.len()));
@@ -302,7 +324,7 @@ impl Scheduler {
                             request: request.clone(),
                             failure: None,
                         });
-                        ticket = Some(id);
+                        ticket.id = Some(id);
                         tracing::info!(
                             "Queued request for '{model_id}' ({} waiting)",
                             st.queue.len()
@@ -315,9 +337,8 @@ impl Scheduler {
                             .find(|t| t.id == id)
                             .and_then(|t| t.failure.clone());
                         if let Some(msg) = failure {
-                            st.queue.retain(|t| t.id != id);
+                            // The guard removes the ticket and re-plans once `st` is released.
                             drop(st);
-                            self.inner.plan_and_notify();
                             return Err(ScheduleError::LoadFailed(msg));
                         }
                     }
@@ -328,10 +349,6 @@ impl Scheduler {
 
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() || tokio::time::timeout(remaining, notified).await.is_err() {
-                if let Some(id) = ticket {
-                    self.inner.lock().queue.retain(|t| t.id != id);
-                }
-                self.inner.plan_and_notify();
                 return Err(ScheduleError::QueueTimeout {
                     secs: limits.queue_timeout.as_secs(),
                     model_id,
@@ -372,14 +389,22 @@ impl Scheduler {
         })
     }
 
-    /// Unloads immediately, cancelling in-flight requests of that model.
+    /// Unloads immediately, cancelling in-flight requests of that model. A model that is still
+    /// loading is marked and unloaded as soon as its load finishes.
     pub async fn unload(&self, model_id: &str) -> Result<(), RuntimeError> {
         let generation = {
             let mut st = self.inner.lock();
-            st.models.get_mut(model_id).map(|e| {
-                e.phase = ModelPhase::Unloading;
-                e.generation
-            })
+            match st.models.get_mut(model_id) {
+                Some(e) if e.phase == ModelPhase::Loading => {
+                    e.phase = ModelPhase::Unloading;
+                    return Ok(());
+                }
+                Some(e) => {
+                    e.phase = ModelPhase::Unloading;
+                    Some(e.generation)
+                }
+                None => None,
+            }
         };
         let result = self.inner.runtime.unload_model(model_id).await;
         {
@@ -685,7 +710,10 @@ impl Inner {
                 .collect();
             match result {
                 Ok(slot) => {
-                    if let Some(entry) = st.models.get_mut(&model_id)
+                    if !st.models.contains_key(&model_id) {
+                        // Forgotten while loading (e.g. unload all): do not leave it running untracked.
+                        unload_again = true;
+                    } else if let Some(entry) = st.models.get_mut(&model_id)
                         && entry.generation == generation
                     {
                         if entry.phase == ModelPhase::Unloading {
@@ -900,6 +928,52 @@ mod tests {
             st.models["a"].phase,
             ModelPhase::Draining,
             "batch done, b gets its swap"
+        );
+    }
+
+    #[tokio::test]
+    async fn abandoned_requests_leave_the_queue() {
+        let scheduler = Scheduler::new(RuntimeManager::new());
+        let hw = enif_hw::detect_hardware();
+        let mut config = AppConfig::default();
+        config.server.max_loaded_models = 1;
+        config.server.queue_timeout_secs = 60;
+        // Occupy the only slot so the next request has to queue.
+        {
+            let mut st = scheduler.inner.lock();
+            st.models
+                .insert("busy".into(), entry(ModelPhase::Ready, 1, GIB));
+        }
+        let model = ticket(0, "waiting", GIB).request.model;
+        let pending = scheduler.acquire(&model, LoadPreset::default(), &config, &hw);
+        let outcome = tokio::time::timeout(Duration::from_millis(100), pending).await;
+        assert!(
+            outcome.is_err(),
+            "request was still queued when the client went away"
+        );
+        assert!(
+            scheduler.snapshot().queue.is_empty(),
+            "dropped request must not stay queued"
+        );
+    }
+
+    #[test]
+    fn unloading_a_loading_model_defers_until_the_load_finishes() {
+        let inner = scheduler_with(
+            vec![("m", entry(ModelPhase::Loading, 0, GIB))],
+            Vec::new(),
+            limits(2, None),
+        );
+        let scheduler = Scheduler { inner };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async { scheduler.unload("m").await })
+            .expect("deferred unload");
+        assert_eq!(
+            scheduler.inner.lock().models["m"].phase,
+            ModelPhase::Unloading
         );
     }
 
