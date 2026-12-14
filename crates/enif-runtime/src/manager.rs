@@ -217,7 +217,9 @@ impl RuntimeManager {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
+        crate::child_guard::prepare(&mut cmd);
         let mut child = cmd.spawn().map_err(RuntimeError::Spawn)?;
+        crate::child_guard::adopt(&child);
         let pid = child.id();
         let logs = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(MAX_SLOT_LOGS)));
 

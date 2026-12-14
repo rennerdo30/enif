@@ -1,0 +1,399 @@
+import { useEffect, useState, type ReactNode } from 'react'
+import { useQuery } from '@tanstack/react-query'
+import { Download, RotateCcw, Save } from 'lucide-react'
+import { api } from '../api'
+import {
+  Badge,
+  Button,
+  Card,
+  ErrorNote,
+  Meter,
+  NumberInput,
+  Overline,
+  Segmented,
+  Select,
+  TextInput,
+  Toggle,
+} from '../components/ui'
+import { formatBytes, formatNumber, t } from '../i18n'
+import { searchParam } from '../router'
+import { run, useAppData, useCan } from '../state'
+import type { Backend, KvQuant, LoadPreset, MoeDirectIo, MoeOffloadMode, SplitMode, VramEstimate } from '../types'
+import { FitBadge } from './Models'
+
+const BACKENDS: Backend[] = ['auto', 'cuda', 'vulkan', 'rocm', 'metal', 'cpu']
+const CONTEXT_PRESETS = [4096, 8192, 16384, 32768, 65536, 131072]
+const DEFAULT_TARGET = '__default__'
+const MAX_CONTEXT = 1_048_576
+
+export function HardwareView() {
+  const { snapshot } = useAppData()
+  const hw = snapshot.hardware
+  return (
+    <div className="mx-auto flex max-w-[1500px] flex-col gap-[14px]">
+      <div>
+        <h1 className="text-2xl font-semibold">{t('nav.hardware')}</h1>
+        <p className="text-xs text-text-3">
+          {t('hardware.summary', {
+            os: `${hw.os} / ${hw.arch}`,
+            count: hw.gpus.length,
+            backend: hw.recommended_backend.toUpperCase(),
+          })}
+        </p>
+      </div>
+      <div className="grid grid-cols-[repeat(auto-fit,minmax(300px,1fr))] gap-[14px]">
+        {hw.gpus.map((g) => (
+          <Card key={g.index}>
+            <Overline>
+              {t('hardware.gpuIndex', { index: g.index })} · {g.is_integrated ? t('hardware.integrated') : t('hardware.discrete')} · {g.vendor.toUpperCase()}
+            </Overline>
+            <div className="mt-1 truncate text-[15px] font-semibold" title={g.name}>
+              {g.name}
+            </div>
+            <UsageRow used={g.vram_used_bytes} total={g.vram_total_bytes} unit={t('hardware.vram')} />
+            <div className="mt-2 flex flex-wrap gap-1">
+              {g.supported_backends.map((b) => (
+                <Badge key={b}>{b.toUpperCase()}</Badge>
+              ))}
+            </div>
+          </Card>
+        ))}
+        <Card>
+          <Overline>{t('hardware.cpuCores', { physical: hw.cpu_physical_cores, logical: hw.cpu_logical_cores })}</Overline>
+          <div className="mt-1 truncate text-[15px] font-semibold" title={hw.cpu_brand}>
+            {hw.cpu_brand}
+          </div>
+          <UsageRow used={hw.ram_used_bytes} total={hw.ram_total_bytes} unit={t('hardware.ram')} extra={t('hardware.cpuUsage', { pct: formatNumber(hw.cpu_usage_percent, 0) })} />
+        </Card>
+      </div>
+      <RuntimeCard />
+      <PresetStudio />
+    </div>
+  )
+}
+
+function UsageRow({ used, total, unit, extra }: { used: number; total: number; unit: string; extra?: string }) {
+  const ratio = total > 0 ? used / total : 0
+  return (
+    <div className="mt-3">
+      <div className="flex items-baseline justify-between gap-2">
+        <span className="tabular">
+          <span className="text-[22px] font-semibold">{formatNumber(used / 2 ** 30, 1)}</span>
+          <span className="text-xs text-text-3"> / {formatBytes(total, 1)} {unit}</span>
+        </span>
+        <span className="tabular text-sm font-semibold text-accent">{extra ?? `${formatNumber(ratio * 100, 0)} %`}</span>
+      </div>
+      <Meter className="mt-2" value={used} max={total} tone={ratio > 0.92 ? 'red' : ratio > 0.8 ? 'amber' : 'accent'} label={unit} />
+      <div className="tabular mt-1 font-mono text-xs text-text-3">{t('hardware.freeOf', { size: formatBytes(Math.max(0, total - used), 2) })}</div>
+    </div>
+  )
+}
+
+function RuntimeCard() {
+  const { snapshot, config } = useAppData()
+  const isAdmin = useCan('admin')
+  const runtime = snapshot.runtime
+  const install = snapshot.runtime_install
+  const [backend, setBackend] = useState<Backend>(config.config.backend_preference)
+  const pct = install.total > 0 ? (install.downloaded / install.total) * 100 : 0
+  return (
+    <Card
+      title={t('runtime.title')}
+      subtitle={t('runtime.subtitle')}
+      actions={<Badge tone={runtime ? 'green' : 'amber'}>{runtime ? t('runtime.ready') : t('runtime.missing')}</Badge>}
+    >
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+        <div className="flex flex-col gap-3">
+          <Overline>{t('runtime.backend')}</Overline>
+          <Segmented
+            ariaLabel={t('runtime.backend')}
+            value={backend}
+            onChange={setBackend}
+            disabled={!isAdmin || install.active}
+            options={BACKENDS.map((b) => ({ value: b, label: b === 'auto' ? t('runtime.auto') : b.toUpperCase() }))}
+          />
+          <p className="text-xs text-text-3">{t('runtime.autoHint', { backend: snapshot.hardware.recommended_backend.toUpperCase() })}</p>
+        </div>
+        <div className="flex min-w-0 flex-col gap-3">
+          <Overline>{t('runtime.active')}</Overline>
+          {runtime ? (
+            <>
+              <div className="flex items-center gap-2">
+                <Badge tone="accent">{runtime.backend.toUpperCase()}</Badge>
+                {runtime.version && <Badge>{runtime.version}</Badge>}
+                <Badge>{t(`runtime.source_${runtime.source}`)}</Badge>
+              </div>
+              <code className="truncate font-mono text-xs text-text-2" title={runtime.path}>
+                {runtime.path}
+              </code>
+            </>
+          ) : (
+            <p className="text-xs text-text-3">{t('runtime.missingHint')}</p>
+          )}
+          {install.active && (
+            <div>
+              <div className="flex justify-between text-xs">
+                <span className="truncate text-text-2">{install.message}</span>
+                {install.total > 0 && <span className="tabular text-text-3">{formatNumber(pct, 0)} %</span>}
+              </div>
+              <Meter className="mt-1.5" value={install.downloaded} max={install.total || 1} label={t('runtime.installing')} />
+            </div>
+          )}
+          {install.error && <ErrorNote>{install.error}</ErrorNote>}
+          {isAdmin && (
+            <div>
+              <Button
+                variant="primary"
+                icon={<Download className="size-3.5" />}
+                busy={install.active}
+                onClick={() => run(() => api.post('/api/runtime/install', { backend }))}
+              >
+                {runtime ? t('runtime.update') : t('runtime.install')}
+              </Button>
+            </div>
+          )}
+        </div>
+      </div>
+    </Card>
+  )
+}
+
+function Row({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
+  return (
+    <div className="flex min-h-[34px] flex-wrap items-center gap-x-4 gap-y-1.5 py-1">
+      <div className="w-44 shrink-0">
+        <div className="text-[13px] text-text">{label}</div>
+        {hint && <div className="text-[11px] text-text-3">{hint}</div>}
+      </div>
+      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">{children}</div>
+    </div>
+  )
+}
+
+function PresetStudio() {
+  const { snapshot, config } = useAppData()
+  const canOperate = useCan('operator')
+  const [target, setTarget] = useState<string>(() => searchParam('preset') ?? DEFAULT_TARGET)
+  const saved = target === DEFAULT_TARGET ? config.config.default_preset : (config.config.model_presets[target] ?? config.config.default_preset)
+  const [preset, setPreset] = useState<LoadPreset>(saved)
+  const savedJson = JSON.stringify(saved)
+  useEffect(() => setPreset(JSON.parse(savedJson) as LoadPreset), [savedJson, target])
+  const dirty = JSON.stringify(preset) !== savedJson
+  const hasOwn = target !== DEFAULT_TARGET && target in config.config.model_presets
+  const set = <K extends keyof LoadPreset>(key: K, value: LoadPreset[K]) => setPreset((p) => ({ ...p, [key]: value }))
+  const model = snapshot.models.find((m) => m.id === target)
+  const maxLayers = model?.metadata?.block_count ?? 128
+  const physical = snapshot.hardware.cpu_physical_cores
+  const gpuCount = snapshot.hardware.gpus.filter((g) => !g.is_integrated).length
+
+  const estimate = useQuery({
+    queryKey: ['estimate', target, preset],
+    enabled: model != null,
+    queryFn: () => api.post<VramEstimate>('/api/presets/estimate', { model_id: target, preset }),
+    placeholderData: (prev) => prev,
+  })
+
+  const save = () =>
+    run(() => api.post('/api/presets', { model_id: target === DEFAULT_TARGET ? null : target, preset }), t('preset.saved'))
+  const reset = () =>
+    target === DEFAULT_TARGET
+      ? setPreset(saved)
+      : run(() => api.post('/api/presets', { model_id: target, preset: null }), t('preset.resetDone'))
+
+  return (
+    <Card
+      title={t('preset.title')}
+      subtitle={t('preset.subtitle')}
+      actions={
+        <>
+          <span className="text-xs whitespace-nowrap text-text-3">{t('preset.appliesTo')}</span>
+          <Select
+            className="w-72"
+            ariaLabel={t('preset.appliesTo')}
+            value={target}
+            onChange={setTarget}
+            options={[
+              { value: DEFAULT_TARGET, label: t('preset.defaultTarget') },
+              ...snapshot.models.map((m) => ({ value: m.id, label: m.display_name })),
+            ]}
+          />
+          {canOperate && (
+            <>
+              <Button size="sm" variant="ghost" icon={<RotateCcw className="size-3.5" />} onClick={reset} disabled={target === DEFAULT_TARGET ? !dirty : !hasOwn}>
+                {t('preset.reset')}
+              </Button>
+              <Button size="sm" variant="primary" icon={<Save className="size-3.5" />} onClick={save} disabled={!dirty}>
+                {t('preset.save')}
+              </Button>
+            </>
+          )}
+        </>
+      }
+    >
+      {target !== DEFAULT_TARGET && !hasOwn && <p className="mb-3 text-xs text-text-3">{t('preset.inherits')}</p>}
+      <fieldset disabled={!canOperate} className="grid grid-cols-1 gap-x-10 xl:grid-cols-2">
+        <div>
+          <Row label={t('preset.gpuOffload')} hint={t('preset.gpuOffloadHint')}>
+            <Toggle checked={preset.gpu_layers == null} onChange={(all) => set('gpu_layers', all ? null : Math.min(maxLayers, 32))} label={t('preset.allLayers')} />
+            {preset.gpu_layers != null && (
+              <NumberInput className="w-24" ariaLabel={t('preset.gpuOffload')} value={preset.gpu_layers} min={0} max={maxLayers} onChange={(v) => set('gpu_layers', v)} />
+            )}
+          </Row>
+          <Row label={t('preset.context')}>
+            <Segmented
+              ariaLabel={t('preset.context')}
+              value={CONTEXT_PRESETS.includes(preset.context_length) ? preset.context_length : 0}
+              onChange={(v) => v && set('context_length', v)}
+              options={CONTEXT_PRESETS.map((c) => ({ value: c, label: `${c / 1024}K` }))}
+            />
+            <NumberInput className="w-28" ariaLabel={t('preset.context')} value={preset.context_length} min={512} max={MAX_CONTEXT} onChange={(v) => set('context_length', v)} />
+          </Row>
+          <Row label={t('preset.flashAttention')}>
+            <Toggle checked={preset.flash_attention} onChange={(v) => set('flash_attention', v)} label={t('preset.flashAttentionHint')} />
+          </Row>
+          <Row label={t('preset.batch')}>
+            <NumberInput className="w-24" ariaLabel={t('preset.batch')} value={preset.batch_size} min={32} max={16384} onChange={(v) => set('batch_size', v)} />
+            <NumberInput className="w-24" ariaLabel={t('preset.ubatch')} value={preset.ubatch_size} min={32} max={16384} onChange={(v) => set('ubatch_size', v)} />
+          </Row>
+          <Row label={t('preset.memory')}>
+            <Toggle checked={preset.mmap} onChange={(v) => set('mmap', v)} label="mmap" />
+            <Toggle checked={preset.mlock} onChange={(v) => set('mlock', v)} label="mlock" />
+            <Toggle checked={preset.embeddings} onChange={(v) => set('embeddings', v)} label={t('preset.embeddings')} />
+          </Row>
+          <Row label={t('preset.moeOffload')} hint={t('preset.moeOffloadHint')}>
+            <Segmented<MoeOffloadMode>
+              ariaLabel={t('preset.moeOffload')}
+              value={preset.moe_offload}
+              onChange={(v) => set('moe_offload', v)}
+              options={[
+                { value: 'auto', label: t('preset.auto') },
+                { value: 'off', label: t('preset.off') },
+                { value: 'all_cpu', label: t('preset.allCpu') },
+                { value: 'first_n_layers', label: t('preset.firstN') },
+              ]}
+            />
+            {preset.moe_offload === 'first_n_layers' && (
+              <NumberInput className="w-20" ariaLabel={t('preset.firstN')} value={preset.moe_cpu_layers ?? 0} min={0} max={maxLayers} onChange={(v) => set('moe_cpu_layers', v)} />
+            )}
+          </Row>
+        </div>
+        <div>
+          <Row label={t('preset.kvCache')} hint={t('preset.kvCacheHint')}>
+            {(['kv_cache_k', 'kv_cache_v'] as const).map((key) => (
+              <Segmented<KvQuant>
+                key={key}
+                ariaLabel={key}
+                value={preset[key]}
+                onChange={(v) => set(key, v)}
+                options={[
+                  { value: 'f16', label: 'f16' },
+                  { value: 'q8_0', label: 'q8_0' },
+                  { value: 'q4_0', label: 'q4_0' },
+                ]}
+              />
+            ))}
+          </Row>
+          <Row label={t('preset.threads')}>
+            <Toggle checked={preset.threads == null} onChange={(auto) => set('threads', auto ? null : physical)} label={t('preset.threadsAuto', { count: physical })} />
+            {preset.threads != null && (
+              <NumberInput className="w-20" ariaLabel={t('preset.threads')} value={preset.threads} min={1} max={snapshot.hardware.cpu_logical_cores} onChange={(v) => set('threads', v)} />
+            )}
+          </Row>
+          <Row label={t('preset.split')} hint={gpuCount > 1 ? t('preset.splitHint', { count: gpuCount }) : t('preset.splitSingle')}>
+            <Segmented<SplitMode>
+              ariaLabel={t('preset.split')}
+              value={preset.split_mode}
+              onChange={(v) => set('split_mode', v)}
+              options={[
+                { value: 'layer', label: t('preset.splitLayer') },
+                { value: 'row', label: t('preset.splitRow') },
+                { value: 'none', label: t('preset.splitNone') },
+              ]}
+            />
+            <TextInput
+              className="w-36 font-mono"
+              aria-label={t('preset.tensorSplit')}
+              placeholder={gpuCount > 1 ? Array(gpuCount).fill('1').join(',') : '1'}
+              value={preset.tensor_split ?? ''}
+              onChange={(e) => set('tensor_split', e.target.value.trim() ? e.target.value : null)}
+            />
+          </Row>
+          <Row label={t('preset.parallel')} hint={t('preset.parallelHint')}>
+            <NumberInput className="w-20" ariaLabel={t('preset.parallel')} value={preset.parallel_slots} min={1} max={64} onChange={(v) => set('parallel_slots', v)} />
+          </Row>
+          <Row label={t('preset.moeCache')}>
+            <Toggle checked={preset.moe_cache_mib == null} onChange={(auto) => set('moe_cache_mib', auto ? null : 0)} label={t('preset.auto')} />
+            {preset.moe_cache_mib != null && (
+              <NumberInput className="w-28" ariaLabel={t('preset.moeCache')} value={preset.moe_cache_mib} min={0} max={1_048_576} onChange={(v) => set('moe_cache_mib', v)} />
+            )}
+          </Row>
+          <Row label={t('preset.directIo')}>
+            <Segmented<MoeDirectIo>
+              ariaLabel={t('preset.directIo')}
+              value={preset.moe_direct_io}
+              onChange={(v) => set('moe_direct_io', v)}
+              options={[
+                { value: 'auto', label: t('preset.auto') },
+                { value: 'force_on', label: t('preset.forceOn') },
+                { value: 'force_off', label: t('preset.forceOff') },
+              ]}
+            />
+          </Row>
+          <Row label={t('preset.extraArgs')}>
+            <TextInput
+              className="font-mono"
+              aria-label={t('preset.extraArgs')}
+              placeholder="--seed 42"
+              value={preset.extra_args.join(' ')}
+              onChange={(e) => set('extra_args', e.target.value.split(/\s+/).filter(Boolean))}
+            />
+          </Row>
+        </div>
+      </fieldset>
+      {model && estimate.data && <BudgetBar estimate={estimate.data} />}
+    </Card>
+  )
+}
+
+function BudgetBar({ estimate }: { estimate: VramEstimate }) {
+  const cap = Math.max(estimate.available_vram_bytes, estimate.total_required_bytes, 1)
+  const parts = [
+    { label: t('preset.budgetWeights'), bytes: estimate.weights_bytes, color: 'var(--slot-1)' },
+    { label: t('preset.budgetKv'), bytes: estimate.kv_cache_bytes, color: 'var(--slot-4)' },
+    { label: t('preset.budgetCompute'), bytes: estimate.compute_overhead_bytes, color: 'var(--slot-3)' },
+  ]
+  const plan = estimate.moe_plan
+  return (
+    <div className="mt-5 border-t border-line-soft pt-4">
+      <div className="flex flex-wrap items-center gap-3">
+        <Overline>{t('preset.budget')}</Overline>
+        <div className="flex-1" />
+        <span className="tabular text-xs text-text-2">
+          {t('preset.budgetTotal', { need: formatBytes(estimate.total_required_bytes, 2), vram: formatBytes(estimate.available_vram_bytes, 2) })}
+        </span>
+        <FitBadge fit={estimate.fit} />
+      </div>
+      <div className="relative mt-2 flex h-3 gap-[2px] overflow-hidden rounded bg-raised">
+        {parts.map((p) => (
+          <div key={p.label} className="slot-swatch h-full" style={{ width: `${(p.bytes / cap) * 100}%`, background: p.color }} title={`${p.label}: ${formatBytes(p.bytes, 2)}`} />
+        ))}
+      </div>
+      <div className="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-xs">
+        {parts.map((p) => (
+          <span key={p.label} className="flex items-center gap-1.5">
+            <span className="slot-swatch size-2 rounded-sm" style={{ background: p.color }} />
+            <span className="text-text-3">{p.label}</span>
+            <span className="tabular text-text">{formatBytes(p.bytes, 2)}</span>
+          </span>
+        ))}
+        {plan?.is_moe && plan.action !== 'none' && (
+          <span className="text-amber">
+            {typeof plan.action === 'object'
+              ? t('preset.planFirstN', { layers: plan.action.first_n_layers, host: formatBytes(plan.host_expert_bytes, 2) })
+              : t('preset.planAllCpu', { host: formatBytes(plan.host_expert_bytes, 2) })}
+          </span>
+        )}
+      </div>
+    </div>
+  )
+}

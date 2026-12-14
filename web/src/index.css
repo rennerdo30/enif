@@ -1,0 +1,146 @@
+@import 'tailwindcss';
+
+/* Enif design tokens, shared with the desktop app (crates/enif-gui/src/theme.rs). */
+:root,
+[data-theme='dark'] {
+  color-scheme: dark;
+  --chrome: #0b0c0f;
+  --canvas: #101115;
+  --surface: #16181d;
+  --raised: #1c1f25;
+  --hover: #22252c;
+  --pressed: #282c34;
+  --input: #0d0e11;
+  --line: #25282f;
+  --line-soft: #1e2127;
+  --line-strong: #363a43;
+  --text: #edeff3;
+  --text-2: #a3a8b2;
+  --text-3: #707681;
+  --text-4: #4a4f59;
+  --accent: #6eb8ff;
+  --accent-fill: #60b0ff;
+  --accent-fill-hover: #80c2ff;
+  --on-accent: #061221;
+  --accent-soft: #18273a;
+  --green: #46d691;
+  --green-soft: #132920;
+  --amber: #f0b650;
+  --amber-soft: #2d2313;
+  --red: #f76970;
+  --red-soft: #30171a;
+  --violet: #ac9eff;
+  --violet-soft: #221f36;
+  /* Categorical slot colors, validated for CVD separation on --surface (dataviz checks). */
+  --slot-1: #4a9ef0;
+  --slot-2: #d48a35;
+  --slot-3: #2fae9f;
+  --slot-4: #9686f0;
+  --shadow: 0 10px 28px rgb(0 0 0 / 0.47);
+}
+
+[data-theme='light'] {
+  color-scheme: light;
+  --chrome: #eef0f3;
+  --canvas: #f5f6f8;
+  --surface: #ffffff;
+  --raised: #f4f5f8;
+  --hover: #eceef2;
+  --pressed: #e2e5ea;
+  --input: #f7f8fa;
+  --line: #dee1e7;
+  --line-soft: #eaecf0;
+  --line-strong: #c8cdd5;
+  --text: #14161b;
+  --text-2: #525863;
+  --text-3: #7e848f;
+  --text-4: #b0b5be;
+  --accent: #0a68cc;
+  --accent-fill: #0d6cce;
+  --accent-fill-hover: #1c78d8;
+  --on-accent: #ffffff;
+  --accent-soft: #e4effc;
+  --green: #128a54;
+  --green-soft: #e1f4ea;
+  --amber: #b0700a;
+  --amber-soft: #fbf1dc;
+  --red: #c82d34;
+  --red-soft: #fce6e7;
+  --violet: #684ed6;
+  --violet-soft: #eeeafc;
+  --slot-1: #0d6cce;
+  --slot-2: #d68014;
+  --slot-3: #0a9688;
+  --slot-4: #785ce2;
+  --shadow: 0 10px 28px rgb(0 0 0 / 0.11);
+}
+
+@theme inline {
+  --color-chrome: var(--chrome);
+  --color-canvas: var(--canvas);
+  --color-surface: var(--surface);
+  --color-raised: var(--raised);
+  --color-hover: var(--hover);
+  --color-pressed: var(--pressed);
+  --color-input: var(--input);
+  --color-line: var(--line);
+  --color-line-soft: var(--line-soft);
+  --color-line-strong: var(--line-strong);
+  --color-text: var(--text);
+  --color-text-2: var(--text-2);
+  --color-text-3: var(--text-3);
+  --color-text-4: var(--text-4);
+  --color-accent: var(--accent);
+  --color-accent-fill: var(--accent-fill);
+  --color-accent-fill-hover: var(--accent-fill-hover);
+  --color-on-accent: var(--on-accent);
+  --color-accent-soft: var(--accent-soft);
+  --color-green: var(--green);
+  --color-green-soft: var(--green-soft);
+  --color-amber: var(--amber);
+  --color-amber-soft: var(--amber-soft);
+  --color-red: var(--red);
+  --color-red-soft: var(--red-soft);
+  --color-violet: var(--violet);
+  --color-violet-soft: var(--violet-soft);
+  --font-sans: 'Segoe UI Variable Text', 'Segoe UI', system-ui, -apple-system, BlinkMacSystemFont,
+    'Helvetica Neue', Arial, sans-serif;
+  --font-mono: 'Cascadia Mono', ui-monospace, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
+  --shadow-panel: var(--shadow);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--canvas);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (forced-colors: active) {
+  .slot-swatch {
+    forced-color-adjust: none;
+  }
+}

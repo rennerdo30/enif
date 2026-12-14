@@ -10,8 +10,9 @@
 //! - Otherwise victims are picked among loaded models: idle ones first, then those with the fewest
 //!   waiting requests, then least recently used. Idle victims are unloaded right away; busy
 //!   victims are *drained*: they finish their in-flight requests but admit no new ones, then unload.
-//! - Every request queued for a model that just loaded runs as one batch before that model can be
-//!   picked as a victim again, which avoids swapping per request.
+//! - Every request already waiting for a model when it finishes loading runs in that load (even
+//!   if a request for another model is older), so a swap is never wasted on a single request.
+//!   Requests arriving later queue normally, so no model starves.
 //! - Concurrent requests for the same unloaded model share one load.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -119,6 +120,9 @@ struct ModelEntry {
     vram_bytes: u64,
     upstream: Option<String>,
     last_used: Instant,
+    /// Requests that were already waiting when this model became ready. While any of them is
+    /// still queued the model is not a swap victim, so one load serves the whole batch.
+    batch: HashSet<u64>,
 }
 
 #[derive(Clone)]
@@ -552,6 +556,7 @@ impl Inner {
             .filter(|t| seen.insert(t.model_id.clone()))
             .map(|t| (t.model_id.clone(), t.request.clone()))
             .collect();
+        let queued_ids: HashSet<u64> = st.queue.iter().map(|t| t.id).collect();
         let waiting_per_model = st.queue.iter().fold(HashMap::new(), |mut acc, t| {
             *acc.entry(t.model_id.clone()).or_insert(0usize) += 1;
             acc
@@ -582,6 +587,7 @@ impl Inner {
                         vram_bytes: request.vram_bytes,
                         upstream: None,
                         last_used: Instant::now(),
+                        batch: HashSet::new(),
                     },
                 );
                 tracing::info!("Scheduling load of '{model_id}'");
@@ -596,7 +602,11 @@ impl Inner {
             let mut candidates: Vec<(&String, &ModelEntry)> = st
                 .models
                 .iter()
-                .filter(|(id, e)| e.phase == ModelPhase::Ready && !wanted_earlier.contains(*id))
+                .filter(|(id, e)| {
+                    e.phase == ModelPhase::Ready
+                        && !wanted_earlier.contains(*id)
+                        && e.batch.is_disjoint(&queued_ids)
+                })
                 .collect();
             candidates.sort_by_key(|(id, e)| {
                 (
@@ -667,6 +677,12 @@ impl Inner {
         let mut unload_again = false;
         {
             let mut st = self.lock();
+            let batch: HashSet<u64> = st
+                .queue
+                .iter()
+                .filter(|t| t.model_id == model_id)
+                .map(|t| t.id)
+                .collect();
             match result {
                 Ok(slot) => {
                     if let Some(entry) = st.models.get_mut(&model_id)
@@ -676,6 +692,7 @@ impl Inner {
                             unload_again = true;
                         } else {
                             entry.phase = ModelPhase::Ready;
+                            entry.batch = batch;
                             entry.upstream = Some(slot.upstream_base_url());
                             if slot.estimated_vram_bytes > 0 {
                                 entry.vram_bytes = slot.estimated_vram_bytes;
@@ -759,6 +776,7 @@ mod tests {
             vram_bytes: vram,
             upstream: Some("http://127.0.0.1:1".into()),
             last_used: Instant::now(),
+            batch: HashSet::new(),
         }
     }
 
@@ -852,6 +870,37 @@ mod tests {
         inner.plan_locked(&mut st, &mut actions);
         assert_eq!(st.models["a"].phase, ModelPhase::Ready);
         assert!(actions.is_empty());
+    }
+
+    #[test]
+    fn waiting_batch_is_served_before_an_older_request_for_another_model_swaps_it_out() {
+        // Queue order: b (older) then a's batch, which was waiting when a finished loading.
+        let mut ready = entry(ModelPhase::Ready, 1, 20 * GIB);
+        ready.batch = [3, 4].into_iter().collect();
+        let inner = scheduler_with(
+            vec![("a", ready)],
+            vec![
+                ticket(2, "b", 20 * GIB),
+                ticket(3, "a", 20 * GIB),
+                ticket(4, "a", 20 * GIB),
+            ],
+            limits(1, Some(24 * GIB)),
+        );
+        let mut actions = Vec::new();
+        let mut st = inner.lock();
+        inner.plan_locked(&mut st, &mut actions);
+        assert_eq!(
+            st.models["a"].phase,
+            ModelPhase::Ready,
+            "batch still admitting"
+        );
+        st.queue.retain(|t| t.id == 2);
+        inner.plan_locked(&mut st, &mut actions);
+        assert_eq!(
+            st.models["a"].phase,
+            ModelPhase::Draining,
+            "batch done, b gets its swap"
+        );
     }
 
     #[test]

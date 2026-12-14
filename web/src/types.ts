@@ -1,0 +1,363 @@
+// JSON shapes of the Enif management API (mirrors the Rust types in crates/*).
+
+export type Role = 'viewer' | 'operator' | 'admin'
+export type KeyScope = 'inference' | Role
+export type Backend = 'auto' | 'cuda' | 'vulkan' | 'rocm' | 'metal' | 'cpu'
+export type KvQuant = 'f16' | 'q8_0' | 'q4_0'
+export type SplitMode = 'layer' | 'row' | 'none'
+export type RopeScaling = 'none' | 'linear' | 'yarn'
+export type MoeOffloadMode = 'auto' | 'off' | 'all_cpu' | 'first_n_layers'
+export type MoeDirectIo = 'auto' | 'force_on' | 'force_off'
+export type FitLevel = 'full_gpu' | 'partial_offload' | 'nvme_streaming' | 'too_large' | 'unknown'
+
+export interface GpuInfo {
+  index: number
+  name: string
+  vendor: 'nvidia' | 'amd' | 'intel' | 'apple' | 'unknown'
+  vram_total_bytes: number
+  vram_used_bytes: number
+  vram_free_bytes: number
+  is_integrated: boolean
+  is_unified_memory: boolean
+  supported_backends: Backend[]
+}
+
+export interface Hardware {
+  os: string
+  arch: string
+  cpu_brand: string
+  cpu_physical_cores: number
+  cpu_logical_cores: number
+  cpu_usage_percent: number
+  ram_total_bytes: number
+  ram_used_bytes: number
+  ram_available_bytes: number
+  gpus: GpuInfo[]
+  recommended_backend: Backend
+}
+
+export interface RuntimeBinary {
+  path: string
+  backend: Backend
+  source: 'custom' | 'managed' | 'system_path'
+  version: string | null
+}
+
+export interface RuntimeInstallStatus {
+  active: boolean
+  backend: Backend | null
+  downloaded: number
+  total: number
+  message: string
+  error: string | null
+}
+
+export interface GgufMetadata {
+  architecture: string | null
+  name: string | null
+  block_count: number | null
+  context_length: number | null
+  expert_count: number | null
+  expert_used_count: number | null
+  parameter_count: number | null
+  is_embedding_model: boolean
+  supports_vision: boolean
+}
+
+export interface LocalModel {
+  id: string
+  display_name: string
+  path: string
+  total_bytes: number
+  modified_at: string | null
+  quant: string | null
+  metadata: GgufMetadata | null
+  mmproj_path: string | null
+  source_repo: string | null
+}
+
+export interface LoadPreset {
+  gpu_layers: number | null
+  context_length: number
+  flash_attention: boolean
+  kv_cache_k: KvQuant
+  kv_cache_v: KvQuant
+  batch_size: number
+  ubatch_size: number
+  threads: number | null
+  mmap: boolean
+  mlock: boolean
+  rope_scaling: RopeScaling
+  rope_freq_base: number | null
+  rope_freq_scale: number | null
+  split_mode: SplitMode
+  tensor_split: string | null
+  embeddings: boolean
+  parallel_slots: number
+  moe_offload: MoeOffloadMode
+  moe_cpu_layers: number | null
+  moe_cache_mib: number | null
+  moe_cache_cpu_share: number | null
+  moe_direct_io: MoeDirectIo
+  extra_args: string[]
+}
+
+export type MoeAction = 'none' | 'all_cpu' | { first_n_layers: number }
+
+export interface MoePlan {
+  is_moe: boolean
+  action: MoeAction
+  cache_mib: number
+  estimated_vram_bytes: number
+  host_expert_bytes: number
+}
+
+export type SlotStatus = 'loading' | 'ready' | 'unloading' | { error: string }
+
+export interface Slot {
+  slot_id: string
+  model_id: string
+  display_name: string
+  port: number
+  pid: number | null
+  backend: Backend
+  preset: LoadPreset
+  moe_plan: MoePlan | null
+  estimated_vram_bytes: number
+  status: SlotStatus
+  loaded_at: string
+  last_used_at: string
+  requests_served: number
+  recent_logs: string[]
+}
+
+export type ModelPhase = 'loading' | 'ready' | 'draining' | 'unloading'
+
+export interface SchedulerSnapshot {
+  models: { model_id: string; phase: ModelPhase; in_flight: number; vram_bytes: number }[]
+  queue: { model_id: string; waiting_ms: number }[]
+  vram_budget_bytes: number | null
+  max_loaded_models: number
+}
+
+export interface RequestLog {
+  id: string
+  timestamp: string
+  method: string
+  path: string
+  model: string
+  status: number
+  streaming: boolean
+  duration_ms: number
+  ttft_ms: number | null
+  queue_ms: number | null
+  prompt_tokens: number | null
+  completion_tokens: number | null
+  tokens_per_sec: number | null
+  request_preview: string
+  response_preview: string
+  error: string | null
+}
+
+export type DownloadStatus =
+  | 'queued'
+  | 'downloading'
+  | 'paused'
+  | 'verifying'
+  | 'completed'
+  | 'cancelled'
+  | { failed: string }
+
+export interface Download {
+  id: string
+  repo_id: string
+  display_name: string
+  quant: string | null
+  downloaded_bytes: number
+  total_bytes: number
+  speed_bytes_per_sec: number
+  status: DownloadStatus
+  started_at: string
+}
+
+export interface HfRepo {
+  id: string
+  author: string
+  downloads: number
+  likes: number
+  last_modified: string | null
+  tags: string[]
+  gated: boolean
+}
+
+export interface HfOption {
+  repo_id: string
+  display_name: string
+  quant: string | null
+  total_bytes: number
+  parts: { rfilename: string; size: number; sha256: string | null }[]
+  is_mmproj: boolean
+  is_auxiliary: boolean
+}
+
+export interface GatewayStatus {
+  running: boolean
+  endpoint: string | null
+  error: string | null
+}
+
+export interface Snapshot {
+  version: string
+  gateway: GatewayStatus
+  hardware: Hardware
+  runtime: RuntimeBinary | null
+  runtime_install: RuntimeInstallStatus
+  models: LocalModel[]
+  slots: Slot[]
+  scheduler: SchedulerSnapshot
+  logs: RequestLog[]
+  downloads: Download[]
+}
+
+export interface PublicUser {
+  id: string
+  username: string
+  display_name: string | null
+  email: string | null
+  role: Role
+  disabled: boolean
+  has_password: boolean
+  sso_linked: boolean
+  created_at: string
+  last_login_at: string | null
+}
+
+export type AuthSource = 'session' | 'api_key' | 'legacy_key' | 'proxy' | 'local_trust'
+
+export interface Me {
+  user: PublicUser | null
+  username: string
+  role: Role | null
+  source: AuthSource
+  csrf_token: string | null
+}
+
+export interface AuthStatus {
+  setup_required: boolean
+  setup_requires_token: boolean
+  local_login: boolean
+  oidc: { name: string } | null
+  proxy: boolean
+  me: Me | null
+  version: string
+}
+
+export interface OidcConfig {
+  enabled: boolean
+  display_name: string
+  issuer_url: string
+  client_id: string
+  scopes: string[]
+  username_claim: string
+  groups_claim: string
+  allowed_groups: string[]
+  admin_groups: string[]
+  operator_groups: string[]
+  auto_create_users: boolean
+  default_role: Role
+}
+
+export interface ProxyAuthConfig {
+  enabled: boolean
+  user_header: string
+  email_header: string
+  groups_header: string
+  admin_groups: string[]
+  operator_groups: string[]
+  auto_create_users: boolean
+  default_role: Role
+}
+
+export interface AppConfig {
+  models_dir: string
+  extra_model_dirs: string[]
+  runtime_dir: string
+  custom_llama_server_path: string | null
+  backend_preference: Backend
+  server: {
+    host: string
+    port: number
+    cors_enabled: boolean
+    jit_load: boolean
+    idle_ttl_secs: number
+    max_loaded_models: number
+    auto_start_server: boolean
+    vram_aware_scheduling: boolean
+    queue_timeout_secs: number
+    max_queue_length: number
+  }
+  default_preset: LoadPreset
+  model_presets: Record<string, LoadPreset>
+  web: {
+    enabled: boolean
+    public_url: string | null
+    trust_proxy_headers: boolean
+    trusted_proxies: string[]
+    session_ttl_hours: number
+  }
+  auth: {
+    local_login: boolean
+    require_api_key: boolean
+    oidc: OidcConfig
+    proxy: ProxyAuthConfig
+  }
+  [key: string]: unknown
+}
+
+export interface ConfigView {
+  config: AppConfig
+  secrets: { hf_token: boolean; api_key: boolean; oidc_client_secret: boolean }
+  inference_auth_required: boolean
+}
+
+export interface StateResponse {
+  snapshot: Snapshot
+  config: ConfigView
+  me: Me
+}
+
+export interface ApiKeyInfo {
+  id: string
+  name: string
+  display: string
+  scope: KeyScope
+  created_by: string | null
+  created_at: string
+  expires_at: string | null
+}
+
+export interface VramEstimate {
+  weights_bytes: number
+  kv_cache_bytes: number
+  compute_overhead_bytes: number
+  total_required_bytes: number
+  available_vram_bytes: number
+  fit: FitLevel
+  recommended_gpu_layers: number | null
+  total_layers: number | null
+  moe_plan: MoePlan | null
+}
+
+export type ControlEvent =
+  | { type: 'gateway'; data: GatewayStatus }
+  | { type: 'hardware'; data: Hardware }
+  | { type: 'runtime'; data: RuntimeBinary | null }
+  | { type: 'runtime_install'; data: RuntimeInstallStatus }
+  | { type: 'models'; data: LocalModel[] }
+  | { type: 'slots'; data: Slot[] }
+  | { type: 'scheduler'; data: SchedulerSnapshot }
+  | { type: 'model_load_finished'; data: { model_id: string; error: string | null } }
+  | { type: 'logs'; data: RequestLog[] }
+  | { type: 'downloads'; data: Download[] }
+  | { type: 'config_changed'; data?: undefined }
+  | { type: 'toast'; data: { message: string; is_error: boolean } }

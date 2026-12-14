@@ -1,0 +1,436 @@
+import { useMemo, useState, type FormEvent } from 'react'
+import { useQuery } from '@tanstack/react-query'
+import {
+  Download as DownloadIcon,
+  Eject,
+  FolderInput,
+  Heart,
+  Lock,
+  Pause,
+  Play,
+  RefreshCw,
+  Search,
+  SlidersHorizontal,
+  X,
+} from 'lucide-react'
+import { api } from '../api'
+import {
+  Badge,
+  Button,
+  Card,
+  EmptyState,
+  ErrorNote,
+  Meter,
+  Segmented,
+  TextInput,
+  Toggle,
+  cx,
+} from '../components/ui'
+import { formatBytes, formatCompact, formatNumber, formatParams, t } from '../i18n'
+import { navigate } from '../router'
+import { errorMessage, run, useAppData, useCan } from '../state'
+import type { Download, FitLevel, HfOption, HfRepo, LocalModel, VramEstimate } from '../types'
+
+type Tab = 'library' | 'discover' | 'downloads'
+
+export function ModelsView() {
+  const { snapshot } = useAppData()
+  const canOperate = useCan('operator')
+  const [tab, setTab] = useState<Tab>('library')
+  const active = snapshot.downloads.filter((d) => d.status === 'downloading' || d.status === 'queued' || d.status === 'verifying').length
+  return (
+    <div className="mx-auto flex max-w-[1500px] flex-col gap-[14px]">
+      <div className="flex flex-wrap items-center gap-4">
+        <h1 className="text-2xl font-semibold">{t('nav.models')}</h1>
+        <Segmented
+          ariaLabel={t('nav.models')}
+          value={tab}
+          onChange={setTab}
+          options={[
+            { value: 'library', label: t('models.tabLibrary', { count: snapshot.models.length }) },
+            ...(canOperate ? [{ value: 'discover' as const, label: t('models.tabDiscover') }] : []),
+            { value: 'downloads', label: active ? t('models.tabDownloadsActive', { count: active }) : t('models.tabDownloads') },
+          ]}
+        />
+      </div>
+      {tab === 'library' && <Library />}
+      {tab === 'discover' && canOperate && <Discover onStarted={() => setTab('downloads')} />}
+      {tab === 'downloads' && <Downloads downloads={snapshot.downloads} />}
+    </div>
+  )
+}
+
+const FIT_TONE: Record<FitLevel, 'green' | 'amber' | 'violet' | 'red' | 'neutral'> = {
+  full_gpu: 'green',
+  partial_offload: 'amber',
+  nvme_streaming: 'violet',
+  too_large: 'red',
+  unknown: 'neutral',
+}
+
+export function FitBadge({ fit }: { fit: FitLevel }) {
+  return <Badge tone={FIT_TONE[fit]}>{t(`fit.${fit}`)}</Badge>
+}
+
+function ModelFit({ model }: { model: LocalModel }) {
+  const { config } = useAppData()
+  const preset = config.config.model_presets[model.id] ?? config.config.default_preset
+  const { data } = useQuery({
+    queryKey: ['estimate', model.id, preset],
+    queryFn: () => api.post<VramEstimate>('/api/presets/estimate', { model_id: model.id, preset }),
+    staleTime: 60_000,
+  })
+  if (!data) return <span className="text-xs text-text-4">…</span>
+  return <FitBadge fit={data.fit} />
+}
+
+function Library() {
+  const { snapshot } = useAppData()
+  const canOperate = useCan('operator')
+  const isAdmin = useCan('admin')
+  const [filter, setFilter] = useState('')
+  const [importing, setImporting] = useState(false)
+  const loaded = new Map(snapshot.slots.map((s) => [s.model_id, s]))
+  const models = useMemo(() => {
+    const f = filter.trim().toLowerCase()
+    return f ? snapshot.models.filter((m) => m.id.toLowerCase().includes(f) || m.display_name.toLowerCase().includes(f)) : snapshot.models
+  }, [snapshot.models, filter])
+
+  return (
+    <Card
+      title={t('models.library')}
+      subtitle={t('models.libraryCount', { count: snapshot.models.length })}
+      bodyClassName="p-0"
+      actions={
+        <>
+          <div className="relative w-56">
+            <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-text-3" aria-hidden />
+            <TextInput aria-label={t('models.filter')} placeholder={t('models.filter')} value={filter} onChange={(e) => setFilter(e.target.value)} className="pl-8" />
+          </div>
+          {isAdmin && (
+            <Button size="sm" variant="ghost" icon={<FolderInput className="size-3.5" />} onClick={() => setImporting((v) => !v)}>
+              {t('models.import')}
+            </Button>
+          )}
+          {canOperate && (
+            <Button size="sm" variant="ghost" icon={<RefreshCw className="size-3.5" />} onClick={() => run(() => api.post('/api/models/rescan'), t('models.rescanned'))}>
+              {t('models.rescan')}
+            </Button>
+          )}
+        </>
+      }
+    >
+      {importing && <ImportForm onDone={() => setImporting(false)} />}
+      {models.length === 0 ? (
+        <EmptyState icon={<DownloadIcon className="size-6" />} title={snapshot.models.length ? t('models.noMatch') : t('models.emptyLibrary')}>
+          {!snapshot.models.length && t('models.emptyLibraryHint')}
+        </EmptyState>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-[13px]">
+            <thead className="text-[10.5px] tracking-wider text-text-3 uppercase">
+              <tr className="border-b border-line-soft">
+                <th className="px-[18px] py-2 font-semibold">{t('models.colModel')}</th>
+                <th className="px-2 py-2 font-semibold">{t('models.colArch')}</th>
+                <th className="px-2 py-2 text-right font-semibold">{t('models.colParams')}</th>
+                <th className="px-2 py-2 font-semibold">{t('models.colQuant')}</th>
+                <th className="px-2 py-2 text-right font-semibold">{t('models.colSize')}</th>
+                <th className="px-2 py-2 font-semibold">{t('models.colFit')}</th>
+                <th className="py-2 pr-[18px] pl-2 text-right font-semibold">
+                  <span className="sr-only">{t('common.actions')}</span>
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {models.map((m) => {
+                const slot = loaded.get(m.id)
+                const meta = m.metadata
+                const moe = meta?.expert_count && meta.expert_count > 1
+                return (
+                  <tr key={m.id} className="border-b border-line-soft last:border-0 hover:bg-hover">
+                    <td className="max-w-[420px] px-[18px] py-2.5">
+                      <div className="flex items-center gap-2">
+                        <span className="truncate font-medium" title={m.id}>
+                          {m.display_name}
+                        </span>
+                        {slot && <Badge tone="green">{t('models.inMemory')}</Badge>}
+                        {moe && <Badge tone="violet">{t('models.moe', { experts: meta?.expert_count ?? 0, active: meta?.expert_used_count ?? 0 })}</Badge>}
+                        {meta?.supports_vision && <Badge tone="accent">{t('models.vision')}</Badge>}
+                        {meta?.is_embedding_model && <Badge>{t('models.embedding')}</Badge>}
+                      </div>
+                      <div className="truncate font-mono text-xs text-text-3">{m.id}</div>
+                    </td>
+                    <td className="px-2 py-2.5 text-text-2">{meta?.architecture ?? '–'}</td>
+                    <td className="tabular px-2 py-2.5 text-right text-text-2">{meta?.parameter_count ? formatParams(meta.parameter_count) : '–'}</td>
+                    <td className="px-2 py-2.5 font-mono text-xs text-text-2">{m.quant ?? '–'}</td>
+                    <td className="tabular px-2 py-2.5 text-right text-text-2">{formatBytes(m.total_bytes, 1)}</td>
+                    <td className="px-2 py-2.5">
+                      <ModelFit model={m} />
+                    </td>
+                    <td className="py-2.5 pr-[18px] pl-2">
+                      <div className="flex justify-end gap-1.5">
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          title={t('models.preset')}
+                          icon={<SlidersHorizontal className="size-3.5" />}
+                          onClick={() => navigate(`/hardware?preset=${encodeURIComponent(m.id)}`)}
+                        >
+                          <span className="sr-only">{t('models.preset')}</span>
+                        </Button>
+                        {canOperate &&
+                          (slot ? (
+                            <Button size="sm" icon={<Eject className="size-3.5" />} onClick={() => run(() => api.post('/api/models/unload', { model_id: m.id }))}>
+                              {t('server.unload')}
+                            </Button>
+                          ) : (
+                            <Button
+                              size="sm"
+                              variant="primary"
+                              icon={<Play className="size-3.5" />}
+                              onClick={() => run(() => api.post('/api/models/load', { model_id: m.id }), t('models.loadStarted', { model: m.display_name }))}
+                            >
+                              {t('server.load')}
+                            </Button>
+                          ))}
+                      </div>
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Card>
+  )
+}
+
+function ImportForm({ onDone }: { onDone: () => void }) {
+  const [path, setPath] = useState('')
+  const [copy, setCopy] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const submit = async (e: FormEvent) => {
+    e.preventDefault()
+    setBusy(true)
+    const ok = await run(() => api.post('/api/models/import', { path: path.trim(), copy }), t('models.imported'))
+    setBusy(false)
+    if (ok) onDone()
+  }
+  return (
+    <form onSubmit={submit} className="flex flex-wrap items-end gap-3 border-b border-line-soft bg-raised/40 px-[18px] py-3">
+      <label className="flex min-w-[280px] flex-1 flex-col gap-1.5">
+        <span className="text-xs font-medium text-text-2">{t('models.importPath')}</span>
+        <TextInput className="font-mono" placeholder="/srv/models/model-Q4_K_M.gguf" value={path} onChange={(e) => setPath(e.target.value)} />
+      </label>
+      <Toggle checked={copy} onChange={setCopy} label={t('models.importCopy')} />
+      <Button type="submit" variant="primary" busy={busy} disabled={!path.trim()}>
+        {t('models.import')}
+      </Button>
+    </form>
+  )
+}
+
+function quickFit(bytes: number, vram: number, ram: number): FitLevel {
+  // Weights plus ~15% for KV cache and compute buffers at default settings.
+  const need = bytes * 1.15
+  if (vram > 0 && need <= vram) return 'full_gpu'
+  if (need <= vram + ram) return 'partial_offload'
+  return 'nvme_streaming'
+}
+
+function Discover({ onStarted }: { onStarted: () => void }) {
+  const { snapshot } = useAppData()
+  const [query, setQuery] = useState('')
+  const [submitted, setSubmitted] = useState('')
+  const [repo, setRepo] = useState<string | null>(null)
+  const search = useQuery({
+    queryKey: ['hf-search', submitted],
+    enabled: submitted.length > 0,
+    queryFn: () => api.get<{ results: HfRepo[] }>(`/api/hf/search?q=${encodeURIComponent(submitted)}`),
+  })
+  const files = useQuery({
+    queryKey: ['hf-files', repo],
+    enabled: repo != null,
+    queryFn: () => api.get<{ files: HfOption[] }>(`/api/hf/files?repo=${encodeURIComponent(repo ?? '')}`),
+  })
+  const hw = snapshot.hardware
+  const vram = hw.gpus.filter((g) => !g.is_integrated).reduce((a, g) => a + g.vram_total_bytes, 0)
+
+  const download = (option: HfOption) =>
+    run(() => api.post('/api/downloads', { option }), t('models.downloadStarted', { name: option.display_name })).then((ok) => ok && onStarted())
+
+  return (
+    <div className="grid grid-cols-1 gap-[14px] xl:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)]">
+      <Card title={t('discover.title')} subtitle={t('discover.subtitle')} bodyClassName="p-0">
+        <form
+          className="flex gap-2 border-b border-line-soft px-[18px] py-3"
+          onSubmit={(e) => {
+            e.preventDefault()
+            setSubmitted(query.trim())
+            setRepo(null)
+          }}
+        >
+          <TextInput aria-label={t('discover.search')} placeholder={t('discover.placeholder')} value={query} onChange={(e) => setQuery(e.target.value)} />
+          <Button type="submit" variant="primary" icon={<Search className="size-3.5" />} disabled={!query.trim()} busy={search.isFetching}>
+            {t('discover.search')}
+          </Button>
+        </form>
+        {search.isError && (
+          <div className="p-[18px]">
+            <ErrorNote>{errorMessage(search.error)}</ErrorNote>
+          </div>
+        )}
+        {!submitted && <EmptyState icon={<Search className="size-6" />} title={t('discover.prompt')} />}
+        {search.data && search.data.results.length === 0 && <EmptyState title={t('discover.noResults')} />}
+        <ul className="max-h-[560px] overflow-y-auto">
+          {search.data?.results.map((r) => (
+            <li key={r.id}>
+              <button
+                onClick={() => setRepo(r.id)}
+                className={cx(
+                  'flex w-full items-center gap-3 border-b border-line-soft px-[18px] py-2.5 text-left hover:bg-hover',
+                  repo === r.id && 'bg-raised',
+                )}
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
+                    <span className="truncate font-medium">{r.id}</span>
+                    {r.gated && (
+                      <Badge tone="amber">
+                        <Lock className="size-3" aria-hidden /> {t('discover.gated')}
+                      </Badge>
+                    )}
+                  </div>
+                </div>
+                <span className="tabular flex items-center gap-1 text-xs text-text-3">
+                  <DownloadIcon className="size-3" aria-hidden /> {formatCompact(r.downloads)}
+                </span>
+                <span className="tabular flex w-14 items-center justify-end gap-1 text-xs text-text-3">
+                  <Heart className="size-3" aria-hidden /> {formatCompact(r.likes)}
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      </Card>
+      <Card title={repo ?? t('discover.files')} subtitle={repo ? t('discover.filesSub') : undefined} bodyClassName="p-0">
+        {!repo && <EmptyState title={t('discover.pickRepo')} />}
+        {files.isFetching && <EmptyState title={t('common.loading')} />}
+        {files.isError && (
+          <div className="p-[18px]">
+            <ErrorNote>{errorMessage(files.error)}</ErrorNote>
+          </div>
+        )}
+        {files.data && !files.isFetching && (
+          <ul>
+            {files.data.files
+              .filter((f) => !f.is_auxiliary)
+              .map((f) => (
+                <li key={f.display_name} className="flex items-center gap-3 border-b border-line-soft px-[18px] py-2.5 last:border-0">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <span className="truncate font-medium">{f.display_name}</span>
+                      {f.is_mmproj && <Badge tone="accent">{t('discover.projector')}</Badge>}
+                      {f.parts.length > 1 && <Badge>{t('discover.parts', { count: f.parts.length })}</Badge>}
+                    </div>
+                    <div className="font-mono text-xs text-text-3">{f.quant ?? '–'}</div>
+                  </div>
+                  <span className="tabular text-xs text-text-2">{formatBytes(f.total_bytes, 1)}</span>
+                  {!f.is_mmproj && <FitBadge fit={quickFit(f.total_bytes, vram, hw.ram_total_bytes)} />}
+                  <Button size="sm" icon={<DownloadIcon className="size-3.5" />} onClick={() => download(f)}>
+                    {t('discover.download')}
+                  </Button>
+                </li>
+              ))}
+          </ul>
+        )}
+      </Card>
+    </div>
+  )
+}
+
+function downloadStatus(d: Download): { label: string; tone: 'accent' | 'green' | 'amber' | 'red' | 'neutral' } {
+  if (typeof d.status === 'object') return { label: t('downloads.failed'), tone: 'red' }
+  const map = {
+    queued: { label: t('downloads.queued'), tone: 'neutral' as const },
+    downloading: { label: t('downloads.downloading'), tone: 'accent' as const },
+    paused: { label: t('downloads.paused'), tone: 'amber' as const },
+    verifying: { label: t('downloads.verifying'), tone: 'accent' as const },
+    completed: { label: t('downloads.completed'), tone: 'green' as const },
+    cancelled: { label: t('downloads.cancelled'), tone: 'neutral' as const },
+  }
+  return map[d.status]
+}
+
+function Downloads({ downloads }: { downloads: Download[] }) {
+  const canOperate = useCan('operator')
+  const finished = downloads.some((d) => d.status === 'completed' || d.status === 'cancelled' || typeof d.status === 'object')
+  const act = (id: string, action: 'pause' | 'resume' | 'cancel') => run(() => api.post(`/api/downloads/${id}/${action}`))
+  return (
+    <Card
+      title={t('models.tabDownloads')}
+      bodyClassName="p-0"
+      actions={
+        canOperate && finished ? (
+          <Button size="sm" variant="ghost" onClick={() => run(() => api.del('/api/downloads'))}>
+            {t('downloads.clearFinished')}
+          </Button>
+        ) : null
+      }
+    >
+      {downloads.length === 0 ? (
+        <EmptyState icon={<DownloadIcon className="size-6" />} title={t('downloads.empty')}>
+          {t('downloads.emptyHint')}
+        </EmptyState>
+      ) : (
+        <ul>
+          {downloads.map((d) => {
+            const st = downloadStatus(d)
+            const running = d.status === 'downloading' || d.status === 'queued'
+            return (
+              <li key={d.id} className="flex items-center gap-4 border-b border-line-soft px-[18px] py-3 last:border-0">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
+                    <span className="truncate font-medium">{d.display_name}</span>
+                    <Badge tone={st.tone}>{st.label}</Badge>
+                  </div>
+                  <div className="truncate text-xs text-text-3">{d.repo_id}</div>
+                  <Meter className="mt-2" value={d.downloaded_bytes} max={d.total_bytes} tone={st.tone === 'red' ? 'red' : st.tone === 'green' ? 'green' : 'accent'} label={d.display_name} />
+                  {typeof d.status === 'object' && <div className="mt-1 text-xs text-red">{d.status.failed}</div>}
+                </div>
+                <div className="w-44 shrink-0 text-right text-xs">
+                  <div className="tabular text-text">
+                    {formatBytes(d.downloaded_bytes, 1)} / {formatBytes(d.total_bytes, 1)}
+                  </div>
+                  <div className="tabular text-text-3">
+                    {d.status === 'downloading' ? t('downloads.speed', { speed: formatBytes(d.speed_bytes_per_sec, 1) }) : `${formatNumber((d.total_bytes ? d.downloaded_bytes / d.total_bytes : 0) * 100, 0)} %`}
+                  </div>
+                </div>
+                {canOperate && (
+                  <div className="flex shrink-0 gap-1">
+                    {running && (
+                      <Button size="sm" variant="ghost" title={t('downloads.pause')} icon={<Pause className="size-3.5" />} onClick={() => act(d.id, 'pause')}>
+                        <span className="sr-only">{t('downloads.pause')}</span>
+                      </Button>
+                    )}
+                    {d.status === 'paused' && (
+                      <Button size="sm" variant="ghost" title={t('downloads.resume')} icon={<Play className="size-3.5" />} onClick={() => act(d.id, 'resume')}>
+                        <span className="sr-only">{t('downloads.resume')}</span>
+                      </Button>
+                    )}
+                    {(running || d.status === 'paused') && (
+                      <Button size="sm" variant="ghost" title={t('downloads.cancel')} icon={<X className="size-3.5" />} onClick={() => act(d.id, 'cancel')}>
+                        <span className="sr-only">{t('downloads.cancel')}</span>
+                      </Button>
+                    )}
+                  </div>
+                )}
+              </li>
+            )
+          })}
+        </ul>
+      )}
+    </Card>
+  )
+}

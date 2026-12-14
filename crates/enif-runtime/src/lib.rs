@@ -1,4 +1,5 @@
 pub mod backend;
+mod child_guard;
 pub mod installer;
 pub mod manager;
 pub mod scheduler;

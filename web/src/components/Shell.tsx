@@ -1,0 +1,245 @@
+import { useState, type ReactNode } from 'react'
+import {
+  Cpu,
+  KeyRound,
+  Layers,
+  LogOut,
+  Moon,
+  Server,
+  Settings,
+  Sun,
+  TerminalSquare,
+  UserRound,
+} from 'lucide-react'
+import { api } from '../api'
+import { formatBytes, t } from '../i18n'
+import { navigate, routeOf, usePath, type Route } from '../router'
+import { AUTH_KEY, STATE_KEY, queryClient, run, useAppData, useCan } from '../state'
+import { setTheme, useTheme } from '../theme'
+import { AccessView } from '../views/Access'
+import { HardwareView } from '../views/Hardware'
+import { ModelsView } from '../views/Models'
+import { PlaygroundView } from '../views/Playground'
+import { ServerView } from '../views/Server'
+import { SettingsView } from '../views/Settings'
+import { AccountModal } from './AccountModal'
+import { Badge, Button, Meter, StatusDot, cx } from './ui'
+
+interface NavItem {
+  route: Route
+  path: string
+  label: string
+  icon: ReactNode
+  badge?: number
+}
+
+export function Shell() {
+  const path = usePath()
+  const route = routeOf(path)
+  const { snapshot, me } = useAppData()
+  const isAdmin = useCan('admin')
+  const ready = snapshot.slots.filter((s) => s.status === 'ready').length
+  const activeDownloads = snapshot.downloads.filter((d) =>
+    d.status === 'queued' || d.status === 'downloading' || d.status === 'verifying',
+  ).length
+
+  const hosting: NavItem[] = [
+    { route: 'server', path: '/', label: t('nav.server'), icon: <Server className="size-4" />, badge: ready },
+    { route: 'models', path: '/models', label: t('nav.models'), icon: <Layers className="size-4" />, badge: activeDownloads },
+    { route: 'hardware', path: '/hardware', label: t('nav.hardware'), icon: <Cpu className="size-4" /> },
+  ]
+  const utility: NavItem[] = [
+    { route: 'playground', path: '/playground', label: t('nav.playground'), icon: <TerminalSquare className="size-4" /> },
+  ]
+  const admin: NavItem[] = isAdmin
+    ? [
+        { route: 'settings', path: '/settings', label: t('nav.settings'), icon: <Settings className="size-4" /> },
+        { route: 'access', path: '/access', label: t('nav.access'), icon: <KeyRound className="size-4" /> },
+      ]
+    : []
+
+  const view = (() => {
+    switch (route) {
+      case 'models':
+        return <ModelsView />
+      case 'hardware':
+        return <HardwareView />
+      case 'playground':
+        return <PlaygroundView />
+      case 'settings':
+        return isAdmin ? <SettingsView /> : <ServerView />
+      case 'access':
+        return isAdmin ? <AccessView /> : <ServerView />
+      default:
+        return <ServerView />
+    }
+  })()
+
+  return (
+    <div className="flex h-full min-h-0">
+      <aside className="flex w-[212px] shrink-0 flex-col border-r border-line bg-chrome">
+        <div className="flex h-12 items-center gap-2.5 px-4">
+          <img src="/favicon.svg" alt="" className="size-6" />
+          <span className="text-[15px] font-semibold tracking-tight">Enif</span>
+        </div>
+        <nav className="flex flex-1 flex-col gap-5 overflow-y-auto px-2.5 pt-3" aria-label={t('nav.label')}>
+          <NavGroup label={t('nav.groupHosting')} items={hosting} route={route} />
+          <NavGroup label={t('nav.groupUtility')} items={utility} route={route} />
+          {admin.length > 0 && <NavGroup label={t('nav.groupAdmin')} items={admin} route={route} />}
+        </nav>
+        <RuntimeFooter />
+        <UserFooter username={me.user?.display_name || me.username} role={me.role} local={me.source === 'local_trust'} />
+      </aside>
+      <div className="flex min-w-0 flex-1 flex-col">
+        <TopBar />
+        {me.source === 'local_trust' && (
+          <div className="flex shrink-0 flex-wrap items-center gap-3 border-b border-line bg-amber-soft px-5 py-2 text-xs text-amber">
+            <span className="min-w-0 flex-1">{t('auth.secureBanner')}</span>
+            <Button size="sm" variant="secondary" onClick={() => navigate('/setup')}>
+              {t('auth.secureAction')}
+            </Button>
+          </div>
+        )}
+        <main className="min-h-0 flex-1 overflow-y-auto p-5">{view}</main>
+      </div>
+    </div>
+  )
+}
+
+function NavGroup({ label, items, route }: { label: string; items: NavItem[]; route: Route }) {
+  return (
+    <div>
+      <div className="px-2.5 pb-1.5 text-[10.5px] font-semibold tracking-wider text-text-3 uppercase">{label}</div>
+      <ul className="flex flex-col gap-0.5">
+        {items.map((item) => {
+          const active = item.route === route
+          return (
+            <li key={item.route}>
+              <a
+                href={item.path}
+                onClick={(e) => {
+                  e.preventDefault()
+                  navigate(item.path)
+                }}
+                aria-current={active ? 'page' : undefined}
+                className={cx(
+                  'relative flex h-9 items-center gap-2.5 rounded-md px-2.5 text-[13px] transition-colors',
+                  active ? 'bg-raised font-medium text-text' : 'text-text-2 hover:bg-hover hover:text-text',
+                )}
+              >
+                {active && <span className="absolute top-2 bottom-2 -left-2.5 w-[3px] rounded-r bg-accent" />}
+                <span className={active ? 'text-accent' : 'text-text-3'}>{item.icon}</span>
+                <span className="flex-1 truncate">{item.label}</span>
+                {item.badge ? <Badge tone={active ? 'accent' : 'neutral'}>{item.badge}</Badge> : null}
+              </a>
+            </li>
+          )
+        })}
+      </ul>
+    </div>
+  )
+}
+
+function RuntimeFooter() {
+  const { snapshot } = useAppData()
+  const gpu = snapshot.hardware.gpus.find((g) => !g.is_integrated) ?? snapshot.hardware.gpus[0]
+  const runtime = snapshot.runtime
+  return (
+    <div className="border-t border-line px-4 py-3">
+      <div className="flex items-center justify-between">
+        <span className="text-[10.5px] font-semibold tracking-wider text-text-3 uppercase">{t('nav.runtime')}</span>
+        <StatusDot tone={runtime ? 'green' : 'amber'} />
+      </div>
+      <div className="mt-1 truncate text-xs font-semibold text-text">
+        {runtime
+          ? `${runtime.backend.toUpperCase()}${runtime.version ? ` · ${runtime.version}` : ''}`
+          : t('nav.runtimeMissing')}
+      </div>
+      <div className="truncate text-xs text-text-3">{gpu?.name ?? t('hardware.cpuOnly')}</div>
+      <div className="mt-1 text-[11px] text-text-4">v{snapshot.version}</div>
+    </div>
+  )
+}
+
+function UserFooter({ username, role, local }: { username: string; role: string | null; local: boolean }) {
+  const [account, setAccount] = useState(false)
+  const signOut = () =>
+    run(async () => {
+      await api.post('/api/auth/logout')
+      queryClient.removeQueries({ queryKey: STATE_KEY })
+      await queryClient.invalidateQueries({ queryKey: AUTH_KEY })
+      navigate('/')
+    })
+  return (
+    <div className="flex items-center gap-2 border-t border-line px-3 py-2.5">
+      <button
+        onClick={() => !local && setAccount(true)}
+        disabled={local}
+        className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-1 py-1 text-left hover:bg-hover disabled:hover:bg-transparent"
+        title={local ? t('auth.localTrustHint') : t('account.title')}
+      >
+        <UserRound className="size-4 shrink-0 text-text-3" aria-hidden />
+        <span className="min-w-0">
+          <span className="block truncate text-xs font-medium text-text">{local ? t('auth.localTrust') : username}</span>
+          <span className="block truncate text-[11px] text-text-3">{role ? t(`role.${role as 'admin'}`) : ''}</span>
+        </span>
+      </button>
+      {!local && (
+        <button aria-label={t('auth.signOut')} title={t('auth.signOut')} onClick={signOut} className="rounded p-1.5 text-text-3 hover:bg-hover hover:text-text">
+          <LogOut className="size-4" />
+        </button>
+      )}
+      {account && <AccountModal onClose={() => setAccount(false)} />}
+    </div>
+  )
+}
+
+function TopBar() {
+  const { snapshot } = useAppData()
+  const theme = useTheme()
+  const hw = snapshot.hardware
+  const discrete = hw.gpus.filter((g) => !g.is_integrated)
+  const gpus = discrete.length > 0 ? discrete : hw.gpus
+  const vramTotal = gpus.reduce((a, g) => a + g.vram_total_bytes, 0)
+  const vramUsed = gpus.reduce((a, g) => a + g.vram_used_bytes, 0)
+  const gw = snapshot.gateway
+  const queued = snapshot.scheduler.queue.length
+  return (
+    <header className="flex h-12 shrink-0 items-center gap-4 border-b border-line bg-chrome px-5">
+      <div className="flex h-[30px] items-center gap-2 rounded-full border border-line bg-surface pr-3 pl-2.5">
+        <StatusDot tone={gw.running ? 'green' : gw.error ? 'red' : 'neutral'} />
+        <span className="text-xs font-semibold">
+          {gw.running ? t('server.serving') : gw.error ? t('server.error') : t('server.stopped')}
+        </span>
+        {gw.endpoint && <span className="hidden font-mono text-xs text-text-3 md:inline">{gw.endpoint.replace(/\/v1$/, '')}</span>}
+      </div>
+      {queued > 0 && <Badge tone="amber">{t('server.queuedCount', { count: queued })}</Badge>}
+      <div className="flex-1" />
+      {vramTotal > 0 && <TopMeter label={t('hardware.vram')} used={vramUsed} total={vramTotal} />}
+      <TopMeter label={t('hardware.ram')} used={hw.ram_used_bytes} total={hw.ram_total_bytes} />
+      <button
+        aria-label={t('common.toggleTheme')}
+        title={t('common.toggleTheme')}
+        onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
+        className="rounded-md p-1.5 text-text-3 hover:bg-hover hover:text-text"
+      >
+        {theme === 'dark' ? <Sun className="size-4" /> : <Moon className="size-4" />}
+      </button>
+    </header>
+  )
+}
+
+function TopMeter({ label, used, total }: { label: string; used: number; total: number }) {
+  const ratio = total > 0 ? used / total : 0
+  return (
+    <div className="hidden w-40 lg:block">
+      <div className="flex items-baseline justify-between text-[11px]">
+        <span className="font-semibold tracking-wider text-text-3 uppercase">{label}</span>
+        <span className="tabular text-text-2">
+          {formatBytes(used, 1)} / {formatBytes(total, 1)}
+        </span>
+      </div>
+      <Meter className="mt-1" value={used} max={total} tone={ratio > 0.92 ? 'red' : ratio > 0.8 ? 'amber' : 'accent'} label={label} />
+    </div>
+  )
+}
