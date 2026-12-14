@@ -1351,6 +1351,7 @@ version = "0.1.0-beta.4"
 dependencies = [
  "enif-core",
  "serde",
+ "serde_json",
  "sysinfo",
  "tracing",
  "windows 0.101.0",

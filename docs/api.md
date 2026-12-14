@@ -685,7 +685,7 @@ data: {"type":"model_load_finished","data":{"model_id":"gemma-4-26b","error":nul
 
 | `type` | `data` | When |
 |---|---|---|
-| `hardware` | Hardware snapshot (CPU, RAM, GPUs with VRAM use) | Every 2 seconds |
+| `hardware` | Hardware snapshot (CPU, RAM, GPUs with VRAM use and `details`: load, temperature, power, fan, clocks, PCIe link, performance state, cores, driver, firmware/VBIOS, compute capability, PCI bus ID) | Every 2 seconds |
 | `slots` | Array of slots | Every 2 seconds, and after loads and unloads |
 | `scheduler` | Scheduler snapshot | Every 2 seconds |
 | `cluster` | Cluster view (as [`GET /api/cluster`](#get-apicluster)) | Every 2 seconds while cluster mode is on or nodes are configured |
@@ -868,6 +868,7 @@ curl -s -H "Authorization: Bearer $KEY" "$ENIF/api/stats?range=7d"
 | `series` | One point per step: `start`, `requests`, `errors`, `prompt_tokens`, `completion_tokens`, `cost_usd`, `cached_tokens`, `latency_p95_ms` |
 | `by_model`, `by_client`, `by_route`, `by_preset`, `by_endpoint`, `by_status` | Top 25 entries each, sorted by requests: `key` plus all summary fields. `by_route` keys are `local`, a cluster node name or a provider name; `by_client` keys are account names, `key:<name>`, or IP addresses (`anonymous` if unknown) |
 | `failures` | The latest 50 failed requests in the window: `timestamp`, `model`, `client`, `route`, `endpoint`, `status`, `error` (kept in memory only) |
+| `gpus` | Per-GPU hardware history over the window: `index`, `name`, `vram_total_bytes`, `samples`, range average/peak readings (`avg_utilization_percent`, `peak_utilization_percent`, `avg_vram_used_bytes`, `peak_vram_used_bytes`, `avg_temperature_c`, `peak_temperature_c`, `avg_power_watts`, `peak_power_watts`), `series` (aligned to `step_hours`, persisted 90 days in `gpu-YYYY-MM-DD.json`) and, on `range=24h`, `recent` (60 per-minute points kept in memory) |
 
 Summary fields: `requests`, `errors`, `error_rate` (0 to 1), `prompt_tokens`, `completion_tokens`, `cost_usd`, `latency_p50_ms`, `latency_p95_ms`, `latency_p99_ms`, `ttft_p50_ms`, `ttft_p95_ms` (percentiles are approximate, from latency buckets), `avg_tokens_per_sec`, `avg_queue_ms`, `queued_requests`, `cached_tokens`, `cache_write_tokens`, `cache_hit_rate` (share of prompt tokens served from a cache, over requests that report caching), `avg_prefill_tokens_per_sec`.
 

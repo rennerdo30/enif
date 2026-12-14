@@ -70,6 +70,17 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
                     BackendPreference::Rocm,
                     BackendPreference::Cpu,
                 ],
+                details: enif_hw::GpuDetails {
+                    utilization_percent: Some(if runtime_installed { 64.0 } else { 4.0 }),
+                    pcie_gen: Some(5),
+                    pcie_gen_max: Some(5),
+                    pcie_width: Some(16),
+                    pcie_width_max: Some(16),
+                    driver_version: Some("32.0.32029.2010".into()),
+                    firmware_version: Some("113-APM7604SL-104".into()),
+                    pci_bus_id: Some("0000:03:00.0".into()),
+                    ..Default::default()
+                },
             },
             GpuInfo {
                 index: 1,
@@ -82,6 +93,17 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
                 is_integrated: true,
                 is_unified_memory: false,
                 supported_backends: vec![BackendPreference::Vulkan, BackendPreference::Cpu],
+                details: enif_hw::GpuDetails {
+                    utilization_percent: Some(0.0),
+                    pcie_gen: Some(4),
+                    pcie_gen_max: Some(4),
+                    pcie_width: Some(16),
+                    pcie_width_max: Some(16),
+                    driver_version: Some("32.0.21045.16010".into()),
+                    firmware_version: Some("102-RAPHAEL-008".into()),
+                    pci_bus_id: Some("0000:13:00.0".into()),
+                    ..Default::default()
+                },
             },
         ],
         recommended_backend: BackendPreference::Vulkan,

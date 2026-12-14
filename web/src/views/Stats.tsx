@@ -2,10 +2,11 @@ import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Trash2 } from 'lucide-react'
 import { api } from '../api'
-import { Legend, StackedBars, type BarSeries } from '../components/bars'
+import { Legend, LineChart, StackedBars, type BarSeries, type LineSeries } from '../components/bars'
 import { Badge, Button, Card, EmptyState, ErrorNote, Segmented, Stat, StatusDot } from '../components/ui'
 import {
   formatBucket,
+  formatBytes,
   formatCompact,
   formatCost,
   formatDuration,
@@ -15,7 +16,7 @@ import {
   t,
 } from '../i18n'
 import { errorMessage, queryClient, run, useCan } from '../state'
-import type { StatsBreakdown, StatsRange, StatsReport } from '../types'
+import type { GpuSeriesPoint, GpuStats, StatsBreakdown, StatsRange, StatsReport } from '../types'
 
 const RANGES: StatsRange[] = ['24h', '7d', '30d', '90d']
 const REFRESH_MS = 15_000
@@ -84,11 +85,15 @@ export function StatsView() {
 
 function Report({ report }: { report: StatsReport }) {
   const tt = report.totals
+  const gpus = report.gpus ?? []
   if (tt.requests === 0) {
     return (
-      <Card>
-        <EmptyState title={t('stats.empty')}>{t('stats.emptyHint')}</EmptyState>
-      </Card>
+      <>
+        {gpus.length > 0 && <GpuHistoryCard report={report} gpus={gpus} />}
+        <Card>
+          <EmptyState title={t('stats.empty')}>{t('stats.emptyHint')}</EmptyState>
+        </Card>
+      </>
     )
   }
   const points = report.series.map((p) => ({
@@ -167,6 +172,8 @@ function Report({ report }: { report: StatsReport }) {
         </Card>
       </div>
 
+      {gpus.length > 0 && <GpuHistoryCard report={report} gpus={gpus} />}
+
       <div className="grid gap-[0.875rem] lg:grid-cols-2">
         <BreakdownCard title={t('stats.byModel')} rows={report.by_model} labelOf={shortModel} />
         <BreakdownCard title={t('stats.byClient')} rows={report.by_client} flagLowCache />
@@ -180,6 +187,240 @@ function Report({ report }: { report: StatsReport }) {
 
       <FailuresCard report={report} />
     </>
+  )
+}
+
+type GpuMetric = 'load' | 'vram' | 'temp' | 'power'
+type GpuWindow = '1h' | '24h'
+
+const GPU_COLORS = [
+  'var(--slot-1)',
+  'var(--slot-2)',
+  'var(--slot-3)',
+  'var(--slot-4)',
+  'var(--green)',
+  'var(--amber)',
+  'var(--violet)',
+  'var(--red)',
+]
+
+function gpuMetricValues(p: GpuSeriesPoint, metric: GpuMetric): { avg: number | null; peak: number | null } {
+  if (p.samples === 0) return { avg: null, peak: null }
+  switch (metric) {
+    case 'load':
+      return { avg: p.avg_utilization_percent, peak: p.peak_utilization_percent }
+    case 'vram':
+      return { avg: p.avg_vram_used_bytes, peak: p.peak_vram_used_bytes }
+    case 'temp':
+      return { avg: p.avg_temperature_c, peak: p.peak_temperature_c }
+    case 'power':
+      return { avg: p.avg_power_watts, peak: p.peak_power_watts }
+  }
+}
+
+function gpuMetricFormatter(metric: GpuMetric): (v: number) => string {
+  switch (metric) {
+    case 'load':
+      return (v) => `${formatNumber(v, 0)} %`
+    case 'vram':
+      return (v) => formatBytes(v, 1)
+    case 'temp':
+      return (v) => t('hardware.celsius', { value: formatNumber(v, 0) })
+    case 'power':
+      return (v) => t('hardware.withUnit', { value: formatNumber(v, 0), unit: 'W' })
+  }
+}
+
+function GpuHistoryCard({ report, gpus }: { report: StatsReport; gpus: GpuStats[] }) {
+  const hasLoad = gpus.some(
+    (g) =>
+      g.avg_utilization_percent != null ||
+      g.series.some((p) => p.avg_utilization_percent != null) ||
+      (g.recent ?? []).some((p) => p.avg_utilization_percent != null),
+  )
+  const hasTemp = gpus.some((g) => g.avg_temperature_c != null)
+  const hasPower = gpus.some((g) => g.avg_power_watts != null)
+  const metrics: GpuMetric[] = [
+    ...(hasLoad ? (['load'] as const) : []),
+    'vram',
+    ...(hasTemp ? (['temp'] as const) : []),
+    ...(hasPower ? (['power'] as const) : []),
+  ]
+
+  const [selectedMetric, setSelectedMetric] = useState<GpuMetric>('load')
+  const metric: GpuMetric = metrics.includes(selectedMetric) ? selectedMetric : metrics[0]
+
+  const hasRecent = report.range === '24h' && gpus.some((g) => (g.recent?.length ?? 0) > 0)
+  const [gpuWindow, setGpuWindow] = useState<GpuWindow>('24h')
+  const useRecent = hasRecent && gpuWindow === '1h'
+
+  const [focusedGpu, setFocusedGpu] = useState<number | null>(null)
+  const activeGpus = focusedGpu != null && gpus.some((g) => g.index === focusedGpu)
+    ? gpus.filter((g) => g.index === focusedGpu)
+    : gpus
+  const showPeak = activeGpus.length === 1
+
+  const format = gpuMetricFormatter(metric)
+  const template = (useRecent ? activeGpus[0]?.recent : activeGpus[0]?.series) ?? []
+
+  const series: LineSeries[] = activeGpus.map((g) => {
+    const color = GPU_COLORS[g.index % GPU_COLORS.length]
+    return {
+      key: `gpu_${g.index}`,
+      label: gpus.length > 1 ? `${t('stats.gpuLabel', { index: g.index })} · ${g.name}` : g.name,
+      color,
+      peakKey: showPeak ? `gpu_${g.index}_peak` : undefined,
+      peakLabel: showPeak ? t('stats.gpuPeak') : undefined,
+    }
+  })
+
+  const points = template.map((slot, i) => {
+    const values: Record<string, number | null> = {}
+    for (const g of activeGpus) {
+      const list = useRecent ? g.recent : g.series
+      const pt = list?.[i]
+      if (!pt) continue
+      const { avg, peak } = gpuMetricValues(pt, metric)
+      values[`gpu_${g.index}`] = avg
+      if (showPeak) values[`gpu_${g.index}_peak`] = peak
+    }
+    return {
+      label: formatBucket(slot.start, useRecent ? 0 : report.step_hours),
+      values,
+    }
+  })
+
+  const maxVram = Math.max(1, ...activeGpus.map((g) => g.vram_total_bytes))
+  const yMax = metric === 'load' ? 100 : metric === 'vram' ? maxVram : undefined
+  const yMinMax = metric === 'temp' ? 80 : 1
+
+  return (
+    <Card
+      title={t('stats.gpuHistory')}
+      subtitle={t('stats.gpuSubtitle')}
+      actions={
+        <div className="flex flex-wrap items-center gap-2">
+          {hasRecent && (
+            <Segmented
+              ariaLabel={t('stats.gpuWindow')}
+              value={gpuWindow}
+              onChange={setGpuWindow}
+              options={[
+                { value: '1h', label: t('stats.gpuWindow.1h') },
+                { value: '24h', label: t('stats.gpuWindow.24h') },
+              ]}
+            />
+          )}
+          {metrics.length > 1 && (
+            <Segmented
+              ariaLabel={t('stats.gpuMetric')}
+              value={metric}
+              onChange={setSelectedMetric}
+              options={metrics.map((m) => ({ value: m, label: t(`stats.gpuMetric.${m}`) }))}
+            />
+          )}
+        </div>
+      }
+    >
+      <div
+        className={`mb-3 grid gap-2 ${
+          gpus.length === 1
+            ? 'grid-cols-1'
+            : gpus.length === 2
+              ? 'sm:grid-cols-2'
+              : 'sm:grid-cols-2 lg:grid-cols-3'
+        }`}
+      >
+        {gpus.map((g) => {
+          const color = GPU_COLORS[g.index % GPU_COLORS.length]
+          const isFocused = focusedGpu === g.index
+          const isDimmed = focusedGpu != null && !isFocused
+          const clickable = gpus.length > 1
+          const summaryParts: string[] = []
+          if (g.avg_utilization_percent != null) {
+            summaryParts.push(
+              `${t('hardware.load')} ${t('stats.gpuAvgPeak', {
+                avg: `${formatNumber(g.avg_utilization_percent, 0)} %`,
+                peak: `${formatNumber(g.peak_utilization_percent ?? g.avg_utilization_percent, 0)} %`,
+              })}`,
+            )
+          }
+          summaryParts.push(
+            `${t('hardware.vram')} ${formatBytes(g.avg_vram_used_bytes, 1)} / ${formatBytes(g.vram_total_bytes, 1)}`,
+          )
+          if (g.avg_temperature_c != null) {
+            summaryParts.push(
+              t('hardware.celsius', { value: formatNumber(g.avg_temperature_c, 0) }),
+            )
+          }
+          if (g.avg_power_watts != null) {
+            summaryParts.push(
+              t('hardware.withUnit', { value: formatNumber(g.avg_power_watts, 0), unit: 'W' }),
+            )
+          }
+          return (
+            <button
+              key={`${g.index}-${g.name}`}
+              type="button"
+              disabled={!clickable}
+              onClick={() => clickable && setFocusedGpu(isFocused ? null : g.index)}
+              className={`rounded-md border px-3 py-2 text-left transition-colors ${
+                isFocused
+                  ? 'border-accent bg-accent-soft/40'
+                  : 'border-line-soft bg-raised/50'
+              } ${clickable ? 'cursor-pointer hover:border-line-strong' : 'cursor-default'} ${
+                isDimmed ? 'opacity-55' : ''
+              }`}
+            >
+              <div className="flex items-center gap-2">
+                <span className="size-2 shrink-0 rounded-sm" style={{ background: color }} />
+                <span className="truncate text-xs font-semibold text-text" title={g.name}>
+                  {t('stats.gpuLabel', { index: g.index })} · {g.name}
+                </span>
+              </div>
+              <div className="tabular mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[0.7rem] text-text-3">
+                {summaryParts.map((part) => (
+                  <span key={part} className="whitespace-nowrap">
+                    {part}
+                  </span>
+                ))}
+              </div>
+            </button>
+          )
+        })}
+      </div>
+
+      {points.length > 0 ? (
+        <>
+          <LineChart
+            points={points}
+            series={series}
+            format={format}
+            ariaLabel={t('stats.gpuHistory')}
+            yMax={yMax}
+            yMinMax={yMinMax}
+            fillArea={showPeak}
+          />
+          {showPeak && (
+            <div className="mt-1.5 flex items-center justify-end gap-4 text-[0.7rem] text-text-3">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="inline-block h-0.5 w-3.5 rounded-full" style={{ background: series[0].color }} />
+                {t('stats.gpuAvg')}
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span
+                  className="inline-block w-3.5 border-t border-dashed"
+                  style={{ borderColor: series[0].color }}
+                />
+                {t('stats.gpuPeak')}
+              </span>
+            </div>
+          )}
+        </>
+      ) : (
+        <p className="py-4 text-center text-xs text-text-3">{t('stats.gpuNoSamples')}</p>
+      )}
+    </Card>
   )
 }
 

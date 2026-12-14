@@ -128,6 +128,23 @@ fn draw_devices(app: &EnifApp, ui: &mut Ui) {
             mono_font(type_scale::CAPTION),
             pal.text_2,
         );
+        let summary = gpu_detail_summary(&gpu.details);
+        if !summary.is_empty() {
+            paint_text_fit(
+                &painter,
+                pos2(c.right(), c.top() + 94.0),
+                Align2::RIGHT_CENTER,
+                &summary,
+                mono_font(type_scale::CAPTION),
+                pal.text_3,
+                (col_w - 96.0).max(40.0),
+            );
+        }
+        let tip = gpu_detail_tooltip(&gpu.details);
+        if !tip.is_empty() {
+            ui.interact(c, ui.scope_id().with(("gpu_card", i)), Sense::hover())
+                .on_hover_text(tip);
+        }
     }
 
     // CPU column.
@@ -229,6 +246,83 @@ fn big_value(
         ug,
         pal.text_3,
     );
+}
+
+fn gpu_detail_summary(d: &enif_hw::GpuDetails) -> String {
+    let mut parts = Vec::new();
+    if let Some(u) = d.utilization_percent {
+        parts.push(format!("{u:.0}% load"));
+    }
+    if let Some(t) = d.temperature_c {
+        parts.push(format!("{t:.0} °C"));
+    }
+    if let Some(p) = d.power_draw_watts {
+        parts.push(format!("{p:.0} W"));
+    }
+    if parts.len() < 3
+        && let (Some(pcie_gen), Some(w)) = (d.pcie_gen, d.pcie_width)
+    {
+        parts.push(format!("PCIe {pcie_gen}×{w}"));
+    }
+    parts.join(" · ")
+}
+
+fn gpu_detail_tooltip(d: &enif_hw::GpuDetails) -> String {
+    let mut lines = Vec::new();
+    if let Some(u) = d.utilization_percent {
+        lines.push(format!("Load: {u:.0}%"));
+    }
+    if let Some(t) = d.temperature_c {
+        lines.push(format!("Temperature: {t:.0} °C"));
+    }
+    if let Some(p) = d.power_draw_watts {
+        match d.power_limit_watts {
+            Some(lim) if lim > 0.0 => lines.push(format!("Power: {p:.0} / {lim:.0} W")),
+            _ => lines.push(format!("Power: {p:.0} W")),
+        }
+    }
+    if let Some(f) = d.fan_percent {
+        lines.push(format!("Fan: {f:.0}%"));
+    }
+    if let Some(c) = d.core_clock_mhz {
+        match d.core_clock_max_mhz {
+            Some(max) if max > 0 => lines.push(format!("Core clock: {c} / {max} MHz")),
+            _ => lines.push(format!("Core clock: {c} MHz")),
+        }
+    }
+    if let Some(c) = d.memory_clock_mhz {
+        match d.memory_clock_max_mhz {
+            Some(max) if max > 0 => lines.push(format!("Memory clock: {c} / {max} MHz")),
+            _ => lines.push(format!("Memory clock: {c} MHz")),
+        }
+    }
+    if d.pcie_gen.is_some() || d.pcie_width.is_some() {
+        let now = format!(
+            "Gen {} ×{}",
+            d.pcie_gen.map_or("?".into(), |v| v.to_string()),
+            d.pcie_width.map_or("?".into(), |v| v.to_string())
+        );
+        lines.push(format!("PCIe link: {now}"));
+    }
+    if let Some(ref s) = d.performance_state {
+        lines.push(format!("Performance state: {s}"));
+    }
+    if let Some(cores) = d.cores {
+        lines.push(format!("GPU cores: {cores}"));
+    }
+    if let Some(ref v) = d.driver_version {
+        lines.push(format!("Driver: {v}"));
+    }
+    if let Some(ref v) = d.firmware_version {
+        lines.push(format!("Firmware: {v}"));
+    }
+    if let Some(ref v) = d.compute_capability {
+        lines.push(format!("Compute capability: {v}"));
+    }
+    if let Some(ref v) = d.pci_bus_id {
+        lines.push(format!("PCI bus: {v}"));
+    }
+    lines.join("\n")
 }
 
 fn draw_runtime(app: &mut EnifApp, ui: &mut Ui) {

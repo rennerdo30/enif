@@ -20,6 +20,30 @@ export interface GpuInfo {
   is_integrated: boolean
   is_unified_memory: boolean
   supported_backends: Backend[]
+  details?: GpuDetails
+}
+
+/** Driver readings and hardware facts; every field may be missing. */
+export interface GpuDetails {
+  utilization_percent?: number | null
+  temperature_c?: number | null
+  power_draw_watts?: number | null
+  power_limit_watts?: number | null
+  fan_percent?: number | null
+  core_clock_mhz?: number | null
+  core_clock_max_mhz?: number | null
+  memory_clock_mhz?: number | null
+  memory_clock_max_mhz?: number | null
+  pcie_gen?: number | null
+  pcie_gen_max?: number | null
+  pcie_width?: number | null
+  pcie_width_max?: number | null
+  driver_version?: string | null
+  firmware_version?: string | null
+  compute_capability?: string | null
+  pci_bus_id?: string | null
+  performance_state?: string | null
+  cores?: number | null
 }
 
 export interface Hardware {
@@ -491,6 +515,36 @@ export interface StatsBreakdown extends StatsTotals {
   key: string
 }
 
+export interface GpuSeriesPoint {
+  start: string
+  samples: number
+  avg_utilization_percent: number | null
+  peak_utilization_percent: number | null
+  avg_vram_used_bytes: number
+  peak_vram_used_bytes: number
+  avg_temperature_c: number | null
+  peak_temperature_c: number | null
+  avg_power_watts: number | null
+  peak_power_watts: number | null
+}
+
+export interface GpuStats {
+  index: number
+  name: string
+  vram_total_bytes: number
+  samples: number
+  avg_utilization_percent: number | null
+  peak_utilization_percent: number | null
+  avg_vram_used_bytes: number
+  peak_vram_used_bytes: number
+  avg_temperature_c: number | null
+  peak_temperature_c: number | null
+  avg_power_watts: number | null
+  peak_power_watts: number | null
+  series: GpuSeriesPoint[]
+  recent?: GpuSeriesPoint[]
+}
+
 export interface StatsReport {
   range: StatsRange
   from: string
@@ -514,6 +568,7 @@ export interface StatsReport {
   by_endpoint: StatsBreakdown[]
   by_status: StatsBreakdown[]
   failures: { timestamp: string; model: string; client: string; route: string; endpoint: string; status: number; error: string }[]
+  gpus?: GpuStats[]
 }
 
 export type ControlEvent =

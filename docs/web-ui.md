@@ -198,6 +198,10 @@ A line below the tiles appears when it has something to say: the **Estimated cos
 
 Two stacked bar charts over the selected range: **Requests** (succeeded and failed) and **Tokens** (input and output). Each bar covers 1 hour in the 24-hour range, 6 hours in the 7-day range and 1 day in the 30- and 90-day ranges.
 
+### GPU utilization
+
+Tracked automatically while Enif runs and persisted across restarts in hourly aggregates for 90 days (plus minute-by-minute history for the last hour in memory). Shows a summary card per GPU with average and peak load, VRAM use, temperature and power (whichever the driver reports), and a time-series chart that switches between **Load**, **VRAM**, **Temp** and **Power**. In the 24-hour range, switch between **Last hour** (per-minute) and **24 hours** (hourly). On multi-GPU servers, click a GPU card to focus that GPU with its average and peak lines, or click it again to compare all GPUs together. GPU history still appears even when no `/v1` requests ran in the selected range.
+
 ### Breakdowns
 
 Four tables, each with the top 8 entries:
@@ -322,7 +326,7 @@ Each download shows its status (**Queued**, **Downloading**, **Paused**, **Verif
 
 ### Hardware
 
-A summary line names the OS, the number of accelerators and the recommended backend. One card per GPU shows its index, whether it is integrated or discrete, the vendor, name, VRAM use with a meter and free space, and the backends it supports. The CPU card shows cores and threads, the CPU model, RAM use and current CPU load.
+A summary line names the OS, the number of accelerators and the recommended backend. One card per GPU shows its index, whether it is integrated or discrete, the vendor, name, VRAM use with a meter and free space, a live **Load** meter, and the hardware details the driver reports (temperature, power draw and limit, fan speed, core and memory clocks, PCIe link generation and width, performance state, GPU core count, driver version, firmware/VBIOS version, CUDA compute capability and PCI bus address — unavailable fields are omitted), followed by the supported backends. The CPU card shows cores and threads, the CPU model, RAM use and current CPU load.
 
 ### Inference runtime
 

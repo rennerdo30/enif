@@ -2,6 +2,9 @@ use enif_core::BackendPreference;
 use serde::{Deserialize, Serialize};
 use sysinfo::System;
 
+#[cfg(windows)]
+mod win_gpu;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GpuVendor {
@@ -34,7 +37,7 @@ impl GpuVendor {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GpuInfo {
     pub index: usize,
     pub name: String,
@@ -46,6 +49,41 @@ pub struct GpuInfo {
     pub is_integrated: bool,
     pub is_unified_memory: bool,
     pub supported_backends: Vec<BackendPreference>,
+    /// Live readings and hardware facts, as far as the driver reports them.
+    #[serde(default)]
+    pub details: GpuDetails,
+}
+
+/// What the driver tells about a GPU beyond its memory. Every field is optional: drivers and
+/// platforms report different subsets.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GpuDetails {
+    /// Share of time the GPU was busy, percent.
+    pub utilization_percent: Option<f32>,
+    pub temperature_c: Option<f32>,
+    pub power_draw_watts: Option<f32>,
+    pub power_limit_watts: Option<f32>,
+    pub fan_percent: Option<f32>,
+    pub core_clock_mhz: Option<u32>,
+    pub core_clock_max_mhz: Option<u32>,
+    pub memory_clock_mhz: Option<u32>,
+    pub memory_clock_max_mhz: Option<u32>,
+    /// PCIe generation and lane count now (links slow down when idle) and at most.
+    pub pcie_gen: Option<u32>,
+    pub pcie_gen_max: Option<u32>,
+    pub pcie_width: Option<u32>,
+    pub pcie_width_max: Option<u32>,
+    pub driver_version: Option<String>,
+    /// Video BIOS / firmware version.
+    pub firmware_version: Option<String>,
+    /// CUDA compute capability (NVIDIA).
+    pub compute_capability: Option<String>,
+    pub pci_bus_id: Option<String>,
+    /// Performance state (`P0` = full speed … `P12` = idle, NVIDIA).
+    pub performance_state: Option<String>,
+    /// GPU cores (Apple Silicon).
+    pub cores: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -116,6 +154,9 @@ pub struct HardwareMonitor {
     /// `None` when the OS refused to provide system information; snapshots then report
     /// zeroed CPU/RAM figures instead of failing the whole hardware probe.
     sys: Option<System>,
+    /// Live WDDM GPU engine utilization counter (AMD, Intel, NVIDIA on Windows).
+    #[cfg(windows)]
+    pdh_gpu: Option<win_gpu::PdhGpuUtilization>,
 }
 
 impl Default for HardwareMonitor {
@@ -137,7 +178,11 @@ impl HardwareMonitor {
                 None
             }
         };
-        Self { sys }
+        Self {
+            sys,
+            #[cfg(windows)]
+            pdh_gpu: win_gpu::PdhGpuUtilization::new(),
+        }
     }
 
     pub fn snapshot(&mut self) -> HardwareSnapshot {
@@ -165,6 +210,9 @@ impl HardwareMonitor {
         let cpu_brand = cpu_brand.unwrap_or_else(|| "Unknown CPU".to_string());
         let cpu_physical_cores = System::physical_core_count().unwrap_or(cpu_logical_cores);
 
+        #[cfg(windows)]
+        let gpus = detect_gpus(ram_total_bytes, ram_available_bytes, self.pdh_gpu.as_mut());
+        #[cfg(not(windows))]
         let gpus = detect_gpus(ram_total_bytes, ram_available_bytes);
         let recommended_backend = recommend_backend(&gpus);
 
@@ -245,12 +293,21 @@ fn supported_backends_for(vendor: GpuVendor) -> Vec<BackendPreference> {
 }
 
 #[cfg(windows)]
-fn detect_gpus(_ram_total: u64, _ram_available: u64) -> Vec<GpuInfo> {
+fn detect_gpus(
+    _ram_total: u64,
+    _ram_available: u64,
+    pdh_gpu: Option<&mut win_gpu::PdhGpuUtilization>,
+) -> Vec<GpuInfo> {
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
         DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3, IDXGIFactory4,
     };
     use windows::core::Interface;
+
+    let mut pnp_list = win_gpu::query_pnp_display_info();
+    let pdh_loads = pdh_gpu
+        .map(win_gpu::PdhGpuUtilization::sample)
+        .unwrap_or_default();
 
     let mut gpus = Vec::new();
     let factory: IDXGIFactory4 = match unsafe { CreateDXGIFactory1() } {
@@ -310,6 +367,59 @@ fn detect_gpus(_ram_total: u64, _ram_available: u64) -> Vec<GpuInfo> {
             || lower == "amd radeon(tm) graphics"
             || lower == "amd radeon graphics";
 
+        // The user-mode driver version, packed as four 16-bit parts (e.g. 32.0.15.6614).
+        let dxgi_driver = unsafe {
+            adapter1.CheckInterfaceSupport(&windows::Win32::Graphics::Dxgi::IDXGIDevice::IID)
+        }
+        .ok()
+        .map(|v| {
+            let v = v as u64;
+            format!(
+                "{}.{}.{}.{}",
+                v >> 48,
+                (v >> 32) & 0xFFFF,
+                (v >> 16) & 0xFFFF,
+                v & 0xFFFF
+            )
+        });
+
+        // Match the SetupAPI display device by PCI vendor/device (+ subsys when available) to get
+        // PCIe link speed/width, PCI bus ID, VBIOS/firmware, and registry driver version.
+        let pnp = pnp_list
+            .iter()
+            .position(|p| {
+                p.vendor_id == desc.VendorId
+                    && p.device_id == desc.DeviceId
+                    && p.subsys_id == Some(desc.SubSysId)
+            })
+            .or_else(|| {
+                pnp_list
+                    .iter()
+                    .position(|p| p.vendor_id == desc.VendorId && p.device_id == desc.DeviceId)
+            })
+            .map(|pos| pnp_list.remove(pos));
+
+        let luid = (desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart);
+        let utilization_percent = pdh_loads.get(&luid).copied();
+        let details = match pnp {
+            Some(p) => GpuDetails {
+                utilization_percent,
+                pcie_gen: p.pcie_gen,
+                pcie_gen_max: p.pcie_gen_max,
+                pcie_width: p.pcie_width,
+                pcie_width_max: p.pcie_width_max,
+                driver_version: p.driver_version.or(dxgi_driver),
+                firmware_version: p.firmware_version,
+                pci_bus_id: p.pci_bus_id,
+                ..GpuDetails::default()
+            },
+            None => GpuDetails {
+                utilization_percent,
+                driver_version: dxgi_driver,
+                ..GpuDetails::default()
+            },
+        };
+
         gpus.push(GpuInfo {
             index: gpus.len(),
             name,
@@ -321,7 +431,36 @@ fn detect_gpus(_ram_total: u64, _ram_available: u64) -> Vec<GpuInfo> {
             is_integrated,
             is_unified_memory: false,
             supported_backends: supported_backends_for(vendor),
+            details,
         });
+    }
+
+    // DXGI knows memory; the NVIDIA driver also reports temperature, power, clocks and pstate.
+    if gpus.iter().any(|g| g.vendor == GpuVendor::Nvidia) {
+        let mut smi = detect_nvidia_smi();
+        for gpu in gpus.iter_mut().filter(|g| g.vendor == GpuVendor::Nvidia) {
+            if let Some(pos) = smi
+                .iter()
+                .position(|s| s.name.eq_ignore_ascii_case(&gpu.name))
+            {
+                let found = smi.remove(pos);
+                let fallback = std::mem::take(&mut gpu.details);
+                gpu.details = GpuDetails {
+                    utilization_percent: found
+                        .details
+                        .utilization_percent
+                        .or(fallback.utilization_percent),
+                    pcie_gen: found.details.pcie_gen.or(fallback.pcie_gen),
+                    pcie_gen_max: found.details.pcie_gen_max.or(fallback.pcie_gen_max),
+                    pcie_width: found.details.pcie_width.or(fallback.pcie_width),
+                    pcie_width_max: found.details.pcie_width_max.or(fallback.pcie_width_max),
+                    driver_version: found.details.driver_version.or(fallback.driver_version),
+                    firmware_version: found.details.firmware_version.or(fallback.firmware_version),
+                    pci_bus_id: found.details.pci_bus_id.or(fallback.pci_bus_id),
+                    ..found.details
+                };
+            }
+        }
     }
 
     // Sort discrete high-VRAM GPUs first and re-index.
@@ -345,9 +484,13 @@ fn detect_gpus(ram_total: u64, ram_available: u64) -> Vec<GpuInfo> {
         let budget = (ram_total as f64 * 0.75) as u64;
         let used = ram_total.saturating_sub(ram_available);
         let free = budget.saturating_sub(used.min(budget));
+        let facts = apple_gpu_facts();
         vec![GpuInfo {
             index: 0,
-            name: "Apple Silicon GPU (Metal Unified Memory)".to_string(),
+            name: facts.chip.as_deref().map_or_else(
+                || "Apple Silicon GPU (Metal Unified Memory)".to_string(),
+                |chip| format!("{chip} GPU (Metal Unified Memory)"),
+            ),
             vendor: GpuVendor::Apple,
             vram_total_bytes: budget,
             vram_used_bytes: used.min(budget),
@@ -356,10 +499,75 @@ fn detect_gpus(ram_total: u64, ram_available: u64) -> Vec<GpuInfo> {
             is_integrated: false,
             is_unified_memory: true,
             supported_backends: supported_backends_for(GpuVendor::Apple),
+            details: GpuDetails {
+                utilization_percent: apple_gpu_utilization(),
+                cores: facts.cores,
+                firmware_version: facts.metal.clone(),
+                ..GpuDetails::default()
+            },
         }]
     } else {
         Vec::new()
     }
+}
+
+/// Chip name, GPU core count and Metal support of this Mac (read once; they do not change).
+#[cfg(target_os = "macos")]
+struct AppleGpuFacts {
+    chip: Option<String>,
+    cores: Option<u32>,
+    metal: Option<String>,
+}
+
+#[cfg(target_os = "macos")]
+fn apple_gpu_facts() -> &'static AppleGpuFacts {
+    static FACTS: std::sync::OnceLock<AppleGpuFacts> = std::sync::OnceLock::new();
+    FACTS.get_or_init(|| {
+        let run = |cmd: &str, args: &[&str]| {
+            std::process::Command::new(cmd)
+                .args(args)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        };
+        let chip = run("sysctl", &["-n", "machdep.cpu.brand_string"])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        // `system_profiler` is slow (about a second), so it runs only once.
+        let display = run("system_profiler", &["-json", "SPDisplaysDataType"])
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+        let first = display
+            .as_ref()
+            .and_then(|v| v.get("SPDisplaysDataType"))
+            .and_then(|v| v.get(0));
+        let cores = first
+            .and_then(|g| g.get("sppci_cores"))
+            .and_then(|c| c.as_str()?.parse().ok());
+        let metal = first
+            .and_then(|g| g.get("spdisplays_mtlgpufamilysupport"))
+            .and_then(|m| m.as_str())
+            .map(|m| m.replace("spdisplays_", "").replace('-', " "));
+        AppleGpuFacts { chip, cores, metal }
+    })
+}
+
+/// GPU load from the accelerator's performance statistics in the I/O registry.
+#[cfg(target_os = "macos")]
+fn apple_gpu_utilization() -> Option<f32> {
+    let out = std::process::Command::new("ioreg")
+        .args(["-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let key = "\"Device Utilization %\"=";
+    let start = text.find(key)? + key.len();
+    text[start..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .ok()
 }
 
 #[cfg(target_os = "linux")]
@@ -409,6 +617,7 @@ fn detect_gpus(_ram_total: u64, _ram_available: u64) -> Vec<GpuInfo> {
                 is_integrated: total <= 2 * 1024 * 1024 * 1024,
                 is_unified_memory: false,
                 supported_backends: supported_backends_for(vendor),
+                details: sysfs_details(&dev),
             });
         }
     }
@@ -421,11 +630,73 @@ fn detect_gpus(_ram_total: u64, _ram_available: u64) -> Vec<GpuInfo> {
     Vec::new()
 }
 
+/// Fields asked from `nvidia-smi`, in output order (one process per snapshot gives all of them).
+const NVIDIA_QUERY: &str = "name,memory.total,memory.used,memory.free,utilization.gpu,\
+temperature.gpu,power.draw,power.limit,fan.speed,clocks.gr,clocks.max.gr,clocks.mem,\
+clocks.max.mem,pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,\
+pcie.link.width.max,driver_version,vbios_version,compute_cap,pci.bus_id,pstate";
+
+/// A reading, or `None` for the placeholders `nvidia-smi` prints when a value is not available.
+fn smi_value(raw: &str) -> Option<&str> {
+    let v = raw.trim();
+    (!v.is_empty() && !v.starts_with('[') && !v.eq_ignore_ascii_case("N/A")).then_some(v)
+}
+
+fn smi_num<T: std::str::FromStr>(raw: &str) -> Option<T> {
+    smi_value(raw)?.parse().ok()
+}
+
+/// One `nvidia-smi --query-gpu` line (in [`NVIDIA_QUERY`] order).
+fn parse_nvidia_line(line: &str, index: usize) -> Option<GpuInfo> {
+    let p: Vec<&str> = line.split(',').map(str::trim).collect();
+    if p.len() < 4 {
+        return None;
+    }
+    let field = |i: usize| p.get(i).copied().unwrap_or_default();
+    let total = smi_num::<u64>(field(1)).unwrap_or(0) * MIB;
+    let used = smi_num::<u64>(field(2)).unwrap_or(0) * MIB;
+    let free = smi_num::<u64>(field(3)).unwrap_or(0) * MIB;
+    let text = |i: usize| smi_value(field(i)).map(str::to_string);
+    Some(GpuInfo {
+        index,
+        name: p[0].to_string(),
+        vendor: GpuVendor::Nvidia,
+        vram_total_bytes: total,
+        vram_used_bytes: used,
+        vram_free_bytes: free,
+        vram_budget_bytes: total,
+        is_integrated: false,
+        is_unified_memory: false,
+        supported_backends: supported_backends_for(GpuVendor::Nvidia),
+        details: GpuDetails {
+            utilization_percent: smi_num(field(4)),
+            temperature_c: smi_num(field(5)),
+            power_draw_watts: smi_num(field(6)),
+            power_limit_watts: smi_num(field(7)),
+            fan_percent: smi_num(field(8)),
+            core_clock_mhz: smi_num(field(9)),
+            core_clock_max_mhz: smi_num(field(10)),
+            memory_clock_mhz: smi_num(field(11)),
+            memory_clock_max_mhz: smi_num(field(12)),
+            pcie_gen: smi_num(field(13)),
+            pcie_gen_max: smi_num(field(14)),
+            pcie_width: smi_num(field(15)),
+            pcie_width_max: smi_num(field(16)),
+            driver_version: text(17),
+            firmware_version: text(18),
+            compute_capability: text(19),
+            pci_bus_id: text(20),
+            performance_state: text(21),
+            cores: None,
+        },
+    })
+}
+
 #[allow(dead_code)]
 fn detect_nvidia_smi() -> Vec<GpuInfo> {
     let output = std::process::Command::new("nvidia-smi")
         .args([
-            "--query-gpu=name,memory.total,memory.used,memory.free",
+            &format!("--query-gpu={NVIDIA_QUERY}"),
             "--format=csv,noheader,nounits",
         ])
         .output();
@@ -435,31 +706,126 @@ fn detect_nvidia_smi() -> Vec<GpuInfo> {
     if !out.status.success() {
         return Vec::new();
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut gpus = Vec::new();
-    for line in stdout.lines() {
-        let parts: Vec<&str> = line.split(',').map(str::trim).collect();
-        if parts.len() < 4 {
-            continue;
-        }
-        let mib = 1024 * 1024u64;
-        let total = parts[1].parse::<u64>().unwrap_or(0) * mib;
-        let used = parts[2].parse::<u64>().unwrap_or(0) * mib;
-        let free = parts[3].parse::<u64>().unwrap_or(0) * mib;
-        gpus.push(GpuInfo {
-            index: gpus.len(),
-            name: parts[0].to_string(),
-            vendor: GpuVendor::Nvidia,
-            vram_total_bytes: total,
-            vram_used_bytes: used,
-            vram_free_bytes: free,
-            vram_budget_bytes: total,
-            is_integrated: false,
-            is_unified_memory: false,
-            supported_backends: supported_backends_for(GpuVendor::Nvidia),
-        });
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .enumerate()
+        .filter_map(|(i, line)| parse_nvidia_line(line, i))
+        .collect()
+}
+
+/// PCIe generation from a link speed such as `16.0 GT/s PCIe`.
+#[allow(dead_code)]
+fn pcie_gen_from_speed(speed: &str) -> Option<u32> {
+    let gts: f32 = speed.split_whitespace().next()?.parse().ok()?;
+    PCIE_GENERATIONS
+        .iter()
+        .find(|(rate, _)| (gts - rate).abs() < PCIE_RATE_TOLERANCE)
+        .map(|(_, generation)| *generation)
+}
+
+/// Transfer rate (GT/s) of each PCIe generation.
+#[allow(dead_code)]
+const PCIE_GENERATIONS: [(f32, u32); 6] = [
+    (2.5, 1),
+    (5.0, 2),
+    (8.0, 3),
+    (16.0, 4),
+    (32.0, 5),
+    (64.0, 6),
+];
+#[allow(dead_code)]
+const PCIE_RATE_TOLERANCE: f32 = 0.1;
+#[allow(dead_code)]
+const MILLI: f32 = 1000.0;
+#[allow(dead_code)]
+const MICRO: f32 = 1_000_000.0;
+/// sysfs `pwm1` runs from 0 to this value.
+#[allow(dead_code)]
+const PWM_MAX: f32 = 255.0;
+#[allow(dead_code)]
+const PERCENT_F: f32 = 100.0;
+
+/// Readings of an AMD or Intel GPU from the kernel's sysfs files (`device` = `/sys/class/drm/cardN/device`).
+#[cfg(target_os = "linux")]
+fn sysfs_details(device: &std::path::Path) -> GpuDetails {
+    let read = |name: &str| {
+        std::fs::read_to_string(device.join(name))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let num = |name: &str| read(name).and_then(|s| s.parse::<f32>().ok());
+    let hwmon = std::fs::read_dir(device.join("hwmon"))
+        .ok()
+        .and_then(|mut d| d.next())
+        .and_then(Result::ok)
+        .map(|e| e.path());
+    let hw = |name: &str| {
+        hwmon
+            .as_ref()
+            .and_then(|h| std::fs::read_to_string(h.join(name)).ok())
+            .and_then(|s| s.trim().parse::<f32>().ok())
+    };
+    // `pp_dpm_sclk` lists clock levels like `1: 2100Mhz *`; the starred one is active.
+    let dpm = |name: &str| -> (Option<u32>, Option<u32>) {
+        let Some(table) = read(name) else {
+            return (None, None);
+        };
+        let mhz = |line: &str| {
+            line.split_whitespace().nth(1).and_then(|v| {
+                v.trim_end_matches(|c: char| !c.is_ascii_digit())
+                    .parse()
+                    .ok()
+            })
+        };
+        let current = table.lines().find(|l| l.contains('*')).and_then(mhz);
+        let max = table.lines().filter_map(mhz).max();
+        (current, max)
+    };
+    let (core, core_max) = dpm("pp_dpm_sclk");
+    let (mem, mem_max) = dpm("pp_dpm_mclk");
+    GpuDetails {
+        utilization_percent: num("gpu_busy_percent"),
+        temperature_c: hw("temp1_input").map(|t| t / MILLI),
+        power_draw_watts: hw("power1_average")
+            .or_else(|| hw("power1_input"))
+            .map(|p| p / MICRO),
+        power_limit_watts: hw("power1_cap").map(|p| p / MICRO),
+        fan_percent: hw("pwm1").map(|p| p / PWM_MAX * PERCENT_F),
+        core_clock_mhz: core,
+        core_clock_max_mhz: core_max,
+        memory_clock_mhz: mem,
+        memory_clock_max_mhz: mem_max,
+        pcie_gen: read("current_link_speed")
+            .as_deref()
+            .and_then(pcie_gen_from_speed),
+        pcie_gen_max: read("max_link_speed")
+            .as_deref()
+            .and_then(pcie_gen_from_speed),
+        pcie_width: read("current_link_width").and_then(|s| s.parse().ok()),
+        pcie_width_max: read("max_link_width").and_then(|s| s.parse().ok()),
+        driver_version: std::fs::read_link(device.join("driver"))
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+            .map(|driver| {
+                let version = std::fs::read_to_string(format!("/sys/module/{driver}/version"))
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty());
+                match version {
+                    Some(v) => format!("{driver} {v}"),
+                    None => driver,
+                }
+            }),
+        firmware_version: read("vbios_version"),
+        compute_capability: None,
+        pci_bus_id: std::fs::canonicalize(device)
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string())),
+        performance_state: read("power_dpm_force_performance_level"),
+        cores: None,
     }
-    gpus
 }
 
 const MIB: u64 = 1024 * 1024;
@@ -571,6 +937,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parses_nvidia_details_and_missing_values() {
+        let line = "NVIDIA GeForce RTX 3090, 24576, 15770, 8806, 64, 61, 221.53, 350.00, 45, \
+                    1695, 2100, 9501, 9751, 4, 4, 16, 16, 580.95.05, 94.02.42.00.A9, 8.6, \
+                    00000000:41:00.0, P2";
+        let gpu = parse_nvidia_line(line, 1).expect("gpu");
+        assert_eq!(gpu.index, 1);
+        assert_eq!(gpu.vram_total_bytes, 24576 * MIB);
+        let d = &gpu.details;
+        assert_eq!(d.utilization_percent, Some(64.0));
+        assert_eq!(d.power_draw_watts, Some(221.53));
+        assert_eq!((d.pcie_gen, d.pcie_width_max), (Some(4), Some(16)));
+        assert_eq!(d.firmware_version.as_deref(), Some("94.02.42.00.A9"));
+        assert_eq!(d.compute_capability.as_deref(), Some("8.6"));
+        assert_eq!(d.performance_state.as_deref(), Some("P2"));
+
+        // Laptop GPUs and older drivers report placeholders; older ones also fewer columns.
+        let sparse = parse_nvidia_line(
+            "Quadro P1000, 4096, 100, 3996, 3, 40, [N/A], [N/A], [Not Supported]",
+            0,
+        )
+        .expect("gpu");
+        assert_eq!(sparse.details.power_draw_watts, None);
+        assert_eq!(sparse.details.fan_percent, None);
+        assert_eq!(sparse.details.driver_version, None);
+        assert!(parse_nvidia_line("garbage", 0).is_none());
+    }
+
+    #[test]
+    fn pcie_generation_from_link_speed() {
+        assert_eq!(pcie_gen_from_speed("16.0 GT/s PCIe"), Some(4));
+        assert_eq!(pcie_gen_from_speed("8.0 GT/s PCIe"), Some(3));
+        assert_eq!(pcie_gen_from_speed("2.5 GT/s"), Some(1));
+        assert_eq!(pcie_gen_from_speed("Unknown"), None);
+    }
+
+    #[test]
     fn parses_process_vram_readings() {
         let rows = parse_nvidia_process_usage("4242, 23510\n4242, 22000\n77, [N/A]\n");
         assert_eq!(rows, vec![(4242, 23510 * MIB), (4242, 22000 * MIB)]);
@@ -597,14 +999,15 @@ mod tests {
         );
         for g in &snap.gpus {
             println!(
-                "  GPU[{}]: {} ({:?}) total={} MiB used={} MiB free={} MiB integrated={}",
+                "  GPU[{}]: {} ({:?}) total={} MiB used={} MiB free={} MiB integrated={} details={:?}",
                 g.index,
                 g.name,
                 g.vendor,
                 g.vram_total_bytes / (1024 * 1024),
                 g.vram_used_bytes / (1024 * 1024),
                 g.vram_free_bytes / (1024 * 1024),
-                g.is_integrated
+                g.is_integrated,
+                g.details,
             );
         }
     }

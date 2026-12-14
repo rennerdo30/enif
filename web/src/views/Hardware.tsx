@@ -19,7 +19,7 @@ import {
 import { formatBytes, formatNumber, t } from '../i18n'
 import { searchParam } from '../router'
 import { run, toast, useAppData, useCan } from '../state'
-import type { Backend, KvQuant, LoadPreset, MoeDirectIo, MoeOffloadMode, SplitMode, VramEstimate } from '../types'
+import type { Backend, GpuDetails, KvQuant, LoadPreset, MoeDirectIo, MoeOffloadMode, SplitMode, VramEstimate } from '../types'
 import { FitBadge } from './Models'
 import { TuneButton, TunePanel, useTuneStatus } from './Tune'
 
@@ -59,6 +59,7 @@ export function HardwareView() {
               {g.name}
             </div>
             <UsageRow used={g.vram_used_bytes} total={g.vram_total_bytes} unit={t('hardware.vram')} />
+            {g.details && <GpuDetailList details={g.details} />}
             <div className="mt-2 flex flex-wrap gap-1">
               {g.supported_backends.map((b) => (
                 <Badge key={b}>{b.toUpperCase()}</Badge>
@@ -93,6 +94,75 @@ function UsageRow({ used, total, unit, extra }: { used: number; total: number; u
       </div>
       <Meter className="mt-2" value={used} max={total} tone={ratio > 0.92 ? 'red' : ratio > 0.8 ? 'amber' : 'accent'} label={unit} />
       <div className="tabular mt-1 font-mono text-xs text-text-3">{t('hardware.freeOf', { size: formatBytes(Math.max(0, total - used), 2) })}</div>
+    </div>
+  )
+}
+
+/** GPU temperature that turns the reading amber (most GPUs throttle in the 80s). */
+const GPU_TEMP_WARN_C = 80
+
+function ofMax(value: number | null | undefined, max: number | null | undefined, unit: string): string | null {
+  if (value == null) return null
+  return max != null && max > 0
+    ? t('hardware.ofMax', { value: formatNumber(value, 0), max: formatNumber(max, 0), unit })
+    : t('hardware.withUnit', { value: formatNumber(value, 0), unit })
+}
+
+function pcieLink(d: GpuDetails): string | null {
+  if (d.pcie_gen == null && d.pcie_width == null) return null
+  const now = t('hardware.pcieLink', { gen: d.pcie_gen ?? '?', width: d.pcie_width ?? '?' })
+  const slower = (d.pcie_gen_max != null && d.pcie_gen != null && d.pcie_gen < d.pcie_gen_max) || (d.pcie_width_max != null && d.pcie_width != null && d.pcie_width < d.pcie_width_max)
+  return slower ? t('hardware.pcieUpTo', { now, max: t('hardware.pcieLink', { gen: d.pcie_gen_max ?? '?', width: d.pcie_width_max ?? '?' }) }) : now
+}
+
+/** Load meter plus the readings and facts the driver reports (missing ones are left out). */
+function GpuDetailList({ details: d }: { details: GpuDetails }) {
+  const rows: { label: string; value: string | null; hint?: string; warn?: boolean }[] = [
+    {
+      label: t('hardware.temperature'),
+      value: d.temperature_c != null ? t('hardware.celsius', { value: formatNumber(d.temperature_c, 0) }) : null,
+      warn: d.temperature_c != null && d.temperature_c >= GPU_TEMP_WARN_C,
+    },
+    { label: t('hardware.power'), value: ofMax(d.power_draw_watts, d.power_limit_watts, 'W') },
+    { label: t('hardware.fan'), value: d.fan_percent != null ? `${formatNumber(d.fan_percent, 0)} %` : null },
+    { label: t('hardware.coreClock'), value: ofMax(d.core_clock_mhz, d.core_clock_max_mhz, 'MHz') },
+    { label: t('hardware.memoryClock'), value: ofMax(d.memory_clock_mhz, d.memory_clock_max_mhz, 'MHz') },
+    { label: t('hardware.pcie'), value: pcieLink(d), hint: t('hardware.pcieHint') },
+    { label: t('hardware.perfState'), value: d.performance_state ?? null, hint: t('hardware.perfStateHint') },
+    { label: t('hardware.cores'), value: d.cores != null ? formatNumber(d.cores, 0) : null },
+    { label: t('hardware.driver'), value: d.driver_version ?? null },
+    { label: t('hardware.firmware'), value: d.firmware_version ?? null },
+    { label: t('hardware.computeCap'), value: d.compute_capability ?? null },
+    { label: t('hardware.busId'), value: d.pci_bus_id ?? null },
+  ]
+  const shown = rows.filter((r) => r.value != null)
+  const load = d.utilization_percent
+  if (load == null && shown.length === 0) return null
+  return (
+    <div className="mt-3">
+      {load != null && (
+        <>
+          <div className="flex items-baseline justify-between text-xs">
+            <span className="text-text-3">{t('hardware.load')}</span>
+            <span className="tabular font-semibold text-text">{formatNumber(load, 0)} %</span>
+          </div>
+          <Meter className="mt-1" value={load} max={100} tone="accent" label={t('hardware.load')} />
+        </>
+      )}
+      {shown.length > 0 && (
+        <dl className="mt-2.5 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-0.5 text-xs">
+          {shown.map((r) => (
+            <div key={r.label} className="contents">
+              <dt className="text-text-3" title={r.hint}>
+                {r.label}
+              </dt>
+              <dd className={`tabular truncate text-right ${r.warn ? 'text-amber' : 'text-text-2'}`} title={r.value ?? undefined}>
+                {r.value}
+              </dd>
+            </div>
+          ))}
+        </dl>
+      )}
     </div>
   )
 }

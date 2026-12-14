@@ -651,6 +651,7 @@ mod tests {
                     is_integrated: false,
                     is_unified_memory: false,
                     supported_backends: vec![enif_core::BackendPreference::Cuda],
+                    details: Default::default(),
                 }],
                 recommended_backend: enif_core::BackendPreference::Cuda,
             },

@@ -146,6 +146,7 @@ impl Controller {
             &config.model_variants,
         );
         let downloads = DownloadManager::new(HfClient::new(config.hf_token.clone()));
+        let initial_hardware = hardware.clone();
         let mut state = ServerState::new(config, models, hardware, RuntimeManager::new(), auth);
         if options.persist_config {
             state.usage = UsageStore::open(enif_core::default_data_dir().join(USAGE_DIR));
@@ -156,6 +157,7 @@ impl Controller {
                 tracing::warn!("Cannot write the local admin token: {err}");
             }
         }
+        state.usage.record_hardware(&initial_hardware);
         let monitor = Arc::new(Mutex::new(monitor));
         {
             let monitor = Arc::clone(&monitor);
@@ -243,6 +245,7 @@ impl Controller {
             })
             .await
             {
+                self.state().usage.record_hardware(&snap);
                 *self.state().hardware.write().await = snap.clone();
                 self.emit(ControlEvent::Hardware(snap));
             }
