@@ -47,6 +47,14 @@ jobs:
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-about@0.9.3
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build web UI (embedded into the binaries)
+        shell: bash
+        run: cd web && npm ci --no-audit --no-fund && npm run build
       - name: Release build (enif-gui + enif-cli)
         run: cargo build --release --locked -p enif-gui -p enif-cli
       - name: Package setup & zip (pinned NSIS 3.13)
@@ -91,6 +99,14 @@ jobs:
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-about@0.9.3
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build web UI (embedded into the binaries)
+        shell: bash
+        run: cd web && npm ci --no-audit --no-fund && npm run build
       - name: Build and archive
         shell: bash
         run: |
@@ -111,9 +127,113 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
+  linux-server:
+    name: Linux ${{ matrix.arch }} server archive
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, os: ubuntu-latest }
+          - { arch: aarch64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    # Ubuntu 22.04 (glibc 2.35) keeps the headless binary compatible with older server distros.
+    container: ubuntu:22.04
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates curl git pkg-config python3 xz-utils
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
+      - name: Install Rust (toolchain from rust-toolchain.toml)
+        shell: bash
+        run: |
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+      - name: Build web UI
+        shell: bash
+        run: cd web && npm ci --no-audit --no-fund && npm run build
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-about@0.9.3
+      - name: Build and archive (enif CLI + server + web UI)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p enif-cli
+          v="${RELEASE_TAG#v}"
+          dir="enif-$v-linux-${{ matrix.arch }}-server"
+          target=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+          mkdir -p "dist/$dir"
+          cp "$target/release/enif" "dist/$dir/"
+          cp LICENSE "dist/$dir/LICENSE.txt"
+          cargo about generate -o "dist/$dir/THIRD-PARTY-NOTICES.txt" about.hbs
+          "dist/$dir/enif" --version
+          tar -C dist -czf "dist/$dir.tar.gz" "$dir"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-${{ matrix.arch }}-server
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  docker:
+    name: container images (GHCR)
+    needs: [linux-server]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Image tags
+        id: tags
+        shell: bash
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          v="${RELEASE_TAG#v}"
+          case "$RELEASE_TAG" in
+            *-*) cuda="$image:$v-cuda"; cpu="$image:$v-cpu" ;;
+            *) cuda="$image:$v-cuda,$image:cuda"; cpu="$image:$v-cpu,$image:cpu,$image:latest" ;;
+          esac
+          echo "cuda=$cuda" >> "$GITHUB_OUTPUT"
+          echo "cpu=$cpu" >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: cuda
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.tags.outputs.cuda }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: cpu
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.tags.outputs.cpu }}
+
   draft:
     name: assemble release draft
-    needs: [windows, unix]
+    needs: [windows, unix, linux-server]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -143,7 +263,9 @@ jobs:
             echo
             echo "**Install:**"
             echo "- **Windows:** run \`enif-$version-setup.exe\` (per-user install, no admin rights required) or unpack \`enif-$version-windows-x64.zip\` for a portable copy."
-            echo "- **macOS / Linux:** unpack the matching \`.tar.gz\` archive (includes both \`enif-gui\` and \`enif\` CLI)."
+            echo "- **Linux servers (one line):** \`curl -fsSL https://raw.githubusercontent.com/${GH_REPO}/main/install.sh | sudo sh -s -- --system\` installs a systemd service with the web UI on port 1234; drop \`sudo\` and \`--system\` to install for the current user only."
+            echo "- **Docker:** \`ghcr.io/${GH_REPO}:$version-cuda\` (NVIDIA) or \`:$version-cpu\`; see \`docker-compose.yml\`."
+            echo "- **macOS / Linux desktop:** unpack the matching \`.tar.gz\` archive (includes both \`enif-gui\` and \`enif\` CLI)."
             echo
             echo "Installed Windows copies check GitHub Releases daily and verify downloads against \`SHA256SUMS.txt\` before installing."
           } >> notes.md

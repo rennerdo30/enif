@@ -2,14 +2,14 @@
 
 # Enif
 
-A fast, server-first, cross-platform desktop UI and CLI in Rust for hosting and managing local AI models on top of `llama.cpp`.
+A fast, server-first, cross-platform desktop app, web UI and CLI in Rust for hosting and managing local AI models on top of `llama.cpp`.
 
-Enif focuses on **local OpenAI-compatible model hosting**—multi-model VRAM slots, live request/token telemetry, JIT auto-loading, idle VRAM eviction, GGUF management, and oversized Mixture-of-Experts (MoE) offloading—without turning into a bloated chat wrapper. Website: **[rennerdo30.github.io/enif](https://rennerdo30.github.io/enif/)**.
+Enif focuses on **local OpenAI-compatible model hosting**—multi-model VRAM slots, a model-swap request queue, live request/token telemetry, JIT auto-loading, idle VRAM eviction, GGUF management, and oversized Mixture-of-Experts (MoE) offloading—without turning into a bloated chat wrapper. Run it on your desktop, or on a headless GPU server managed from the browser with accounts and single sign-on. Website: **[rennerdo30.github.io/enif](https://rennerdo30.github.io/enif/)**.
 
 ![Enif Local Server: VRAM memory map, loaded slots, throughput graph, API gateway and live request inspector](docs/images/server.webp)
 
 > **Status: public beta ([Releases](https://github.com/rennerdo30/enif/releases)).**
-> Ships prebuilt Windows installer & portable zip plus macOS (`aarch64`) and Linux (`x86_64`) archives. Zero accounts, zero telemetry, MIT licensed.
+> Ships a Windows installer & portable zip, macOS (`aarch64`) and Linux (`x86_64`) archives, headless Linux server builds (`x86_64`, `aarch64`) with a one-line installer, and Docker images. No cloud accounts, zero telemetry, MIT licensed.
 
 ## What Enif does
 
@@ -20,21 +20,25 @@ Enif focuses on **local OpenAI-compatible model hosting**—multi-model VRAM slo
 | ![Discover: Hugging Face Hub GGUF search with per-quantization GPU fit estimates](docs/images/discover.webp) | ![Light theme: Local Server view in light mode](docs/images/server-light.webp) |
 | **Hugging Face Hub** discovery compares quantizations against your GPU VRAM before downloading, with resumable transfers and SHA-256 verification. | **Dark & Light themes** with native window chrome, a lightweight **Playground** tab for quick endpoint sanity checks, and full CLI parity via `enif`. |
 
-Also: OpenAI-compatible `/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings` plus `/v1/responses` and `/v1/messages` compatibility shims; optional Bearer API key auth; CORS toggle; LAN (`0.0.0.0`) or localhost binding; curl / Python / TypeScript snippets ready to copy; and verified in-app updates against `SHA256SUMS.txt` on Windows.
+Also: a **browser management UI** with the same views for headless servers; OpenAI-compatible `/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings` plus `/v1/responses` and `/v1/messages` compatibility shims; named, scoped API keys; CORS toggle; LAN (`0.0.0.0`) or localhost binding; curl / Python / TypeScript snippets ready to copy; and verified in-app updates against `SHA256SUMS.txt` on Windows.
 
 ## Install
 
+- **Linux server (one line):** `curl -fsSL https://raw.githubusercontent.com/rennerdo30/enif/main/install.sh | sudo sh -s -- --system` installs the headless server as a systemd service with the web UI on port 1234 and downloads the right llama.cpp build for your GPU. Drop `sudo` and `--system` to install for your user only. See the [server guide](docs/SERVER.md).
+- **Docker:** `docker run -d --gpus all -p 1234:1234 -v enif-data:/var/lib/enif ghcr.io/rennerdo30/enif:cuda` (or `:cpu`); see [`docker-compose.yml`](docker-compose.yml).
 - **Windows:** download `enif-<version>-setup.exe` (per-user install, no admin rights required, keeps itself up to date) or `enif-<version>-windows-x64.zip` (portable) from [Releases](https://github.com/rennerdo30/enif/releases).
 - **macOS (Apple Silicon) & Linux (x64):** download the matching `.tar.gz` archive from [Releases](https://github.com/rennerdo30/enif/releases) (contains both `enif-gui` and the `enif` CLI).
 - Every release ships with `SHA256SUMS.txt` covering every binary archive.
 
 ## Features
 
-- **Server-first gateway:** One-click OpenAI-compatible HTTP server (`http://127.0.0.1:1234/v1` by default) with live TTFT, completion token/s throughput sparkline, request/response inspector, JIT model loading on incoming API requests, LRU slot eviction, and configurable idle VRAM unload.
+- **Server-first gateway:** One-click OpenAI-compatible HTTP server (`http://127.0.0.1:1234/v1` by default) with live TTFT, completion token/s throughput sparkline, request/response inspector, JIT model loading on incoming API requests, and configurable idle VRAM unload. Works as an OpenAI connection in Open WebUI and any OpenAI SDK.
+- **Smart request queue:** When a requested model doesn't fit next to the loaded ones (slot count and estimated VRAM), requests wait instead of failing. Busy models finish their running requests before they're swapped out, every request waiting for a model runs in the same load, concurrent requests share one load, and the oldest request decides the next swap so no model starves.
+- **Web UI and multi-user access:** Manage a headless server from the browser: dashboard, models, Hugging Face downloads, runtime install, load presets, playground, settings. Local accounts, OpenID Connect single sign-on (GitLab, Keycloak, Authentik, Entra ID, Google) with group-to-role mapping, reverse-proxy authentication, viewer/operator/admin roles and scoped API keys.
 - **Hardware-native runtimes:** Auto-detects discrete & integrated GPUs, live VRAM/RAM usage, and installs the matching official `llama.cpp` prebuilt binary (CUDA, Vulkan, ROCm, Metal, CPU) or lets you point to any custom `llama-server` executable.
 - **Oversized MoE hosting:** Parses GGUF Mixture-of-Experts metadata (`expert_count`, `expert_used_count`, `expert_feed_forward_length`, `leading_dense_block_count`, `attention.{key,value}_length`) to automatically configure `-ncmoe` / `-cmoe`, `--moe-cache-mib`, `--moe-cache-cpu-share`, and `LLAMA_MOE_CACHE_DIRECT_IO` NVMe streaming when a model exceeds VRAM or host RAM.
 - **Zero lock-in GGUF library:** Link any existing folder of `.gguf` files, import individual files, or pull straight from Hugging Face Hub with pre-download VRAM fit estimates and SHA-256 verification.
-- **CLI parity:** Run headless servers, inspect hardware, search/pull models, and manage loaded slots from any terminal with `enif`.
+- **CLI parity:** Run headless servers, inspect hardware, search/pull models, manage loaded slots, accounts, API keys and the systemd service from any terminal with `enif`.
 
 ## CLI Quick Reference
 
@@ -61,6 +65,12 @@ enif load unsloth/Qwen4-35B-A3B-UD-IQ1_S --ctx 16384 --moe-offload auto
 enif load gpt-oss-120b-Q4_K_M --moe-offload all-cpu --moe-cache-mib 4096 --moe-direct-io on
 enif ps
 enif unload --all
+
+# Accounts, API keys and the systemd service (Linux)
+enif user add admin --role admin
+enif apikey create open-webui --scope inference
+enif service install --host 0.0.0.0 --port 1234
+enif --server-url http://gpu-server:1234 --api-key enif_… ps
 ```
 
 ## Benchmarks: Oversized MoE Models on a 16 GiB GPU
@@ -121,17 +131,21 @@ All three models below **exceed 16 GiB VRAM** (spanning **1.24× to 3.65× VRAM*
 | [`crates/enif-core`](crates/enif-core) | Config persistence, GGUF v2/v3 header & MoE metadata parser, local model scanner, VRAM fit & MoE auto-planner. |
 | [`crates/enif-hw`](crates/enif-hw) | Cross-platform CPU, RAM and GPU/VRAM hardware telemetry and backend recommendation. |
 | [`crates/enif-hf`](crates/enif-hf) | Hugging Face Hub GGUF repository search, shard grouping, and resumable SHA-256 verified downloads. |
-| [`crates/enif-runtime`](crates/enif-runtime) | `llama-server` process manager, slot lifecycle, idle TTL reaper, launch arg/env builder, and official release installer. |
-| [`crates/enif-server`](crates/enif-server) | Axum OpenAI-compatible HTTP gateway (`/v1/*`), SSE streaming proxy, JIT model loading, and live request telemetry. |
+| [`crates/enif-runtime`](crates/enif-runtime) | `llama-server` process manager, VRAM-aware request scheduler and model-swap queue, idle reaper, launch arg/env builder, and official release installer. |
+| [`crates/enif-server`](crates/enif-server) | Axum OpenAI-compatible gateway (`/v1/*`), management REST API + event stream, authentication (accounts, OIDC, API keys), shared controller, and the embedded web UI. |
 | [`crates/enif-update`](crates/enif-update) | GitHub Releases discovery, SemVer channel selection, and `SHA256SUMS.txt` verification. |
-| [`crates/enif-cli`](crates/enif-cli) | Headless `enif` CLI (`serve`, `ls`, `ps`, `load`, `unload`, `search`, `pull`, `hw`, `runtime`). |
+| [`crates/enif-cli`](crates/enif-cli) | Headless `enif` CLI (`serve`, `ls`, `ps`, `load`, `unload`, `search`, `pull`, `hw`, `runtime`, `user`, `apikey`, `service`, `health`). |
+| [`web`](web) | Browser management UI (React, Vite, TypeScript, Tailwind), built into the binaries. |
 | [`crates/enif-gui`](crates/enif-gui) | Native desktop UI (`eframe`/`egui`) with custom dark/light design system, telemetry widgets, and offscreen screenshot harness. |
 
 ## Build and Run
 
-Requires the Rust toolchain pinned in [`rust-toolchain.toml`](rust-toolchain.toml).
+Requires the Rust toolchain pinned in [`rust-toolchain.toml`](rust-toolchain.toml) and Node.js 26 for the web UI.
 
 ```bash
+# Web UI (embedded at compile time; without it the server shows a "not built" page)
+cd web && npm ci && npm run build && cd ..
+
 # Desktop GUI
 cargo run -p enif-gui --release
 
@@ -142,6 +156,8 @@ cargo run -p enif-cli --release -- serve
 Or use the included helper scripts:
 - **Windows:** `scripts\run.bat --release` or `.\scripts\run.ps1 -Release`
 - **Linux / macOS:** `./scripts/run.sh --release`
+
+While working on the web UI, `npm run dev` in `web/` serves it with hot reload and proxies the API to a running `enif serve` on port 1234.
 
 Copy `.cargo/config.example.toml` to `.cargo/config.toml` (gitignored) to customize local target directories or shared `sccache`.
 

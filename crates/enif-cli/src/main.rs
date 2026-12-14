@@ -21,6 +21,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 
 /// Rotated daily log files kept in `<data dir>/logs` by `enif serve`.
 const MAX_LOG_FILES: usize = 14;
+const HEALTH_TIMEOUT_SECS: u64 = 4;
 const DEFAULT_LOG_FILTER: &str = "enif=info,enif_server=info,enif_runtime=info,warn";
 
 #[derive(Debug, Parser)]
@@ -119,6 +120,8 @@ enum Commands {
     },
     /// Show detected CPUs, RAM, GPUs, VRAM telemetry, and recommended backend.
     Hw,
+    /// Exit 0 when the server answers its health check (for containers and monitoring).
+    Health,
     /// Manage the llama.cpp inference runtime binaries.
     Runtime {
         #[command(subcommand)]
@@ -474,6 +477,19 @@ Shutting down Enif server..."
             Ok(())
         }
 
+        Commands::Health => {
+            let resp = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(HEALTH_TIMEOUT_SECS))
+                .build()?
+                .get(format!("{server_base}/health"))
+                .send()
+                .await?;
+            if !resp.status().is_success() {
+                return Err(format!("health check returned {}", resp.status()).into());
+            }
+            println!("ok");
+            Ok(())
+        }
         Commands::User { action } => accounts::run_user(action),
         Commands::Apikey { action } => accounts::run_key(action),
         Commands::Service { action } => service::run(action),

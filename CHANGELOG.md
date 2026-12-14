@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- **New: web management UI.** `enif serve` (and the desktop app's gateway) serves a browser UI on the same port as the API: dashboard with VRAM slots, request queue, throughput and live requests; model library, Hugging Face discovery and downloads; hardware, runtime install and the load preset studio; playground; settings; users and API keys. Dark and light themes.
+- **New: accounts, single sign-on and API keys.** Local accounts (Argon2id), OpenID Connect sign-in for GitLab, Keycloak, Authentik, Entra ID, Google and others, with group-to-role mapping; identity headers from a trusted reverse proxy; viewer/operator/admin roles; named API keys scoped to inference only or a management role. First-run setup works locally or with a one-time token from the server log.
+- **Changed: management routes now require credentials.** Once the first account exists, `/enif/*` (used by `enif ps/load/unload`) requires an account or API key; pass `--api-key` or set `ENIF_API_KEY`. Before that, only clients on the same machine can manage the server. Configured inference API keys now also apply to local clients.
+- **New: smart request queue.** Requests for a model that doesn't fit next to the loaded ones wait while Enif swaps models (VRAM-aware by default): busy models finish their running requests before they're unloaded, waiting requests for a model run in the same load, concurrent requests share one load, and the oldest request decides the next swap. Queue timeout (`503` + `Retry-After`) and length limit (`429`) are configurable.
+- **New: Linux server installation.** One-line installer (`install.sh`) for a per-user or machine-wide install with a systemd service, `enif service install|uninstall|status`, headless Linux server archives for x86_64 and aarch64, and Docker images (`cuda`, `cpu`) with a compose example. New CLI commands: `enif user`, `enif apikey`, `enif health`.
+- **Fixed: model processes no longer outlive Enif.** If Enif crashes or is killed, its `llama-server` processes stop with it instead of holding VRAM (Windows job object, Linux parent-death signal).
+- **Changed: dependencies updated to their latest versions**, including fixes for known `zip` and `tar` extraction vulnerabilities used by the runtime installer.
+- `enif serve` writes daily rotated log files to `<data dir>/logs` and stops cleanly on `SIGTERM`. `ENIF_HOME` keeps all data in one directory for service and container installs.
+
 ## 0.1.0-beta.2
 
 - **Fixed: copy and paste in text fields.** Text copied in Enif (Ctrl+C, Ctrl+X, the Copy buttons) now reaches the system clipboard, and Ctrl+V / Shift+Insert paste text copied in any other program. Before, both only worked inside Enif.

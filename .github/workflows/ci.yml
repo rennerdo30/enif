@@ -35,6 +35,47 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
 
+  web:
+    name: web UI (typecheck + build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm run build
+
+  installer:
+    name: install.sh (lint + user-mode smoke test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: shellcheck install.sh docker/entrypoint.sh
+      - name: Install, update and uninstall from a stub archive
+        run: |
+          set -eu
+          pkg="$RUNNER_TEMP/pkg/enif-0.0.0-linux-x86_64-server"
+          mkdir -p "$pkg"
+          printf '#!/bin/sh\necho "enif 0.0.0 $*"\n' > "$pkg/enif"
+          chmod +x "$pkg/enif"
+          tar -C "$RUNNER_TEMP/pkg" -czf "$RUNNER_TEMP/stub.tar.gz" enif-0.0.0-linux-x86_64-server
+          export HOME="$RUNNER_TEMP/home"
+          mkdir -p "$HOME"
+          sh install.sh --archive "$RUNNER_TEMP/stub.tar.gz" --no-gui --yes
+          "$HOME/.local/bin/enif" --version
+          sh install.sh update --archive "$RUNNER_TEMP/stub.tar.gz" --yes
+          sh install.sh uninstall --yes
+          test ! -e "$HOME/.local/bin/enif"
+
   deny:
     name: cargo-deny (licenses)
     runs-on: ubuntu-latest

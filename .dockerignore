@@ -1,0 +1,11 @@
+.git
+target
+.target
+artifacts
+dist
+web/node_modules
+web/dist
+website
+docs/images
+**/*.log
+.cargo/config.toml

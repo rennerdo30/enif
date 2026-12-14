@@ -1,0 +1,34 @@
+# Example deployment of the Enif server with NVIDIA GPUs.
+# Requires the NVIDIA Container Toolkit on the host. For a CPU-only machine use
+# `image: ghcr.io/rennerdo30/enif:cpu` and remove the `deploy` block.
+#
+#   docker compose up -d
+#   docker compose logs enif | grep -i "setup token"   # one-time token for remote first-run setup
+#
+# Then open http://<host>:1234/ to create the admin account.
+
+services:
+  enif:
+    image: ghcr.io/rennerdo30/enif:cuda
+    # build: { context: ., target: cuda }   # or build the image locally
+    restart: unless-stopped
+    ports:
+      - "1234:1234"
+    volumes:
+      - enif-data:/var/lib/enif
+      # Mount an existing GGUF collection read-only and add it under Settings → Storage:
+      # - /srv/models:/models:ro
+    environment:
+      # OIDC client secret, if you prefer the environment over Settings → Sign-in methods:
+      # ENIF_OIDC_CLIENT_SECRET: "change-me"
+      ENIF_AUTO_RUNTIME: cuda
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+volumes:
+  enif-data:

@@ -1,0 +1,153 @@
+# Running Enif as a server
+
+Enif's headless `enif` binary contains everything a GPU server needs: the OpenAI-compatible API (`/v1`), the request scheduler, the llama.cpp process manager and a browser UI for managing all of it. This guide covers installation, first-run setup, sign-in (including GitLab and other OpenID Connect providers), reverse proxies, and connecting clients such as Open WebUI.
+
+## Install
+
+### One-line install (Linux)
+
+```bash
+# Whole machine: /opt/enif, dedicated `enif` user, systemd service on port 1234
+curl -fsSL https://raw.githubusercontent.com/rennerdo30/enif/main/install.sh | sudo sh -s -- --system
+
+# Current user only (no root): ~/.local/lib/enif, run `enif serve` or `enif service install --user`
+curl -fsSL https://raw.githubusercontent.com/rennerdo30/enif/main/install.sh | sh
+```
+
+The installer picks the right archive for your CPU (x86_64 or aarch64), verifies it against `SHA256SUMS.txt`, and downloads the matching llama.cpp build for your GPU (CUDA for NVIDIA, Vulkan/ROCm for AMD, CPU otherwise). By default it installs only the server; on a desktop session it asks whether to add the desktop app (`--gui` / `--no-gui` skip the question).
+
+| Option | Effect |
+|---|---|
+| `--system` | Machine-wide install with a systemd service (needs root) |
+| `--host 0.0.0.0 --port 1234` | Address of the system service |
+| `--gui` / `--no-gui` | Also install / never ask about the desktop app |
+| `--no-service`, `--no-runtime` | Skip the service or the llama.cpp download |
+| `--version v0.2.0` | Install a specific release |
+| `update` / `uninstall [--purge]` | Update in place (restarts the service) / remove (keeps data unless `--purge`) |
+
+The headless Linux binaries need glibc 2.35 or newer (Ubuntu 22.04+, Debian 12+, RHEL 10+). The host only needs GPU drivers; for NVIDIA that's the driver, with no CUDA toolkit required.
+
+### Docker
+
+```bash
+docker run -d --name enif --gpus all -p 1234:1234 -v enif-data:/var/lib/enif ghcr.io/rennerdo30/enif:cuda
+```
+
+`docker-compose.yml` in the repository is a ready-to-use example. Images: `:cuda` (NVIDIA, needs the NVIDIA Container Toolkit) and `:cpu` (amd64 and arm64). All state (config, accounts, models, runtime, logs) lives in the `/var/lib/enif` volume. On first start the container downloads the llama.cpp runtime into the volume; set `ENIF_AUTO_RUNTIME=off` to skip.
+
+### Manual / other service managers
+
+Unpack the `enif-<version>-linux-<arch>-server.tar.gz` archive anywhere and run:
+
+```bash
+ENIF_HOME=/srv/enif enif serve --host 0.0.0.0 --port 1234
+```
+
+`ENIF_HOME` keeps config, accounts, models, runtimes and logs in one directory; without it Enif uses the per-user OS directories. `enif service install [--user]` writes a systemd unit for you.
+
+## First-run setup
+
+Until the first account exists, only clients on the server itself can manage Enif, and nobody can sign in remotely. Create the admin account in one of three ways:
+
+1. Open `http://127.0.0.1:1234/` on the server itself. A banner offers to create the admin account.
+2. Open `http://<server>:1234/` from another machine and enter the **one-time setup token** printed at startup:
+   `journalctl -u enif | grep -i "setup token"` (or `docker logs enif`).
+3. On the server: `enif user add admin --role admin` (prints a generated password). For a system install, run it as the service user:
+   `sudo -u enif ENIF_HOME=/var/lib/enif enif user add admin --role admin`.
+
+## Roles and API keys
+
+| Role | Can |
+|---|---|
+| Viewer | See models, telemetry, the request queue and logs |
+| Operator | Everything a viewer can, plus load/unload models, downloads, presets and the playground |
+| Admin | Everything, including settings, runtime installs, users and API keys |
+
+API keys (Users & API keys page, or `enif apikey create`) authenticate machine clients with `Authorization: Bearer enif_…`:
+
+- **Inference only**: just the `/v1` API. Use this for Open WebUI and other apps.
+- **Viewer / Operator / Admin**: the management API, e.g. for the `enif` CLI against a remote server: `enif --server-url http://server:1234 --api-key enif_… ps`.
+
+`/v1` stays open until you either enable **Require an API key for /v1** (Settings → API access) or create the first *Inference only* key. Management access always requires an account or a management key once the first account exists.
+
+## Single sign-on with GitLab (or any OpenID Connect provider)
+
+1. In GitLab, go to **Admin → Applications** (instance-wide) or **Group → Settings → Applications** and create an application:
+   - **Redirect URI:** `https://enif.example.com/api/auth/oidc/callback` (shown in Enif under Settings → Sign-in methods)
+   - **Confidential:** yes. **Scopes:** `openid`, `profile`, `email`
+2. In Enif, under **Settings → Sign-in methods → Single sign-on**:
+   - **Issuer URL:** your GitLab base URL, e.g. `https://gitlab.example.com`
+   - **Client ID / Client secret:** from the GitLab application (or set `ENIF_OIDC_CLIENT_SECRET`)
+   - **Groups claim:** `groups` (GitLab sends group paths such as `ml-team` or `ml-team/inference`)
+   - Optional: **Allowed groups** (everyone else is refused), **Admin groups**, **Operator groups**, and the **Role for other users**
+3. Set **Settings → Web access → Public URL** to the address users open (needed to build the redirect URI behind a proxy), then save.
+
+Users signing in for the first time get an account automatically (disable **Create accounts on first sign-in** to pre-approve users instead). Group mappings are re-applied on every sign-in, so changing someone's GitLab groups changes their Enif role. Keycloak, Authentik, Microsoft Entra ID and Google work the same way with their issuer URLs.
+
+The equivalent `config.toml` section:
+
+```toml
+[web]
+public_url = "https://enif.example.com"
+
+[auth.oidc]
+enabled = true
+display_name = "GitLab"
+issuer_url = "https://gitlab.example.com"
+client_id = "…"
+# client_secret via ENIF_OIDC_CLIENT_SECRET
+allowed_groups = ["ml-team"]
+admin_groups = ["ml-team/admins"]
+operator_groups = ["ml-team"]
+```
+
+## Behind a reverse proxy (HTTPS)
+
+Enif speaks plain HTTP; put a reverse proxy in front for TLS. Example for Caddy:
+
+```
+enif.example.com {
+    reverse_proxy 127.0.0.1:1234 {
+        flush_interval -1   # stream tokens and live UI updates immediately
+    }
+}
+```
+
+nginx needs `proxy_buffering off;` for the same reason. Then in Enif:
+
+- **Public URL** = `https://enif.example.com` (also turns on `Secure` cookies)
+- **Trust X-Forwarded-For / -Proto** = on, with the proxy's address in **Trusted proxy addresses** (default `127.0.0.1, ::1`)
+
+**Proxy authentication:** if the proxy already authenticates users (oauth2-proxy, Authelia, Authentik outpost), enable **Reverse proxy authentication** and Enif trusts the `X-Forwarded-User`, `X-Forwarded-Email` and `X-Forwarded-Groups` headers, but only from the trusted proxy addresses. Never expose Enif's port directly while this is on.
+
+## Model scheduling and queueing
+
+Enif loads models on demand when a request names one ("Load models on request"). When the requested model doesn't fit next to the loaded ones (by slot count, and with **VRAM-aware scheduling** by estimated GPU memory), the request **waits in a queue** instead of failing:
+
+- The oldest waiting request decides the next swap, so no model starves.
+- Idle models are unloaded first; busy models **finish their running requests** before they are unloaded.
+- Every request already waiting for a model when it finishes loading is served in that load, so interleaved traffic for several models doesn't swap once per request.
+- Concurrent requests for the same model share one load.
+- A request that waits longer than **Queue timeout** gets `503` with `Retry-After`; when more than **Max queued requests** are waiting, new ones get `429`.
+
+The Local Server page shows the live queue and which models are loading or finishing requests. On multi-GPU servers, the load preset's **Multi-GPU split** (layer/row, with optional proportions like `1,1,1`) controls how one model spreads across cards.
+
+## Connecting Open WebUI and other clients
+
+Open WebUI: **Admin Settings → Connections → OpenAI API → +**
+
+- **API Base URL:** `http://<enif-host>:1234/v1`
+- **API Key:** an Enif key with the *Inference only* scope (any value if `/v1` is open)
+
+Every model in the Enif library appears in Open WebUI's model list; picking one loads it on demand, and parallel chats with different models are queued and swapped automatically. Any other OpenAI-compatible client (LangChain, the OpenAI SDKs, curl) works the same way.
+
+## Files and logs
+
+| Path (system install) | Contents |
+|---|---|
+| `/var/lib/enif/config.toml` | Settings (owner-only permissions; contains secrets you enter) |
+| `/var/lib/enif/auth.json` | Accounts, API key hashes, sessions |
+| `/var/lib/enif/models/`, `runtime/` | Downloaded models and llama.cpp builds |
+| `/var/lib/enif/logs/` | Daily rotated logs (also in `journalctl -u enif`) |
+
+Set `RUST_LOG=enif=debug,enif_server=debug,enif_runtime=debug` for verbose logs.

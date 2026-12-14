@@ -22,12 +22,16 @@ enif/
 │   ├── enif-core      # Config, load presets, pure-Rust GGUF v2/v3 parser, local scanner, VRAM fit estimator
 │   ├── enif-hw        # Cross-platform GPU/VRAM/RAM/CPU detection & live telemetry
 │   ├── enif-hf        # Hugging Face Hub search, GGUF file listing, resumable SHA256 downloader
-│   ├── enif-runtime   # InferenceBackend trait, llama.cpp backend installer & multi-slot supervisor, idle TTL
-│   ├── enif-server    # Axum OpenAI-compatible HTTP gateway, SSE streaming, JIT load, live request telemetry
-│   ├── enif-cli       # `enif` CLI (serve, load, unload, ps, ls, pull, hw, runtime)
+│   ├── enif-runtime   # InferenceBackend trait, llama.cpp installer, multi-slot supervisor, request scheduler
+│   ├── enif-server    # Gateway (/v1), management API (/api), auth, shared Controller, embedded web UI
+│   ├── enif-cli       # `enif` CLI (serve, load, unload, ps, ls, pull, hw, runtime, user, apikey, service)
 │   └── enif-gui       # Cross-platform desktop UI (eframe/egui) + headless screenshot harness
+├── web/               # Browser management UI (React/Vite/TypeScript/Tailwind), embedded via rust-embed
+├── install.sh         # One-line Linux/macOS installer (user or systemd system install)
+├── Dockerfile         # `cuda` / `cpu` server images
 └── docs/
-    └── SPEC.md
+    ├── SPEC.md
+    └── SERVER.md      # Server deployment, sign-in, reverse proxy and client guide
 ```
 
 ### Dependency Flow
@@ -35,9 +39,9 @@ enif/
 - `enif-hw`: depends on `enif-core`, `sysinfo`, and OS-native APIs (Windows DXGI via `windows`, Linux sysfs/`nvidia-smi`, macOS `sysctl`).
 - `enif-hf`: depends on `enif-core`, `reqwest` (rustls), `tokio`, `sha2`, `futures-util`.
 - `enif-runtime`: depends on `enif-core`, `enif-hw`, `tokio`, `reqwest`, `zip`/`flate2`/`tar` (for official runtime archives).
-- `enif-server`: depends on `enif-core`, `enif-hw`, `enif-runtime`, `axum`, `tower-http`, `reqwest`, `tokio`, `tokio-stream`, `bytes`.
+- `enif-server`: depends on `enif-core`, `enif-hw`, `enif-hf`, `enif-runtime`, `axum`, `tower-http`, `reqwest`, `tokio`, `tokio-stream`, `bytes`, `argon2`, `sha2`, `base64`, `getrandom`, `rust-embed`.
 - `enif-cli`: depends on `enif-core`, `enif-hw`, `enif-hf`, `enif-runtime`, `enif-server`, `clap`.
-- `enif-gui`: depends on `enif-core`, `enif-hw`, `enif-hf`, `enif-runtime`, `enif-server`, `eframe` (0.37, `default-features = false`, OS fonts).
+- `enif-gui`: depends on `enif-core`, `enif-hw`, `enif-hf`, `enif-runtime`, `enif-server`, `eframe` (0.38, `default-features = false`, OS fonts). Its backend thread drives the same `enif_server::Controller` as `enif serve`.
 
 ---
 
@@ -81,12 +85,17 @@ The `axum` server is the single entry point for all local/LAN clients (`http://1
 | `POST /v1/embeddings` | Dense vector embeddings |
 | `POST /v1/responses` | OpenAI Responses API compatibility shim mapped to chat completions |
 | `POST /v1/messages` | Anthropic Messages API compatibility shim mapped to chat completions |
-| `GET /health`, `GET /enif/status` | Server health, hardware snapshot, active slots, runtime info |
-| `POST /enif/models/load`, `POST /enif/models/unload` | Control plane endpoints for `enif` CLI |
+| `GET /health` | Unauthenticated liveness check |
+| `GET /enif/status`, `GET /enif/logs` | Hardware, slots, scheduler queue, runtime; request log (viewer) |
+| `POST /enif/models/load`, `POST /enif/models/unload` | Control plane endpoints for the `enif` CLI (operator) |
+| `/api/*` | Management REST API and `GET /api/events` server-sent event stream for the web UI |
 
 - **JIT Auto-Load:** Incoming inference requests referencing an unloaded local model ID trigger an automatic load using that model's saved `LoadPreset` (or default preset) when `jit_load = true`.
-- **Idle TTL Auto-Unload:** A background reaper checks `last_used_at` per slot and unloads models idle longer than `idle_ttl_secs` (configurable; disabled when `0`) to release VRAM automatically.
-- **Security & Ergonomics:** Configurable bind host (`127.0.0.1` default, opt-in `0.0.0.0` LAN), CORS toggle, optional `Authorization: Bearer <key>` enforcement, and live request/response ring buffer streamed to the GUI inspector.
+- **Request scheduler (`enif-runtime::Scheduler`):** Every request holds a lease on its model slot until the response (including SSE streams) ends. Requests for models that are not loaded join one FIFO queue. A model loads next to others only if `max_loaded_models` and, with `vram_aware_scheduling`, the estimated VRAM budget (95% of total VRAM) allow it; otherwise victims are chosen (idle first, then fewest waiters, then LRU). Idle victims unload immediately, busy ones drain. Requests waiting when a model finishes loading run in that load; the oldest request decides the next swap (head of line). Limits: `queue_timeout_secs` → `503` + `Retry-After`, `max_queue_length` → `429`.
+- **Idle TTL Auto-Unload:** The scheduler's reaper unloads models with no in-flight or queued requests idle longer than `idle_ttl_secs` (disabled when `0`).
+- **Child process lifetime:** `llama-server` processes are tied to the Enif process (Windows job object with kill-on-close, Linux `PR_SET_PDEATHSIG`), so a crash never leaves VRAM occupied.
+- **Authentication & authorization (`enif-server::auth`):** Accounts in `auth.json` (Argon2id passwords), sessions via HttpOnly SameSite=Lax cookies plus a per-session CSRF token for state-changing requests, OIDC authorization code flow with PKCE (ID token claims validated, profile/groups from UserInfo), trusted reverse-proxy identity headers, roles `viewer < operator < admin`, and API keys (SHA-256 hashed, scoped `inference` or a management role). Before the first account exists only direct loopback clients may manage the server; remote first-run setup needs a one-time token logged at startup. `/v1` requires a key when `require_api_key` is set, the legacy `server.api_key` is set, or an `inference` key exists.
+- **Ergonomics:** Configurable bind host (`127.0.0.1` default, opt-in `0.0.0.0` LAN), CORS (applied to `/v1` only), and a live request/response ring buffer streamed to the desktop inspector and the web UI.
 
 ---
 
@@ -104,6 +113,9 @@ Enif uses **`eframe` / `egui` (0.37)** with `default-features = false` (loading 
 3. **Hardware & Runtime:** Live GPU cards + CPU/RAM metrics, `llama.cpp` runtime selector/installer (CUDA, Vulkan, ROCm, Metal, CPU), and Per-Model / Default Load Preset editor.
 4. **Playground (Secondary):** Compact sanity-check scratchpad targeting any loaded slot with streaming output and tok/s readout.
 
+### Web UI (`web/`)
+The browser UI mirrors the desktop views (Server with request queue, Models with Discover/Downloads, Hardware & Runtime with the preset studio, Playground) and adds administration (Settings, Users & API keys) plus sign-in and first-run setup. It uses the desktop design tokens (dark/light), reads `/api/state` once and stays live via `/api/events`, and keeps all text in an i18n catalog (`web/src/i18n.ts`) with locale-aware number/date formatting.
+
 ---
 
 ## 6. CLI Parity (`enif-cli`)
@@ -117,3 +129,6 @@ Enif uses **`eframe` / `egui` (0.37)** with `default-features = false` (loading 
 - `enif pull <org/repo> [--quant Q4_K_M]` — search/download a GGUF file from Hugging Face Hub with progress and SHA256 verification.
 - `enif hw` — display detected GPUs, VRAM, system RAM, and recommended inference backend.
 - `enif runtime status | install [--backend auto|cuda|vulkan|rocm|metal|cpu]` — inspect or install managed `llama-server` binaries.
+- `enif user list|add|passwd|role|disable|remove`, `enif apikey list|create|revoke` — manage accounts and API keys offline (a running server picks up changes within seconds).
+- `enif service install|uninstall|status [--user]` — systemd service on Linux.
+- `enif health` — liveness probe for containers; control commands accept `--api-key` / `ENIF_API_KEY`.
