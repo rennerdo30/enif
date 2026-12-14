@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-beta.4
 
 - **New: model variants.** Several named configurations of one model file (e.g. long context, CPU experts), each with its own load preset, shown and routed as models of their own.
 - **New: speculative decoding with multi-token prediction.** A preset switch uses an `mtp-*.gguf` draft (next to the model or in an `MTP/` folder) or MTP heads inside the model file.
