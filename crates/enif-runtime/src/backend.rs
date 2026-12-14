@@ -1,6 +1,6 @@
 use enif_core::{
-    BackendPreference, KvCacheQuant, LoadPreset, LocalModel, MoeOffloadAction, MoePlan,
-    resolve_moe_plan,
+    BackendPreference, KvCacheQuant, LoadPreset, LocalModel, MoeOffloadAction, MoePlan, SplitMode,
+    moe_layer_split, resolve_moe_plan,
 };
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -27,11 +27,21 @@ pub trait InferenceBackend: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct LlamaServerBackend {
     pub backend: BackendPreference,
+    /// Free memory per discrete GPU, for layer splits across several GPUs.
+    pub gpu_free_bytes: Vec<u64>,
 }
 
 impl LlamaServerBackend {
     pub fn new(backend: BackendPreference) -> Self {
-        Self { backend }
+        Self {
+            backend,
+            gpu_free_bytes: Vec::new(),
+        }
+    }
+
+    pub fn with_gpus(mut self, gpu_free_bytes: Vec<u64>) -> Self {
+        self.gpu_free_bytes = gpu_free_bytes;
+        self
     }
 }
 
@@ -127,16 +137,6 @@ impl InferenceBackend for LlamaServerBackend {
         args.push("--split-mode".to_string());
         args.push(preset.split_mode.cli_value().to_string());
 
-        if let Some(ts) = preset
-            .tensor_split
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            args.push("--tensor-split".to_string());
-            args.push(ts.to_string());
-        }
-
         if preset.embeddings || model.is_embedding() {
             args.push("--embeddings".to_string());
         }
@@ -154,6 +154,29 @@ impl InferenceBackend for LlamaServerBackend {
             available_ram_bytes,
             self.backend,
         );
+        let explicit_split = preset
+            .tensor_split
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let split = explicit_split.or_else(|| match plan.action {
+            MoeOffloadAction::FirstNLayers(n) if preset.split_mode == SplitMode::Layer => {
+                moe_layer_split(model.metadata.as_ref(), n, &self.gpu_free_bytes).map(|counts| {
+                    counts
+                        .iter()
+                        .map(u32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+            }
+            _ => None,
+        });
+        if let Some(ts) = split {
+            args.push("--tensor-split".to_string());
+            args.push(ts);
+        }
+
         let mut env = Vec::new();
         match plan.action {
             MoeOffloadAction::None => {}
@@ -209,6 +232,9 @@ mod tests {
             quant: Some("Q4_K_M".into()),
             metadata: None,
             mmproj_path: None,
+            mmproj_bytes: 0,
+            draft_path: None,
+            draft_bytes: 0,
             source_repo: None,
         };
         let preset = LoadPreset {
@@ -273,8 +299,17 @@ mod tests {
                 split_index: Some(0),
                 full_attention_interval: None,
                 kv_heads_per_layer: None,
+                sliding_window: None,
+                sliding_window_pattern: None,
+                kv_lora_rank: None,
+                rope_dimension_count: None,
+                tensor_summary: None,
+                tensors: Vec::new(),
             }),
             mmproj_path: None,
+            mmproj_bytes: 0,
+            draft_path: None,
+            draft_bytes: 0,
             source_repo: None,
         };
 

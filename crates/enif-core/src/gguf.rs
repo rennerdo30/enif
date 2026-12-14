@@ -71,28 +71,178 @@ pub struct GgufMetadata {
     /// Per-layer KV head counts when the model stores them as an array (0 = no KV cache).
     #[serde(default)]
     pub kv_heads_per_layer: Option<Vec<u32>>,
+    /// Sliding-window attention size (tokens) for the layers that use it.
+    #[serde(default)]
+    pub sliding_window: Option<u32>,
+    #[serde(default)]
+    pub sliding_window_pattern: Option<SlidingPattern>,
+    /// Multi-head latent attention: compressed KV rank (DeepSeek, GLM and similar).
+    #[serde(default)]
+    pub kv_lora_rank: Option<u32>,
+    #[serde(default)]
+    pub rope_dimension_count: Option<u32>,
+    /// Sizes derived from the tensor table.
+    #[serde(default)]
+    pub tensor_summary: Option<TensorSummary>,
+    /// Every tensor's name and size (not sent to clients; used for `--override-tensor` planning).
+    #[serde(skip)]
+    pub tensors: Vec<TensorInfo>,
+}
+
+/// Which layers use sliding-window attention.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlidingPattern {
+    /// Every N-th layer is global; the others use the window.
+    Period(u32),
+    /// One flag per layer: `true` = sliding window.
+    PerLayer(Vec<bool>),
+}
+
+/// One tensor of the model file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TensorInfo {
+    pub name: String,
+    pub bytes: u64,
+    pub elements: u64,
+}
+
+/// Bytes per transformer block, split into routed experts and the rest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayerBytes {
+    pub dense: u64,
+    pub experts: u64,
+}
+
+/// Totals from the tensor table.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TensorSummary {
+    /// The table covers the whole model (single-file GGUF); split files list only their part.
+    pub complete: bool,
+    pub total_bytes: u64,
+    pub elements: u64,
+    /// Input token embeddings, which llama.cpp keeps in host memory.
+    pub token_embd_bytes: u64,
+    /// Indexed by block number.
+    pub layers: Vec<LayerBytes>,
+}
+
+impl TensorSummary {
+    fn from_tensors(tensors: &[TensorInfo], split_count: Option<u32>) -> Option<Self> {
+        if tensors.is_empty() {
+            return None;
+        }
+        let mut summary = Self {
+            complete: split_count.is_none_or(|n| n <= 1),
+            ..Self::default()
+        };
+        for t in tensors {
+            summary.total_bytes += t.bytes;
+            summary.elements += t.elements;
+            if t.name == "token_embd.weight" {
+                summary.token_embd_bytes += t.bytes;
+            }
+            if let Some(layer) = block_index(&t.name) {
+                if summary.layers.len() <= layer {
+                    summary.layers.resize(layer + 1, LayerBytes::default());
+                }
+                let entry = &mut summary.layers[layer];
+                if t.name.contains("_exps") {
+                    entry.experts += t.bytes;
+                } else {
+                    entry.dense += t.bytes;
+                }
+            }
+        }
+        Some(summary)
+    }
+}
+
+/// `blk.12.ffn_up_exps.weight` → 12.
+fn block_index(name: &str) -> Option<usize> {
+    name.strip_prefix("blk.")?.split('.').next()?.parse().ok()
+}
+
+/// KV cache shape of one layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvLayer {
+    /// KV heads (0 = recurrent or linear-attention layer without a KV cache).
+    pub heads: u32,
+    /// The layer attends only to the last `sliding_window` tokens.
+    pub sliding: bool,
 }
 
 impl GgufMetadata {
+    /// Per-layer KV cache shape: hybrid models skip their recurrent layers, and sliding-window
+    /// layers are marked so their cache can be capped at the window.
+    pub fn kv_layers(&self) -> Vec<KvLayer> {
+        let layers = self.block_count.unwrap_or(DEFAULT_LAYERS) as usize;
+        let heads = self.attention_head_count.unwrap_or(DEFAULT_HEADS).max(1);
+        let kv_heads = self.attention_head_count_kv.unwrap_or(heads).max(1);
+        let per_layer_heads: Vec<u32> =
+            match self.kv_heads_per_layer.as_ref().filter(|v| !v.is_empty()) {
+                Some(per_layer) => per_layer.clone(),
+                None => (0..layers)
+                    .map(|il| match self.full_attention_interval {
+                        Some(n) if n > 1 => {
+                            if (il + 1) % n as usize == 0 {
+                                kv_heads
+                            } else {
+                                0
+                            }
+                        }
+                        _ => kv_heads,
+                    })
+                    .collect(),
+            };
+        let pattern = self
+            .sliding_window
+            .and(self.sliding_window_pattern.clone().or_else(|| {
+                // Architectures whose GGUFs carry the window but not the layer pattern.
+                let arch = self
+                    .architecture
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if arch.starts_with("gemma3") || arch.starts_with("gemma4") {
+                    Some(SlidingPattern::Period(GEMMA3_GLOBAL_EVERY))
+                } else if arch == "gemma2" {
+                    Some(SlidingPattern::Period(GEMMA2_GLOBAL_EVERY))
+                } else if arch == "cohere2" {
+                    Some(SlidingPattern::Period(COHERE2_GLOBAL_EVERY))
+                } else {
+                    None
+                }
+            }));
+        per_layer_heads
+            .iter()
+            .enumerate()
+            .map(|(il, &heads)| KvLayer {
+                heads,
+                sliding: match &pattern {
+                    Some(SlidingPattern::PerLayer(flags)) => {
+                        flags.get(il).copied().unwrap_or(false)
+                    }
+                    Some(SlidingPattern::Period(n)) if *n > 1 => (il + 1) % *n as usize != 0,
+                    _ => false,
+                },
+            })
+            .collect()
+    }
+
     /// Sum of KV heads over all layers that keep a KV cache.
     pub fn kv_head_layers(&self) -> u64 {
-        if let Some(per_layer) = self.kv_heads_per_layer.as_ref().filter(|v| !v.is_empty()) {
-            return per_layer.iter().map(|h| u64::from(*h)).sum();
-        }
-        let layers = u64::from(self.block_count.unwrap_or(DEFAULT_LAYERS));
-        let heads = self.attention_head_count.unwrap_or(DEFAULT_HEADS).max(1);
-        let kv_heads = u64::from(self.attention_head_count_kv.unwrap_or(heads).max(1));
-        let attention_layers = match self.full_attention_interval {
-            Some(interval) if interval > 1 => (layers / u64::from(interval)).max(1),
-            _ => layers,
-        };
-        attention_layers * kv_heads
+        self.kv_layers().iter().map(|l| u64::from(l.heads)).sum()
     }
 }
 
 /// Fallbacks when a GGUF header lacks layer or head counts.
 const DEFAULT_LAYERS: u32 = 32;
 const DEFAULT_HEADS: u32 = 32;
+/// Sliding-window layouts (one global layer every N) of architectures that do not store them.
+const GEMMA3_GLOBAL_EVERY: u32 = 6;
+const GEMMA2_GLOBAL_EVERY: u32 = 2;
+const COHERE2_GLOBAL_EVERY: u32 = 4;
 
 impl GgufMetadata {
     /// Returns true when the GGUF header advertises a Mixture-of-Experts architecture (`expert_count > 1`).
@@ -228,6 +378,9 @@ pub fn parse_gguf_reader<R: Read>(reader: &mut R) -> Result<GgufMetadata, GgufEr
         }
     }
 
+    // The tensor table follows the key/value section; a damaged table only loses the sizes.
+    let tensors = read_tensor_infos(reader, tensor_count).unwrap_or_default();
+
     let architecture = kv
         .get("general.architecture")
         .and_then(ScalarValue::as_str)
@@ -273,6 +426,17 @@ pub fn parse_gguf_reader<R: Read>(reader: &mut R) -> Result<GgufMetadata, GgufEr
         })
         .or(attention_head_count);
     let full_attention_interval = arch_get("full_attention_interval").and_then(ScalarValue::as_u32);
+    let sliding_window = arch_get("attention.sliding_window").and_then(ScalarValue::as_u32);
+    // Either a period (every N-th layer is global) or one flag per layer (1 = sliding window).
+    let sliding_window_pattern = match arch_get("attention.sliding_window_pattern") {
+        Some(ScalarValue::UIntArray(flags)) => Some(SlidingPattern::PerLayer(
+            flags.iter().map(|f| *f != 0).collect(),
+        )),
+        Some(v) => v.as_u32().map(SlidingPattern::Period),
+        None => None,
+    };
+    let kv_lora_rank = arch_get("attention.kv_lora_rank").and_then(ScalarValue::as_u32);
+    let rope_dimension_count = arch_get("rope.dimension_count").and_then(ScalarValue::as_u32);
     let feed_forward_length = arch_get("feed_forward_length").and_then(ScalarValue::as_u32);
     let attention_key_length = arch_get("attention.key_length").and_then(ScalarValue::as_u32);
     let attention_value_length = arch_get("attention.value_length").and_then(ScalarValue::as_u32);
@@ -294,9 +458,19 @@ pub fn parse_gguf_reader<R: Read>(reader: &mut R) -> Result<GgufMetadata, GgufEr
             })
         });
 
+    let tensor_summary = TensorSummary::from_tensors(
+        &tensors,
+        kv.get("split.count").and_then(ScalarValue::as_u32),
+    );
     let parameter_count = kv
         .get("general.parameter_count")
         .and_then(ScalarValue::as_u64)
+        .or_else(|| {
+            tensor_summary
+                .as_ref()
+                .filter(|t| t.complete)
+                .map(|t| t.elements)
+        })
         .or_else(|| {
             estimate_parameter_count(
                 block_count,
@@ -360,6 +534,12 @@ pub fn parse_gguf_reader<R: Read>(reader: &mut R) -> Result<GgufMetadata, GgufEr
         split_index,
         full_attention_interval,
         kv_heads_per_layer,
+        sliding_window,
+        sliding_window_pattern,
+        kv_lora_rank,
+        rope_dimension_count,
+        tensor_summary,
+        tensors,
     })
 }
 
@@ -384,6 +564,10 @@ fn is_interesting_key(key: &str) -> bool {
         || key.ends_with(".vocab_size")
         || key.ends_with(".pooling_type")
         || key.ends_with(".full_attention_interval")
+        || key.ends_with(".attention.sliding_window")
+        || key.ends_with(".attention.sliding_window_pattern")
+        || key.ends_with(".attention.kv_lora_rank")
+        || key.ends_with(".rope.dimension_count")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -474,7 +658,7 @@ fn skip_gguf_string<R: Read>(r: &mut R) -> Result<(), GgufError> {
 
 /// Integer element types (u8–i32, u64, i64).
 fn is_integer_type(value_type: u32) -> bool {
-    matches!(value_type, 0..=5 | 10 | 11)
+    matches!(value_type, 0..=5 | 7 | 10 | 11)
 }
 
 fn fixed_type_width(value_type: u32) -> Option<u64> {
@@ -485,6 +669,77 @@ fn fixed_type_width(value_type: u32) -> Option<u64> {
         10..=12 => Some(8),   // u64, i64, f64
         _ => None,
     }
+}
+
+/// Largest tensor table read (guards against corrupt headers).
+const MAX_TENSORS: u64 = 200_000;
+const MAX_TENSOR_DIMS: u32 = 8;
+
+/// `(bytes per block, elements per block)` of ggml tensor types.
+fn ggml_type_size(ty: u32) -> Option<(u64, u64)> {
+    Some(match ty {
+        0 => (4, 1),      // F32
+        1 => (2, 1),      // F16
+        2 => (18, 32),    // Q4_0
+        3 => (20, 32),    // Q4_1
+        6 => (22, 32),    // Q5_0
+        7 => (24, 32),    // Q5_1
+        8 => (34, 32),    // Q8_0
+        9 => (36, 32),    // Q8_1
+        10 => (84, 256),  // Q2_K
+        11 => (110, 256), // Q3_K
+        12 => (144, 256), // Q4_K
+        13 => (176, 256), // Q5_K
+        14 => (210, 256), // Q6_K
+        15 => (292, 256), // Q8_K
+        16 => (66, 256),  // IQ2_XXS
+        17 => (74, 256),  // IQ2_XS
+        18 => (98, 256),  // IQ3_XXS
+        19 => (50, 256),  // IQ1_S
+        20 => (18, 32),   // IQ4_NL
+        21 => (110, 256), // IQ3_S
+        22 => (82, 256),  // IQ2_S
+        23 => (136, 256), // IQ4_XS
+        24 => (1, 1),     // I8
+        25 => (2, 1),     // I16
+        26 => (4, 1),     // I32
+        27 => (8, 1),     // I64
+        28 => (8, 1),     // F64
+        29 => (56, 256),  // IQ1_M
+        30 => (2, 1),     // BF16
+        34 => (54, 256),  // TQ1_0
+        35 => (66, 256),  // TQ2_0
+        39 => (17, 32),   // MXFP4
+        _ => return None,
+    })
+}
+
+fn read_tensor_infos<R: Read>(r: &mut R, count: u64) -> Result<Vec<TensorInfo>, GgufError> {
+    let count = count.min(MAX_TENSORS);
+    let mut out = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let name = read_gguf_string(r)?;
+        let n_dims = read_u32(r)?;
+        if n_dims > MAX_TENSOR_DIMS {
+            return Err(GgufError::UnknownValueType(n_dims));
+        }
+        let mut elements: u64 = 1;
+        for _ in 0..n_dims {
+            elements = elements.saturating_mul(read_u64(r)?);
+        }
+        let ty = read_u32(r)?;
+        let _offset = read_u64(r)?;
+        // Unknown (newer) types still count their elements; their size stays unknown (0).
+        let bytes = ggml_type_size(ty).map_or(0, |(block_bytes, block_elems)| {
+            elements.div_ceil(block_elems).saturating_mul(block_bytes)
+        });
+        out.push(TensorInfo {
+            name,
+            bytes,
+            elements,
+        });
+    }
+    Ok(out)
 }
 
 fn read_gguf_value<R: Read>(r: &mut R, value_type: u32) -> Result<ScalarValue, GgufError> {
@@ -507,6 +762,7 @@ fn read_gguf_value<R: Read>(r: &mut R, value_type: u32) -> Result<ScalarValue, G
                     match read_gguf_value(r, elem_type)? {
                         ScalarValue::UInt(v) => values.push(v),
                         ScalarValue::Int(v) => values.push(u64::try_from(v).unwrap_or(0)),
+                        ScalarValue::Bool(b) => values.push(u64::from(b)),
                         _ => values.push(0),
                     }
                 }
@@ -754,6 +1010,41 @@ mod tests {
             params > 30_000_000_000 && params < 40_000_000_000,
             "params={params}"
         );
+    }
+
+    #[test]
+    fn tensor_table_gives_exact_sizes_and_parameter_count() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&3u64.to_le_bytes()); // tensors
+        buf.extend_from_slice(&1u64.to_le_bytes()); // kv
+        write_str(&mut buf, "general.architecture");
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        write_str(&mut buf, "nemotron_h_moe");
+        let mut tensor = |name: &str, dims: &[u64], ty: u32| {
+            write_str(&mut buf, name);
+            buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for d in dims {
+                buf.extend_from_slice(&d.to_le_bytes());
+            }
+            buf.extend_from_slice(&ty.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+        };
+        tensor("token_embd.weight", &[4096, 1000], 8); // Q8_0: 34 bytes per 32
+        tensor("blk.0.ffn_up_exps.weight", &[256, 512, 8], 1); // F16
+        tensor("blk.0.attn_q.weight", &[4096, 4096], 0); // F32
+        let meta = parse_gguf_reader(&mut Cursor::new(buf)).expect("gguf with tensors");
+        let summary = meta.tensor_summary.as_ref().expect("summary");
+        assert!(summary.complete);
+        assert_eq!(summary.token_embd_bytes, 4096 * 1000 / 32 * 34);
+        assert_eq!(summary.layers[0].experts, 256 * 512 * 8 * 2);
+        assert_eq!(summary.layers[0].dense, 4096 * 4096 * 4);
+        assert_eq!(
+            meta.parameter_count,
+            Some(4096 * 1000 + 256 * 512 * 8 + 4096 * 4096)
+        );
+        assert_eq!(meta.tensors.len(), 3);
     }
 
     #[test]

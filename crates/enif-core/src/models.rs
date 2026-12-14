@@ -38,6 +38,14 @@ pub struct LocalModel {
     pub mmproj_path: Option<PathBuf>,
     /// Optional Hugging Face `org/repo` derived from folder layout.
     pub source_repo: Option<String>,
+    /// Size of `mmproj_path` in bytes (0 without a projector).
+    #[serde(default)]
+    pub mmproj_bytes: u64,
+    /// Multi-token-prediction draft model (`mtp-*.gguf` next to the model or in an `MTP/` folder).
+    #[serde(default)]
+    pub draft_path: Option<PathBuf>,
+    #[serde(default)]
+    pub draft_bytes: u64,
 }
 
 impl LocalModel {
@@ -99,17 +107,67 @@ pub fn is_auxiliary_gguf_filename(file_name: &str) -> bool {
     let stem = lower.strip_suffix(".gguf").unwrap_or(&lower);
     lower.contains("mmproj")
         || lower.contains("imatrix")
-        || stem == "mtp"
+        || is_mtp_filename(file_name)
+        || stem.starts_with("vocab-")
+        || stem.starts_with("vocab_")
+        || stem.ends_with("-vocab")
+        || stem.ends_with("_vocab")
+}
+
+/// `mtp-*.gguf` style draft files (multi-token prediction heads for speculative decoding).
+pub fn is_mtp_filename(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".gguf").unwrap_or(&lower);
+    stem == "mtp"
         || stem.starts_with("mtp-")
         || stem.starts_with("mtp_")
         || stem.ends_with("-mtp")
         || stem.ends_with("_mtp")
         || stem.contains("-mtp-")
         || stem.contains("_mtp_")
-        || stem.starts_with("vocab-")
-        || stem.starts_with("vocab_")
-        || stem.ends_with("-vocab")
-        || stem.ends_with("_vocab")
+}
+
+/// Folder name that holds draft models next to a model (`MTP/`).
+const DRAFT_DIR: &str = "mtp";
+
+/// The auxiliary file for a model in `dir`: the same folder, then (for drafts) an `MTP/` child,
+/// then each parent folder up to the scan root (repositories often keep projectors at their root
+/// and quantizations in subfolders).
+fn find_aux(
+    map: &BTreeMap<PathBuf, PathBuf>,
+    dir: &Path,
+    root: &Path,
+    child: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(found) = map.get(dir) {
+        return Some(found.clone());
+    }
+    if let Some(child) = child
+        && let Some((_, found)) = map.iter().find(|(d, _)| {
+            d.parent() == Some(dir)
+                && d.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(child))
+        })
+    {
+        return Some(found.clone());
+    }
+    let mut current = dir;
+    while current != root {
+        current = current.parent()?;
+        if !current.starts_with(root) {
+            return None;
+        }
+        if let Some(found) = map.get(current) {
+            return Some(found.clone());
+        }
+    }
+    None
+}
+
+fn file_len(path: Option<&PathBuf>) -> u64 {
+    path.and_then(|p| std::fs::metadata(p).ok())
+        .map_or(0, |m| m.len())
 }
 
 /// Scans one or more directories recursively for `.gguf` models, grouping multi-part shards
@@ -117,6 +175,7 @@ pub fn is_auxiliary_gguf_filename(file_name: &str) -> bool {
 pub fn scan_model_directories(dirs: &[PathBuf]) -> Vec<LocalModel> {
     let mut gguf_files: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut mmproj_by_dir: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+    let mut draft_by_dir: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
 
     for root in dirs {
         if !root.exists() {
@@ -147,6 +206,12 @@ pub fn scan_model_directories(dirs: &[PathBuf]) -> Vec<LocalModel> {
             if file_name.contains("mmproj") {
                 if let Some(parent) = path.parent() {
                     mmproj_by_dir.insert(parent.to_path_buf(), path);
+                }
+                continue;
+            }
+            if is_mtp_filename(&file_name) {
+                if let Some(parent) = path.parent() {
+                    draft_by_dir.insert(parent.to_path_buf(), path);
                 }
                 continue;
             }
@@ -208,7 +273,8 @@ pub fn scan_model_directories(dirs: &[PathBuf]) -> Vec<LocalModel> {
             .filter(|n| !n.trim().is_empty())
             .unwrap_or_else(|| base_stem.clone());
 
-        let mmproj_path = mmproj_by_dir.get(&parent).cloned();
+        let mmproj_path = find_aux(&mmproj_by_dir, &parent, &root, None);
+        let draft_path = find_aux(&draft_by_dir, &parent, &root, Some(DRAFT_DIR));
 
         models.push(LocalModel {
             id,
@@ -219,7 +285,10 @@ pub fn scan_model_directories(dirs: &[PathBuf]) -> Vec<LocalModel> {
             modified_at,
             quant,
             metadata,
+            mmproj_bytes: file_len(mmproj_path.as_ref()),
+            draft_bytes: file_len(draft_path.as_ref()),
             mmproj_path,
+            draft_path,
             source_repo,
         });
     }
@@ -289,6 +358,9 @@ pub fn import_local_gguf(
         quant,
         metadata,
         mmproj_path: None,
+        mmproj_bytes: 0,
+        draft_path: None,
+        draft_bytes: 0,
         source_repo: None,
     })
 }
@@ -405,5 +477,39 @@ mod tests {
             Some("bartowski/Demo-7B-GGUF")
         );
         assert!(models[0].mmproj_path.is_some());
+        assert_eq!(models[0].mmproj_bytes, 4);
+        assert!(
+            models[0].draft_path.is_some(),
+            "mtp file next to the model is the draft"
+        );
+    }
+
+    #[test]
+    fn finds_projectors_in_parent_folders_and_drafts_in_mtp_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("unsloth").join("Qwen4-35B-A3B-GGUF");
+        let quant = repo.join("UD-Q8_K_XL");
+        std::fs::create_dir_all(quant.join("MTP")).unwrap();
+        std::fs::write(repo.join("mmproj-F16.gguf"), b"projector").unwrap();
+        std::fs::write(quant.join("Qwen4-35B-A3B-UD-Q8_K_XL.gguf"), b"weights").unwrap();
+        std::fs::write(quant.join("MTP").join("mtp-Qwen4-35B-A3B.gguf"), b"draft").unwrap();
+        // A projector outside the scan root must not be picked up.
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(other.path().join("mmproj-other.gguf"), b"x").unwrap();
+
+        let models = scan_model_directories(&[tmp.path().to_path_buf()]);
+        assert_eq!(models.len(), 1);
+        assert_eq!(
+            models[0].mmproj_path.as_deref(),
+            Some(repo.join("mmproj-F16.gguf").as_path())
+        );
+        assert_eq!(models[0].mmproj_bytes, 9);
+        assert!(
+            models[0]
+                .draft_path
+                .as_ref()
+                .is_some_and(|p| p.ends_with("mtp-Qwen4-35B-A3B.gguf"))
+        );
+        assert_eq!(models[0].draft_bytes, 5);
     }
 }

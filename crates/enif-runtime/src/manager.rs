@@ -19,6 +19,31 @@ use crate::backend::{InferenceBackend, LlamaServerBackend};
 use crate::installer::{RuntimeBinary, discover_runtime};
 
 const MAX_SLOT_LOGS: usize = 80;
+/// Headroom added to a learned (measured) VRAM size: allocations grow a little under load.
+const LEARNED_VRAM_MARGIN_PERCENT: u64 = 5;
+const PERCENT: u64 = 100;
+/// A new measurement replaces the stored one when it differs by more than this share.
+const LEARNED_VRAM_UPDATE_PERCENT: u64 = 2;
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+/// Measured GPU memory of earlier loads, keyed by model, backend and preset.
+#[derive(Default)]
+struct LearnedVram {
+    sizes: HashMap<String, u64>,
+    path: Option<PathBuf>,
+}
+
+/// Stable key for a model loaded with a preset on a backend.
+fn learned_key(model_id: &str, backend: BackendPreference, preset: &LoadPreset) -> String {
+    let json = serde_json::to_string(preset).unwrap_or_default();
+    let mut hash = FNV_OFFSET;
+    for byte in json.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    format!("{model_id}|{}|{hash:016x}", backend.short_name())
+}
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -100,6 +125,7 @@ struct ManagedSlot {
 pub struct RuntimeManager {
     slots: Arc<RwLock<HashMap<String, ManagedSlot>>>,
     http: reqwest::Client,
+    learned: Arc<Mutex<LearnedVram>>,
 }
 
 impl Default for RuntimeManager {
@@ -118,6 +144,7 @@ impl RuntimeManager {
         Self {
             slots: Arc::new(RwLock::new(HashMap::new())),
             http,
+            learned: Arc::default(),
         }
     }
 
@@ -168,6 +195,56 @@ impl RuntimeManager {
             .map(|s| s.info.model_id.clone())
     }
 
+    /// Loads remembered VRAM sizes from `path` and saves new measurements there.
+    pub fn set_learned_vram_store(&self, path: PathBuf) {
+        let sizes = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<HashMap<String, u64>>(&bytes).ok())
+            .unwrap_or_default();
+        if let Ok(mut learned) = self.learned.lock() {
+            learned.sizes = sizes;
+            learned.path = Some(path);
+        }
+    }
+
+    /// GPU memory a model needed the last time it ran with this preset, plus headroom.
+    pub fn learned_vram(
+        &self,
+        model_id: &str,
+        backend: BackendPreference,
+        preset: &LoadPreset,
+    ) -> Option<u64> {
+        let key = learned_key(model_id, backend, preset);
+        let bytes = self.learned.lock().ok()?.sizes.get(&key).copied()?;
+        Some(bytes + bytes * LEARNED_VRAM_MARGIN_PERCENT / PERCENT)
+    }
+
+    /// Remembers measured sizes of ready slots (persisted when a store path is set).
+    fn learn_vram(&self, slots: &[(String, BackendPreference, LoadPreset, u64)]) {
+        let Ok(mut learned) = self.learned.lock() else {
+            return;
+        };
+        let mut changed = false;
+        for (model_id, backend, preset, bytes) in slots {
+            let key = learned_key(model_id, *backend, preset);
+            let old = learned.sizes.get(&key).copied().unwrap_or(0);
+            if old.abs_diff(*bytes) * PERCENT > old.max(1) * LEARNED_VRAM_UPDATE_PERCENT {
+                learned.sizes.insert(key, *bytes);
+                changed = true;
+            }
+        }
+        if changed
+            && let Some(path) = learned.path.clone()
+            && let Ok(json) = serde_json::to_vec_pretty(&learned.sizes)
+            && let Err(err) = std::fs::write(&path, json)
+        {
+            tracing::warn!(
+                "Cannot save learned VRAM sizes to {}: {err}",
+                path.display()
+            );
+        }
+    }
+
     /// Process ids of running model slots.
     pub async fn slot_pids(&self) -> Vec<u32> {
         self.slots
@@ -180,10 +257,25 @@ impl RuntimeManager {
 
     /// Stores measured GPU memory per process id (slots without a reading are cleared).
     pub async fn set_measured_vram(&self, usage: &std::collections::HashMap<u32, u64>) {
-        let mut guard = self.slots.write().await;
-        for slot in guard.values_mut() {
-            slot.info.measured_vram_bytes = slot.info.pid.and_then(|pid| usage.get(&pid).copied());
+        let mut ready = Vec::new();
+        {
+            let mut guard = self.slots.write().await;
+            for slot in guard.values_mut() {
+                slot.info.measured_vram_bytes =
+                    slot.info.pid.and_then(|pid| usage.get(&pid).copied());
+                if slot.info.status == SlotStatus::Ready
+                    && let Some(bytes) = slot.info.measured_vram_bytes.filter(|b| *b > 0)
+                {
+                    ready.push((
+                        slot.info.model_id.clone(),
+                        slot.info.backend,
+                        slot.info.preset.clone(),
+                        bytes,
+                    ));
+                }
+            }
         }
+        self.learn_vram(&ready);
     }
 
     pub async fn touch_slot(&self, model_id: &str) {
@@ -209,7 +301,13 @@ impl RuntimeManager {
 
         // Capacity (slot count, VRAM budget, eviction) is enforced by `Scheduler` before this is called.
         let runtime = discover_runtime(config, hw).ok_or(RuntimeError::RuntimeNotInstalled)?;
-        let backend_impl = LlamaServerBackend::new(runtime.backend);
+        let gpu_free: Vec<u64> = hw
+            .gpus
+            .iter()
+            .filter(|g| !g.is_integrated)
+            .map(|g| g.vram_free_bytes)
+            .collect();
+        let backend_impl = LlamaServerBackend::new(runtime.backend).with_gpus(gpu_free);
 
         let port = allocate_loopback_port()?;
         let spec = backend_impl.build_launch_spec(
@@ -277,13 +375,16 @@ impl RuntimeManager {
             });
         }
 
-        let (estimated_vram_bytes, vram_breakdown) = slot_vram_plan(
+        let (planned_vram_bytes, vram_breakdown) = slot_vram_plan(
             model,
             &preset,
             spec.moe_plan.as_ref(),
             hw.available_vram_bytes(),
             hw.ram_available_bytes,
         );
+        let estimated_vram_bytes = self
+            .learned_vram(&model.id, runtime.backend, &preset)
+            .unwrap_or(planned_vram_bytes);
 
         let now = Utc::now();
         let info = LoadedSlotInfo {
@@ -439,7 +540,8 @@ fn slot_vram_plan(
     );
     let total = moe_plan
         .filter(|p| p.action.is_offloading())
-        .map_or(estimate.total_required_bytes, |p| p.estimated_vram_bytes);
+        .map_or(estimate.total_required_bytes, |p| p.estimated_vram_bytes)
+        .saturating_add(model.mmproj_bytes);
     let fixed = estimate
         .kv_cache_bytes
         .saturating_add(estimate.compute_overhead_bytes);

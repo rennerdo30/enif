@@ -4,6 +4,135 @@ use crate::config::{BackendPreference, LoadPreset, MoeDirectIoMode, MoeOffloadMo
 use crate::gguf::GgufMetadata;
 
 const MIB: u64 = 1024 * 1024;
+/// Rough recurrent (SSM / linear attention) state per slot and layer, in bytes per embedding
+/// dimension (convolution and state matrices in f32).
+const RECURRENT_STATE_BYTES_PER_DIM: f64 = 64.0;
+
+/// `--override-tensor` buffer that keeps tensors in host memory.
+const CPU_BUFFER: &str = "cpu";
+
+/// `pattern=buffer` rules of `-ot` / `--override-tensor` arguments.
+fn override_rules(extra_args: &[String]) -> Vec<(String, String)> {
+    let mut values = Vec::new();
+    let mut iter = extra_args.iter();
+    while let Some(arg) = iter.next() {
+        if let Some(v) = arg
+            .strip_prefix("--override-tensor=")
+            .or_else(|| arg.strip_prefix("-ot="))
+        {
+            values.push(v.to_string());
+        } else if (arg == "-ot" || arg == "--override-tensor")
+            && let Some(v) = iter.next()
+        {
+            values.push(v.clone());
+        }
+    }
+    values
+        .iter()
+        .flat_map(|v| v.split(','))
+        .filter_map(|rule| {
+            let (pattern, buffer) = rule.rsplit_once('=')?;
+            Some((
+                pattern.trim().to_string(),
+                buffer.trim().to_ascii_lowercase(),
+            ))
+        })
+        .collect()
+}
+
+/// Bytes of tensors the preset pins to host memory with `--override-tensor …=CPU`.
+pub fn cpu_pinned_bytes(metadata: Option<&GgufMetadata>, preset: &LoadPreset) -> u64 {
+    let Some(meta) = metadata.filter(|m| !m.tensors.is_empty()) else {
+        return 0;
+    };
+    let patterns: Vec<regex::Regex> = override_rules(&preset.extra_args)
+        .into_iter()
+        .filter(|(_, buffer)| buffer == CPU_BUFFER)
+        .filter_map(|(p, _)| regex::Regex::new(&p).ok())
+        .collect();
+    if patterns.is_empty() {
+        return 0;
+    }
+    meta.tensors
+        .iter()
+        .filter(|t| patterns.iter().any(|p| p.is_match(&t.name)))
+        .map(|t| t.bytes)
+        .sum()
+}
+
+/// Model weights llama.cpp puts in GPU memory: the tensor table (exact) minus the input token
+/// embeddings (always kept in host memory) and tensors pinned to the CPU by `--override-tensor`.
+/// Falls back to the file size when the tensor table is incomplete (split GGUF files).
+pub fn gpu_weight_bytes(
+    file_bytes: u64,
+    metadata: Option<&GgufMetadata>,
+    preset: &LoadPreset,
+) -> u64 {
+    match metadata
+        .and_then(|m| m.tensor_summary.as_ref())
+        .filter(|t| t.complete && t.total_bytes > 0)
+    {
+        Some(summary) => summary
+            .total_bytes
+            .saturating_sub(summary.token_embd_bytes)
+            .saturating_sub(cpu_pinned_bytes(metadata, preset)),
+        None => file_bytes.saturating_sub(cpu_pinned_bytes(metadata, preset)),
+    }
+}
+
+/// Layers per GPU for `--tensor-split` when `-ncmoe` keeps the experts of the first
+/// `cpu_moe_layers` layers in host memory: those layers are light on the GPU, so an even split
+/// would leave the first GPU underused. Layers are assigned in order, balancing their real GPU
+/// bytes against each GPU's free memory. `None` without per-layer sizes or with a single GPU.
+pub fn moe_layer_split(
+    metadata: Option<&GgufMetadata>,
+    cpu_moe_layers: u32,
+    gpu_free_bytes: &[u64],
+) -> Option<Vec<u32>> {
+    let summary = metadata?
+        .tensor_summary
+        .as_ref()
+        .filter(|t| t.complete && !t.layers.is_empty())?;
+    let free_total: u64 = gpu_free_bytes.iter().sum();
+    if gpu_free_bytes.len() < 2 || free_total == 0 {
+        return None;
+    }
+    let layer_bytes: Vec<u64> = summary
+        .layers
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            l.dense
+                + if (i as u32) < cpu_moe_layers {
+                    0
+                } else {
+                    l.experts
+                }
+        })
+        .collect();
+    let total: u64 = layer_bytes.iter().sum();
+    let mut counts = vec![0u32; gpu_free_bytes.len()];
+    let (mut gpu, mut used, mut share) = (0usize, 0u64, gpu_free_bytes[0]);
+    for bytes in layer_bytes {
+        // Move on once this GPU's share of the total (by free memory) is filled.
+        while gpu + 1 < counts.len()
+            && (used + bytes / 2) as f64 > total as f64 * share as f64 / free_total as f64
+        {
+            gpu += 1;
+            share += gpu_free_bytes[gpu];
+        }
+        counts[gpu] += 1;
+        used += bytes;
+    }
+    Some(counts)
+}
+
+/// Exact routed-expert bytes from the tensor table, if available.
+fn expert_bytes(metadata: Option<&GgufMetadata>) -> Option<u64> {
+    let summary = metadata?.tensor_summary.as_ref().filter(|t| t.complete)?;
+    let experts: u64 = summary.layers.iter().map(|l| l.experts).sum();
+    (experts > 0).then_some(experts)
+}
 const CACHE_GRANULARITY_MIB: u64 = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,15 +262,38 @@ fn compute_kv_and_overhead(
         let v_dim = meta.attention_value_length.unwrap_or(k_dim).max(32);
         let k_bpe = preset.kv_cache_k.bytes_per_element();
         let v_bpe = preset.kv_cache_v.bytes_per_element();
-        // Only layers with attention keep a KV cache (hybrid models skip their recurrent layers).
-        let per_token =
-            meta.kv_head_layers() as f64 * (f64::from(k_dim) * k_bpe + f64::from(v_dim) * v_bpe);
-        let kv_bytes = ((ctx as f64) * (parallel as f64) * per_token) as u64;
-        let kv_bytes = kv_bytes.max(16 * MIB);
+        // `-c` is the total context shared by all slots (llama.cpp divides it, it does not
+        // multiply it). Sliding-window layers only keep the window per slot plus one batch.
+        let ctx_f = ctx as f64;
+        let window_tokens = meta.sliding_window.map_or(ctx_f, |w| {
+            (f64::from(w) * parallel as f64 + f64::from(preset.ubatch_size.max(1))).min(ctx_f)
+        });
+        let kv_bytes: f64 = match meta.kv_lora_rank {
+            // Multi-head latent attention caches one compressed latent (+ RoPE part) per layer.
+            Some(rank) if rank > 0 => {
+                let rope = meta.rope_dimension_count.unwrap_or(0);
+                f64::from(layers) * ctx_f * f64::from(rank + rope) * k_bpe
+            }
+            _ => meta
+                .kv_layers()
+                .iter()
+                .filter(|l| l.heads > 0)
+                .map(|l| {
+                    let tokens = if l.sliding { window_tokens } else { ctx_f };
+                    f64::from(l.heads)
+                        * (f64::from(k_dim) * k_bpe + f64::from(v_dim) * v_bpe)
+                        * tokens
+                })
+                .sum(),
+        };
+        // Recurrent layers keep a fixed state per slot, independent of the context.
+        let recurrent = meta.kv_layers().iter().filter(|l| l.heads == 0).count() as f64;
+        let state = recurrent * parallel as f64 * f64::from(embed) * RECURRENT_STATE_BYTES_PER_DIM;
+        let kv_bytes = ((kv_bytes + state) as u64).max(16 * MIB);
         (Some(layers), kv_bytes)
     } else {
         // Pre-download fallback when only file size is known (~12% of weights at 8K ctx, scaled linearly).
-        let scale = (ctx as f64 / 8192.0) * (parallel as f64);
+        let scale = ctx as f64 / 8192.0;
         let kv_factor =
             (preset.kv_cache_k.bytes_per_element() + preset.kv_cache_v.bytes_per_element()) / 4.0;
         let est = ((weights_bytes as f64) * 0.12 * scale * kv_factor) as u64;
@@ -164,11 +316,14 @@ pub fn resolve_moe_plan(
     available_ram_bytes: u64,
     backend: BackendPreference,
 ) -> MoePlan {
+    let weights_bytes = gpu_weight_bytes(weights_bytes, metadata, preset);
     let (_, kv_cache_bytes, compute_overhead_bytes) =
         compute_kv_and_overhead(weights_bytes, metadata, preset);
     let is_moe = metadata.is_some_and(GgufMetadata::is_moe);
     let moe_frac = metadata.map_or(0.0, GgufMetadata::estimated_moe_weight_fraction);
-    let moe_weights_bytes = ((weights_bytes as f64) * moe_frac) as u64;
+    let moe_weights_bytes = expert_bytes(metadata)
+        .unwrap_or(((weights_bytes as f64) * moe_frac) as u64)
+        .min(weights_bytes);
     let dense_weights_bytes = weights_bytes.saturating_sub(moe_weights_bytes);
     let total_required_bytes = weights_bytes
         .saturating_add(kv_cache_bytes)
@@ -341,6 +496,8 @@ pub fn estimate_vram_fit(
     available_vram_bytes: u64,
     available_ram_bytes: u64,
 ) -> VramEstimate {
+    let file_bytes = weights_bytes;
+    let weights_bytes = gpu_weight_bytes(file_bytes, metadata, preset);
     let (layers, kv_cache_bytes, compute_overhead_bytes) =
         compute_kv_and_overhead(weights_bytes, metadata, preset);
     let total_required_bytes = weights_bytes
@@ -354,7 +511,7 @@ pub fn estimate_vram_fit(
     };
     let moe_plan = if metadata.is_some_and(GgufMetadata::is_moe) {
         Some(resolve_moe_plan(
-            weights_bytes,
+            file_bytes,
             metadata,
             preset,
             available_vram_bytes,
@@ -456,7 +613,123 @@ mod tests {
             split_index: Some(0),
             full_attention_interval: None,
             kv_heads_per_layer: None,
+            sliding_window: None,
+            sliding_window_pattern: None,
+            kv_lora_rank: None,
+            rope_dimension_count: None,
+            tensor_summary: None,
+            tensors: Vec::new(),
         }
+    }
+
+    fn kv_only(meta: &GgufMetadata, preset: &LoadPreset) -> u64 {
+        compute_kv_and_overhead(0, Some(meta), preset).1
+    }
+
+    #[test]
+    fn kv_cache_follows_the_real_attention_layout() {
+        let mut preset = LoadPreset {
+            context_length: 131_072,
+            ..LoadPreset::default()
+        };
+        let dense = synthetic_moe_meta(40, 128);
+        let full = kv_only(&dense, &preset);
+
+        // The context is shared by all slots: more slots must not multiply the cache.
+        preset.parallel_slots = 4;
+        assert_eq!(kv_only(&dense, &preset) / (16 * MIB), full / (16 * MIB));
+        preset.parallel_slots = 1;
+
+        // Hybrid: one attention layer in four.
+        let mut hybrid = dense.clone();
+        hybrid.full_attention_interval = Some(4);
+        let h = kv_only(&hybrid, &preset);
+        assert!(h < full / 3 && h > full / 5, "hybrid {h} vs {full}");
+
+        // Gemma-style sliding window: 5 of 6 layers keep only 1024 tokens.
+        let mut swa = dense.clone();
+        swa.architecture = Some("gemma3".into());
+        swa.sliding_window = Some(1024);
+        let s = kv_only(&swa, &preset);
+        assert!(s < full / 5, "sliding window {s} vs {full}");
+
+        // MLA caches one compressed latent per layer instead of per-head keys and values.
+        let mut mla = dense.clone();
+        mla.kv_lora_rank = Some(512);
+        mla.rope_dimension_count = Some(64);
+        let m = kv_only(&mla, &preset);
+        let expected = 40.0 * 131_072.0 * 576.0 * preset.kv_cache_k.bytes_per_element();
+        assert!((m as f64 - expected).abs() / expected < 0.01, "mla {m}");
+    }
+
+    #[test]
+    fn ncmoe_split_gives_light_layers_to_the_first_gpu() {
+        let gib = 1024 * 1024 * 1024u64;
+        let mut meta = synthetic_moe_meta(12, 8);
+        meta.tensor_summary = Some(crate::gguf::TensorSummary {
+            complete: true,
+            layers: vec![
+                crate::gguf::LayerBytes {
+                    dense: gib / 2,
+                    experts: 3 * gib
+                };
+                12
+            ],
+            ..crate::gguf::TensorSummary::default()
+        });
+        // Experts of the first 6 layers stay on the CPU: 6 × 0.5 GiB + 6 × 3.5 GiB = 24 GiB.
+        let split = moe_layer_split(Some(&meta), 6, &[24 * gib, 24 * gib, 24 * gib]).unwrap();
+        assert_eq!(split.iter().sum::<u32>(), 12);
+        assert!(
+            split[0] > split[2],
+            "first GPU takes the light layers: {split:?}"
+        );
+        assert_eq!(moe_layer_split(Some(&meta), 6, &[24 * gib]), None);
+    }
+
+    #[test]
+    fn weights_exclude_host_embeddings_and_cpu_pinned_tensors() {
+        let gib = 1024 * 1024 * 1024u64;
+        let mut meta = synthetic_moe_meta(2, 8);
+        meta.tensors = vec![
+            crate::gguf::TensorInfo {
+                name: "token_embd.weight".into(),
+                bytes: gib,
+                elements: 1,
+            },
+            crate::gguf::TensorInfo {
+                name: "per_layer_token_embd.weight".into(),
+                bytes: 3 * gib,
+                elements: 1,
+            },
+            crate::gguf::TensorInfo {
+                name: "blk.0.ffn_up_exps.weight".into(),
+                bytes: 4 * gib,
+                elements: 1,
+            },
+            crate::gguf::TensorInfo {
+                name: "blk.1.attn_q.weight".into(),
+                bytes: gib,
+                elements: 1,
+            },
+        ];
+        meta.tensor_summary = Some(crate::gguf::TensorSummary {
+            complete: true,
+            total_bytes: 9 * gib,
+            elements: 4,
+            token_embd_bytes: gib,
+            layers: Vec::new(),
+        });
+        let mut preset = LoadPreset::default();
+        assert_eq!(gpu_weight_bytes(99 * gib, Some(&meta), &preset), 8 * gib);
+        preset.extra_args = vec!["-ot".into(), r"per_layer_token_embd\.weight=CPU".into()];
+        assert_eq!(gpu_weight_bytes(99 * gib, Some(&meta), &preset), 5 * gib);
+        preset.extra_args = vec![r"--override-tensor=blk\.0\..*_exps=CPU,attn_q=CUDA0".into()];
+        assert_eq!(cpu_pinned_bytes(Some(&meta), &preset), 4 * gib);
+        // Split files list only part of their tensors: fall back to the file size.
+        meta.tensor_summary.as_mut().unwrap().complete = false;
+        preset.extra_args.clear();
+        assert_eq!(gpu_weight_bytes(99 * gib, Some(&meta), &preset), 99 * gib);
     }
 
     #[test]

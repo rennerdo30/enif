@@ -273,13 +273,20 @@ impl Scheduler {
         let backend = discover_runtime(config, hw)
             .map(|r| r.backend)
             .unwrap_or(hw.recommended_backend);
-        let vram_bytes = estimate_slot_vram_bytes(
-            model,
-            &preset,
-            backend,
-            limits.vram_budget.unwrap_or_else(|| hw.total_vram_bytes()),
-            hw.ram_available_bytes,
-        );
+        // A size measured on an earlier load beats the estimate.
+        let vram_bytes = self
+            .inner
+            .runtime
+            .learned_vram(&model.id, backend, &preset)
+            .unwrap_or_else(|| {
+                estimate_slot_vram_bytes(
+                    model,
+                    &preset,
+                    backend,
+                    limits.vram_budget.unwrap_or_else(|| hw.total_vram_bytes()),
+                    hw.ram_available_bytes,
+                )
+            });
         let request = LoadRequest {
             model: model.clone(),
             preset,

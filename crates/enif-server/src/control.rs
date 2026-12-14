@@ -37,6 +37,8 @@ const VRAM_MEASURE_EVERY_TICKS: u64 = 3;
 const USAGE_FLUSH_EVERY_TICKS: u64 = 30;
 /// Directory below the data directory holding usage statistics.
 const USAGE_DIR: &str = "usage";
+/// GPU memory measured on earlier loads, reused for planning.
+const LEARNED_VRAM_FILE: &str = "vram-learned.json";
 const HF_SEARCH_LIMIT: usize = 20;
 /// Lets the HTTP response that requested a gateway restart reach the client first.
 const RESTART_DELAY: Duration = Duration::from_millis(300);
@@ -138,6 +140,9 @@ impl Controller {
         let mut state = ServerState::new(config, models, hardware, RuntimeManager::new(), auth);
         if options.persist_config {
             state.usage = UsageStore::open(enif_core::default_data_dir().join(USAGE_DIR));
+            state
+                .runtime
+                .set_learned_vram_store(enif_core::default_data_dir().join(LEARNED_VRAM_FILE));
         }
         let monitor = Arc::new(Mutex::new(monitor));
         {
