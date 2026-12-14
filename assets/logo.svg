@@ -1,15 +1,24 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Enif">
+  <!-- Enif (ε Pegasi), the bright star at the nose of Pegasus, joined to two neighbouring stars. -->
   <defs>
-    <radialGradient id="bg-glow" cx="50%" cy="50%" r="54%">
-      <stop offset="0%" stop-color="#132238"/>
-      <stop offset="100%" stop-color="#0b111c"/>
-    </radialGradient>
-    <linearGradient id="star-grad" x1="25%" y1="15%" x2="75%" y2="85%">
-      <stop offset="0%" stop-color="#ffd147"/>
-      <stop offset="100%" stop-color="#f2a911"/>
+    <linearGradient id="enif-sky" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#22305A"/>
+      <stop offset="1" stop-color="#0F1528"/>
     </linearGradient>
+    <radialGradient id="enif-glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#FFD978" stop-opacity="0.5"/>
+      <stop offset="0.5" stop-color="#F4BE4F" stop-opacity="0.12"/>
+      <stop offset="1" stop-color="#F4BE4F" stop-opacity="0"/>
+    </radialGradient>
   </defs>
-  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#bg-glow)" stroke="#2c3a54" stroke-width="10"/>
-  <circle cx="128" cy="128" r="82" fill="none" stroke="#4ba3ff" stroke-width="14"/>
-  <path d="M128 56 L149 107 L200 128 L149 149 L128 200 L107 149 L56 128 L107 107 Z" fill="url(#star-grad)"/>
+  <rect width="256" height="256" rx="58" fill="url(#enif-sky)"/>
+  <g transform="translate(128 130) scale(1.3) translate(-132 -137)">
+    <path d="M100 152 L156 82 L206 124" fill="none" stroke="#A9B9E8" stroke-opacity="0.8" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="156" cy="82" r="13.5" fill="#E3EAFF"/>
+    <circle cx="206" cy="124" r="10.5" fill="#BFCBF0"/>
+    <circle cx="100" cy="152" r="56" fill="url(#enif-glow)"/>
+    <path d="M100 102 L106 146 L150 152 L106 158 L100 202 L94 158 L50 152 L94 146 Z" fill="#FFD36A"/>
+    <path d="M100 128 L103.5 148.5 L124 152 L103.5 155.5 L100 176 L96.5 155.5 L76 152 L96.5 148.5 Z" fill="#FFF0C4" transform="rotate(45 100 152)"/>
+    <circle cx="100" cy="152" r="16" fill="#FFF8E4"/>
+  </g>
 </svg>

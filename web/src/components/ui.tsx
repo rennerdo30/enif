@@ -22,17 +22,17 @@ export function Card({
   bodyClassName?: string
 }) {
   return (
-    <section className={cx('flex min-w-0 flex-col rounded-[10px] border border-line bg-surface', className)}>
+    <section className={cx('flex min-w-0 flex-col rounded-xl border border-line-soft bg-surface', className)}>
       {(title || actions) && (
-        <header className="flex min-h-12 items-center gap-3 border-b border-line-soft px-[18px] py-2.5">
+        <header className="flex min-h-[52px] items-center gap-3 px-5 pt-3 pb-1">
           <div className="flex min-w-0 flex-1 items-baseline gap-2">
-            {title && <h2 className="truncate text-[15px] font-semibold text-text">{title}</h2>}
-            {subtitle && <span className="truncate text-xs text-text-3">{subtitle}</span>}
+            {title && <h2 className="truncate text-[15px] font-semibold tracking-[-0.005em] text-text">{title}</h2>}
+            {subtitle && <span className="truncate text-[12.5px] text-text-3">{subtitle}</span>}
           </div>
           {actions && <div className="flex shrink-0 items-center gap-2">{actions}</div>}
         </header>
       )}
-      <div className={cx('min-w-0 flex-1 p-[18px]', bodyClassName)}>{children}</div>
+      <div className={cx('min-w-0 flex-1 px-5 pt-3 pb-5', bodyClassName)}>{children}</div>
     </section>
   )
 }
@@ -63,8 +63,8 @@ export function Button({
   className?: string
 }) {
   const styles: Record<ButtonVariant, string> = {
-    primary: 'bg-accent-fill text-on-accent hover:bg-accent-fill-hover border-transparent',
-    secondary: 'bg-raised text-text border-line hover:bg-hover',
+    primary: 'bg-accent-fill text-on-accent hover:bg-accent-fill-hover border-transparent font-semibold',
+    secondary: 'bg-surface text-text border-line hover:bg-hover',
     ghost: 'bg-transparent text-text-2 border-transparent hover:bg-hover hover:text-text',
     danger: 'bg-red-soft text-red border-transparent hover:brightness-110',
   }
@@ -75,8 +75,8 @@ export function Button({
       onClick={onClick}
       disabled={disabled || busy}
       className={cx(
-        'inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-md border font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50',
-        size === 'sm' ? 'h-[26px] px-2.5 text-xs' : 'h-[30px] px-3 text-[13px]',
+        'inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50',
+        size === 'sm' ? 'h-7 px-2.5 text-[12.5px]' : 'h-8 px-3.5 text-[13px]',
         styles[variant],
         className,
       )}
@@ -91,7 +91,7 @@ type Tone = 'neutral' | 'accent' | 'green' | 'amber' | 'red' | 'violet'
 
 const toneClass: Record<Tone, string> = {
   neutral: 'bg-raised text-text-2 border-line',
-  accent: 'bg-accent-soft text-accent border-transparent',
+  accent: 'bg-sky-soft text-sky border-transparent',
   green: 'bg-green-soft text-green border-transparent',
   amber: 'bg-amber-soft text-amber border-transparent',
   red: 'bg-red-soft text-red border-transparent',
@@ -103,7 +103,7 @@ export function Badge({ tone = 'neutral', children, title }: { tone?: Tone; chil
     <span
       title={title}
       className={cx(
-        'inline-flex h-5 shrink-0 items-center gap-1 whitespace-nowrap rounded border px-1.5 text-[11px] font-semibold',
+        'inline-flex h-[22px] shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2 text-[11.5px] font-medium',
         toneClass[tone],
       )}
     >
@@ -115,7 +115,7 @@ export function Badge({ tone = 'neutral', children, title }: { tone?: Tone; chil
 export function StatusDot({ tone }: { tone: Tone }) {
   const color: Record<Tone, string> = {
     neutral: 'bg-text-3',
-    accent: 'bg-accent',
+    accent: 'bg-sky',
     green: 'bg-green',
     amber: 'bg-amber',
     red: 'bg-red',
@@ -149,13 +149,13 @@ export function Toggle({
         onClick={() => onChange(!checked)}
         className={cx(
           'relative mt-0.5 h-5 w-9 shrink-0 rounded-full border transition-colors disabled:opacity-50',
-          checked ? 'border-transparent bg-accent-fill' : 'border-line-strong bg-input',
+          checked ? 'border-transparent bg-sky' : 'border-line-strong bg-raised',
         )}
       >
         <span
           className={cx(
             'absolute top-1/2 size-3.5 -translate-y-1/2 rounded-full transition-all',
-            checked ? 'left-[18px] bg-on-accent' : 'left-[3px] bg-text-3',
+            checked ? 'left-[18px] bg-canvas' : 'left-[3px] bg-text-3',
           )}
         />
       </button>
@@ -181,7 +181,7 @@ export function Segmented<T extends string | number>({
   ariaLabel?: string
 }) {
   return (
-    <div role="radiogroup" aria-label={ariaLabel} className="inline-flex shrink-0 rounded-md border border-line bg-input p-0.5">
+    <div role="radiogroup" aria-label={ariaLabel} className="inline-flex shrink-0 rounded-lg border border-line-soft bg-raised p-0.5">
       {options.map((o) => (
         <button
           key={String(o.value)}
@@ -191,8 +191,8 @@ export function Segmented<T extends string | number>({
           disabled={disabled}
           onClick={() => onChange(o.value)}
           className={cx(
-            'h-[24px] whitespace-nowrap rounded px-2.5 text-xs font-medium transition-colors disabled:opacity-50',
-            o.value === value ? 'bg-raised text-text shadow-sm' : 'text-text-3 hover:text-text',
+            'h-[26px] whitespace-nowrap rounded-md px-2.5 text-[12.5px] font-medium transition-colors disabled:opacity-50',
+            o.value === value ? 'bg-surface text-text shadow-sm ring-1 ring-line' : 'text-text-3 hover:text-text',
           )}
         >
           {o.label}
@@ -215,7 +215,7 @@ export function Field({
 }) {
   return (
     <label className={cx('flex min-w-0 flex-col gap-1.5', className)}>
-      <span className="text-xs font-medium text-text-2">{label}</span>
+      <span className="text-[12.5px] font-medium text-text-2">{label}</span>
       {children}
       {hint && <span className="text-xs text-text-3">{hint}</span>}
     </label>
@@ -223,7 +223,7 @@ export function Field({
 }
 
 export const inputClass =
-  'h-[30px] min-w-0 rounded-md border border-line bg-input px-2.5 text-[13px] text-text placeholder:text-text-4 focus:border-accent focus:outline-none disabled:opacity-60'
+  'h-8 min-w-0 rounded-lg border border-line bg-input px-3 text-[13px] text-text placeholder:text-text-4 focus:border-accent-fill focus:outline-none disabled:opacity-60'
 
 /** Inputs fill their container unless the caller sets an explicit width class. */
 function widthOf(className?: string) {
@@ -327,7 +327,7 @@ export function Meter({
   const pct = max > 0 ? Math.min(100, Math.max(0, (value / max) * 100)) : 0
   const color: Record<Tone, string> = {
     neutral: 'bg-text-3',
-    accent: 'bg-accent-fill',
+    accent: 'bg-sky',
     green: 'bg-green',
     amber: 'bg-amber',
     red: 'bg-red',
@@ -392,7 +392,7 @@ export function Modal({
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
       onMouseDown={(e) => e.target === e.currentTarget && onClose()}
     >
-      <div role="dialog" aria-modal className={cx('w-full rounded-[10px] border border-line bg-surface shadow-panel', width)}>
+      <div role="dialog" aria-modal className={cx('w-full rounded-2xl border border-line bg-surface shadow-panel', width)}>
         <header className="flex items-center gap-3 border-b border-line-soft px-[18px] py-3">
           <h2 className="flex-1 text-[15px] font-semibold">{title}</h2>
           <button aria-label={t('common.close')} onClick={onClose} className="rounded p-1 text-text-3 hover:bg-hover hover:text-text">
@@ -419,10 +419,10 @@ export function EmptyState({ icon, title, children }: { icon?: ReactNode; title:
 export function Stat({ label, value, unit, hint }: { label: ReactNode; value: ReactNode; unit?: ReactNode; hint?: ReactNode }) {
   return (
     <div className="min-w-0">
-      <div className="truncate text-[10.5px] font-semibold tracking-wider text-text-3 uppercase">{label}</div>
-      <div className="mt-1 flex items-baseline gap-1.5">
-        <span className="tabular text-[22px] leading-none font-semibold text-text">{value}</span>
-        {unit && <span className="truncate text-xs text-text-3">{unit}</span>}
+      <div className="truncate text-[12.5px] text-text-3">{label}</div>
+      <div className="mt-1.5 flex items-baseline gap-1.5">
+        <span className="readout text-[34px] text-text">{value}</span>
+        {unit && <span className="truncate text-[13px] text-text-3">{unit}</span>}
       </div>
       {hint && <div className="mt-1 truncate text-xs text-text-3">{hint}</div>}
     </div>
@@ -430,16 +430,16 @@ export function Stat({ label, value, unit, hint }: { label: ReactNode; value: Re
 }
 
 export function Overline({ children }: { children: ReactNode }) {
-  return <div className="text-[10.5px] font-semibold tracking-wider text-text-3 uppercase">{children}</div>
+  return <div className="text-[12.5px] font-medium text-text-3">{children}</div>
 }
 
 export function ErrorNote({ children }: { children: ReactNode }) {
-  return <div className="rounded-md border border-transparent bg-red-soft px-3 py-2 text-xs text-red">{children}</div>
+  return <div className="rounded-lg border border-transparent bg-red-soft px-3 py-2 text-[12.5px] text-red">{children}</div>
 }
 
 export function InfoNote({ children, tone = 'accent' }: { children: ReactNode; tone?: 'accent' | 'amber' }) {
   return (
-    <div className={cx('rounded-md px-3 py-2 text-xs', tone === 'accent' ? 'bg-accent-soft text-text-2' : 'bg-amber-soft text-amber')}>
+    <div className={cx('rounded-lg px-3 py-2 text-[12.5px]', tone === 'accent' ? 'bg-sky-soft text-text-2' : 'bg-amber-soft text-amber')}>
       {children}
     </div>
   )

@@ -8,6 +8,8 @@ Enif focuses on **local OpenAI-compatible model hosting**—multi-model VRAM slo
 
 ![Enif Local Server: VRAM memory map, loaded slots, throughput graph, API gateway and live request inspector](docs/images/server.webp)
 
+![Enif web UI on a headless server: live readouts, GPU memory map with the scheduler budget, loaded models, request queue and throughput](docs/images/web.webp)
+
 > **Status: public beta ([Releases](https://github.com/rennerdo30/enif/releases)).**
 > Ships a Windows installer & portable zip, macOS (`aarch64`) and Linux (`x86_64`) archives, headless Linux server builds (`x86_64`, `aarch64`) with a one-line installer, and Docker images. No cloud accounts, zero telemetry, MIT licensed.
 

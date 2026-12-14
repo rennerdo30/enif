@@ -82,7 +82,7 @@ export function SettingsView() {
   return (
     <div className="mx-auto flex max-w-[1100px] flex-col gap-[14px] pb-16">
       <div className="flex flex-wrap items-center gap-3">
-        <h1 className="flex-1 text-2xl font-semibold">{t('nav.settings')}</h1>
+        <h1 className="page-title flex-1">{t('nav.settings')}</h1>
         <Button variant="primary" icon={<Save className="size-3.5" />} onClick={save} busy={busy} disabled={!dirty}>
           {t('settings.save')}
         </Button>

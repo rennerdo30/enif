@@ -32,8 +32,8 @@ export function HardwareView() {
   return (
     <div className="mx-auto flex max-w-[1500px] flex-col gap-[14px]">
       <div>
-        <h1 className="text-2xl font-semibold">{t('nav.hardware')}</h1>
-        <p className="text-xs text-text-3">
+        <h1 className="page-title">{t('nav.hardware')}</h1>
+        <p className="mt-1 text-[13px] text-text-3">
           {t('hardware.summary', {
             os: `${hw.os} / ${hw.arch}`,
             count: hw.gpus.length,
@@ -44,14 +44,16 @@ export function HardwareView() {
       <div className="grid grid-cols-[repeat(auto-fit,minmax(300px,1fr))] gap-[14px]">
         {hw.gpus.map((g) => (
           <Card key={g.index}>
-            <Overline>
-              {t('hardware.gpuIndex', { index: g.index })} · {g.is_integrated ? t('hardware.integrated') : t('hardware.discrete')} · {g.vendor.toUpperCase()}
-            </Overline>
-            <div className="mt-1 truncate text-[15px] font-semibold" title={g.name}>
+            <div className="flex items-center gap-2">
+              <span className="text-[12.5px] text-text-3">{t('hardware.gpuIndex', { index: g.index })}</span>
+              <Badge tone={g.is_integrated ? 'neutral' : 'accent'}>{g.is_integrated ? t('hardware.integrated') : t('hardware.discrete')}</Badge>
+              <span className="ml-auto text-[12.5px] text-text-3">{g.vendor.toUpperCase()}</span>
+            </div>
+            <div className="mt-1.5 truncate text-[16px] font-semibold" title={g.name}>
               {g.name}
             </div>
             <UsageRow used={g.vram_used_bytes} total={g.vram_total_bytes} unit={t('hardware.vram')} />
-            <div className="mt-2 flex flex-wrap gap-1">
+            <div className="mt-3 flex flex-wrap gap-1.5">
               {g.supported_backends.map((b) => (
                 <Badge key={b}>{b.toUpperCase()}</Badge>
               ))}
@@ -59,8 +61,8 @@ export function HardwareView() {
           </Card>
         ))}
         <Card>
-          <Overline>{t('hardware.cpuCores', { physical: hw.cpu_physical_cores, logical: hw.cpu_logical_cores })}</Overline>
-          <div className="mt-1 truncate text-[15px] font-semibold" title={hw.cpu_brand}>
+          <div className="text-[12.5px] text-text-3">{t('hardware.cpuCores', { physical: hw.cpu_physical_cores, logical: hw.cpu_logical_cores })}</div>
+          <div className="mt-1.5 truncate text-[16px] font-semibold" title={hw.cpu_brand}>
             {hw.cpu_brand}
           </div>
           <UsageRow used={hw.ram_used_bytes} total={hw.ram_total_bytes} unit={t('hardware.ram')} extra={t('hardware.cpuUsage', { pct: formatNumber(hw.cpu_usage_percent, 0) })} />
@@ -75,16 +77,16 @@ export function HardwareView() {
 function UsageRow({ used, total, unit, extra }: { used: number; total: number; unit: string; extra?: string }) {
   const ratio = total > 0 ? used / total : 0
   return (
-    <div className="mt-3">
+    <div className="mt-4">
       <div className="flex items-baseline justify-between gap-2">
-        <span className="tabular">
-          <span className="text-[22px] font-semibold">{formatNumber(used / 2 ** 30, 1)}</span>
-          <span className="text-xs text-text-3"> / {formatBytes(total, 1)} {unit}</span>
+        <span className="flex items-baseline gap-1.5">
+          <span className="readout text-[36px]">{formatNumber(used / 2 ** 30, 1)}</span>
+          <span className="text-[13px] text-text-3">{t('hardware.ofTotal', { total: formatBytes(total, 1), unit })}</span>
         </span>
-        <span className="tabular text-sm font-semibold text-accent">{extra ?? `${formatNumber(ratio * 100, 0)} %`}</span>
+        <span className="readout text-[20px] text-text-2">{extra ?? `${formatNumber(ratio * 100, 0)}%`}</span>
       </div>
-      <Meter className="mt-2" value={used} max={total} tone={ratio > 0.92 ? 'red' : ratio > 0.8 ? 'amber' : 'accent'} label={unit} />
-      <div className="tabular mt-1 font-mono text-xs text-text-3">{t('hardware.freeOf', { size: formatBytes(Math.max(0, total - used), 2) })}</div>
+      <Meter className="mt-2.5" value={used} max={total} tone={ratio > 0.92 ? 'red' : ratio > 0.8 ? 'amber' : 'accent'} label={unit} />
+      <div className="tabular mt-1.5 text-[12.5px] text-text-3">{t('hardware.freeOf', { size: formatBytes(Math.max(0, total - used), 1) })}</div>
     </div>
   )
 }

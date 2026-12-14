@@ -118,7 +118,7 @@ export function PlaygroundView() {
   return (
     <div className="mx-auto flex h-full max-w-[1200px] flex-col gap-[14px]">
       <div className="flex flex-wrap items-center gap-3">
-        <h1 className="text-2xl font-semibold">{t('nav.playground')}</h1>
+        <h1 className="page-title">{t('nav.playground')}</h1>
         <span className="text-xs text-text-3">{t('playground.subtitle')}</span>
       </div>
       {!canInfer && <InfoNote tone="amber">{t('playground.viewerNote')}</InfoNote>}

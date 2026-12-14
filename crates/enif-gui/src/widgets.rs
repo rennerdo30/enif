@@ -366,36 +366,43 @@ pub fn draw_icon(painter: &Painter, center: Pos2, size: f32, kind: IconKind, col
     }
 }
 
-/// The Enif brand mark: a four-point beacon star inside a thin orbit.
+/// The Enif brand mark (`assets/logo.svg`): the bright star Enif joined by a constellation line
+/// to two neighbouring stars. Fits a box of `2 * radius` around `center`.
 pub fn draw_enif_emblem(painter: &Painter, center: Pos2, radius: f32, live: bool) {
+    // Logo geometry in its own units: Enif at the origin, neighbours up and to the right.
+    const NEAR: Vec2 = vec2(56.0, -70.0);
+    const FAR: Vec2 = vec2(106.0, -28.0);
+    const SPAN: f32 = 156.0;
+    const OFFSET: Vec2 = vec2(-48.0, 35.0);
     let pal = p();
-    let star = if live { pal.gold } else { pal.text_3 };
+    let unit = radius * 2.0 / SPAN;
+    let star_at = center + OFFSET * unit;
+    let near = star_at + NEAR * unit;
+    let far = star_at + FAR * unit;
+    let (star, line, node) = if live {
+        (pal.gold, alpha(pal.text_2, 0.85), pal.text)
+    } else {
+        (pal.text_3, pal.line_strong, pal.text_3)
+    };
+    let width = (unit * 8.0).max(1.2);
+    painter.line_segment([star_at, near], Stroke::new(width, line));
+    painter.line_segment([near, far], Stroke::new(width, line));
+    painter.circle_filled(near, (unit * 13.5).max(1.6), node);
+    painter.circle_filled(far, (unit * 10.5).max(1.3), alpha(node, 0.8));
     if live {
-        painter.circle_filled(center, radius * 1.15, alpha(pal.gold, 0.10));
+        painter.circle_filled(star_at, unit * 40.0, alpha(pal.gold, 0.14));
     }
-    painter.circle_stroke(
-        center,
-        radius * 0.95,
-        Stroke::new(
-            1.2,
-            if live {
-                alpha(pal.gold, 0.55)
-            } else {
-                pal.line_strong
-            },
-        ),
-    );
-    let o = radius * 0.8;
-    let i = radius * 0.2;
+    let o = unit * 50.0;
+    let i = unit * 6.0;
     let pts = vec![
-        center + vec2(0.0, -o),
-        center + vec2(i, -i),
-        center + vec2(o, 0.0),
-        center + vec2(i, i),
-        center + vec2(0.0, o),
-        center + vec2(-i, i),
-        center + vec2(-o, 0.0),
-        center + vec2(-i, -i),
+        star_at + vec2(0.0, -o),
+        star_at + vec2(i, -i),
+        star_at + vec2(o, 0.0),
+        star_at + vec2(i, i),
+        star_at + vec2(0.0, o),
+        star_at + vec2(-i, i),
+        star_at + vec2(-o, 0.0),
+        star_at + vec2(-i, -i),
     ];
     painter.add(Shape::convex_polygon(pts, star, Stroke::NONE));
 }

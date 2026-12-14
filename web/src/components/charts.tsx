@@ -119,8 +119,8 @@ export function ThroughputChart({ logs }: { logs: RequestLog[] }) {
       <svg width={width} height={CHART_H} onMouseMove={onMove} onMouseLeave={() => setHover(null)} role="img" aria-label={t('server.throughputLabel')}>
         <defs>
           <linearGradient id="tp-fill" x1="0" x2="0" y1="0" y2="1">
-            <stop offset="0%" stopColor="var(--accent)" stopOpacity="0.22" />
-            <stop offset="100%" stopColor="var(--accent)" stopOpacity="0" />
+            <stop offset="0%" stopColor="var(--sky)" stopOpacity="0.22" />
+            <stop offset="100%" stopColor="var(--sky)" stopOpacity="0" />
           </linearGradient>
         </defs>
         {ticks.map((v) => (
@@ -144,7 +144,7 @@ export function ThroughputChart({ logs }: { logs: RequestLog[] }) {
           {t('server.avgTps', { value: formatNumber(avg, 1) })}
         </text>
         <path d={area} fill="url(#tp-fill)" />
-        <path d={line} fill="none" stroke="var(--accent)" strokeWidth={2} strokeLinejoin="round" strokeLinecap="round" />
+        <path d={line} fill="none" stroke="var(--sky)" strokeWidth={2} strokeLinejoin="round" strokeLinecap="round" />
         <text x={PAD.left} y={CHART_H - 6} fontSize={10} fill="var(--text-3)">
           {formatTime(points[0].timestamp)}
         </text>
@@ -154,7 +154,7 @@ export function ThroughputChart({ logs }: { logs: RequestLog[] }) {
         {hover != null && (
           <g>
             <line x1={x(hover)} x2={x(hover)} y1={PAD.top} y2={PAD.top + innerH} stroke="var(--line-strong)" strokeWidth={1} />
-            <circle cx={x(hover)} cy={y(values[hover])} r={4.5} fill="var(--accent)" stroke="var(--surface)" strokeWidth={2} />
+            <circle cx={x(hover)} cy={y(values[hover])} r={4.5} fill="var(--sky)" stroke="var(--surface)" strokeWidth={2} />
           </g>
         )}
       </svg>

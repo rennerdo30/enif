@@ -29,7 +29,7 @@ const MIN_PASSWORD = 8
 export function AccessView() {
   return (
     <div className="mx-auto flex max-w-[1200px] flex-col gap-[14px]">
-      <h1 className="text-2xl font-semibold">{t('nav.access')}</h1>
+      <h1 className="page-title">{t('nav.access')}</h1>
       <UsersCard />
       <KeysCard />
     </div>
@@ -77,7 +77,7 @@ function UsersCard() {
       {users.data && users.data.users.length > 0 && (
         <div className="overflow-x-auto">
           <table className="w-full text-left text-[13px]">
-            <thead className="text-[10.5px] tracking-wider text-text-3 uppercase">
+            <thead className="text-[12px] font-medium text-text-3">
               <tr className="border-b border-line-soft">
                 <th className="px-[18px] py-2 font-semibold">{t('access.colUser')}</th>
                 <th className="px-2 py-2 font-semibold">{t('access.colRole')}</th>

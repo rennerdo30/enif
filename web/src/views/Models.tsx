@@ -41,7 +41,7 @@ export function ModelsView() {
   return (
     <div className="mx-auto flex max-w-[1500px] flex-col gap-[14px]">
       <div className="flex flex-wrap items-center gap-4">
-        <h1 className="text-2xl font-semibold">{t('nav.models')}</h1>
+        <h1 className="page-title">{t('nav.models')}</h1>
         <Segmented
           ariaLabel={t('nav.models')}
           value={tab}
@@ -128,7 +128,7 @@ function Library() {
       ) : (
         <div className="overflow-x-auto">
           <table className="w-full text-left text-[13px]">
-            <thead className="text-[10.5px] tracking-wider text-text-3 uppercase">
+            <thead className="text-[12px] font-medium text-text-3">
               <tr className="border-b border-line-soft">
                 <th className="px-[18px] py-2 font-semibold">{t('models.colModel')}</th>
                 <th className="px-2 py-2 font-semibold">{t('models.colArch')}</th>

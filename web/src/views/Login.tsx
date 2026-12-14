@@ -9,15 +9,15 @@ import type { AuthStatus, Me } from '../types'
 
 export function AuthCard({ title, subtitle, children }: { title: string; subtitle?: string; children: ReactNode }) {
   return (
-    <div className="flex min-h-full items-center justify-center bg-canvas p-6">
-      <div className="w-full max-w-[380px]">
-        <div className="mb-6 flex items-center justify-center gap-2.5">
-          <img src="/favicon.svg" alt="" className="size-9" />
-          <span className="text-xl font-semibold tracking-tight">Enif</span>
+    <div className="hero-panel flex min-h-full items-center justify-center p-6">
+      <div className="w-full max-w-[400px]">
+        <div className="mb-8 flex flex-col items-center gap-3">
+          <img src="/favicon.svg" alt="" className="size-16 drop-shadow-[0_10px_28px_rgba(244,190,79,0.18)]" />
+          <span className="page-title text-[34px]">Enif</span>
         </div>
-        <div className="rounded-[10px] border border-line bg-surface p-6 shadow-panel">
-          <h1 className="text-[17px] font-semibold">{title}</h1>
-          {subtitle && <p className="mt-1 text-xs text-text-3">{subtitle}</p>}
+        <div className="rounded-2xl border border-line-soft bg-surface/95 p-7 shadow-panel backdrop-blur">
+          <h1 className="text-[18px] font-semibold">{title}</h1>
+          {subtitle && <p className="mt-1 text-[13px] text-text-3">{subtitle}</p>}
           <div className="mt-5">{children}</div>
         </div>
       </div>
