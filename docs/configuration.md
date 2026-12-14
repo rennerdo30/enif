@@ -312,7 +312,8 @@ Despite the similar name, these are not load presets. A **routing preset** is a 
 | `description` | string | `""` | Free text shown in the UI. |
 | `aliases` | list of strings | `[]` | Other model names that land on this preset. `*` matches any text, case-insensitively: `"claude-*-haiku-*"`. Checked after exact preset names. |
 | `targets` | list of strings | `[]` | Ordered fallback list: local model ids, cluster models, or `<provider>/<model>`. The first target that answers serves the request. The web UI requires at least one. |
-| `rules` | list of tables | `[]` | Checked in order; the first matching rule's targets replace `targets` for that request. |
+| `settings` | table | `{}` | Optional request-time settings applied to routed calls: `reasoning_effort` (`"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`), `temperature` (`0..=2`), `top_p` (`0..=1`), `max_tokens` (`>= 1`), and `override_client` (`false` = default if unset, `true` = overwrite client values). |
+| `rules` | list of tables | `[]` | Checked in order; the first matching rule uses its `targets` (or inherits the preset's `targets` when empty) and layers its `settings` on top of the preset's `settings`. |
 | `enabled` | bool | `true` | With `false` the name and aliases are not resolved. |
 
 Each rule has `when` (the condition) and `targets` (its own fallback list). The condition is a table with a `type` key:
@@ -322,7 +323,7 @@ Each rule has `when` (the condition) and `targets` (its own fallback list). The 
 | `{ type = "long_context", min_tokens = 60000 }` | The prompt is estimated at `min_tokens` or more (about 4 characters per token). |
 | `{ type = "tools" }` | The request offers tools (function calling). |
 | `{ type = "images" }` | A message contains an image. |
-| `{ type = "reasoning" }` | The client asks for reasoning (Anthropic `thinking`, or OpenAI `reasoning_effort` with any value except `"none"`). |
+| `{ type = "reasoning" }` (optional `effort`) | Without `effort`, matches any `reasoning_effort` other than `"none"` (OpenAI) or `thinking.type == "enabled"` (Anthropic). With `effort = "none" \| "minimal" \| "low" \| "medium" \| "high"`, matches that specific level. |
 
 ```toml
 [[presets]]

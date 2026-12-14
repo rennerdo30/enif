@@ -167,12 +167,13 @@ A routing preset is a model name such as `coder` that clients put in the `model`
 | Aliases | Other model names that land on this preset, with `*` wildcards. |
 | Preset is active | Inactive presets are ignored completely. |
 | Targets | Ordered fallback list: local model ids, cluster model ids, or `<provider>/<model>`. At least one is required. |
-| Rules | Optional conditions with their own target lists, checked in order. |
+| Request settings | Optional request-time defaults or overrides: **Thinking effort** (`none`, `minimal`, `low`, `medium`, `high`), **Temp**, **Top-p**, **Max tokens**, and whether to only fill unset fields (**Default if unset**) or overwrite the client (**Override client**). |
+| Rules | Optional conditions with their own target lists and/or request settings, checked in order. |
 
 ### How a request is resolved
 
 1. **Preset lookup.** If the requested model name equals an active preset's name (ignoring case), that preset is used. Otherwise the aliases of active presets are checked, preset by preset in order; the first alias that matches wins. If nothing matches, the name is used as a single target.
-2. **Rules.** The preset's rules are checked top to bottom. The first rule whose condition matches replaces the target list with its own targets. If no rule matches, the preset's targets are used. A matching rule's list is used *instead of* the default targets, not in front of them: if all of a rule's targets fail, the request fails. Repeat a fallback at the end of the rule's list if you want one.
+2. **Rules.** The preset's rules are checked top to bottom. The first rule whose condition matches replaces the target list with its own targets (or inherits the preset's targets if the rule's target list is empty) and layers its request settings on top of the preset's settings. If no rule matches, the preset's targets and settings are used. When a matching rule supplies targets, that list is used *instead of* the default targets, not in front of them: repeat a fallback at the end of the rule's list if you want one.
 3. **Targets.** Each target is tried in order. A `<provider>/<model>` name goes to the provider; anything else is resolved as a local or cluster model, including just-in-time loading and queueing (see [Scheduling](scheduling.md) and [Cluster](cluster.md)).
 
 A target cannot be another preset; preset names in a target list are looked up as model names and fail.
@@ -196,14 +197,15 @@ Aliases let clients with hard-coded model names use your routing. A preset name 
 | the prompt is long | `long_context` with `min_tokens` | The estimated prompt length is at least `min_tokens` tokens (UI default 32,000). |
 | the request uses tools | `tools` | The request has a non-empty `tools` list. |
 | the request has images | `images` | Any message contains an image part. |
-| reasoning is requested | `reasoning` | The request contains `reasoning_effort` other than `"none"` (OpenAI) or `thinking` with `type: "enabled"` (Anthropic). |
+| reasoning effort | `reasoning` (optional `effort`) | With no `effort` (*Any effort*), matches any `reasoning_effort` other than `"none"` (OpenAI) or `thinking` with `type: "enabled"` (Anthropic). With `effort = "none" \| "minimal" \| "low" \| "medium" \| "high"`, matches that specific level (`"none"` also matches requests with no reasoning set). |
 
 Exact semantics:
 
 - **Long prompt estimate.** Enif counts the characters (bytes of UTF-8 text) of all message contents, tool calls in earlier turns, and the `prompt`, `input` and `tools` fields, and divides by 4. Content parts that are not plain strings are counted as their JSON text, so base64 images count toward the estimate, and non-Latin text counts higher than its real token count. Treat `min_tokens` as a rough threshold and leave some margin below the context length of the default target.
 - **Tools.** Anthropic tool definitions without an `input_schema` (built-in server tools) are not carried over and do not count.
 - **Images.** Images inside Anthropic tool results are not carried over and do not count.
-- **Reasoning.** Any `reasoning_effort` value counts except `"none"` (which turns reasoning off) and `null`.
+- **Reasoning.** With no `effort` filter, any `reasoning_effort` value counts except `"none"` and `null`. Setting `effort` lets a single preset route `low` to a fast model and `high` to a heavier reasoning model.
+- **Request settings.** Configured `reasoning_effort`, `temperature`, `top_p` and `max_tokens` are applied to the normalized request before forwarding, so they work across local `llama-server` slots, OpenAI-compatible providers, Anthropic Messages (translated to `thinking` budgets) and Gemini (`thinkingConfig`). By default (`override_client = false`) they only fill fields the client left out; set `override_client = true` to enforce them over client values.
 
 Rules are checked on the request as Enif sees it in OpenAI format, so they behave the same for OpenAI and Anthropic clients.
 

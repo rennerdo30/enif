@@ -637,6 +637,7 @@ mod tests {
                 cpu_physical_cores: 8,
                 cpu_logical_cores: 16,
                 cpu_usage_percent: 1.0,
+                cpu_details: Default::default(),
                 ram_total_bytes: 64 * GIB,
                 ram_used_bytes: 8 * GIB,
                 ram_available_bytes: 56 * GIB,

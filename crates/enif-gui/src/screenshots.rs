@@ -43,6 +43,18 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
         cpu_physical_cores: 16,
         cpu_logical_cores: 32,
         cpu_usage_percent: 14.0,
+        cpu_details: enif_hw::CpuDetails {
+            vendor: Some("AMD".into()),
+            frequency_mhz: Some(4300),
+            base_frequency_mhz: Some(4300),
+            max_frequency_mhz: Some(5700),
+            sockets: Some(1),
+            numa_nodes: Some(1),
+            l2_cache_bytes: Some(16 * 1024 * 1024),
+            l3_cache_bytes: Some(128 * 1024 * 1024),
+            features: vec!["AVX2".into(), "FMA".into(), "F16C".into(), "AVX-512".into()],
+            ..Default::default()
+        },
         ram_total_bytes: 64 * GIB,
         ram_used_bytes: 21 * GIB,
         ram_available_bytes: 43 * GIB,

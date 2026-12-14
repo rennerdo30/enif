@@ -2,10 +2,23 @@ import { useEffect, useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { ArrowDown, ArrowUp, Plus, Route as RouteIcon, Trash2, X } from 'lucide-react'
 import { api } from '../api'
-import { Badge, Button, Card, EmptyState, ErrorNote, Field, InfoNote, NumberInput, Select, TextInput, Toggle } from '../components/ui'
+import {
+  Badge,
+  Button,
+  Card,
+  EmptyState,
+  ErrorNote,
+  Field,
+  InfoNote,
+  NumberInput,
+  Segmented,
+  Select,
+  TextInput,
+  Toggle,
+} from '../components/ui'
 import { t } from '../i18n'
 import { errorMessage, queryClient, useAppData, useCan } from '../state'
-import type { RouteCondition, RoutePreset } from '../types'
+import type { ReasoningEffort, RouteCondition, RoutePreset, RouteRequestSettings, RouteRule } from '../types'
 import { useProviders } from './Providers'
 
 const PRESETS_KEY = ['presets'] as const
@@ -14,9 +27,26 @@ const DEFAULT_LONG_CONTEXT = 32_000
 const MAX_LONG_CONTEXT = 10_000_000
 type ConditionType = RouteCondition['type']
 const CONDITIONS: ConditionType[] = ['long_context', 'tools', 'images', 'reasoning']
+const EFFORTS: ReasoningEffort[] = ['none', 'minimal', 'low', 'medium', 'high']
 
 function emptyPreset(): RoutePreset {
   return { name: '', description: '', aliases: [], targets: [''], rules: [], enabled: true }
+}
+
+function cleanSettings(s?: RouteRequestSettings): RouteRequestSettings | undefined {
+  if (!s) return undefined
+  const out: RouteRequestSettings = {}
+  if (s.reasoning_effort) out.reasoning_effort = s.reasoning_effort
+  if (s.temperature != null) out.temperature = s.temperature
+  if (s.top_p != null) out.top_p = s.top_p
+  if (s.max_tokens != null) out.max_tokens = s.max_tokens
+  if (Object.keys(out).length === 0) return undefined
+  if (s.override_client) out.override_client = true
+  return out
+}
+
+function hasAnySetting(s?: RouteRequestSettings): boolean {
+  return cleanSettings(s) != null
 }
 
 /** Every model id a target can name: local, cluster and provider models. */
@@ -51,7 +81,15 @@ export function RoutingView() {
     setBusy(true)
     setError(null)
     try {
-      await api.put('/api/routing/presets', presets)
+      const payload = presets.map((p) => ({
+        ...p,
+        settings: cleanSettings(p.settings),
+        rules: p.rules.map((r) => ({
+          ...r,
+          settings: cleanSettings(r.settings),
+        })),
+      }))
+      await api.put('/api/routing/presets', payload)
       await queryClient.invalidateQueries({ queryKey: PRESETS_KEY })
       setDraft(null)
     } catch (err) {
@@ -120,7 +158,7 @@ function PresetCard({
   onChange: (p: RoutePreset) => void
   onRemove: () => void
 }) {
-  const setRule = (i: number, rule: RoutePreset['rules'][number]) =>
+  const setRule = (i: number, rule: RouteRule) =>
     onChange({ ...p, rules: p.rules.map((r, j) => (j === i ? rule : r)) })
   return (
     <Card
@@ -128,6 +166,9 @@ function PresetCard({
         <span className="inline-flex items-center gap-2">
           <span className="font-mono">{p.name || t('routing.unnamed')}</span>
           {!p.enabled && <Badge tone="amber">{t('routing.off')}</Badge>}
+          {p.settings?.reasoning_effort && (
+            <Badge tone="accent">{t(`routing.effort.${p.settings.reasoning_effort}`)}</Badge>
+          )}
         </span>
       }
       actions={
@@ -160,6 +201,13 @@ function PresetCard({
           <Field label={t('routing.targets')} hint={t('routing.targetsHint')}>
             <TargetList targets={p.targets} onChange={(targets) => onChange({ ...p, targets })} />
           </Field>
+          <Field label={t('routing.settings')} hint={t('routing.settingsHint')}>
+            <RequestSettingsEditor
+              settings={p.settings}
+              disabled={readOnly}
+              onChange={(settings) => onChange({ ...p, settings })}
+            />
+          </Field>
           <div>
             <div className="mb-1.5 flex items-center justify-between">
               <span className="text-xs font-medium text-text-2">{t('routing.rules')}</span>
@@ -177,17 +225,22 @@ function PresetCard({
             {p.rules.length === 0 && <p className="text-xs text-text-3">{t('routing.noRules')}</p>}
             <div className="flex flex-col gap-2">
               {p.rules.map((rule, i) => (
-                <div key={i} className="rounded-md border border-line-soft p-2.5">
-                  <div className="mb-2 flex flex-wrap items-center gap-2">
+                <div key={i} className="flex flex-col gap-2.5 rounded-md border border-line-soft p-3">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="text-xs text-text-3">{t('routing.when')}</span>
                     <Select
-                      className="w-56"
+                      className="w-52"
                       ariaLabel={t('routing.condition')}
                       value={rule.when.type}
                       onChange={(type: ConditionType) =>
                         setRule(i, {
                           ...rule,
-                          when: type === 'long_context' ? { type, min_tokens: DEFAULT_LONG_CONTEXT } : { type },
+                          when:
+                            type === 'long_context'
+                              ? { type, min_tokens: DEFAULT_LONG_CONTEXT }
+                              : type === 'reasoning'
+                                ? { type }
+                                : { type },
                         })
                       }
                       options={CONDITIONS.map((c) => ({ value: c, label: t(`routing.cond.${c}`) }))}
@@ -204,6 +257,23 @@ function PresetCard({
                         <span className="text-xs text-text-3">{t('routing.tokensOrMore')}</span>
                       </>
                     )}
+                    {rule.when.type === 'reasoning' && (
+                      <Select
+                        className="w-40"
+                        ariaLabel={t('routing.effort')}
+                        value={rule.when.effort ?? ''}
+                        onChange={(v) =>
+                          setRule(i, {
+                            ...rule,
+                            when: v ? { type: 'reasoning', effort: v as ReasoningEffort } : { type: 'reasoning' },
+                          })
+                        }
+                        options={[
+                          { value: '', label: t('routing.effortAny') },
+                          ...EFFORTS.map((e) => ({ value: e, label: t(`routing.effort.${e}`) })),
+                        ]}
+                      />
+                    )}
                     {!readOnly && (
                       <Button
                         size="sm"
@@ -217,7 +287,19 @@ function PresetCard({
                       </Button>
                     )}
                   </div>
-                  <TargetList targets={rule.targets} onChange={(targets) => setRule(i, { ...rule, targets })} />
+                  <TargetList
+                    targets={rule.targets.length > 0 ? rule.targets : ['']}
+                    placeholder={t('routing.ruleTargetPlaceholder')}
+                    onChange={(targets) => setRule(i, { ...rule, targets })}
+                  />
+                  <div className="border-t border-line-soft pt-2">
+                    <div className="mb-1.5 text-[0.6875rem] font-medium text-text-3">{t('routing.ruleSettings')}</div>
+                    <RequestSettingsEditor
+                      settings={rule.settings}
+                      disabled={readOnly}
+                      onChange={(settings) => setRule(i, { ...rule, settings })}
+                    />
+                  </div>
                 </div>
               ))}
             </div>
@@ -228,8 +310,110 @@ function PresetCard({
   )
 }
 
+function RequestSettingsEditor({
+  settings,
+  disabled,
+  onChange,
+}: {
+  settings?: RouteRequestSettings
+  disabled: boolean
+  onChange: (next: RouteRequestSettings | undefined) => void
+}) {
+  const cur: RouteRequestSettings = settings ?? {}
+  const patch = (next: RouteRequestSettings) => {
+    const merged: RouteRequestSettings = { ...cur, ...next }
+    if (!hasAnySetting(merged)) {
+      onChange(undefined)
+    } else {
+      onChange(merged)
+    }
+  }
+  const active = hasAnySetting(cur)
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-md border border-line-soft bg-raised/40 px-3 py-2">
+      <label className="flex items-center gap-1.5 text-xs text-text-3">
+        <span className="whitespace-nowrap">{t('routing.effort')}</span>
+        <Select
+          className="w-36"
+          ariaLabel={t('routing.effort')}
+          value={cur.reasoning_effort ?? ''}
+          onChange={(v) => patch({ reasoning_effort: v ? (v as ReasoningEffort) : null })}
+          options={[
+            { value: '', label: t('routing.effortDefault') },
+            ...EFFORTS.map((e) => ({ value: e, label: t(`routing.effort.${e}`) })),
+          ]}
+        />
+      </label>
+      <label className="flex items-center gap-1.5 text-xs text-text-3">
+        <span>{t('routing.temp')}</span>
+        <TextInput
+          className="w-16 font-mono"
+          inputMode="decimal"
+          placeholder="–"
+          value={cur.temperature == null ? '' : String(cur.temperature)}
+          onChange={(e) => {
+            const v = e.target.value.trim()
+            const n = Number(v)
+            patch({ temperature: v === '' || Number.isNaN(n) ? null : n })
+          }}
+        />
+      </label>
+      <label className="flex items-center gap-1.5 text-xs text-text-3">
+        <span>{t('routing.topP')}</span>
+        <TextInput
+          className="w-16 font-mono"
+          inputMode="decimal"
+          placeholder="–"
+          value={cur.top_p == null ? '' : String(cur.top_p)}
+          onChange={(e) => {
+            const v = e.target.value.trim()
+            const n = Number(v)
+            patch({ top_p: v === '' || Number.isNaN(n) ? null : n })
+          }}
+        />
+      </label>
+      <label className="flex items-center gap-1.5 text-xs text-text-3">
+        <span className="whitespace-nowrap">{t('routing.maxTokens')}</span>
+        <TextInput
+          className="w-20 font-mono"
+          inputMode="numeric"
+          placeholder="–"
+          value={cur.max_tokens == null ? '' : String(cur.max_tokens)}
+          onChange={(e) => {
+            const v = e.target.value.trim()
+            const n = Number.parseInt(v, 10)
+            patch({ max_tokens: v === '' || Number.isNaN(n) || n <= 0 ? null : n })
+          }}
+        />
+      </label>
+      {active && (
+        <div className="ml-auto flex items-center gap-1.5">
+          <Segmented<'default' | 'override'>
+            ariaLabel={t('routing.applyMode')}
+            disabled={disabled}
+            value={cur.override_client ? 'override' : 'default'}
+            onChange={(mode) => patch({ override_client: mode === 'override' })}
+            options={[
+              { value: 'default', label: t('routing.modeDefault') },
+              { value: 'override', label: t('routing.modeOverride') },
+            ]}
+          />
+        </div>
+      )}
+    </div>
+  )
+}
+
 /** Ordered fallback list: the first target that answers serves the request. */
-function TargetList({ targets, onChange }: { targets: string[]; onChange: (t: string[]) => void }) {
+function TargetList({
+  targets,
+  placeholder,
+  onChange,
+}: {
+  targets: string[]
+  placeholder?: string
+  onChange: (t: string[]) => void
+}) {
   const move = (i: number, by: number) => {
     const next = [...targets]
     const [item] = next.splice(i, 1)
@@ -245,7 +429,7 @@ function TargetList({ targets, onChange }: { targets: string[]; onChange: (t: st
             className="font-mono"
             list={TARGETS_LIST_ID}
             value={target}
-            placeholder={t('routing.targetPlaceholder')}
+            placeholder={placeholder ?? t('routing.targetPlaceholder')}
             aria-label={t('routing.targetN', { n: i + 1 })}
             onChange={(e) => onChange(targets.map((x, j) => (j === i ? e.target.value : x)))}
           />
@@ -255,14 +439,23 @@ function TargetList({ targets, onChange }: { targets: string[]; onChange: (t: st
           <Button size="sm" variant="ghost" title={t('routing.down')} disabled={i === targets.length - 1} icon={<ArrowDown className="size-3.5" />} onClick={() => move(i, 1)}>
             <span className="sr-only">{t('routing.down')}</span>
           </Button>
-          <Button size="sm" variant="ghost" title={t('routing.removeTarget')} icon={<X className="size-3.5" />} onClick={() => onChange(targets.filter((_, j) => j !== i))}>
+          <Button
+            size="sm"
+            variant="ghost"
+            title={t('routing.removeTarget')}
+            disabled={targets.length <= 1}
+            icon={<X className="size-3.5" />}
+            onClick={() => onChange(targets.filter((_, j) => j !== i))}
+          >
             <span className="sr-only">{t('routing.removeTarget')}</span>
           </Button>
         </div>
       ))}
-      <Button size="sm" variant="ghost" className="self-start" icon={<Plus className="size-3.5" />} onClick={() => onChange([...targets, ''])}>
-        {t('routing.addTarget')}
-      </Button>
+      <div>
+        <Button size="sm" variant="ghost" icon={<Plus className="size-3.5" />} onClick={() => onChange([...targets, ''])}>
+          {t('routing.addTarget')}
+        </Button>
+      </div>
     </div>
   )
 }

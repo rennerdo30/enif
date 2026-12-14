@@ -22,7 +22,7 @@ pub enum BackendEvent {
     ConfigUpdated(Box<AppConfig>),
     ServerStopped,
     ServerError(String),
-    HardwareUpdated(HardwareSnapshot),
+    HardwareUpdated(Box<HardwareSnapshot>),
     RuntimeDiscovered(Option<RuntimeBinary>),
     RuntimeInstallProgress {
         downloaded: u64,
@@ -186,7 +186,8 @@ impl BackendBridge {
                     controller.spawn_background_tasks();
 
                     let snapshot = controller.snapshot().await;
-                    let _ = event_tx.send(BackendEvent::HardwareUpdated(snapshot.hardware));
+                    let _ =
+                        event_tx.send(BackendEvent::HardwareUpdated(Box::new(snapshot.hardware)));
                     let _ = event_tx.send(BackendEvent::LocalModelsUpdated(snapshot.models));
                     let _ = event_tx.send(BackendEvent::RuntimeDiscovered(snapshot.runtime));
 

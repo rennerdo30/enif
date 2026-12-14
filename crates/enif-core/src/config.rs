@@ -813,6 +813,71 @@ impl Default for ProviderConfig {
     }
 }
 
+/// Reasoning / thinking effort level for routing conditions and request overrides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+}
+
+impl ReasoningEffort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" => Some(Self::None),
+            "minimal" => Some(Self::Minimal),
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" | "xhigh" | "max" => Some(Self::High),
+            _ => None,
+        }
+    }
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Request-time inference parameters a routing preset or rule can apply to routed calls.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RouteRequestSettings {
+    /// When `false` (default), fields are only applied if the client omitted them.
+    /// When `true`, configured fields overwrite whatever the client sent.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub override_client: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+}
+
+impl RouteRequestSettings {
+    pub fn is_empty(&self) -> bool {
+        self.reasoning_effort.is_none()
+            && self.temperature.is_none()
+            && self.top_p.is_none()
+            && self.max_tokens.is_none()
+    }
+}
+
 /// When a routing rule applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "type")]
@@ -824,19 +889,28 @@ pub enum RouteCondition {
     /// The request contains images.
     Images,
     /// The client asks for reasoning (Anthropic `thinking` or OpenAI `reasoning_effort`).
-    Reasoning,
+    /// When `effort` is `None`, matches any non-`none` reasoning request.
+    /// When `effort` is `Some(level)`, matches that specific effort level.
+    Reasoning {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<ReasoningEffort>,
+    },
 }
 
-/// Sends matching requests to other targets than the preset's default list.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Sends matching requests to other targets and/or applies request settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RouteRule {
     pub when: RouteCondition,
-    /// Ordered fallback list of model ids for matching requests.
+    /// Ordered fallback list of model ids for matching requests (empty inherits preset targets).
+    #[serde(default)]
     pub targets: Vec<String>,
+    /// Request-time parameter defaults or overrides layered on top of the preset's settings.
+    #[serde(default, skip_serializing_if = "RouteRequestSettings::is_empty")]
+    pub settings: RouteRequestSettings,
 }
 
-/// A virtual model: clients ask for its name, Enif picks the target.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A virtual model: clients ask for its name, Enif picks the target and request settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RoutePreset {
     /// Model name clients use (shown in `/v1/models`).
@@ -846,7 +920,10 @@ pub struct RoutePreset {
     pub aliases: Vec<String>,
     /// Ordered fallback list: local models, cluster models or `<provider>/<model>`.
     pub targets: Vec<String>,
-    /// Checked in order; the first matching rule's targets are used.
+    /// Default or forced request parameters (thinking effort, sampling, max tokens).
+    #[serde(default, skip_serializing_if = "RouteRequestSettings::is_empty")]
+    pub settings: RouteRequestSettings,
+    /// Checked in order; the first matching rule's targets and settings are applied.
     pub rules: Vec<RouteRule>,
     pub enabled: bool,
 }
@@ -858,6 +935,7 @@ impl Default for RoutePreset {
             description: String::new(),
             aliases: Vec::new(),
             targets: Vec::new(),
+            settings: RouteRequestSettings::default(),
             rules: Vec::new(),
             enabled: true,
         }

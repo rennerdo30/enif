@@ -13,7 +13,10 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use chrono::Utc;
-use enif_core::{AppConfig, ProviderConfig, ProviderKind, ProviderModel, RouteCondition};
+use enif_core::{
+    AppConfig, ProviderConfig, ProviderKind, ProviderModel, ReasoningEffort, RouteCondition,
+    RouteRequestSettings,
+};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio_stream::wrappers::ReceiverStream;
@@ -188,6 +191,12 @@ pub fn estimate_prompt_tokens(body: &Value) -> u64 {
     (chars / CHARS_PER_TOKEN) as u64
 }
 
+fn request_reasoning_effort(body: &Value) -> Option<ReasoningEffort> {
+    body.get("reasoning_effort")
+        .and_then(Value::as_str)
+        .and_then(ReasoningEffort::parse)
+}
+
 fn condition_matches(cond: &RouteCondition, body: &Value) -> bool {
     match cond {
         RouteCondition::LongContext { min_tokens } => estimate_prompt_tokens(body) >= *min_tokens,
@@ -203,14 +212,34 @@ fn condition_matches(cond: &RouteCondition, body: &Value) -> bool {
             .filter_map(|m| m.get("content").and_then(Value::as_array))
             .flatten()
             .any(|p| p.get("type").and_then(Value::as_str) == Some("image_url")),
-        RouteCondition::Reasoning => body
+        RouteCondition::Reasoning { effort: None } => body
             .get("reasoning_effort")
             .is_some_and(|e| !e.is_null() && e.as_str() != Some(REASONING_OFF)),
+        RouteCondition::Reasoning {
+            effort: Some(ReasoningEffort::None),
+        } => match body.get("reasoning_effort") {
+            None | Some(Value::Null) => true,
+            Some(Value::String(s)) => ReasoningEffort::parse(s) == Some(ReasoningEffort::None),
+            _ => false,
+        },
+        RouteCondition::Reasoning {
+            effort: Some(target),
+        } => request_reasoning_effort(body) == Some(*target),
     }
 }
 
-/// The preset a model name refers to (by name, then by alias) and the targets to try.
-pub fn plan(cfg: &AppConfig, model: &str, openai_body: &Value) -> (Option<String>, Vec<String>) {
+/// Result of matching a request against routing presets.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoutePlan {
+    pub preset: Option<String>,
+    pub targets: Vec<String>,
+    pub base_settings: RouteRequestSettings,
+    pub rule_settings: Option<RouteRequestSettings>,
+}
+
+/// The preset a model name refers to (by name, then by alias), the targets to try,
+/// and any request-time parameter defaults/overrides to apply.
+pub fn plan(cfg: &AppConfig, model: &str, openai_body: &Value) -> RoutePlan {
     let requested = model.trim();
     let preset = cfg
         .presets
@@ -225,14 +254,163 @@ pub fn plan(cfg: &AppConfig, model: &str, openai_body: &Value) -> (Option<String
         });
     match preset {
         Some(p) => {
-            let targets = p
-                .rules
-                .iter()
-                .find(|r| !r.targets.is_empty() && condition_matches(&r.when, openai_body))
-                .map_or_else(|| p.targets.clone(), |r| r.targets.clone());
-            (Some(p.name.clone()), targets)
+            let matched = p.rules.iter().find(|r| {
+                (!r.targets.is_empty() || !r.settings.is_empty())
+                    && condition_matches(&r.when, openai_body)
+            });
+            let targets = match matched {
+                Some(r) if !r.targets.is_empty() => r.targets.clone(),
+                _ => p.targets.clone(),
+            };
+            RoutePlan {
+                preset: Some(p.name.clone()),
+                targets,
+                base_settings: p.settings.clone(),
+                rule_settings: matched
+                    .filter(|r| !r.settings.is_empty())
+                    .map(|r| r.settings.clone()),
+            }
         }
-        None => (None, vec![requested.to_string()]),
+        None => RoutePlan {
+            preset: None,
+            targets: vec![requested.to_string()],
+            base_settings: RouteRequestSettings::default(),
+            rule_settings: None,
+        },
+    }
+}
+
+/// Resolves one optional setting across the matched rule and base preset.
+fn pick_setting<T: Copy>(
+    base: &RouteRequestSettings,
+    rule: Option<&RouteRequestSettings>,
+    get: impl Fn(&RouteRequestSettings) -> Option<T>,
+) -> Option<(T, bool)> {
+    if let Some(r) = rule
+        && let Some(v) = get(r)
+    {
+        return Some((v, r.override_client));
+    }
+    get(base).map(|v| (v, base.override_client))
+}
+
+fn missing_or_null(obj: &serde_json::Map<String, Value>, key: &str) -> bool {
+    obj.get(key).is_none_or(Value::is_null)
+}
+
+/// Applies routing preset / rule request settings to an inference call before forwarding.
+pub fn apply_route_settings(
+    call: &mut InferenceCall,
+    base: &RouteRequestSettings,
+    rule: Option<&RouteRequestSettings>,
+) {
+    if call.endpoint == Endpoint::Embeddings
+        || (base.is_empty() && rule.is_none_or(RouteRequestSettings::is_empty))
+    {
+        return;
+    }
+
+    let effort = pick_setting(base, rule, |s| s.reasoning_effort);
+    let temp = pick_setting(base, rule, |s| s.temperature);
+    let top_p = pick_setting(base, rule, |s| s.top_p);
+    let max_tokens = pick_setting(base, rule, |s| s.max_tokens);
+
+    if let Some(obj) = call.openai_body.as_object_mut() {
+        if let Some((e, force)) = effort
+            && (force || missing_or_null(obj, "reasoning_effort"))
+        {
+            obj.insert("reasoning_effort".into(), json!(e.as_str()));
+        }
+        if let Some((t, force)) = temp
+            && (force || missing_or_null(obj, "temperature"))
+        {
+            obj.insert("temperature".into(), json!(t));
+        }
+        if let Some((tp, force)) = top_p
+            && (force || missing_or_null(obj, "top_p"))
+        {
+            obj.insert("top_p".into(), json!(tp));
+        }
+        if let Some((mt, force)) = max_tokens {
+            let has_any = !missing_or_null(obj, "max_tokens")
+                || !missing_or_null(obj, "max_completion_tokens");
+            if force || !has_any {
+                if force {
+                    obj.remove("max_completion_tokens");
+                }
+                obj.insert("max_tokens".into(), json!(mt));
+            }
+        }
+    }
+
+    // Keep Anthropic client pass-through in sync when forwarding directly to an Anthropic provider.
+    if call.protocol == Protocol::Anthropic
+        && let Some(obj) = call.client_body.as_object_mut()
+    {
+        if let Some((e, force)) = effort
+            && (force || missing_or_null(obj, "thinking"))
+        {
+            match e {
+                ReasoningEffort::None => {
+                    if force {
+                        obj.remove("thinking");
+                    }
+                }
+                ReasoningEffort::Minimal | ReasoningEffort::Low => {
+                    apply_anthropic_thinking(obj, 1024);
+                }
+                ReasoningEffort::Medium => {
+                    apply_anthropic_thinking(obj, 8192);
+                }
+                ReasoningEffort::High => {
+                    apply_anthropic_thinking(obj, 24_576);
+                }
+            }
+        }
+        let thinking_enabled = obj
+            .get("thinking")
+            .and_then(|v| v.get("type"))
+            .and_then(Value::as_str)
+            == Some("enabled");
+        if !thinking_enabled {
+            if let Some((t, force)) = temp
+                && (force || missing_or_null(obj, "temperature"))
+            {
+                obj.insert("temperature".into(), json!(t));
+            }
+            if let Some((tp, force)) = top_p
+                && (force || missing_or_null(obj, "top_p"))
+            {
+                obj.insert("top_p".into(), json!(tp));
+            }
+        }
+        if let Some((mt, force)) = max_tokens
+            && (force || missing_or_null(obj, "max_tokens"))
+        {
+            let min_budget = obj
+                .get("thinking")
+                .and_then(|v| v.get("budget_tokens"))
+                .and_then(Value::as_u64)
+                .map(|b| b + 2048)
+                .unwrap_or(0);
+            obj.insert("max_tokens".into(), json!(u64::from(mt).max(min_budget)));
+        }
+    }
+}
+
+fn apply_anthropic_thinking(obj: &mut serde_json::Map<String, Value>, budget: u64) {
+    obj.insert(
+        "thinking".into(),
+        json!({ "type": "enabled", "budget_tokens": budget }),
+    );
+    obj.remove("temperature");
+    obj.remove("top_p");
+    let current = obj
+        .get("max_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(4096);
+    if current < budget + 2048 {
+        obj.insert("max_tokens".into(), json!(budget + 2048));
     }
 }
 
@@ -505,11 +683,17 @@ fn cost(price: Option<&ProviderModel>, usage: &UsageInfo) -> Option<f64> {
 }
 
 /// Runs a `/v1` request against its targets and answers in the client's protocol.
-pub async fn run(state: &ServerState, call: InferenceCall) -> Response {
+pub async fn run(state: &ServerState, mut call: InferenceCall) -> Response {
     let started = Instant::now();
     let cfg = state.config.read().await.clone();
     let req_preview = preview_request(&call.openai_body);
-    let (preset, targets) = plan(&cfg, &call.model, &call.openai_body);
+    let route = plan(&cfg, &call.model, &call.openai_body);
+    apply_route_settings(
+        &mut call,
+        &route.base_settings,
+        route.rule_settings.as_ref(),
+    );
+    let (preset, targets) = (route.preset, route.targets);
     let mut log = RequestLogEntry {
         id: Uuid::new_v4(),
         timestamp: Utc::now(),
@@ -935,31 +1119,183 @@ mod tests {
                 RouteRule {
                     when: RouteCondition::Images,
                     targets: vec!["vision".into()],
+                    settings: RouteRequestSettings::default(),
                 },
                 RouteRule {
                     when: RouteCondition::LongContext { min_tokens: 100 },
                     targets: vec!["big".into()],
+                    settings: RouteRequestSettings::default(),
                 },
             ],
             ..RoutePreset::default()
         });
         let plain = json!({ "messages": [{ "role": "user", "content": "hi" }] });
+        let r = plan(&cfg, "Coder", &plain);
+        assert_eq!(r.preset.as_deref(), Some("coder"));
+        assert_eq!(r.targets, vec!["local/qwen", "openrouter/x"]);
         assert_eq!(
-            plan(&cfg, "Coder", &plain),
-            (
-                Some("coder".into()),
-                vec!["local/qwen".into(), "openrouter/x".into()]
-            )
-        );
-        assert_eq!(
-            plan(&cfg, "claude-sonnet-4", &plain).0.as_deref(),
+            plan(&cfg, "claude-sonnet-4", &plain).preset.as_deref(),
             Some("coder")
         );
         let long = json!({ "messages": [{ "role": "user", "content": "x".repeat(800) }] });
-        assert_eq!(plan(&cfg, "coder", &long).1, vec!["big".to_string()]);
+        assert_eq!(plan(&cfg, "coder", &long).targets, vec!["big".to_string()]);
         let image = json!({ "messages": [{ "role": "user", "content": [{ "type": "image_url", "image_url": { "url": "u" } }] }] });
-        assert_eq!(plan(&cfg, "coder", &image).1, vec!["vision".to_string()]);
-        assert_eq!(plan(&cfg, "other", &plain), (None, vec!["other".into()]));
+        assert_eq!(
+            plan(&cfg, "coder", &image).targets,
+            vec!["vision".to_string()]
+        );
+        let other = plan(&cfg, "other", &plain);
+        assert_eq!(other.preset, None);
+        assert_eq!(other.targets, vec!["other".to_string()]);
+    }
+
+    #[test]
+    fn routing_matches_reasoning_effort_levels_and_legacy_json() {
+        // Legacy configs wrote `{"type":"reasoning"}` without `effort`.
+        let legacy: RouteCondition = serde_json::from_str(r#"{"type":"reasoning"}"#).unwrap();
+        assert_eq!(legacy, RouteCondition::Reasoning { effort: None });
+        assert_eq!(
+            serde_json::to_string(&legacy).unwrap(),
+            r#"{"type":"reasoning"}"#
+        );
+
+        let mut cfg = AppConfig::default();
+        cfg.presets.push(RoutePreset {
+            name: "auto".into(),
+            targets: vec!["default-model".into()],
+            rules: vec![
+                RouteRule {
+                    when: RouteCondition::Reasoning {
+                        effort: Some(ReasoningEffort::High),
+                    },
+                    targets: vec!["deep-model".into()],
+                    settings: RouteRequestSettings::default(),
+                },
+                RouteRule {
+                    when: RouteCondition::Reasoning {
+                        effort: Some(ReasoningEffort::Low),
+                    },
+                    targets: vec!["fast-think".into()],
+                    settings: RouteRequestSettings::default(),
+                },
+                RouteRule {
+                    when: RouteCondition::Reasoning {
+                        effort: Some(ReasoningEffort::None),
+                    },
+                    targets: vec!["instant-model".into()],
+                    settings: RouteRequestSettings::default(),
+                },
+            ],
+            ..RoutePreset::default()
+        });
+
+        assert_eq!(
+            plan(&cfg, "auto", &json!({ "reasoning_effort": "high" })).targets,
+            vec!["deep-model"]
+        );
+        assert_eq!(
+            plan(&cfg, "auto", &json!({ "reasoning_effort": "low" })).targets,
+            vec!["fast-think"]
+        );
+        assert_eq!(
+            plan(&cfg, "auto", &json!({ "reasoning_effort": "none" })).targets,
+            vec!["instant-model"]
+        );
+        assert_eq!(
+            plan(&cfg, "auto", &json!({})).targets,
+            vec!["instant-model"]
+        );
+        assert_eq!(
+            plan(&cfg, "auto", &json!({ "reasoning_effort": "medium" })).targets,
+            vec!["default-model"]
+        );
+    }
+
+    #[test]
+    fn routing_applies_request_settings_and_rule_overrides() {
+        let mut cfg = AppConfig::default();
+        cfg.presets.push(RoutePreset {
+            name: "coder".into(),
+            targets: vec!["qwen-coder".into()],
+            settings: RouteRequestSettings {
+                override_client: false,
+                reasoning_effort: Some(ReasoningEffort::Low),
+                temperature: Some(0.6),
+                top_p: Some(0.95),
+                max_tokens: Some(4096),
+            },
+            rules: vec![RouteRule {
+                when: RouteCondition::Tools,
+                // Empty targets inherits preset targets while overriding request settings.
+                targets: vec![],
+                settings: RouteRequestSettings {
+                    override_client: true,
+                    reasoning_effort: Some(ReasoningEffort::Medium),
+                    temperature: Some(0.2),
+                    top_p: None,
+                    max_tokens: None,
+                },
+            }],
+            ..RoutePreset::default()
+        });
+
+        // Plain request: preset defaults apply only to missing fields.
+        let mut plain = InferenceCall::openai(
+            "/v1/chat/completions",
+            Endpoint::Chat,
+            json!({ "model": "coder", "temperature": 0.9, "messages": [] }),
+            None,
+        );
+        let r = plan(&cfg, &plain.model, &plain.openai_body);
+        apply_route_settings(&mut plain, &r.base_settings, r.rule_settings.as_ref());
+        assert_eq!(r.targets, vec!["qwen-coder"]);
+        assert_eq!(plain.openai_body["reasoning_effort"], "low");
+        assert_eq!(plain.openai_body["temperature"], 0.9);
+        assert!((plain.openai_body["top_p"].as_f64().unwrap() - 0.95).abs() < 1e-6);
+        assert_eq!(plain.openai_body["max_tokens"], 4096);
+
+        // Tools request: rule inherits targets and forces reasoning_effort + temperature.
+        let mut with_tools = InferenceCall::openai(
+            "/v1/chat/completions",
+            Endpoint::Chat,
+            json!({
+                "model": "coder",
+                "temperature": 0.9,
+                "reasoning_effort": "none",
+                "tools": [{ "type": "function", "function": { "name": "ls" } }],
+                "messages": []
+            }),
+            None,
+        );
+        let r = plan(&cfg, &with_tools.model, &with_tools.openai_body);
+        apply_route_settings(&mut with_tools, &r.base_settings, r.rule_settings.as_ref());
+        assert_eq!(r.targets, vec!["qwen-coder"]);
+        assert_eq!(with_tools.openai_body["reasoning_effort"], "medium");
+        assert!((with_tools.openai_body["temperature"].as_f64().unwrap() - 0.2).abs() < 1e-6);
+        assert!((with_tools.openai_body["top_p"].as_f64().unwrap() - 0.95).abs() < 1e-6);
+
+        // Anthropic pass-through keeps `client_body` thinking budget & headroom in sync.
+        let mut anth = InferenceCall::anthropic(
+            json!({
+                "model": "coder",
+                "max_tokens": 2048,
+                "temperature": 0.7,
+                "messages": [{ "role": "user", "content": "hi" }]
+            }),
+            None,
+        );
+        let force_high = RouteRequestSettings {
+            override_client: true,
+            reasoning_effort: Some(ReasoningEffort::High),
+            temperature: Some(0.3),
+            top_p: None,
+            max_tokens: None,
+        };
+        apply_route_settings(&mut anth, &force_high, None);
+        assert_eq!(anth.client_body["thinking"]["type"], "enabled");
+        assert_eq!(anth.client_body["thinking"]["budget_tokens"], 24_576);
+        assert!(anth.client_body.get("temperature").is_none());
+        assert!(anth.client_body["max_tokens"].as_u64().unwrap() >= 24_576 + 2048);
     }
 
     #[test]

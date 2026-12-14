@@ -216,6 +216,75 @@ fn draw_devices(app: &EnifApp, ui: &mut Ui) {
         mono_font(type_scale::CAPTION),
         pal.text_2,
     );
+    let cpu_summary = cpu_detail_summary(&hw.cpu_details);
+    if !cpu_summary.is_empty() {
+        paint_text_fit(
+            &painter,
+            pos2(c.right(), c.top() + 94.0),
+            Align2::RIGHT_CENTER,
+            &cpu_summary,
+            mono_font(type_scale::CAPTION),
+            pal.text_3,
+            (col_w - 110.0).max(40.0),
+        );
+    }
+    let cpu_tip = cpu_detail_tooltip(&hw.cpu_details);
+    if !cpu_tip.is_empty() {
+        ui.interact(c, ui.scope_id().with("cpu_card"), Sense::hover())
+            .on_hover_text(cpu_tip);
+    }
+}
+
+fn cpu_detail_summary(d: &enif_hw::CpuDetails) -> String {
+    let mut parts = Vec::new();
+    if let Some(mhz) = d.frequency_mhz {
+        parts.push(format!("{:.2} GHz", mhz as f32 / 1000.0));
+    }
+    if let Some(t) = d.temperature_c {
+        parts.push(format!("{t:.0} °C"));
+    }
+    if let Some(l3) = d.l3_cache_bytes {
+        parts.push(format!("L3 {}", format_bytes(l3)));
+    }
+    parts.join(" · ")
+}
+
+fn cpu_detail_tooltip(d: &enif_hw::CpuDetails) -> String {
+    let mut lines = Vec::new();
+    if let Some(mhz) = d.frequency_mhz {
+        if let Some(max) = d.max_frequency_mhz {
+            lines.push(format!("Clock: {mhz} / {max} MHz"));
+        } else {
+            lines.push(format!("Clock: {mhz} MHz"));
+        }
+    }
+    if let Some(t) = d.temperature_c {
+        lines.push(format!("Temperature: {t:.0} °C"));
+    }
+    if let (Some(l2), Some(l3)) = (d.l2_cache_bytes, d.l3_cache_bytes) {
+        lines.push(format!(
+            "Cache: L2 {} · L3 {}",
+            format_bytes(l2),
+            format_bytes(l3)
+        ));
+    } else if let Some(l3) = d.l3_cache_bytes {
+        lines.push(format!("L3 cache: {}", format_bytes(l3)));
+    } else if let Some(l2) = d.l2_cache_bytes {
+        lines.push(format!("L2 cache: {}", format_bytes(l2)));
+    }
+    if let (Some(s), Some(n)) = (d.sockets, d.numa_nodes) {
+        lines.push(format!("Topology: {s} socket(s) · {n} NUMA node(s)"));
+    }
+    if let (Some(a), Some(b), Some(c)) = (d.load_avg_1m, d.load_avg_5m, d.load_avg_15m) {
+        lines.push(format!("Load avg: {a:.2} / {b:.2} / {c:.2}"));
+    }
+    if !d.features.is_empty() {
+        lines.push(format!("Instruction sets: {}", d.features.join(", ")));
+    }
+    if let Some(os) = &d.os_version {
+        lines.push(format!("System: {os}"));
+    }
+    lines.join("\n")
 }
 
 fn meter_color(ratio: f32) -> eframe::egui::Color32 {

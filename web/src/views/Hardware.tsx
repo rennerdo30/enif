@@ -15,7 +15,7 @@ import {
 import { formatBytes, formatNumber, t } from '../i18n'
 import { navigate, searchParam } from '../router'
 import { run, toast, useAppData, useCan } from '../state'
-import type { Backend, GpuDetails, RuntimeChannel } from '../types'
+import type { Backend, CpuDetails, GpuDetails, RuntimeChannel } from '../types'
 
 const BACKENDS: Backend[] = ['auto', 'cuda', 'vulkan', 'rocm', 'metal', 'cpu']
 
@@ -58,11 +58,22 @@ export function HardwareView() {
           </Card>
         ))}
         <Card>
-          <Overline>{t('hardware.cpuCores', { physical: hw.cpu_physical_cores, logical: hw.cpu_logical_cores })}</Overline>
+          <Overline>
+            {t('hardware.cpuCores', { physical: hw.cpu_physical_cores, logical: hw.cpu_logical_cores })}
+            {hw.cpu_details?.vendor ? ` · ${hw.cpu_details.vendor.toUpperCase()}` : ''}
+          </Overline>
           <div className="mt-1 truncate text-[0.9375rem] font-semibold" title={hw.cpu_brand}>
             {hw.cpu_brand}
           </div>
-          <UsageRow used={hw.ram_used_bytes} total={hw.ram_total_bytes} unit={t('hardware.ram')} extra={t('hardware.cpuUsage', { pct: formatNumber(hw.cpu_usage_percent, 0) })} />
+          <UsageRow used={hw.ram_used_bytes} total={hw.ram_total_bytes} unit={t('hardware.ram')} />
+          <CpuDetailList usage={hw.cpu_usage_percent} details={hw.cpu_details} />
+          {hw.cpu_details?.features && hw.cpu_details.features.length > 0 && (
+            <div className="mt-2 flex flex-wrap gap-1">
+              {hw.cpu_details.features.map((f) => (
+                <Badge key={f}>{f}</Badge>
+              ))}
+            </div>
+          )}
         </Card>
       </div>
       <RuntimeCard />
@@ -89,6 +100,89 @@ function UsageRow({ used, total, unit, extra }: { used: number; total: number; u
 
 /** GPU temperature that turns the reading amber (most GPUs throttle in the 80s). */
 const GPU_TEMP_WARN_C = 80
+const CPU_TEMP_WARN_C = 85
+
+function formatUptime(secs: number): string {
+  const days = Math.floor(secs / 86400)
+  const hours = Math.floor((secs % 86400) / 3600)
+  const mins = Math.floor((secs % 3600) / 60)
+  if (days > 0) return `${days}d ${hours}h`
+  if (hours > 0) return `${hours}h ${mins}m`
+  return `${Math.max(1, mins)}m`
+}
+
+function formatCache(d: CpuDetails): string | null {
+  const parts: string[] = []
+  if (d.l2_cache_bytes && d.l2_cache_bytes > 0) parts.push(`L2 ${formatBytes(d.l2_cache_bytes, 0)}`)
+  if (d.l3_cache_bytes && d.l3_cache_bytes > 0) parts.push(`L3 ${formatBytes(d.l3_cache_bytes, 0)}`)
+  return parts.length > 0 ? parts.join(' · ') : null
+}
+
+function formatTopology(d: CpuDetails): string | null {
+  const parts: string[] = []
+  if (d.sockets != null && d.sockets > 0) parts.push(t('hardware.sockets', { count: d.sockets }))
+  if (d.numa_nodes != null && d.numa_nodes > 0) parts.push(t('hardware.numaNodes', { count: d.numa_nodes }))
+  return parts.length > 0 ? parts.join(' · ') : null
+}
+
+/** CPU load meter plus reported clock, thermal, cache, NUMA, swap and OS details. */
+function CpuDetailList({ usage, details }: { usage: number; details?: CpuDetails }) {
+  const d = details ?? {}
+  const maxClock = d.max_frequency_mhz ?? (d.base_frequency_mhz && d.frequency_mhz && d.base_frequency_mhz > d.frequency_mhz ? d.base_frequency_mhz : null)
+  const rows: { label: string; value: string | null; hint?: string; warn?: boolean }[] = [
+    { label: t('hardware.cpuClock'), value: ofMax(d.frequency_mhz, maxClock, 'MHz') },
+    {
+      label: t('hardware.temperature'),
+      value: d.temperature_c != null ? t('hardware.celsius', { value: formatNumber(d.temperature_c, 0) }) : null,
+      warn: d.temperature_c != null && d.temperature_c >= CPU_TEMP_WARN_C,
+    },
+    { label: t('hardware.cpuCache'), value: formatCache(d) },
+    { label: t('hardware.cpuTopology'), value: formatTopology(d) },
+    {
+      label: t('hardware.loadAvg'),
+      value:
+        d.load_avg_1m != null && d.load_avg_5m != null && d.load_avg_15m != null
+          ? `${formatNumber(d.load_avg_1m, 2)} / ${formatNumber(d.load_avg_5m, 2)} / ${formatNumber(d.load_avg_15m, 2)}`
+          : null,
+      hint: t('hardware.loadAvgHint'),
+    },
+    {
+      label: t('hardware.swap'),
+      value:
+        d.swap_total_bytes != null && d.swap_total_bytes > 0
+          ? `${formatBytes(d.swap_used_bytes ?? 0, 1)} / ${formatBytes(d.swap_total_bytes, 1)}`
+          : null,
+    },
+    { label: t('hardware.system'), value: d.os_version ?? null },
+    { label: t('hardware.kernel'), value: d.kernel_version ?? null },
+    { label: t('hardware.uptime'), value: d.uptime_seconds != null && d.uptime_seconds > 0 ? formatUptime(d.uptime_seconds) : null },
+  ]
+  const shown = rows.filter((r) => r.value != null)
+  const load = Number.isFinite(usage) ? Math.min(100, Math.max(0, usage)) : 0
+  return (
+    <div className="mt-3">
+      <div className="flex items-baseline justify-between text-xs">
+        <span className="text-text-3">{t('hardware.load')}</span>
+        <span className="tabular font-semibold text-text">{formatNumber(load, 0)} %</span>
+      </div>
+      <Meter className="mt-1" value={load} max={100} tone={load > 92 ? 'red' : load > 80 ? 'amber' : 'accent'} label={t('hardware.load')} />
+      {shown.length > 0 && (
+        <dl className="mt-2.5 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-0.5 text-xs">
+          {shown.map((r) => (
+            <div key={r.label} className="contents">
+              <dt className="text-text-3" title={r.hint}>
+                {r.label}
+              </dt>
+              <dd className={`tabular truncate text-right ${r.warn ? 'text-amber' : 'text-text-2'}`} title={r.value ?? undefined}>
+                {r.value}
+              </dd>
+            </div>
+          ))}
+        </dl>
+      )}
+    </div>
+  )
+}
 
 function ofMax(value: number | null | undefined, max: number | null | undefined, unit: string): string | null {
   if (value == null) return null

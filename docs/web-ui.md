@@ -270,7 +270,8 @@ Each preset card has:
 - **Aliases**: comma-separated extra names; `*` matches any text, so `claude-*-haiku-*` catches clients that ask for fixed model names.
 - **Preset is active**: inactive presets show an **Off** badge.
 - **Targets**: an ordered list tried top to bottom until one answers. Each target is a local model, a cluster model or `provider/model`; the input suggests every known id. Use the arrows to reorder, **×** to remove and **Add target** to extend the list.
-- **Rules**: checked in order; the first rule that matches uses its own target list. **When** can be *the prompt is long* (with a token threshold, 32,000 by default), *the request uses tools*, *the request has images* or *reasoning is requested*. Without rules, every request uses the targets above.
+- **Request settings**: optional **Thinking effort** (`none`, `minimal`, `low`, `medium`, `high`), **Temp**, **Top-p** and **Max tokens** applied to requests routed through this preset, with a switch between **Default if unset** and **Override client**.
+- **Rules**: checked in order; the first rule that matches uses its target list (or keeps the preset's targets if left blank) and layers its own **Rule request settings** on top. **When** can be *the prompt is long* (with a token threshold, 32,000 by default), *the request uses tools*, *the request has images* or *reasoning effort* (any effort, or a specific level such as `none`, `low`, `medium`, `high`). Without rules, every request uses the targets and settings above.
 
 ## Providers
 
@@ -327,7 +328,7 @@ Each download shows its status (**Queued**, **Downloading**, **Paused**, **Verif
 
 ### Hardware
 
-A summary line names the OS, the number of accelerators and the recommended backend. One card per GPU shows its index, whether it is integrated or discrete, the vendor, name, VRAM use with a meter and free space, a live **Load** meter, and the hardware details the driver reports (temperature, power draw and limit, fan speed, core and memory clocks, PCIe link generation and width, performance state, GPU core count, driver version, firmware/VBIOS version, CUDA compute capability and PCI bus address — unavailable fields are omitted), followed by the supported backends. The CPU card shows cores and threads, the CPU model, RAM use and current CPU load.
+A summary line names the OS, the number of accelerators and the recommended backend. One card per GPU shows its index, whether it is integrated or discrete, the vendor, name, VRAM use with a meter and free space, a live **Load** meter, and the hardware details the driver reports (temperature, power draw and limit, fan speed, core and memory clocks, PCIe link generation and width, performance state, GPU core count, driver version, firmware/VBIOS version, CUDA compute capability and PCI bus address — unavailable fields are omitted), followed by the supported backends. The CPU card shows cores, threads and vendor, the CPU model, RAM use, a live **Load** meter, reported CPU and host details (clock speed, package temperature, L2/L3 cache, sockets and NUMA nodes, load average, swap, OS/kernel version and uptime), and detected SIMD instruction sets (`AVX2`, `FMA`, `F16C`, `AVX-512`, `VNNI`, `BF16`, `NEON`, `DotProd`, `I8MM`, `SME`).
 
 ### Inference runtime
 

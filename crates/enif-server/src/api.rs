@@ -1726,10 +1726,39 @@ async fn save_presets(
         };
         preset.targets = trim(preset.targets);
         preset.aliases = trim(preset.aliases);
+        let validate_settings =
+            |name: &str, s: &enif_core::RouteRequestSettings| -> ApiResult<()> {
+                if let Some(t) = s.temperature
+                    && (!t.is_finite() || !(0.0..=2.0).contains(&t))
+                {
+                    return Err(ApiError::bad_request(format!(
+                        "Preset '{name}' temperature must be between 0 and 2"
+                    )));
+                }
+                if let Some(tp) = s.top_p
+                    && (!tp.is_finite() || !(0.0..=1.0).contains(&tp))
+                {
+                    return Err(ApiError::bad_request(format!(
+                        "Preset '{name}' top_p must be between 0 and 1"
+                    )));
+                }
+                if let Some(mt) = s.max_tokens
+                    && mt == 0
+                {
+                    return Err(ApiError::bad_request(format!(
+                        "Preset '{name}' max_tokens must be at least 1"
+                    )));
+                }
+                Ok(())
+            };
+        validate_settings(&preset.name, &preset.settings)?;
         for rule in &mut preset.rules {
             rule.targets = trim(std::mem::take(&mut rule.targets));
+            validate_settings(&preset.name, &rule.settings)?;
         }
-        preset.rules.retain(|r| !r.targets.is_empty());
+        preset
+            .rules
+            .retain(|r| !r.targets.is_empty() || !r.settings.is_empty());
         if preset.targets.is_empty() {
             return Err(ApiError::bad_request(format!(
                 "Preset '{}' needs at least one target",

@@ -66,7 +66,7 @@ pub struct RuntimeInstallStatus {
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ControlEvent {
     Gateway(GatewayStatus),
-    Hardware(HardwareSnapshot),
+    Hardware(Box<HardwareSnapshot>),
     Runtime(Option<RuntimeBinary>),
     RuntimeInstall(RuntimeInstallStatus),
     Models(Vec<LocalModel>),
@@ -247,7 +247,7 @@ impl Controller {
             {
                 self.state().usage.record_hardware(&snap);
                 *self.state().hardware.write().await = snap.clone();
-                self.emit(ControlEvent::Hardware(snap));
+                self.emit(ControlEvent::Hardware(Box::new(snap)));
             }
             vram_tick += 1;
             if vram_tick.is_multiple_of(VRAM_MEASURE_EVERY_TICKS) {

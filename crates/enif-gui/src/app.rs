@@ -353,7 +353,7 @@ impl EnifApp {
                     self.push_toast(format!("Server error: {err}"), true);
                 }
                 BackendEvent::HardwareUpdated(hw) => {
-                    self.hardware = hw;
+                    self.hardware = *hw;
                 }
                 BackendEvent::RuntimeDiscovered(bin) => {
                     self.runtime_binary = bin;

@@ -1079,7 +1079,7 @@ Rule conditions: `{"type": "long_context", "min_tokens": n}` (estimated at four 
 
 #### PUT /api/routing/presets
 
-Replaces the **whole list**. Names follow the provider name rules and must be unique (case-insensitive); every preset needs at least one target; blank targets and aliases are dropped, and rules without targets are removed. Returns `{"ok": true}`.
+Replaces the **whole list**. Names follow the provider name rules and must be unique (case-insensitive); every preset needs at least one target; blank targets and aliases are dropped, and rules with neither targets nor `settings` are removed. Optional `settings` (`reasoning_effort`, `temperature`, `top_p`, `max_tokens`, `override_client`) are validated (`0 <= temperature <= 2`, `0 <= top_p <= 1`, `max_tokens >= 1`). Returns `{"ok": true}`.
 
 ### Model variants
 

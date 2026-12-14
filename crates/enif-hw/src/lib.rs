@@ -1,9 +1,14 @@
+use std::time::Instant;
+
 use enif_core::BackendPreference;
 use serde::{Deserialize, Serialize};
 use sysinfo::System;
 
+pub mod cpu;
 #[cfg(windows)]
 mod win_gpu;
+
+pub use cpu::CpuDetails;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -94,6 +99,9 @@ pub struct HardwareSnapshot {
     pub cpu_physical_cores: usize,
     pub cpu_logical_cores: usize,
     pub cpu_usage_percent: f32,
+    /// Live readings and hardware facts about the CPU and host memory.
+    #[serde(default)]
+    pub cpu_details: CpuDetails,
     pub ram_total_bytes: u64,
     pub ram_used_bytes: u64,
     pub ram_available_bytes: u64,
@@ -154,6 +162,9 @@ pub struct HardwareMonitor {
     /// `None` when the OS refused to provide system information; snapshots then report
     /// zeroed CPU/RAM figures instead of failing the whole hardware probe.
     sys: Option<System>,
+    /// Guards against 0ms delta spikes on the first snapshot (e.g. `detect_hardware()`).
+    last_cpu_refresh: Instant,
+    last_cpu_usage: f32,
     /// Live WDDM GPU engine utilization counter (AMD, Intel, NVIDIA on Windows).
     #[cfg(windows)]
     pdh_gpu: Option<win_gpu::PdhGpuUtilization>,
@@ -180,17 +191,32 @@ impl HardwareMonitor {
         };
         Self {
             sys,
+            last_cpu_refresh: Instant::now(),
+            last_cpu_usage: 0.0,
             #[cfg(windows)]
             pdh_gpu: win_gpu::PdhGpuUtilization::new(),
         }
     }
 
     pub fn snapshot(&mut self) -> HardwareSnapshot {
+        let now = Instant::now();
         let (ram_total_bytes, ram_available_bytes, cpu_brand, cpu_logical_cores, cpu_usage_percent) =
             match self.sys.as_mut() {
                 Some(sys) => {
                     sys.refresh_memory();
-                    sys.refresh_cpu_usage();
+                    sys.refresh_cpu_frequency();
+                    if now.duration_since(self.last_cpu_refresh)
+                        >= sysinfo::MINIMUM_CPU_UPDATE_INTERVAL
+                    {
+                        sys.refresh_cpu_usage();
+                        self.last_cpu_refresh = now;
+                        let raw = sys.global_cpu_usage();
+                        self.last_cpu_usage = if raw.is_finite() {
+                            raw.clamp(0.0, 100.0)
+                        } else {
+                            0.0
+                        };
+                    }
                     let brand = sys
                         .cpus()
                         .first()
@@ -201,7 +227,7 @@ impl HardwareMonitor {
                         sys.available_memory(),
                         brand,
                         sys.cpus().len().max(1),
-                        sys.global_cpu_usage(),
+                        self.last_cpu_usage,
                     )
                 }
                 None => (0, 0, None, 1, 0.0),
@@ -209,6 +235,7 @@ impl HardwareMonitor {
         let ram_used_bytes = ram_total_bytes.saturating_sub(ram_available_bytes);
         let cpu_brand = cpu_brand.unwrap_or_else(|| "Unknown CPU".to_string());
         let cpu_physical_cores = System::physical_core_count().unwrap_or(cpu_logical_cores);
+        let cpu_details = cpu::collect(self.sys.as_ref());
 
         #[cfg(windows)]
         let gpus = detect_gpus(ram_total_bytes, ram_available_bytes, self.pdh_gpu.as_mut());
@@ -223,6 +250,7 @@ impl HardwareMonitor {
             cpu_physical_cores,
             cpu_logical_cores,
             cpu_usage_percent,
+            cpu_details,
             ram_total_bytes,
             ram_used_bytes,
             ram_available_bytes,

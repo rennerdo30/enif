@@ -46,6 +46,27 @@ export interface GpuDetails {
   cores?: number | null
 }
 
+export interface CpuDetails {
+  vendor?: string | null
+  frequency_mhz?: number | null
+  base_frequency_mhz?: number | null
+  max_frequency_mhz?: number | null
+  temperature_c?: number | null
+  sockets?: number | null
+  numa_nodes?: number | null
+  l2_cache_bytes?: number | null
+  l3_cache_bytes?: number | null
+  swap_total_bytes?: number | null
+  swap_used_bytes?: number | null
+  load_avg_1m?: number | null
+  load_avg_5m?: number | null
+  load_avg_15m?: number | null
+  uptime_seconds?: number | null
+  os_version?: string | null
+  kernel_version?: string | null
+  features?: string[]
+}
+
 export interface Hardware {
   os: string
   arch: string
@@ -53,6 +74,7 @@ export interface Hardware {
   cpu_physical_cores: number
   cpu_logical_cores: number
   cpu_usage_percent: number
+  cpu_details?: CpuDetails
   ram_total_bytes: number
   ram_used_bytes: number
   ram_available_bytes: number
@@ -492,18 +514,35 @@ export interface ProviderView {
   headers: string[]
 }
 
+export type ReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high'
+
+export interface RouteRequestSettings {
+  override_client?: boolean
+  reasoning_effort?: ReasoningEffort | null
+  temperature?: number | null
+  top_p?: number | null
+  max_tokens?: number | null
+}
+
 export type RouteCondition =
   | { type: 'long_context'; min_tokens: number }
   | { type: 'tools' }
   | { type: 'images' }
-  | { type: 'reasoning' }
+  | { type: 'reasoning'; effort?: ReasoningEffort | null }
+
+export interface RouteRule {
+  when: RouteCondition
+  targets: string[]
+  settings?: RouteRequestSettings
+}
 
 export interface RoutePreset {
   name: string
   description: string
   aliases: string[]
   targets: string[]
-  rules: { when: RouteCondition; targets: string[] }[]
+  settings?: RouteRequestSettings
+  rules: RouteRule[]
   enabled: boolean
 }
 
