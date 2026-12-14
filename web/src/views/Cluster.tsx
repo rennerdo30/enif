@@ -207,10 +207,10 @@ function NodeRow({ row, isAdmin, dimmed }: { row: Row; isAdmin: boolean; dimmed:
         {row.scheduler.models.length === 0 ? (
           <span className="text-text-3">{reachable ? t('cluster.nothingLoaded') : '–'}</span>
         ) : (
-          <div className="flex max-w-[320px] flex-wrap gap-1">
+          <div className="flex max-w-[340px] flex-wrap gap-1">
             {row.scheduler.models.slice(0, MAX_MODEL_BADGES).map((m) => (
               <Badge key={m.model_id} tone={m.phase === 'ready' ? 'accent' : 'amber'} title={m.model_id}>
-                <span className="max-w-[180px] truncate">{shortName(m.model_id)}</span>
+                <span className="max-w-[320px] truncate">{shortName(m.model_id)}</span>
               </Badge>
             ))}
             {row.scheduler.models.length > MAX_MODEL_BADGES && <Badge>+{row.scheduler.models.length - MAX_MODEL_BADGES}</Badge>}

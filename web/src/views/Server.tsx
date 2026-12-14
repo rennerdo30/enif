@@ -59,8 +59,8 @@ export function ServerView() {
         </div>
         <div className="grid grid-cols-2 gap-x-8 gap-y-3 sm:grid-cols-4">
           <Stat label={t('server.statLoaded')} value={`${ready} / ${snapshot.scheduler.max_loaded_models}`} />
-          <Stat label={t('server.statThroughput')} value={avgTps != null ? formatNumber(avgTps, 1) : '–'} unit={t('units.tps')} />
-          <Stat label={t('server.statTtft')} value={ttft != null ? formatNumber(ttft, 0) : '–'} unit={t('units.ms')} />
+          <Stat label={t('server.statThroughput')} value={avgTps != null ? formatNumber(avgTps, 1) : '–'} unit={avgTps != null ? t('units.tps') : undefined} />
+          <Stat label={t('server.statTtft')} value={ttft != null ? formatNumber(ttft, 0) : '–'} unit={ttft != null ? t('units.ms') : undefined} />
           {queued > 0 ? (
             <Stat label={t('server.statQueue')} value={<span className="text-amber">{formatNumber(queued, 0)}</span>} unit={t('server.waitingUnit')} />
           ) : (

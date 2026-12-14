@@ -4,11 +4,16 @@
 
 A fast, server-first, cross-platform desktop app, web UI and CLI in Rust for hosting and managing local AI models on top of `llama.cpp`.
 
-Enif focuses on **local OpenAI-compatible model hosting**—multi-model VRAM slots, a model-swap request queue, live request/token telemetry, JIT auto-loading, idle VRAM eviction, GGUF management, and oversized Mixture-of-Experts (MoE) offloading—without turning into a bloated chat wrapper. Run it on your desktop, or on a headless GPU server managed from the browser with accounts and single sign-on. Website: **[rennerdo30.github.io/enif](https://rennerdo30.github.io/enif/)**.
+Enif focuses on **local OpenAI-compatible model hosting**—multi-model VRAM slots, a model-swap request queue, live request/token telemetry, JIT auto-loading, idle VRAM eviction, GGUF management, and oversized Mixture-of-Experts (MoE) offloading—without turning into a bloated chat wrapper. Run it on your desktop, or on headless GPU servers managed from the browser with accounts and single sign-on, and spread requests across several of them in cluster mode. Website: **[rennerdo30.github.io/enif](https://rennerdo30.github.io/enif/)**.
 
-![Enif Local Server: VRAM memory map, loaded slots, throughput graph, API gateway and live request inspector](docs/images/server.webp)
+![Enif desktop app, Local Server: GPU memory, loaded models, throughput, first-token latency and queue at a glance, models in memory, connection snippets and live requests](docs/images/server.webp)
 
 ![Enif web UI on a headless server: endpoint, loaded models with GPU memory, throughput and live requests](docs/images/web.webp)
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/cluster-light.webp">
+  <img src="docs/images/cluster.webp" alt="Enif web UI, Cluster page: this server and two worker nodes with three RTX 3090 GPUs each, GPU memory, loaded models, running and queued requests and ping">
+</picture>
 
 > **Status: public beta ([Releases](https://github.com/rennerdo30/enif/releases)).**
 > Ships a Windows installer & portable zip, macOS (`aarch64`) and Linux (`x86_64`) archives, headless Linux server builds (`x86_64`, `aarch64`) with a one-line installer, and Docker images. No cloud accounts, zero telemetry, MIT licensed.
@@ -36,7 +41,8 @@ Also: a **browser management UI** with the same views for headless servers; Open
 
 - **Server-first gateway:** One-click OpenAI-compatible HTTP server (`http://127.0.0.1:1234/v1` by default) with live TTFT, completion token/s throughput sparkline, request/response inspector, JIT model loading on incoming API requests, and configurable idle VRAM unload. Works as an OpenAI connection in Open WebUI and any OpenAI SDK.
 - **Smart request queue:** When a requested model doesn't fit next to the loaded ones (slot count and estimated VRAM), requests wait instead of failing. Busy models finish their running requests before they're swapped out, every request waiting for a model runs in the same load, concurrent requests share one load, and the oldest request decides the next swap so no model starves.
-- **Web UI and multi-user access:** Manage a headless server from the browser: dashboard, models, Hugging Face downloads, runtime install, load presets, playground, settings. Local accounts, OpenID Connect single sign-on (GitLab, Keycloak, Authentik, Entra ID, Google) with group-to-role mapping, reverse-proxy authentication, viewer/operator/admin roles and scoped API keys.
+- **Cluster mode for several GPU servers:** One Enif server load-balances `/v1` across others. Each request goes to the server that already has the model loaded or can load it with the least waiting; a busy model gets a second copy on a server with free GPU memory, failed servers are skipped, and `/v1/models` lists every server's models. Add nodes and watch their GPUs, loaded models and requests on the web UI's Cluster page ([guide](docs/SERVER.md#several-gpu-servers-cluster)).
+- **Web UI and multi-user access:** Manage a headless server from the browser: dashboard, cluster nodes, models, Hugging Face downloads, runtime install, load presets, playground, settings. Local accounts, OpenID Connect single sign-on (GitLab, Keycloak, Authentik, Entra ID, Google) with group-to-role mapping, reverse-proxy authentication, viewer/operator/admin roles and scoped API keys.
 - **Hardware-native runtimes:** Auto-detects discrete & integrated GPUs, live VRAM/RAM usage, and installs the matching official `llama.cpp` prebuilt binary (CUDA, Vulkan, ROCm, Metal, CPU) or lets you point to any custom `llama-server` executable.
 - **Oversized MoE hosting:** Parses GGUF Mixture-of-Experts metadata (`expert_count`, `expert_used_count`, `expert_feed_forward_length`, `leading_dense_block_count`, `attention.{key,value}_length`) to automatically configure `-ncmoe` / `-cmoe`, `--moe-cache-mib`, `--moe-cache-cpu-share`, and `LLAMA_MOE_CACHE_DIRECT_IO` NVMe streaming when a model exceeds VRAM or host RAM.
 - **Zero lock-in GGUF library:** Link any existing folder of `.gguf` files, import individual files, or pull straight from Hugging Face Hub with pre-download VRAM fit estimates and SHA-256 verification.
