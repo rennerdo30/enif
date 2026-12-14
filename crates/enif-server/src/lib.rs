@@ -5,6 +5,10 @@ pub mod auth;
 pub mod cluster;
 pub mod control;
 mod gateway;
+// Protocol translators; the Anthropic and Gemini parts are wired up by the provider layer.
+#[allow(dead_code)]
+mod translate;
+pub mod usage;
 mod web;
 
 use std::net::SocketAddr;
@@ -493,6 +497,13 @@ mod tests {
         let entry = logs.first().expect("logged request");
         assert_eq!(entry.node.as_deref(), Some("gpu-2"));
         assert_eq!(entry.status, 200);
+        assert!(entry.client.is_some(), "the caller is recorded");
+
+        let stats = state.usage.report(usage::StatsRange::Day);
+        assert_eq!(stats.totals.requests, 1);
+        assert_eq!(stats.totals.prompt_tokens, 5);
+        assert_eq!(stats.by_route[0].key, "gpu-2");
+        assert_eq!(stats.by_model[0].key, WORKER_MODEL);
 
         let view = state.cluster.view(&controller.config().await).await;
         assert_eq!(view.nodes.len(), 1);

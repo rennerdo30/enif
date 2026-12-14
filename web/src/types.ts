@@ -382,6 +382,58 @@ export interface VramEstimate {
   moe_plan: MoePlan | null
 }
 
+export type StatsRange = '24h' | '7d' | '30d' | '90d'
+
+export interface StatsTotals {
+  requests: number
+  errors: number
+  error_rate: number
+  prompt_tokens: number
+  completion_tokens: number
+  cost_usd: number
+  latency_p50_ms: number | null
+  latency_p95_ms: number | null
+  latency_p99_ms: number | null
+  ttft_p50_ms: number | null
+  ttft_p95_ms: number | null
+  avg_tokens_per_sec: number | null
+  avg_queue_ms: number | null
+  queued_requests: number
+  cached_tokens: number
+  cache_write_tokens: number
+  cache_hit_rate: number | null
+  avg_prefill_tokens_per_sec: number | null
+}
+
+export interface StatsBreakdown extends StatsTotals {
+  key: string
+}
+
+export interface StatsReport {
+  range: StatsRange
+  from: string
+  to: string
+  step_hours: number
+  totals: StatsTotals
+  series: {
+    start: string
+    requests: number
+    errors: number
+    prompt_tokens: number
+    completion_tokens: number
+    cost_usd: number
+    cached_tokens: number
+    latency_p95_ms: number | null
+  }[]
+  by_model: StatsBreakdown[]
+  by_client: StatsBreakdown[]
+  by_route: StatsBreakdown[]
+  by_preset: StatsBreakdown[]
+  by_endpoint: StatsBreakdown[]
+  by_status: StatsBreakdown[]
+  failures: { timestamp: string; model: string; client: string; route: string; endpoint: string; status: number; error: string }[]
+}
+
 export type ControlEvent =
   | { type: 'gateway'; data: GatewayStatus }
   | { type: 'hardware'; data: Hardware }

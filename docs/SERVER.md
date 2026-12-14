@@ -168,5 +168,6 @@ Every model in the Enif library appears in Open WebUI's model list; picking one 
 | `/var/lib/enif/auth.json` | Accounts, API key hashes, sessions |
 | `/var/lib/enif/models/`, `runtime/` | Downloaded models and llama.cpp builds |
 | `/var/lib/enif/logs/` | Daily rotated logs (also in `journalctl -u enif`) |
+| `/var/lib/enif/usage/` | Usage statistics, one JSON file of hourly totals per day (kept 90 days) |
 
 Set `RUST_LOG=enif=debug,enif_server=debug,enif_runtime=debug` for verbose logs.

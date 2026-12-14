@@ -27,6 +27,7 @@ use crate::auth::{
 };
 use crate::control::{ControlEvent, Controller};
 use crate::gateway::extra_args_allowed;
+use crate::usage::{StatsRange, StatsReport};
 
 /// Signed-in event streams re-check their credentials this often.
 const SSE_REAUTH_INTERVAL: Duration = Duration::from_secs(30);
@@ -56,6 +57,7 @@ pub fn routes(controller: Controller) -> Router {
         .route("/api/presets", post(save_preset))
         .route("/api/presets/estimate", post(estimate_preset))
         .route("/api/logs", delete(clear_logs))
+        .route("/api/stats", get(usage_stats).delete(clear_usage_stats))
         .route("/api/hf/search", get(hf_search))
         .route("/api/hf/files", get(hf_files))
         .route(
@@ -821,6 +823,38 @@ async fn estimate_preset(
 async fn clear_logs(State(c): State<Controller>, Authed(p): Authed) -> ApiResult<Json<Value>> {
     p.require(Role::Operator)?;
     c.clear_logs();
+    Ok(ok())
+}
+
+#[derive(Deserialize)]
+struct StatsQuery {
+    #[serde(default = "default_stats_range")]
+    range: StatsRange,
+}
+
+fn default_stats_range() -> StatsRange {
+    StatsRange::Day
+}
+
+async fn usage_stats(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Query(q): Query<StatsQuery>,
+) -> ApiResult<Json<StatsReport>> {
+    p.require(Role::Viewer)?;
+    Ok(Json(c.state().usage.report(q.range)))
+}
+
+async fn clear_usage_stats(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+) -> ApiResult<Json<Value>> {
+    p.require(Role::Admin)?;
+    let usage = c.state().usage.clone();
+    tokio::task::spawn_blocking(move || usage.clear())
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    tracing::info!("'{}' cleared the usage statistics", p.username);
     Ok(ok())
 }
 

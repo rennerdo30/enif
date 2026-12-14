@@ -31,6 +31,8 @@ use uuid::Uuid;
 
 use crate::auth::{AuthError, AuthService, AuthSource, ClientInfo, Principal};
 use crate::cluster::{self, Candidate, ClusterManager, NodeModel, Route};
+use crate::translate::UsageInfo;
+use crate::usage::UsageStore;
 
 const MAX_REQUEST_LOGS: usize = 250;
 const LOG_CHANNEL_CAPACITY: usize = 128;
@@ -39,8 +41,10 @@ const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RETRY_AFTER_SECS: &str = "5";
 /// Other nodes tried after a worker fails to answer before the client sees an error.
 const MAX_FAILOVERS: usize = 2;
+/// Largest error body read back from a routing failure to log its message.
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RequestLogEntry {
     pub id: Uuid,
     pub timestamp: DateTime<Utc>,
@@ -63,7 +67,32 @@ pub struct RequestLogEntry {
     /// Cluster node that served the request (`None` = this server).
     #[serde(default)]
     pub node: Option<String>,
+    /// Who sent the request: account name, `key:<name>` for API keys, or the client address.
+    #[serde(default)]
+    pub client: Option<String>,
+    /// External provider that served the request.
+    #[serde(default)]
+    pub provider: Option<String>,
+    /// Routing preset the client asked for.
+    #[serde(default)]
+    pub preset: Option<String>,
+    /// Estimated cost (external providers with known prices).
+    #[serde(default)]
+    pub cost_usd: Option<f64>,
+    /// Prompt tokens served from a cache (llama.cpp KV cache reuse or provider prompt caching).
+    #[serde(default)]
+    pub cached_tokens: Option<u64>,
+    /// Prompt tokens written to a provider prompt cache.
+    #[serde(default)]
+    pub cache_write_tokens: Option<u64>,
+    /// Prompt processing speed (tokens/s), when the backend reports it.
+    #[serde(default)]
+    pub prefill_tps: Option<f64>,
 }
+
+/// Identity attached to `/v1` requests by the auth middleware, for logs and statistics.
+#[derive(Debug, Clone, Default)]
+pub struct RequestClient(pub Option<String>);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnifStatusResponse {
@@ -111,6 +140,7 @@ pub struct ServerState {
     pub idle_ttl_secs: Arc<AtomicU64>,
     pub auth: Arc<AuthService>,
     pub cluster: ClusterManager,
+    pub usage: UsageStore,
 }
 
 impl ServerState {
@@ -139,10 +169,12 @@ impl ServerState {
             idle_ttl_secs: ttl,
             auth,
             cluster: ClusterManager::new(),
+            usage: UsageStore::in_memory(),
         }
     }
 
     pub fn record_log(&self, entry: RequestLogEntry) {
+        self.usage.record(&entry);
         if let Ok(mut guard) = self.logs.lock() {
             if guard.len() >= MAX_REQUEST_LOGS {
                 guard.pop_front();
@@ -243,7 +275,7 @@ pub fn control_routes(state: ServerState) -> Router {
 async fn inference_auth_middleware(
     State(state): State<ServerState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    req: Request<Body>,
+    mut req: Request<Body>,
     next: Next,
 ) -> Response {
     if req.method() == axum::http::Method::OPTIONS {
@@ -258,17 +290,26 @@ async fn inference_auth_middleware(
             .auth
             .authenticate(req.method(), req.headers(), &client, &cfg)
             .map(|p| p.filter(|p| p.source != AuthSource::LocalTrust));
+        // Statistics group requests by account or key, falling back to the client address.
+        let label = |p: Option<&Principal>| {
+            RequestClient(Some(
+                p.map_or_else(|| client.ip.to_string(), |p| p.username.clone()),
+            ))
+        };
         match principal {
-            Ok(Some(p)) if p.may_infer() => Ok(()),
+            Ok(Some(p)) if p.may_infer() => Ok(label(Some(&p))),
             Ok(Some(_)) => Err((StatusCode::FORBIDDEN, "This API key may not run inference")),
-            Ok(None) if !required => Ok(()),
+            Ok(None) if !required => Ok(label(None)),
             Ok(None) => Err((StatusCode::UNAUTHORIZED, "Invalid or missing API key")),
             Err(AuthError::Csrf) => Err((StatusCode::FORBIDDEN, "Missing or invalid CSRF token")),
             Err(_) => Err((StatusCode::UNAUTHORIZED, "Invalid or missing API key")),
         }
     };
     match decision {
-        Ok(()) => next.run(req).await,
+        Ok(client) => {
+            req.extensions_mut().insert(client);
+            next.run(req).await
+        }
         Err((status, msg)) => openai_error(status, msg, "authentication_error"),
     }
 }
@@ -462,23 +503,26 @@ async fn handle_list_models(State(state): State<ServerState>) -> Json<Value> {
 
 async fn handle_chat_completions(
     State(state): State<ServerState>,
+    Extension(client): Extension<RequestClient>,
     Json(payload): Json<Value>,
 ) -> Response {
-    proxy_inference_request(state, "/v1/chat/completions", payload).await
+    proxy_inference_request(state, "/v1/chat/completions", payload, client.0).await
 }
 
 async fn handle_completions(
     State(state): State<ServerState>,
+    Extension(client): Extension<RequestClient>,
     Json(payload): Json<Value>,
 ) -> Response {
-    proxy_inference_request(state, "/v1/completions", payload).await
+    proxy_inference_request(state, "/v1/completions", payload, client.0).await
 }
 
 async fn handle_embeddings(
     State(state): State<ServerState>,
+    Extension(client): Extension<RequestClient>,
     Json(payload): Json<Value>,
 ) -> Response {
-    proxy_inference_request(state, "/v1/embeddings", payload).await
+    proxy_inference_request(state, "/v1/embeddings", payload, client.0).await
 }
 
 /// Result of a non-streaming chat call made on behalf of a compatibility shim.
@@ -493,6 +537,7 @@ struct ShimReply {
 /// Runs `chat_body` against `/v1/chat/completions` of the model's slot and records the request.
 async fn shim_chat(
     state: &ServerState,
+    client: &Option<String>,
     path: &'static str,
     model: &str,
     payload: &Value,
@@ -516,6 +561,7 @@ async fn shim_chat(
         Err(err) => {
             return Err(record_and_return_err(
                 state,
+                client.clone(),
                 path,
                 &resolved_model,
                 started,
@@ -531,6 +577,7 @@ async fn shim_chat(
         Err(err) => {
             return Err(record_and_return_err(
                 state,
+                client.clone(),
                 path,
                 &resolved_model,
                 started,
@@ -541,6 +588,8 @@ async fn shim_chat(
         }
     };
     drop(upstream);
+    let mut usage = UsageInfo::default();
+    usage.absorb(&body);
 
     let text = body
         .pointer("/choices/0/message/content")
@@ -573,6 +622,10 @@ async fn shim_chat(
         response_preview: truncate_preview(&text, 360),
         error: (!status.is_success()).then(|| format!("Upstream HTTP {}", status.as_u16())),
         node,
+        client: client.clone(),
+        cached_tokens: usage.cached_tokens,
+        prefill_tps: usage.prefill_tps,
+        ..Default::default()
     });
 
     Ok(ShimReply {
@@ -587,6 +640,7 @@ async fn shim_chat(
 /// OpenAI `/v1/responses` compatibility shim mapped onto `/v1/chat/completions`.
 async fn handle_responses_shim(
     State(state): State<ServerState>,
+    Extension(client): Extension<RequestClient>,
     Json(payload): Json<Value>,
 ) -> Response {
     let model = payload
@@ -627,7 +681,16 @@ async fn handle_responses_shim(
         chat_body["max_tokens"] = m.clone();
     }
 
-    let reply = match shim_chat(&state, "/v1/responses", &model, &payload, chat_body).await {
+    let reply = match shim_chat(
+        &state,
+        &client.0,
+        "/v1/responses",
+        &model,
+        &payload,
+        chat_body,
+    )
+    .await
+    {
         Ok(r) => r,
         Err(resp) => return resp,
     };
@@ -659,6 +722,7 @@ async fn handle_responses_shim(
 /// Anthropic-style `/v1/messages` compatibility shim mapped onto `/v1/chat/completions`.
 async fn handle_anthropic_messages_shim(
     State(state): State<ServerState>,
+    Extension(client): Extension<RequestClient>,
     Json(payload): Json<Value>,
 ) -> Response {
     let model = payload
@@ -699,7 +763,16 @@ async fn handle_anthropic_messages_shim(
         chat_body["temperature"] = t.clone();
     }
 
-    let reply = match shim_chat(&state, "/v1/messages", &model, &payload, chat_body).await {
+    let reply = match shim_chat(
+        &state,
+        &client.0,
+        "/v1/messages",
+        &model,
+        &payload,
+        chat_body,
+    )
+    .await
+    {
         Ok(r) => r,
         Err(resp) => return resp,
     };
@@ -723,6 +796,7 @@ async fn proxy_inference_request(
     state: ServerState,
     path: &'static str,
     payload: Value,
+    client: Option<String>,
 ) -> Response {
     let requested_model = payload
         .get("model")
@@ -752,6 +826,20 @@ async fn proxy_inference_request(
             Ok(u) => u,
             Err(resp) => {
                 let status = resp.status();
+                // Keep the real reason (e.g. which model was missing) for logs and statistics.
+                let (parts, body) = resp.into_parts();
+                let bytes = axum::body::to_bytes(body, MAX_ERROR_BODY_BYTES)
+                    .await
+                    .unwrap_or_default();
+                let reason = Some(crate::translate::error_message(&bytes))
+                    .filter(|m| !m.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        status
+                            .canonical_reason()
+                            .unwrap_or("Model unavailable")
+                            .to_string()
+                    });
+                let resp = Response::from_parts(parts, Body::from(bytes));
                 state.record_log(RequestLogEntry {
                     id: Uuid::new_v4(),
                     timestamp: Utc::now(),
@@ -772,13 +860,10 @@ async fn proxy_inference_request(
                     tokens_per_sec: None,
                     request_preview: req_preview,
                     response_preview: String::new(),
-                    error: Some(
-                        status
-                            .canonical_reason()
-                            .unwrap_or("Model unavailable")
-                            .to_string(),
-                    ),
+                    error: Some(reason),
                     node: None,
+                    client: client.clone(),
+                    ..Default::default()
                 });
                 return resp;
             }
@@ -805,6 +890,7 @@ async fn proxy_inference_request(
                 }
                 return record_and_return_err(
                     &state,
+                    client.clone(),
                     path,
                     &upstream.model_id,
                     started,
@@ -836,6 +922,7 @@ async fn proxy_inference_request(
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
         let state_clone = state.clone();
         let model_clone = resolved_model.clone();
+        let client_clone = client.clone();
 
         tokio::spawn(async move {
             // The slot stays busy (not evictable) until the stream ends.
@@ -848,6 +935,7 @@ async fn proxy_inference_request(
             let mut completion_tokens: Option<u64> = None;
             let mut line_buf = String::new();
             let mut stream_err: Option<String> = None;
+            let mut usage_info = UsageInfo::default();
 
             while let Some(item) = stream.next().await {
                 match item {
@@ -861,6 +949,7 @@ async fn proxy_inference_request(
                                     && data != "[DONE]"
                                     && let Ok(val) = serde_json::from_str::<Value>(data)
                                 {
+                                    usage_info.absorb(&val);
                                     if let Some(delta) = val
                                         .pointer("/choices/0/delta/content")
                                         .and_then(Value::as_str)
@@ -907,7 +996,9 @@ async fn proxy_inference_request(
             let final_comp =
                 completion_tokens.or_else(|| (chunk_tokens > 0).then_some(chunk_tokens));
             let gen_ms = duration_ms.saturating_sub(ttft_ms.unwrap_or(0)).max(1);
-            let tps = final_comp.map(|c| (c as f64) / (gen_ms as f64 / 1000.0));
+            let tps = usage_info
+                .decode_tps
+                .or_else(|| final_comp.map(|c| (c as f64) / (gen_ms as f64 / 1000.0)));
 
             state_clone.record_log(RequestLogEntry {
                 id: Uuid::new_v4(),
@@ -927,6 +1018,10 @@ async fn proxy_inference_request(
                 response_preview: truncate_preview(&preview, 360),
                 error: stream_err,
                 node,
+                client: client_clone,
+                cached_tokens: usage_info.cached_tokens,
+                prefill_tps: usage_info.prefill_tps,
+                ..Default::default()
             });
         });
 
@@ -944,6 +1039,7 @@ async fn proxy_inference_request(
         Err(err) => {
             return record_and_return_err(
                 &state,
+                client.clone(),
                 path,
                 &resolved_model,
                 started,
@@ -956,6 +1052,10 @@ async fn proxy_inference_request(
 
     let duration_ms = started.elapsed().as_millis() as u64;
     let parsed: Option<Value> = serde_json::from_slice(&bytes).ok();
+    let mut usage_info = UsageInfo::default();
+    if let Some(v) = &parsed {
+        usage_info.absorb(v);
+    }
     let prompt_tokens = parsed
         .as_ref()
         .and_then(|v| v.pointer("/usage/prompt_tokens").and_then(Value::as_u64));
@@ -967,6 +1067,7 @@ async fn proxy_inference_request(
         let secs = started.elapsed().as_secs_f64();
         (secs > 0.0).then_some(c as f64 / secs)
     });
+    let tps = usage_info.decode_tps.or(tps);
     let resp_preview = parsed
         .as_ref()
         .and_then(|v| {
@@ -995,6 +1096,10 @@ async fn proxy_inference_request(
         response_preview: resp_preview,
         error: (!status.is_success()).then(|| format!("Upstream HTTP {}", status.as_u16())),
         node,
+        client,
+        cached_tokens: usage_info.cached_tokens,
+        prefill_tps: usage_info.prefill_tps,
+        ..Default::default()
     });
 
     let mut headers = HeaderMap::new();
@@ -1224,8 +1329,10 @@ fn find_local_model<'a>(models: &'a [LocalModel], query: &str) -> Option<&'a Loc
         })
 }
 
+#[allow(clippy::too_many_arguments)] // replaced by a request context in the provider layer
 fn record_and_return_err(
     state: &ServerState,
+    client: Option<String>,
     path: &str,
     model: &str,
     started: Instant,
@@ -1251,6 +1358,8 @@ fn record_and_return_err(
         response_preview: String::new(),
         error: Some(msg.to_string()),
         node: None,
+        client,
+        ..Default::default()
     });
     openai_error(status, msg, "server_error")
 }

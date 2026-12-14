@@ -1,10 +1,11 @@
 import { useSyncExternalStore } from 'react'
 
-export type Route = 'server' | 'cluster' | 'models' | 'hardware' | 'playground' | 'settings' | 'access' | 'login'
+export type Route = 'server' | 'stats' | 'cluster' | 'models' | 'hardware' | 'playground' | 'settings' | 'access' | 'login'
 
 const ROUTES: Record<string, Route> = {
   '/': 'server',
   '/server': 'server',
+  '/stats': 'stats',
   '/cluster': 'cluster',
   '/models': 'models',
   '/hardware': 'hardware',

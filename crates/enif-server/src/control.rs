@@ -26,12 +26,17 @@ use uuid::Uuid;
 use crate::auth::AuthService;
 use crate::cluster::ClusterView;
 use crate::gateway::{RequestLogEntry, ServerState};
+use crate::usage::UsageStore;
 use crate::{ServerHandle, start_server};
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 const TELEMETRY_INTERVAL: Duration = Duration::from_secs(2);
 /// Per-process GPU memory is measured every this many telemetry ticks (it runs `nvidia-smi`).
 const VRAM_MEASURE_EVERY_TICKS: u64 = 3;
+/// Usage statistics are written to disk every this many telemetry ticks (one minute).
+const USAGE_FLUSH_EVERY_TICKS: u64 = 30;
+/// Directory below the data directory holding usage statistics.
+const USAGE_DIR: &str = "usage";
 const HF_SEARCH_LIMIT: usize = 20;
 /// Lets the HTTP response that requested a gateway restart reach the client first.
 const RESTART_DELAY: Duration = Duration::from_millis(300);
@@ -130,7 +135,10 @@ impl Controller {
         let hardware = monitor.snapshot();
         let models = scan_model_directories(&config.all_model_dirs());
         let downloads = DownloadManager::new(HfClient::new(config.hf_token.clone()));
-        let state = ServerState::new(config, models, hardware, RuntimeManager::new(), auth);
+        let mut state = ServerState::new(config, models, hardware, RuntimeManager::new(), auth);
+        if options.persist_config {
+            state.usage = UsageStore::open(enif_core::default_data_dir().join(USAGE_DIR));
+        }
         let monitor = Arc::new(Mutex::new(monitor));
         {
             let monitor = Arc::clone(&monitor);
@@ -210,6 +218,9 @@ impl Controller {
             vram_tick += 1;
             if vram_tick.is_multiple_of(VRAM_MEASURE_EVERY_TICKS) {
                 self.measure_slot_vram().await;
+            }
+            if vram_tick.is_multiple_of(USAGE_FLUSH_EVERY_TICKS) {
+                self.flush_usage().await;
             }
             self.emit(ControlEvent::Slots(self.state().runtime.list_slots().await));
             self.emit(ControlEvent::Scheduler(self.state().scheduler.snapshot()));
@@ -386,6 +397,15 @@ impl Controller {
     pub async fn shutdown(&self) {
         self.stop_gateway().await;
         self.state().scheduler.unload_all().await;
+        self.flush_usage().await;
+    }
+
+    /// Writes pending usage statistics to disk (file I/O off the async threads).
+    pub async fn flush_usage(&self) {
+        let usage = self.state().usage.clone();
+        if let Err(err) = tokio::task::spawn_blocking(move || usage.flush()).await {
+            tracing::warn!("Saving usage statistics failed: {err}");
+        }
     }
 
     async fn apply_config(&self, cfg: AppConfig) {

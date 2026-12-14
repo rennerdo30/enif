@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **New: Statistics page.** Every `/v1` request is kept in hourly totals that survive restarts (90 days): requests and failures, input and output tokens, prompt cache hits (llama.cpp KV cache reuse and provider prompt caching), response time and first-token percentiles, generation and prefill speed, time spent waiting for model swaps and estimated cost, over 24 hours to 90 days, broken down by model, client (account, API key or address), server and endpoint, plus the most recent failures with their reasons. `GET /api/stats?range=24h|7d|30d|90d`.
 - **New: see what fills GPU memory.** The Models in memory card shows each model's real GPU memory use (measured through the NVIDIA driver, or the kernel's DRM accounting for AMD and Intel on Linux), memory taken by other applications, free space, a meter per GPU on multi-GPU servers, and what each model's plan consists of (weights, KV cache with its type, compute buffers).
 - **Fixed: KV cache estimates for hybrid models.** Models that mix attention with recurrent or linear-attention layers (Qwen3-Next and newer Qwen hybrids, Jamba-style models) only reserve KV cache for their attention layers, so long contexts no longer look several times larger than they are and no longer block other models from loading.
 

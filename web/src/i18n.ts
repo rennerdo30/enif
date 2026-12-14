@@ -25,6 +25,7 @@ const en = {
   'nav.groupUtility': 'Utility',
   'nav.groupAdmin': 'Administration',
   'nav.server': 'Local Server',
+  'nav.stats': 'Statistics',
   'nav.cluster': 'Cluster',
   'nav.models': 'Models',
   'nav.hardware': 'Hardware & Runtime',
@@ -83,6 +84,57 @@ const en = {
   'cluster.add': 'Add node',
   'cluster.howTitle': 'How routing works',
   'cluster.how': 'Requests prefer a node that already has the model loaded. A busy model gets a second copy on a node with free GPU memory. Each node queues and swaps models for its own GPUs. If a node fails, the request is retried on the next one.',
+
+  'stats.title': 'Statistics',
+  'stats.subtitle': 'Every /v1 request, kept across restarts.',
+  'stats.range': 'Time range',
+  'stats.range.24h': '24 hours',
+  'stats.range.7d': '7 days',
+  'stats.range.30d': '30 days',
+  'stats.range.90d': '90 days',
+  'stats.clear': 'Clear statistics',
+  'stats.confirmClear': 'Delete all usage statistics? This cannot be undone.',
+  'stats.cleared': 'Statistics cleared',
+  'stats.empty': 'No requests in this time range',
+  'stats.emptyHint': 'Statistics fill in as clients use the /v1 API.',
+  'stats.requests': 'Requests',
+  'stats.failedShare': '{share} failed',
+  'stats.tokens': 'Tokens',
+  'stats.inOut': '{input} in · {output} out',
+  'stats.cacheHits': 'Prompt cache hits',
+  'stats.cachedTokens': '{tokens} tokens reused',
+  'stats.noCacheData': 'Not reported',
+  'stats.latency': 'Response time',
+  'stats.firstToken': 'First token',
+  'stats.p95': 'p95 {value}',
+  'stats.speed': 'Generation speed',
+  'stats.prefill': 'prefill {value} tok/s',
+  'stats.cost': 'Estimated cost',
+  'stats.queued': { one: '{count} request waited for a model swap', other: '{count} requests waited for a model swap' },
+  'stats.avgWait': '(average {value})',
+  'stats.requestsOverTime': 'Requests',
+  'stats.tokensOverTime': 'Tokens',
+  'stats.succeeded': 'Succeeded',
+  'stats.failed': 'Failed',
+  'stats.input': 'Input',
+  'stats.output': 'Output',
+  'stats.byModel': 'By model',
+  'stats.byClient': 'By client',
+  'stats.byRoute': 'By server',
+  'stats.byPreset': 'By routing preset',
+  'stats.byEndpoint': 'By endpoint',
+  'stats.thisServer': 'This server',
+  'stats.colName': 'Name',
+  'stats.colRequests': 'Requests',
+  'stats.colTokens': 'Tokens',
+  'stats.colCache': 'Cache',
+  'stats.colP95': 'p95',
+  'stats.colFailed': 'Failed',
+  'stats.colCost': 'Cost',
+  'stats.colClient': 'Client',
+  'stats.colError': 'Error',
+  'stats.failures': 'Recent failures',
+  'stats.noFailures': 'None in this time range',
 
   'role.viewer': 'Viewer',
   'role.operator': 'Operator',
@@ -560,6 +612,35 @@ const compactFormat = new Intl.NumberFormat(LOCALE, { notation: 'compact', maxim
 
 export function formatCompact(value: number): string {
   return compactFormat.format(value)
+}
+
+const percentFormat = new Intl.NumberFormat(LOCALE, { style: 'percent', maximumFractionDigits: 1 })
+
+/** `share` is a fraction (0.25 → 25 %). */
+export function formatPercent(share: number): string {
+  return percentFormat.format(share)
+}
+
+const COST_DIGITS_SMALL = 4
+const COST_DIGITS = 2
+const COST_SMALL_BELOW = 1
+
+/** US dollars, with more digits for sub-dollar amounts (provider prices are per million tokens). */
+export function formatCost(usd: number): string {
+  const digits = usd > 0 && usd < COST_SMALL_BELOW ? COST_DIGITS_SMALL : COST_DIGITS
+  return new Intl.NumberFormat(LOCALE, { style: 'currency', currency: 'USD', maximumFractionDigits: digits }).format(usd)
+}
+
+const dayFormat = new Intl.DateTimeFormat(LOCALE, { month: 'short', day: 'numeric' })
+const dayHourFormat = new Intl.DateTimeFormat(LOCALE, { month: 'short', day: 'numeric', hour: '2-digit' })
+const hourFormat = new Intl.DateTimeFormat(LOCALE, { hour: '2-digit', minute: '2-digit' })
+
+/** Chart label for a time bucket of `stepHours` hours. */
+export function formatBucket(iso: string, stepHours: number): string {
+  const d = new Date(iso)
+  if (stepHours >= 24) return dayFormat.format(d)
+  if (stepHours > 1) return dayHourFormat.format(d)
+  return hourFormat.format(d)
 }
 
 const BYTE_UNITS = ['B', 'KiB', 'MiB', 'GiB', 'TiB']

@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from 'react'
 import {
+  ChartColumn,
   Cpu,
   KeyRound,
   Layers,
@@ -19,6 +20,7 @@ import { AUTH_KEY, STATE_KEY, queryClient, run, useAppData, useCan } from '../st
 import { setTheme, useTheme } from '../theme'
 import { AccessView } from '../views/Access'
 import { ClusterView } from '../views/Cluster'
+import { StatsView } from '../views/Stats'
 import { HardwareView } from '../views/Hardware'
 import { ModelsView } from '../views/Models'
 import { PlaygroundView } from '../views/Playground'
@@ -47,6 +49,7 @@ export function Shell() {
 
   const hosting: NavItem[] = [
     { route: 'server', path: '/', label: t('nav.server'), icon: <Server className="size-4" />, badge: ready },
+    { route: 'stats', path: '/stats', label: t('nav.stats'), icon: <ChartColumn className="size-4" /> },
     {
       route: 'cluster',
       path: '/cluster',
@@ -69,6 +72,8 @@ export function Shell() {
 
   const view = (() => {
     switch (route) {
+      case 'stats':
+        return <StatsView />
       case 'cluster':
         return <ClusterView />
       case 'models':

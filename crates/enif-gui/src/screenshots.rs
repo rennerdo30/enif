@@ -362,6 +362,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             response_preview: "Here is a concise pattern using `tokio::sync::oneshot` and `axum::serve(...).with_graceful_shutdown(...)` so connections drain cleanly...".into(),
             error: None,
             node: None,
+            ..Default::default()
         },
         RequestLogEntry {
             id: Uuid::new_v4(),
@@ -381,6 +382,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             response_preview: "[0.0142, -0.0391, 0.0884, ... (768 dims)]".into(),
             error: None,
             node: None,
+            ..Default::default()
         },
         RequestLogEntry {
             id: Uuid::new_v4(),
@@ -400,6 +402,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             response_preview: "GGUF v3 begins with magic bytes `GGUF`, a u32 version (3), u64 tensor_count, and u64 metadata_kv_count...".into(),
             error: None,
             node: None,
+            ..Default::default()
         },
         RequestLogEntry {
             id: Uuid::new_v4(),
@@ -419,6 +422,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             response_preview: "Cooperative matrix extensions allow subgroup-level matrix multiply-accumulate operations...".into(),
             error: None,
             node: None,
+            ..Default::default()
         },
         RequestLogEntry {
             id: Uuid::new_v4(),
@@ -438,6 +442,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             response_preview: "Here is a clean deny.toml license allowlist...".into(),
             error: None,
             node: None,
+            ..Default::default()
         },
     ];
 
