@@ -321,8 +321,12 @@ mod launchd {
             std::fs::create_dir_all(dir)?;
         }
         let domain = domain()?;
-        // Replace a previous installation.
-        let _ = run_cmd("launchctl", &["bootout", &format!("{domain}/{LABEL}")]);
+        // Replace a previous installation (quietly: on a first install there is nothing to remove).
+        let _ = Command::new("launchctl")
+            .args(["bootout", &format!("{domain}/{LABEL}")])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
         std::fs::write(
             &path,
             plist(&exe.to_string_lossy(), host, port, &log.to_string_lossy()),

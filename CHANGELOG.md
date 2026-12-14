@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Fixed: models pulled with the CLI appear right away.** `enif pull` asks a server running on the same machine to rescan its model folders, instead of the model only showing up after a restart.
+- `enif service install` on macOS no longer prints a launchd error on a first install.
+
 ## 0.1.0-beta.4
 
 - **New: model variants.** Several named configurations of one model file (e.g. long context, CPU experts), each with its own load preset, shown and routed as models of their own.

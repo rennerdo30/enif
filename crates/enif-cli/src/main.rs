@@ -22,6 +22,8 @@ use tracing_subscriber::util::SubscriberInitExt;
 /// Rotated daily log files kept in `<data dir>/logs` by `enif serve`.
 const MAX_LOG_FILES: usize = 14;
 const HEALTH_TIMEOUT_SECS: u64 = 4;
+/// How long `enif pull` waits for a running server to rescan its model folders.
+const RESCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 const DEFAULT_LOG_FILTER: &str = "enif=info,enif_server=info,enif_runtime=info,warn";
 
 #[derive(Debug, Parser)]
@@ -808,6 +810,19 @@ Shutting down Enif server..."
                 files.len(),
                 config.models_dir.display()
             );
+            // A server that is already running lists the new model right away.
+            let rescanned = match control_client(api_key.as_deref()) {
+                Ok(http) => http
+                    .post(format!("{server_base}/api/models/rescan"))
+                    .timeout(RESCAN_TIMEOUT)
+                    .send()
+                    .await
+                    .is_ok_and(|r| r.status().is_success()),
+                Err(_) => false,
+            };
+            if rescanned {
+                println!("The running Enif server at {server_base} now lists it.");
+            }
             Ok(())
         }
 
