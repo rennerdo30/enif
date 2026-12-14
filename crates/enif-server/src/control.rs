@@ -27,6 +27,7 @@ use uuid::Uuid;
 use crate::auth::AuthService;
 use crate::cluster::ClusterView;
 use crate::gateway::{RequestLogEntry, ServerState};
+use crate::tuner::Tuner;
 use crate::usage::UsageStore;
 use crate::{ServerHandle, start_server};
 
@@ -124,6 +125,7 @@ struct Inner {
     install: Mutex<RuntimeInstallStatus>,
     events: broadcast::Sender<ControlEvent>,
     options: ControllerOptions,
+    tuner: Tuner,
 }
 
 #[derive(Clone)]
@@ -172,8 +174,13 @@ impl Controller {
                 install: Mutex::new(RuntimeInstallStatus::default()),
                 events,
                 options,
+                tuner: Tuner::default(),
             }),
         }
+    }
+
+    pub(crate) fn tuner(&self) -> &Tuner {
+        &self.inner.tuner
     }
 
     pub fn state(&self) -> &ServerState {

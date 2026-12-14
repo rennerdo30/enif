@@ -128,6 +128,34 @@ export interface MoePlan {
 
 export type SlotStatus = 'loading' | 'ready' | 'unloading' | { error: string }
 
+export type TunePhase = 'running' | 'done' | 'stopped' | 'failed'
+
+export interface TuneTrial {
+  preset: LoadPreset
+  baseline: boolean
+  running: boolean
+  moe_action: MoeAction | null
+  moe_cache_mib: number | null
+  prefill_tps: number | null
+  decode_tps: number | null
+  prompt_tokens: number | null
+  error: string | null
+}
+
+export interface TuneStatus {
+  model_id: string
+  phase: TunePhase
+  stop_reason: 'cancelled' | 'other_requests' | null
+  error: string | null
+  started_at: string
+  finished_at: string | null
+  planned: number
+  trials: TuneTrial[]
+  best_balanced: number | null
+  best_replies: number | null
+  best_long_prompts: number | null
+}
+
 /** A setting Enif adjusted on its own when it started the model. */
 export type LaunchNote = 'mtp_off_experts_in_ram' | 'mtp_limited_experts_in_ram' | 'more_cache_checkpoints'
 

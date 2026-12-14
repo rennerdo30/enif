@@ -27,6 +27,7 @@ use crate::auth::{
 };
 use crate::control::{ControlEvent, Controller};
 use crate::gateway::extra_args_allowed;
+use crate::tuner::{TuneError, TuneStatus};
 use crate::usage::{StatsRange, StatsReport};
 
 /// Signed-in event streams re-check their credentials this often.
@@ -56,6 +57,11 @@ pub fn routes(controller: Controller) -> Router {
         .route("/api/models/unload", post(unload_model))
         .route("/api/presets", post(save_preset))
         .route("/api/presets/estimate", post(estimate_preset))
+        .route(
+            "/api/tune",
+            get(tune_status).post(start_tune).delete(stop_tune),
+        )
+        .route("/api/tune/apply", post(apply_tune))
         .route("/api/logs", delete(clear_logs))
         .route("/api/stats", get(usage_stats).delete(clear_usage_stats))
         .route("/api/hf/search", get(hf_search))
@@ -834,6 +840,71 @@ async fn estimate_preset(
         hw.total_vram_bytes(),
         hw.ram_total_bytes,
     )))
+}
+
+#[derive(Deserialize)]
+struct TuneRequest {
+    model_id: String,
+}
+
+/// The current or last auto-tune run (`null` if none ran since the server started).
+async fn tune_status(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+) -> ApiResult<Json<Option<TuneStatus>>> {
+    p.require(Role::Viewer)?;
+    Ok(Json(c.tuner().status()))
+}
+
+async fn start_tune(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Json(req): Json<TuneRequest>,
+) -> ApiResult<Json<TuneStatus>> {
+    p.require(Role::Operator)?;
+    c.tuner()
+        .start(c.state(), &req.model_id)
+        .await
+        .map(Json)
+        .map_err(|e| {
+            let status = match e {
+                TuneError::ModelNotFound(_) => StatusCode::NOT_FOUND,
+                _ => StatusCode::CONFLICT,
+            };
+            ApiError::new(status, e.to_string())
+        })
+}
+
+async fn stop_tune(State(c): State<Controller>, Authed(p): Authed) -> ApiResult<Json<Value>> {
+    p.require(Role::Operator)?;
+    c.tuner().stop();
+    Ok(ok())
+}
+
+#[derive(Deserialize)]
+struct ApplyTuneRequest {
+    index: usize,
+}
+
+/// Saves the preset of one auto-tune trial as the model's preset.
+async fn apply_tune(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Json(req): Json<ApplyTuneRequest>,
+) -> ApiResult<Json<Value>> {
+    p.require(Role::Operator)?;
+    let (model_id, preset) = c
+        .tuner()
+        .trial_preset(req.index)
+        .map_err(|e| ApiError::new(StatusCode::NOT_FOUND, e.to_string()))?;
+    let saved = c.config().await.preset_for(&model_id);
+    if !extra_args_allowed(p.role, &saved, &preset) {
+        return Err(AuthError::Forbidden.into());
+    }
+    c.set_model_preset(&model_id, Some(preset))
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(ok())
 }
 
 async fn clear_logs(State(c): State<Controller>, Authed(p): Authed) -> ApiResult<Json<Value>> {

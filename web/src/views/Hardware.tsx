@@ -21,6 +21,7 @@ import { searchParam } from '../router'
 import { run, toast, useAppData, useCan } from '../state'
 import type { Backend, KvQuant, LoadPreset, MoeDirectIo, MoeOffloadMode, SplitMode, VramEstimate } from '../types'
 import { FitBadge } from './Models'
+import { TuneButton, TunePanel, useTuneStatus } from './Tune'
 
 const BACKENDS: Backend[] = ['auto', 'cuda', 'vulkan', 'rocm', 'metal', 'cpu']
 const CONTEXT_PRESETS = [4096, 8192, 16384, 32768, 65536, 131072]
@@ -245,6 +246,10 @@ function PresetStudio() {
   const physical = snapshot.hardware.cpu_physical_cores
   const gpuCount = snapshot.hardware.gpus.filter((g) => !g.is_integrated).length
 
+  const tune = useTuneStatus()
+  const tuneRunning = tune.data?.phase === 'running'
+  const tuneForTarget = tune.data != null && tune.data.model_id === target ? tune.data : null
+
   const estimate = useQuery({
     queryKey: ['estimate', target, preset],
     enabled: model != null,
@@ -278,6 +283,7 @@ function PresetStudio() {
           />
           {canOperate && (
             <>
+              {model && <TuneButton modelId={model.id} modelName={model.display_name} running={tuneRunning} />}
               <Button size="sm" variant="ghost" icon={<RotateCcw className="size-3.5" />} onClick={reset} disabled={target === DEFAULT_TARGET ? !dirty : !hasOwn}>
                 {t('preset.reset')}
               </Button>
@@ -485,6 +491,7 @@ function PresetStudio() {
           </Row>
         </div>
       </fieldset>
+      {tuneForTarget && <TunePanel status={tuneForTarget} canOperate={canOperate} />}
       {model && estimate.data && <BudgetBar estimate={estimate.data} />}
     </Card>
   )
