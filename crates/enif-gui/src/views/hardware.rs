@@ -5,8 +5,8 @@ use eframe::egui::{
     Align, Align2, CornerRadius, Layout, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
 };
 use enif_core::{
-    BackendPreference, KvCacheQuant, LoadPreset, MoeDirectIoMode, MoeOffloadMode, RopeScaling,
-    SplitMode, VramEstimate, estimate_vram_fit, format_bytes,
+    BackendPreference, KvCacheQuant, LoadPreset, ModelEngine, MoeDirectIoMode, MoeOffloadMode,
+    RopeScaling, SplitMode, VramEstimate, estimate_model_vram, estimate_vram_fit, format_bytes,
 };
 
 use super::{fit_color, fit_soft, short_model_name};
@@ -22,8 +22,8 @@ use crate::widgets::{
 
 const DEVICES_H: f32 = 132.0;
 const RUNTIME_H: f32 = 122.0;
+const COMPANIONS_H: f32 = 158.0;
 const PROP_ROW_H: f32 = 36.0;
-const PROP_ROWS: usize = 8;
 const BUDGET_H: f32 = 104.0;
 const STUDIO_MIN_H: f32 = 490.0;
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -51,13 +51,18 @@ pub fn draw(app: &mut EnifApp, ui: &mut Ui) {
         vec2(w, RUNTIME_H),
     );
     panel_at(ui, rt, |ui| draw_runtime(app, ui));
+    let comp = Rect::from_min_size(
+        pos2(origin.x, rt.bottom() + metrics::GAP),
+        vec2(w, COMPANIONS_H),
+    );
+    panel_at(ui, comp, |ui| draw_companion_engines(app, ui));
 }
 
 pub fn draw_presets(app: &mut EnifApp, ui: &mut Ui) {
     page_header(
         ui,
         "Presets",
-        "Default and per-model llama-server launch settings and live VRAM budget",
+        "Default and per-model launch settings, pinned residency, and live VRAM budget",
         |_| {},
     );
     ui.add_space(8.0);
@@ -501,7 +506,9 @@ fn draw_runtime(app: &mut EnifApp, ui: &mut Ui) {
             pr.width(),
         );
         ui.add_space(10.0);
-        if let Some((done, total, msg)) = app.runtime_install_progress.clone() {
+        if let Some((ModelEngine::LlamaCpp, done, total, msg)) =
+            app.runtime_install_progress.clone()
+        {
             ui.label(regular(msg, type_scale::LABEL, pal.accent));
             ui.add_space(6.0);
             let frac = (total > 0).then(|| (done as f32 / total as f32).clamp(0.0, 1.0));
@@ -510,6 +517,7 @@ fn draw_runtime(app: &mut EnifApp, ui: &mut Ui) {
         } else {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
+                let busy = app.runtime_install_progress.is_some();
                 let label = if app.runtime_binary.is_some() {
                     format!("Update {} runtime", resolved.short_name().to_uppercase())
                 } else {
@@ -528,9 +536,11 @@ fn draw_runtime(app: &mut EnifApp, ui: &mut Ui) {
                     app.config.runtime_build = None;
                     app.save_config();
                 }
-                if button(ui, Btn::Primary, Some(IconKind::Download), &label).clicked() {
-                    app.start_auto_install_runtime();
-                }
+                ui.add_enabled_ui(!busy, |ui| {
+                    if button(ui, Btn::Primary, Some(IconKind::Download), &label).clicked() {
+                        app.start_auto_install_runtime();
+                    }
+                });
                 if button(ui, Btn::Ghost, Some(IconKind::Folder), "Use custom binary…").clicked()
                     && let Some(path) = rfd::FileDialog::new().pick_file()
                 {
@@ -541,6 +551,158 @@ fn draw_runtime(app: &mut EnifApp, ui: &mut Ui) {
             });
         }
     });
+}
+
+fn draw_companion_engines(app: &mut EnifApp, ui: &mut Ui) {
+    let pal = p();
+    panel_header(
+        ui,
+        "Companion engines",
+        Some("Shared GPU scheduler for speech-to-text and image generation"),
+        |_| {},
+    );
+    ui.add_space(10.0);
+
+    let area = ui.available_rect_before_wrap();
+    let gap = 36.0;
+    let col_w = (area.width() - gap) / 2.0;
+    vline(
+        ui.painter(),
+        area.left() + col_w + gap / 2.0,
+        area.top() + 2.0,
+        area.bottom() - 2.0,
+    );
+
+    let specs = [
+        (
+            ModelEngine::WhisperCpp,
+            "Speech-to-text",
+            "whisper.cpp",
+            "/v1/audio/transcriptions · /v1/audio/translations",
+        ),
+        (
+            ModelEngine::StableDiffusionCpp,
+            "Image generation",
+            "stable-diffusion.cpp",
+            "/v1/images/generations · /v1/images/edits",
+        ),
+    ];
+
+    for (idx, (engine, title, sub, routes)) in specs.into_iter().enumerate() {
+        let x = area.left() + idx as f32 * (col_w + gap);
+        let col_rect = Rect::from_min_size(pos2(x, area.top()), vec2(col_w, area.height()));
+        let installed = app.runtime_for(engine).cloned();
+        let installing_this = app
+            .runtime_install_progress
+            .as_ref()
+            .filter(|(e, _, _, _)| *e == engine)
+            .cloned();
+        let any_installing = app.runtime_install_progress.is_some();
+
+        place(ui, col_rect, Layout::top_down(Align::Min), |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(
+                    eframe::egui::RichText::new(title)
+                        .font(semibold_font(type_scale::BODY))
+                        .color(pal.text),
+                );
+                ui.label(regular(sub, type_scale::LABEL, pal.text_3));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if let Some(bin) = &installed {
+                        tag(ui, "READY", pal.green, pal.green_soft);
+                        if let Some(ver) = &bin.version {
+                            tag_outline(ui, ver);
+                        }
+                        tag(
+                            ui,
+                            &bin.backend.short_name().to_uppercase(),
+                            pal.accent,
+                            pal.accent_soft,
+                        );
+                    } else {
+                        tag(ui, "NOT INSTALLED", pal.amber, pal.amber_soft);
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            let detail = installed
+                .as_ref()
+                .map(|b| b.path.display().to_string())
+                .unwrap_or_else(|| routes.to_string());
+            let (pr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+            paint_text_fit(
+                ui.painter(),
+                pr.left_center(),
+                Align2::LEFT_CENTER,
+                &detail,
+                if installed.is_some() {
+                    mono_font(type_scale::CAPTION)
+                } else {
+                    regular_font(type_scale::CAPTION)
+                },
+                if installed.is_some() {
+                    pal.text_2
+                } else {
+                    pal.text_3
+                },
+                pr.width(),
+            );
+            ui.add_space(8.0);
+            if let Some((_, done, total, msg)) = installing_this {
+                ui.label(regular(msg, type_scale::CAPTION, pal.accent));
+                ui.add_space(4.0);
+                let frac = (total > 0).then(|| (done as f32 / total as f32).clamp(0.0, 1.0));
+                let (bar, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+                paint_progress(ui, bar, frac, pal.accent, pal.line_soft);
+            } else {
+                ui.push_id(engine.label(), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let btn_label = if installed.is_some() {
+                            format!("Update {sub}")
+                        } else {
+                            format!("Install {sub}")
+                        };
+                        ui.add_enabled_ui(!any_installing, |ui| {
+                            if button(
+                                ui,
+                                if installed.is_some() {
+                                    Btn::Secondary
+                                } else {
+                                    Btn::Primary
+                                },
+                                Some(IconKind::Download),
+                                &btn_label,
+                            )
+                            .clicked()
+                            {
+                                app.start_auto_install_engine(engine);
+                            }
+                        });
+                        if button(ui, Btn::Ghost, Some(IconKind::Folder), "Custom binary…")
+                            .clicked()
+                            && let Some(path) = rfd::FileDialog::new().pick_file()
+                        {
+                            match engine {
+                                ModelEngine::WhisperCpp => {
+                                    app.config.custom_whisper_server_path = Some(path);
+                                    app.push_toast("Using custom whisper-server binary", false);
+                                }
+                                ModelEngine::StableDiffusionCpp => {
+                                    app.config.custom_sd_server_path = Some(path);
+                                    app.push_toast("Using custom sd-server binary", false);
+                                }
+                                ModelEngine::LlamaCpp => {}
+                            }
+                            app.save_config();
+                        }
+                    });
+                });
+            }
+        });
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -564,38 +726,42 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
         .map(|m| (m.id.clone(), app.config.model_presets.contains_key(&m.id)))
         .collect();
     let current = app.selected_preset_target.clone();
-    panel_header(
-        ui,
-        "Load preset studio",
-        Some("llama-server launch parameters"),
-        |ui| {
-            if button(ui, Btn::Primary, Some(IconKind::Check), "Save preset").clicked() {
-                save = true;
+    let header_engine = current
+        .as_ref()
+        .and_then(|id| app.local_models.iter().find(|m| &m.id == id))
+        .map_or(ModelEngine::LlamaCpp, |m| m.engine);
+    let studio_subtitle = match header_engine {
+        ModelEngine::WhisperCpp => "whisper-server launch parameters",
+        ModelEngine::StableDiffusionCpp => "sd-server launch parameters",
+        ModelEngine::LlamaCpp => "llama-server launch parameters",
+    };
+    panel_header(ui, "Load preset studio", Some(studio_subtitle), |ui| {
+        if button(ui, Btn::Primary, Some(IconKind::Check), "Save preset").clicked() {
+            save = true;
+        }
+        if button(ui, Btn::Ghost, Some(IconKind::Refresh), "Reset").clicked() {
+            reset = true;
+        }
+        ui.add_space(6.0);
+        dropdown(ui, &target_label, 300.0, |ui| {
+            if menu_item(ui, "Global default preset", "", current.is_none()).clicked() {
+                pick = Some(None);
             }
-            if button(ui, Btn::Ghost, Some(IconKind::Refresh), "Reset").clicked() {
-                reset = true;
+            for (id, custom) in &models {
+                if menu_item(
+                    ui,
+                    short_model_name(id),
+                    if *custom { "custom" } else { "" },
+                    current.as_deref() == Some(id.as_str()),
+                )
+                .clicked()
+                {
+                    pick = Some(Some(id.clone()));
+                }
             }
-            ui.add_space(6.0);
-            dropdown(ui, &target_label, 300.0, |ui| {
-                if menu_item(ui, "Global default preset", "", current.is_none()).clicked() {
-                    pick = Some(None);
-                }
-                for (id, custom) in &models {
-                    if menu_item(
-                        ui,
-                        short_model_name(id),
-                        if *custom { "custom" } else { "" },
-                        current.as_deref() == Some(id.as_str()),
-                    )
-                    .clicked()
-                    {
-                        pick = Some(Some(id.clone()));
-                    }
-                }
-            });
-            ui.label(regular("Applies to", type_scale::LABEL, pal.text_3));
-        },
-    );
+        });
+        ui.label(regular("Applies to", type_scale::LABEL, pal.text_3));
+    });
     if let Some(t) = pick {
         app.selected_preset_target = t;
     }
@@ -642,6 +808,9 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
         );
         est.moe_plan.map(|p| (p.action, p.cache_mib))
     });
+    let target_engine = target_model
+        .as_ref()
+        .map_or(ModelEngine::LlamaCpp, |m| m.engine);
     let preset: &mut LoadPreset = match &app.selected_preset_target {
         Some(id) => {
             let default_copy = app.config.default_preset.clone();
@@ -653,9 +822,608 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
         None => &mut app.config.default_preset,
     };
 
+    type RowFn<'a> = Box<dyn FnOnce(&mut Ui, &mut LoadPreset) + 'a>;
+    type Rows<'a> = Vec<(&'static str, RowFn<'a>)>;
+    let (left_rows, right_rows): (Rows, Rows) = match target_engine {
+        ModelEngine::WhisperCpp => (
+            vec![
+                (
+                    "Residency",
+                    Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                        ui.spacing_mut().item_spacing.x = 16.0;
+                        toggle(ui, &mut preset.keep_loaded, "Keep loaded (pin)");
+                        toggle(ui, &mut preset.load_on_startup, "Load on startup");
+                    }),
+                ),
+                (
+                    "GPU offload",
+                    Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                        let mut use_gpu = preset.gpu_layers != Some(0);
+                        if toggle(ui, &mut use_gpu, "Use GPU acceleration").changed() {
+                            preset.gpu_layers = if use_gpu { None } else { Some(0) };
+                        }
+                    }),
+                ),
+                (
+                    "Flash attention",
+                    Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                        toggle(
+                            ui,
+                            &mut preset.flash_attention,
+                            "Faster attention, lower memory (-fa)",
+                        );
+                    }),
+                ),
+            ],
+            vec![
+                (
+                    "Default language",
+                    Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                        let mut lang = preset.whisper_language.clone().unwrap_or_default();
+                        if text_field(
+                            ui,
+                            &mut lang,
+                            "auto (or en, de, ja)",
+                            150.0,
+                            FieldOpts {
+                                mono: true,
+                                height: Some(metrics::CONTROL_H_SM + 2.0),
+                                ..Default::default()
+                            },
+                        )
+                        .changed()
+                        {
+                            let t = lang.trim();
+                            preset.whisper_language = (!t.is_empty()).then(|| t.to_string());
+                        }
+                    }),
+                ),
+                (
+                    "CPU threads",
+                    Box::new(move |ui: &mut Ui, preset: &mut LoadPreset| {
+                        let mut auto = preset.threads.is_none();
+                        if toggle(ui, &mut auto, "Auto").changed() {
+                            preset.threads = if auto { None } else { Some(physical) };
+                        }
+                        if let Some(t) = preset.threads.as_mut() {
+                            stepper_u32(ui, "threads", t, (1, 256), 1, "", 104.0);
+                        } else {
+                            ui.label(
+                                eframe::egui::RichText::new(format!("{physical} physical cores"))
+                                    .font(regular_font(type_scale::LABEL))
+                                    .color(pal.text_3),
+                            );
+                        }
+                    }),
+                ),
+                (
+                    "Extra CLI args",
+                    Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                        let mut joined = preset.extra_args.join(" ");
+                        if text_field(
+                            ui,
+                            &mut joined,
+                            "--vad",
+                            (ui.available_width() - 8.0).max(120.0),
+                            FieldOpts {
+                                mono: true,
+                                height: Some(metrics::CONTROL_H_SM + 2.0),
+                                ..Default::default()
+                            },
+                        )
+                        .changed()
+                        {
+                            preset.extra_args =
+                                joined.split_whitespace().map(ToString::to_string).collect();
+                        }
+                    }),
+                ),
+            ],
+        ),
+        ModelEngine::StableDiffusionCpp => (
+            vec![
+                (
+                    "Residency",
+                    Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                        ui.spacing_mut().item_spacing.x = 16.0;
+                        toggle(ui, &mut preset.keep_loaded, "Keep loaded (pin)");
+                        toggle(ui, &mut preset.load_on_startup, "Load on startup");
+                    }),
+                ),
+                (
+                    "CPU offload",
+                    Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                        toggle(
+                            ui,
+                            &mut preset.sd_offload_to_cpu,
+                            "Offload text encoders to RAM between steps",
+                        );
+                    }),
+                ),
+                (
+                    "VAE tiling",
+                    Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                        toggle(
+                            ui,
+                            &mut preset.sd_vae_tiling,
+                            "Lower peak VRAM at high resolutions",
+                        );
+                    }),
+                ),
+                (
+                    "Flash attention",
+                    Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                        toggle(
+                            ui,
+                            &mut preset.flash_attention,
+                            "Diffusion flash attention (--diffusion-fa)",
+                        );
+                    }),
+                ),
+            ],
+            vec![
+                (
+                    "Default steps",
+                    Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                        let mut auto = preset.sd_steps.is_none();
+                        if toggle(ui, &mut auto, "Auto").changed() {
+                            preset.sd_steps = if auto { None } else { Some(20) };
+                        }
+                        if let Some(steps) = preset.sd_steps.as_mut() {
+                            stepper_u32(ui, "sd_steps", steps, (1, 150), 1, "", 104.0);
+                        }
+                    }),
+                ),
+                (
+                    "Default CFG scale",
+                    Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                        let mut cfg_txt = preset
+                            .sd_cfg_scale
+                            .map(|v| format!("{v:.1}"))
+                            .unwrap_or_default();
+                        if text_field(
+                            ui,
+                            &mut cfg_txt,
+                            "auto",
+                            104.0,
+                            FieldOpts {
+                                mono: true,
+                                height: Some(metrics::CONTROL_H_SM + 2.0),
+                                ..Default::default()
+                            },
+                        )
+                        .changed()
+                        {
+                            let t = cfg_txt.trim();
+                            preset.sd_cfg_scale = if t.is_empty() {
+                                None
+                            } else {
+                                t.parse::<f32>().ok().filter(|v| *v > 0.0)
+                            };
+                        }
+                    }),
+                ),
+                (
+                    "CPU threads",
+                    Box::new(move |ui: &mut Ui, preset: &mut LoadPreset| {
+                        let mut auto = preset.threads.is_none();
+                        if toggle(ui, &mut auto, "Auto").changed() {
+                            preset.threads = if auto { None } else { Some(physical) };
+                        }
+                        if let Some(t) = preset.threads.as_mut() {
+                            stepper_u32(ui, "threads", t, (1, 256), 1, "", 104.0);
+                        } else {
+                            ui.label(
+                                eframe::egui::RichText::new(format!("{physical} physical cores"))
+                                    .font(regular_font(type_scale::LABEL))
+                                    .color(pal.text_3),
+                            );
+                        }
+                    }),
+                ),
+                (
+                    "Extra CLI args",
+                    Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                        let mut joined = preset.extra_args.join(" ");
+                        if text_field(
+                            ui,
+                            &mut joined,
+                            "--sampling-method euler",
+                            (ui.available_width() - 8.0).max(120.0),
+                            FieldOpts {
+                                mono: true,
+                                height: Some(metrics::CONTROL_H_SM + 2.0),
+                                ..Default::default()
+                            },
+                        )
+                        .changed()
+                        {
+                            preset.extra_args =
+                                joined.split_whitespace().map(ToString::to_string).collect();
+                        }
+                    }),
+                ),
+            ],
+        ),
+        ModelEngine::LlamaCpp => {
+            let kv_opts = [
+                (KvCacheQuant::F16, "f16"),
+                (KvCacheQuant::Q8_0, "q8_0"),
+                (KvCacheQuant::Q4_0, "q4_0"),
+            ];
+            let left_rows: Vec<(&str, RowFn)> = vec![
+                (
+                    "GPU offload",
+                    Box::new(move |ui: &mut Ui, preset: &mut LoadPreset| {
+                        let mut all = preset.gpu_layers.is_none();
+                        if toggle(ui, &mut all, "All").changed() {
+                            preset.gpu_layers = if all { None } else { Some(max_layers) };
+                        }
+                        ui.add_enabled_ui(!all, |ui| {
+                            let mut v = f64::from(preset.gpu_layers.unwrap_or(max_layers));
+                            if slider(
+                                ui,
+                                "ngl",
+                                &mut v,
+                                0.0,
+                                f64::from(max_layers),
+                                1.0,
+                                (ui.available_width() - 70.0).max(80.0),
+                            ) {
+                                preset.gpu_layers = Some(v as u32);
+                            }
+                        });
+                        ui.label(
+                            eframe::egui::RichText::new(format!(
+                                "{} / {max_layers}",
+                                preset.gpu_layers.unwrap_or(max_layers)
+                            ))
+                            .font(mono_font(type_scale::LABEL))
+                            .color(pal.text_2),
+                        );
+                    }),
+                ),
+                (
+                    "Context length",
+                    Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                        segmented_h(
+                            ui,
+                            "ctx",
+                            &mut preset.context_length,
+                            &[(4096, "4K"), (8192, "8K"), (16384, "16K"), (32768, "32K")],
+                            metrics::CONTROL_H_SM,
+                        );
+                        stepper_u32(
+                            ui,
+                            "ctx_n",
+                            &mut preset.context_length,
+                            (512, 262_144),
+                            512,
+                            "",
+                            112.0,
+                        );
+                    }),
+                ),
+                (
+                    "Flash attention",
+                    Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                        toggle(
+                            ui,
+                            &mut preset.flash_attention,
+                            "Faster attention, lower memory (-fa)",
+                        );
+                    }),
+                ),
+                (
+                    "Batch / micro-batch",
+                    Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                        stepper_u32(
+                            ui,
+                            "batch",
+                            &mut preset.batch_size,
+                            (64, 16384),
+                            64,
+                            "b ",
+                            112.0,
+                        );
+                        stepper_u32(
+                            ui,
+                            "ubatch",
+                            &mut preset.ubatch_size,
+                            (32, 8192),
+                            32,
+                            "ub ",
+                            112.0,
+                        );
+                    }),
+                ),
+                (
+                    "Memory",
+                    Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        toggle(ui, &mut preset.mmap, "mmap");
+                        toggle(ui, &mut preset.mlock, "mlock");
+                        toggle(ui, &mut preset.embeddings, "Embed");
+                        toggle(ui, &mut preset.reranking, "Rerank");
+                    }),
+                ),
+                (
+                    "MoE offload",
+                    Box::new(move |ui: &mut Ui, preset: &mut LoadPreset| {
+                        if segmented_h(
+                            ui,
+                            "moe_offload",
+                            &mut preset.moe_offload,
+                            &[
+                                (MoeOffloadMode::Auto, "Auto"),
+                                (MoeOffloadMode::Off, "Off"),
+                                (MoeOffloadMode::AllCpu, "All CPU"),
+                                (MoeOffloadMode::FirstNLayers, "First N"),
+                            ],
+                            metrics::CONTROL_H_SM,
+                        ) && preset.moe_offload == MoeOffloadMode::FirstNLayers
+                            && preset.moe_cpu_layers.is_none()
+                        {
+                            preset.moe_cpu_layers = Some(max_moe_layers);
+                        }
+                        if preset.moe_offload == MoeOffloadMode::FirstNLayers {
+                            let n = preset.moe_cpu_layers.get_or_insert(max_moe_layers);
+                            stepper_u32(
+                                ui,
+                                "moe_cpu_layers",
+                                n,
+                                (1, max_moe_layers.max(1)),
+                                1,
+                                "L ",
+                                90.0,
+                            );
+                        }
+                    }),
+                ),
+                (
+                    "MoE CPU share",
+                    Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                        let mut auto = preset.moe_cache_cpu_share.is_none();
+                        if toggle(ui, &mut auto, "Auto").changed() {
+                            preset.moe_cache_cpu_share = if auto { None } else { Some(0.95) };
+                        }
+                        if let Some(share) = preset.moe_cache_cpu_share.as_mut() {
+                            let mut pct = f64::from((*share * 100.0).round());
+                            if slider(
+                                ui,
+                                "moe_cpu_share",
+                                &mut pct,
+                                0.0,
+                                100.0,
+                                5.0,
+                                (ui.available_width() - 56.0).max(64.0),
+                            ) {
+                                *share = (pct as f32 / 100.0).clamp(0.0, 1.0);
+                            }
+                            ui.label(
+                                eframe::egui::RichText::new(format!("{:.0}%", pct))
+                                    .font(mono_font(type_scale::LABEL))
+                                    .color(pal.text_2),
+                            );
+                        } else {
+                            ui.label(
+                                eframe::egui::RichText::new(
+                                    "auto (95% discrete Vulkan/ROCm, 0% CUDA/Metal)",
+                                )
+                                .font(regular_font(type_scale::LABEL))
+                                .color(pal.text_3),
+                            );
+                        }
+                    }),
+                ),
+                (
+                    "MoE hot-expert pin",
+                    Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                        let mut on = preset.moe_pin_mib.unwrap_or(0) > 0;
+                        if toggle(ui, &mut on, "Pin").changed() {
+                            preset.moe_pin_mib = if on { Some(4096) } else { None };
+                        }
+                        if let Some(mib) = preset.moe_pin_mib.as_mut().filter(|m| **m > 0) {
+                            stepper_u32(ui, "moe_pin_mib", mib, (256, 65536), 256, "", 104.0);
+                            ui.label(
+                                eframe::egui::RichText::new("MiB")
+                                    .font(regular_font(type_scale::LABEL))
+                                    .color(pal.text_3),
+                            );
+                        }
+                        let mut record =
+                            preset.moe_expert_stats || preset.moe_pin_mib.unwrap_or(0) > 0;
+                        if toggle(ui, &mut record, "Profile").changed() {
+                            preset.moe_expert_stats = record;
+                        }
+                    }),
+                ),
+            ];
+            let right_rows: Vec<(&str, RowFn)> = vec![
+                (
+                    "KV cache  K / V",
+                    Box::new(move |ui: &mut Ui, preset: &mut LoadPreset| {
+                        segmented_h(
+                            ui,
+                            "kvk",
+                            &mut preset.kv_cache_k,
+                            &kv_opts,
+                            metrics::CONTROL_H_SM,
+                        );
+                        segmented_h(
+                            ui,
+                            "kvv",
+                            &mut preset.kv_cache_v,
+                            &kv_opts,
+                            metrics::CONTROL_H_SM,
+                        );
+                    }),
+                ),
+                (
+                    "CPU threads",
+                    Box::new(move |ui: &mut Ui, preset: &mut LoadPreset| {
+                        let mut auto = preset.threads.is_none();
+                        if toggle(ui, &mut auto, "Auto").changed() {
+                            preset.threads = if auto { None } else { Some(physical) };
+                        }
+                        if let Some(t) = preset.threads.as_mut() {
+                            stepper_u32(ui, "threads", t, (1, 256), 1, "", 104.0);
+                        } else {
+                            ui.label(
+                                eframe::egui::RichText::new(format!("{physical} physical cores"))
+                                    .font(regular_font(type_scale::LABEL))
+                                    .color(pal.text_3),
+                            );
+                        }
+                    }),
+                ),
+                (
+                    "RoPE scaling",
+                    Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                        segmented_h(
+                            ui,
+                            "rope",
+                            &mut preset.rope_scaling,
+                            &[
+                                (RopeScaling::None, "Model default"),
+                                (RopeScaling::Linear, "Linear"),
+                                (RopeScaling::Yarn, "YaRN"),
+                            ],
+                            metrics::CONTROL_H_SM,
+                        );
+                    }),
+                ),
+                (
+                    "Multi-GPU split",
+                    Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                        segmented_h(
+                            ui,
+                            "split",
+                            &mut preset.split_mode,
+                            &[
+                                (SplitMode::Layer, "Layer"),
+                                (SplitMode::Row, "Row"),
+                                (SplitMode::None, "Single"),
+                            ],
+                            metrics::CONTROL_H_SM,
+                        );
+                        let ts = preset.tensor_split.get_or_insert_with(String::new);
+                        text_field(
+                            ui,
+                            ts,
+                            "50,50",
+                            92.0,
+                            FieldOpts {
+                                mono: true,
+                                height: Some(metrics::CONTROL_H_SM + 2.0),
+                                ..Default::default()
+                            },
+                        );
+                    }),
+                ),
+                (
+                    "Parallel slots",
+                    Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                        let mut auto = preset.parallel_slots.is_none();
+                        if toggle(ui, &mut auto, "Auto").changed() {
+                            preset.parallel_slots = if auto { None } else { Some(1) };
+                        }
+                        if let Some(slots) = preset.parallel_slots.as_mut() {
+                            stepper_u32(ui, "parallel", slots, (1, 16), 1, "", 104.0);
+                        }
+                        ui.label(
+                            eframe::egui::RichText::new(if preset.parallel_slots.is_none() {
+                                "llama.cpp decides (shared KV cache)"
+                            } else {
+                                "concurrent requests per model"
+                            })
+                            .font(regular_font(type_scale::LABEL))
+                            .color(pal.text_3),
+                        );
+                    }),
+                ),
+                (
+                    "MoE VRAM cache",
+                    Box::new(move |ui: &mut Ui, preset: &mut LoadPreset| {
+                        let mut auto = preset.moe_cache_mib.is_none();
+                        if toggle(ui, &mut auto, "Auto").changed() {
+                            preset.moe_cache_mib = if auto {
+                                None
+                            } else {
+                                Some(auto_cache_preview.map_or(4096, |(_, mib)| mib.max(256)))
+                            };
+                        }
+                        if let Some(mib) = preset.moe_cache_mib.as_mut() {
+                            stepper_u32(ui, "moe_cache_mib", mib, (0, 65536), 256, "", 116.0);
+                            ui.label(
+                                eframe::egui::RichText::new(if *mib == 0 {
+                                    "disabled"
+                                } else {
+                                    "MiB"
+                                })
+                                .font(regular_font(type_scale::LABEL))
+                                .color(pal.text_3),
+                            );
+                        } else {
+                            let hint = match auto_cache_preview {
+                                Some((a, mib)) if a.is_offloading() && mib > 0 => {
+                                    format!("auto: {mib} MiB")
+                                }
+                                Some((enif_core::MoeOffloadAction::FirstNLayers(_), _)) => {
+                                    "auto: 0 MiB (static -ncmoe)".to_string()
+                                }
+                                Some((a, _)) if a.is_offloading() => {
+                                    "auto: off (low VRAM)".to_string()
+                                }
+                                Some((_, _)) => "auto: fits on GPU".to_string(),
+                                None => "auto-sized from VRAM".to_string(),
+                            };
+                            ui.label(
+                                eframe::egui::RichText::new(hint)
+                                    .font(mono_font(type_scale::LABEL))
+                                    .color(pal.text_3),
+                            );
+                        }
+                    }),
+                ),
+                (
+                    "MoE Direct I/O",
+                    Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                        segmented_h(
+                            ui,
+                            "moe_direct_io",
+                            &mut preset.moe_direct_io,
+                            &[
+                                (MoeDirectIoMode::Auto, "Auto"),
+                                (MoeDirectIoMode::ForceOn, "Force On"),
+                                (MoeDirectIoMode::ForceOff, "Force Off"),
+                            ],
+                            metrics::CONTROL_H_SM,
+                        );
+                        ui.label(
+                            eframe::egui::RichText::new("NVMe streaming")
+                                .font(regular_font(type_scale::LABEL))
+                                .color(pal.text_3),
+                        );
+                    }),
+                ),
+                (
+                    "Residency",
+                    Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                        ui.spacing_mut().item_spacing.x = 16.0;
+                        toggle(ui, &mut preset.keep_loaded, "Keep loaded (pin)");
+                        toggle(ui, &mut preset.load_on_startup, "Load on startup");
+                    }),
+                ),
+            ];
+            (left_rows, right_rows)
+        }
+    };
+
+    let row_count = left_rows.len().max(right_rows.len());
     let area = Rect::from_min_size(
         ui.cursor().min,
-        vec2(ui.available_width(), PROP_ROW_H * PROP_ROWS as f32),
+        vec2(ui.available_width(), PROP_ROW_H * row_count as f32),
     );
     ui.advance_cursor_after_rect(area);
     let col_gap = 40.0;
@@ -668,371 +1436,6 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
         area.top() + 6.0,
         area.bottom() - 6.0,
     );
-
-    type RowFn<'a> = Box<dyn FnOnce(&mut Ui, &mut LoadPreset) + 'a>;
-    let left_rows: Vec<(&str, RowFn)> = vec![
-        (
-            "GPU offload",
-            Box::new(move |ui: &mut Ui, preset: &mut LoadPreset| {
-                let mut all = preset.gpu_layers.is_none();
-                if toggle(ui, &mut all, "All").changed() {
-                    preset.gpu_layers = if all { None } else { Some(max_layers) };
-                }
-                ui.add_enabled_ui(!all, |ui| {
-                    let mut v = f64::from(preset.gpu_layers.unwrap_or(max_layers));
-                    if slider(
-                        ui,
-                        "ngl",
-                        &mut v,
-                        0.0,
-                        f64::from(max_layers),
-                        1.0,
-                        (ui.available_width() - 70.0).max(80.0),
-                    ) {
-                        preset.gpu_layers = Some(v as u32);
-                    }
-                });
-                ui.label(
-                    eframe::egui::RichText::new(format!(
-                        "{} / {max_layers}",
-                        preset.gpu_layers.unwrap_or(max_layers)
-                    ))
-                    .font(mono_font(type_scale::LABEL))
-                    .color(pal.text_2),
-                );
-            }),
-        ),
-        (
-            "Context length",
-            Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
-                segmented_h(
-                    ui,
-                    "ctx",
-                    &mut preset.context_length,
-                    &[(4096, "4K"), (8192, "8K"), (16384, "16K"), (32768, "32K")],
-                    metrics::CONTROL_H_SM,
-                );
-                stepper_u32(
-                    ui,
-                    "ctx_n",
-                    &mut preset.context_length,
-                    (512, 262_144),
-                    512,
-                    "",
-                    112.0,
-                );
-            }),
-        ),
-        (
-            "Flash attention",
-            Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
-                toggle(
-                    ui,
-                    &mut preset.flash_attention,
-                    "Faster attention, lower memory (-fa)",
-                );
-            }),
-        ),
-        (
-            "Batch / micro-batch",
-            Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
-                stepper_u32(
-                    ui,
-                    "batch",
-                    &mut preset.batch_size,
-                    (64, 16384),
-                    64,
-                    "b ",
-                    112.0,
-                );
-                stepper_u32(
-                    ui,
-                    "ubatch",
-                    &mut preset.ubatch_size,
-                    (32, 8192),
-                    32,
-                    "ub ",
-                    112.0,
-                );
-            }),
-        ),
-        (
-            "Memory",
-            Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
-                ui.spacing_mut().item_spacing.x = 16.0;
-                toggle(ui, &mut preset.mmap, "mmap");
-                toggle(ui, &mut preset.mlock, "mlock");
-                toggle(ui, &mut preset.embeddings, "Embeddings");
-            }),
-        ),
-        (
-            "MoE offload",
-            Box::new(move |ui: &mut Ui, preset: &mut LoadPreset| {
-                if segmented_h(
-                    ui,
-                    "moe_offload",
-                    &mut preset.moe_offload,
-                    &[
-                        (MoeOffloadMode::Auto, "Auto"),
-                        (MoeOffloadMode::Off, "Off"),
-                        (MoeOffloadMode::AllCpu, "All CPU"),
-                        (MoeOffloadMode::FirstNLayers, "First N"),
-                    ],
-                    metrics::CONTROL_H_SM,
-                ) && preset.moe_offload == MoeOffloadMode::FirstNLayers
-                    && preset.moe_cpu_layers.is_none()
-                {
-                    preset.moe_cpu_layers = Some(max_moe_layers);
-                }
-                if preset.moe_offload == MoeOffloadMode::FirstNLayers {
-                    let n = preset.moe_cpu_layers.get_or_insert(max_moe_layers);
-                    stepper_u32(
-                        ui,
-                        "moe_cpu_layers",
-                        n,
-                        (1, max_moe_layers.max(1)),
-                        1,
-                        "L ",
-                        90.0,
-                    );
-                }
-            }),
-        ),
-        (
-            "MoE CPU share",
-            Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
-                let mut auto = preset.moe_cache_cpu_share.is_none();
-                if toggle(ui, &mut auto, "Auto").changed() {
-                    preset.moe_cache_cpu_share = if auto { None } else { Some(0.95) };
-                }
-                if let Some(share) = preset.moe_cache_cpu_share.as_mut() {
-                    let mut pct = f64::from((*share * 100.0).round());
-                    if slider(
-                        ui,
-                        "moe_cpu_share",
-                        &mut pct,
-                        0.0,
-                        100.0,
-                        5.0,
-                        (ui.available_width() - 56.0).max(64.0),
-                    ) {
-                        *share = (pct as f32 / 100.0).clamp(0.0, 1.0);
-                    }
-                    ui.label(
-                        eframe::egui::RichText::new(format!("{:.0}%", pct))
-                            .font(mono_font(type_scale::LABEL))
-                            .color(pal.text_2),
-                    );
-                } else {
-                    ui.label(
-                        eframe::egui::RichText::new(
-                            "auto (95% discrete Vulkan/ROCm, 0% CUDA/Metal)",
-                        )
-                        .font(regular_font(type_scale::LABEL))
-                        .color(pal.text_3),
-                    );
-                }
-            }),
-        ),
-        (
-            "MoE hot-expert pin",
-            Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
-                let mut on = preset.moe_pin_mib.unwrap_or(0) > 0;
-                if toggle(ui, &mut on, "Pin").changed() {
-                    preset.moe_pin_mib = if on { Some(4096) } else { None };
-                }
-                if let Some(mib) = preset.moe_pin_mib.as_mut().filter(|m| **m > 0) {
-                    stepper_u32(ui, "moe_pin_mib", mib, (256, 65536), 256, "", 104.0);
-                    ui.label(
-                        eframe::egui::RichText::new("MiB")
-                            .font(regular_font(type_scale::LABEL))
-                            .color(pal.text_3),
-                    );
-                }
-                let mut record = preset.moe_expert_stats || preset.moe_pin_mib.unwrap_or(0) > 0;
-                if toggle(ui, &mut record, "Profile").changed() {
-                    preset.moe_expert_stats = record;
-                }
-            }),
-        ),
-    ];
-    let kv_opts = [
-        (KvCacheQuant::F16, "f16"),
-        (KvCacheQuant::Q8_0, "q8_0"),
-        (KvCacheQuant::Q4_0, "q4_0"),
-    ];
-    let right_rows: Vec<(&str, RowFn)> = vec![
-        (
-            "KV cache  K / V",
-            Box::new(move |ui: &mut Ui, preset: &mut LoadPreset| {
-                segmented_h(
-                    ui,
-                    "kvk",
-                    &mut preset.kv_cache_k,
-                    &kv_opts,
-                    metrics::CONTROL_H_SM,
-                );
-                segmented_h(
-                    ui,
-                    "kvv",
-                    &mut preset.kv_cache_v,
-                    &kv_opts,
-                    metrics::CONTROL_H_SM,
-                );
-            }),
-        ),
-        (
-            "CPU threads",
-            Box::new(move |ui: &mut Ui, preset: &mut LoadPreset| {
-                let mut auto = preset.threads.is_none();
-                if toggle(ui, &mut auto, "Auto").changed() {
-                    preset.threads = if auto { None } else { Some(physical) };
-                }
-                if let Some(t) = preset.threads.as_mut() {
-                    stepper_u32(ui, "threads", t, (1, 256), 1, "", 104.0);
-                } else {
-                    ui.label(
-                        eframe::egui::RichText::new(format!("{physical} physical cores"))
-                            .font(regular_font(type_scale::LABEL))
-                            .color(pal.text_3),
-                    );
-                }
-            }),
-        ),
-        (
-            "RoPE scaling",
-            Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
-                segmented_h(
-                    ui,
-                    "rope",
-                    &mut preset.rope_scaling,
-                    &[
-                        (RopeScaling::None, "Model default"),
-                        (RopeScaling::Linear, "Linear"),
-                        (RopeScaling::Yarn, "YaRN"),
-                    ],
-                    metrics::CONTROL_H_SM,
-                );
-            }),
-        ),
-        (
-            "Multi-GPU split",
-            Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
-                segmented_h(
-                    ui,
-                    "split",
-                    &mut preset.split_mode,
-                    &[
-                        (SplitMode::Layer, "Layer"),
-                        (SplitMode::Row, "Row"),
-                        (SplitMode::None, "Single"),
-                    ],
-                    metrics::CONTROL_H_SM,
-                );
-                let ts = preset.tensor_split.get_or_insert_with(String::new);
-                text_field(
-                    ui,
-                    ts,
-                    "50,50",
-                    92.0,
-                    FieldOpts {
-                        mono: true,
-                        height: Some(metrics::CONTROL_H_SM + 2.0),
-                        ..Default::default()
-                    },
-                );
-            }),
-        ),
-        (
-            "Parallel slots",
-            Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
-                // Auto leaves `-np` to llama.cpp, which then shares one KV cache between slots.
-                let mut auto = preset.parallel_slots.is_none();
-                if toggle(ui, &mut auto, "Auto").changed() {
-                    preset.parallel_slots = if auto { None } else { Some(1) };
-                }
-                if let Some(slots) = preset.parallel_slots.as_mut() {
-                    stepper_u32(ui, "parallel", slots, (1, 16), 1, "", 104.0);
-                }
-                ui.label(
-                    eframe::egui::RichText::new(if preset.parallel_slots.is_none() {
-                        "llama.cpp decides (shared KV cache)"
-                    } else {
-                        "concurrent requests per model"
-                    })
-                    .font(regular_font(type_scale::LABEL))
-                    .color(pal.text_3),
-                );
-            }),
-        ),
-        (
-            "MoE VRAM cache",
-            Box::new(move |ui: &mut Ui, preset: &mut LoadPreset| {
-                let mut auto = preset.moe_cache_mib.is_none();
-                if toggle(ui, &mut auto, "Auto").changed() {
-                    preset.moe_cache_mib = if auto {
-                        None
-                    } else {
-                        Some(auto_cache_preview.map_or(4096, |(_, mib)| mib.max(256)))
-                    };
-                }
-                if let Some(mib) = preset.moe_cache_mib.as_mut() {
-                    stepper_u32(ui, "moe_cache_mib", mib, (0, 65536), 256, "", 116.0);
-                    ui.label(
-                        eframe::egui::RichText::new(if *mib == 0 { "disabled" } else { "MiB" })
-                            .font(regular_font(type_scale::LABEL))
-                            .color(pal.text_3),
-                    );
-                } else {
-                    let hint = match auto_cache_preview {
-                        Some((a, mib)) if a.is_offloading() && mib > 0 => {
-                            format!("auto: {mib} MiB")
-                        }
-                        Some((enif_core::MoeOffloadAction::FirstNLayers(_), _)) => {
-                            "auto: 0 MiB (static -ncmoe)".to_string()
-                        }
-                        Some((a, _)) if a.is_offloading() => "auto: off (low VRAM)".to_string(),
-                        Some((_, _)) => "auto: fits on GPU".to_string(),
-                        None => "auto-sized from VRAM".to_string(),
-                    };
-                    ui.label(
-                        eframe::egui::RichText::new(hint)
-                            .font(mono_font(type_scale::LABEL))
-                            .color(pal.text_3),
-                    );
-                }
-            }),
-        ),
-        (
-            "MoE Direct I/O",
-            Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
-                segmented_h(
-                    ui,
-                    "moe_direct_io",
-                    &mut preset.moe_direct_io,
-                    &[
-                        (MoeDirectIoMode::Auto, "Auto"),
-                        (MoeDirectIoMode::ForceOn, "Force On"),
-                        (MoeDirectIoMode::ForceOff, "Force Off"),
-                    ],
-                    metrics::CONTROL_H_SM,
-                );
-                ui.label(
-                    eframe::egui::RichText::new("NVMe streaming")
-                        .font(regular_font(type_scale::LABEL))
-                        .color(pal.text_3),
-                );
-            }),
-        ),
-        (
-            "Residency",
-            Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
-                ui.spacing_mut().item_spacing.x = 16.0;
-                toggle(ui, &mut preset.keep_loaded, "Keep loaded (pin)");
-                toggle(ui, &mut preset.load_on_startup, "Load on startup");
-            }),
-        ),
-    ];
 
     for (col, rows) in [(0, left_rows), (1, right_rows)] {
         let x = area.left() + col as f32 * (col_w + col_gap);
@@ -1062,6 +1465,35 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
         }
     }
 
+    if let Some(sd) = target_model.as_ref().and_then(|m| m.sd_components.as_ref()) {
+        let mut paired = Vec::new();
+        if sd.vae_path.is_some() {
+            paired.push("VAE");
+        }
+        if sd.clip_l_path.is_some() {
+            paired.push("CLIP-L");
+        }
+        if sd.clip_g_path.is_some() {
+            paired.push("CLIP-G");
+        }
+        if sd.t5xxl_path.is_some() {
+            paired.push("T5-XXL");
+        }
+        if sd.llm_path.is_some() {
+            paired.push("LLM");
+        }
+        if !paired.is_empty() {
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(overline("Paired components"));
+                for name in paired {
+                    tag_outline(ui, name);
+                }
+            });
+        }
+    }
+
     ui.add_space(14.0);
     let budget = Rect::from_min_size(
         ui.cursor().min,
@@ -1075,13 +1507,7 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
     match target_model {
         Some(model) => {
             let total_vram = app.hardware.total_vram_bytes();
-            let est = estimate_vram_fit(
-                model.total_bytes,
-                model.metadata.as_ref(),
-                preset,
-                total_vram,
-                app.hardware.ram_total_bytes,
-            );
+            let est = estimate_model_vram(&model, preset, total_vram, app.hardware.ram_total_bytes);
             draw_budget(ui, budget, &est, total_vram, short_model_name(&model.id));
         }
         None => {
@@ -1189,6 +1615,9 @@ fn draw_budget(ui: &Ui, rect: Rect, est: &VramEstimate, total_vram: u64, model: 
         (est.kv_cache_bytes, col_kv),
         (est.compute_overhead_bytes, col_c),
     ] {
+        if bytes == 0 {
+            continue;
+        }
         let w = px(bytes).max(3.0).min(inner.right() - x);
         if w <= 0.0 {
             continue;
@@ -1230,6 +1659,9 @@ fn draw_budget(ui: &Ui, rect: Rect, est: &VramEstimate, total_vram: u64, model: 
         ("KV cache", est.kv_cache_bytes, col_kv),
         ("Compute reserve", est.compute_overhead_bytes, col_c),
     ] {
+        if bytes == 0 && label == "KV cache" {
+            continue;
+        }
         painter.rect_filled(
             Rect::from_center_size(pos2(lx + 4.0, ly), vec2(8.0, 8.0)),
             CornerRadius::same(2),

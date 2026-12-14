@@ -1,10 +1,11 @@
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Order, Rect,
     RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
-use enif_core::{AppConfig, LocalModel, format_bytes};
+use enif_core::{AppConfig, LocalModel, ModelEngine, format_bytes};
 use enif_hf::{DownloadStatus, DownloadTaskInfo, HfGgufOption, HfRepoSummary};
 use enif_hw::HardwareSnapshot;
 use enif_runtime::{LoadedSlotInfo, RuntimeBinary, SlotStatus};
@@ -86,7 +87,8 @@ pub struct EnifApp {
     pub server_error: Option<String>,
     pub hardware: HardwareSnapshot,
     pub runtime_binary: Option<RuntimeBinary>,
-    pub runtime_install_progress: Option<(u64, u64, String)>,
+    pub runtimes: HashMap<ModelEngine, RuntimeBinary>,
+    pub runtime_install_progress: Option<(ModelEngine, u64, u64, String)>,
     pub pending_load_after_install: Option<String>,
     pub local_models: Vec<LocalModel>,
     pub slots: Vec<LoadedSlotInfo>,
@@ -166,6 +168,7 @@ impl EnifApp {
             server_error: None,
             hardware,
             runtime_binary: None,
+            runtimes: HashMap::new(),
             runtime_install_progress: None,
             pending_load_after_install: None,
             local_models: Vec::new(),
@@ -236,8 +239,14 @@ impl EnifApp {
         frame::set_dark(dark);
     }
 
-    /// Triggers one-click installation of the recommended `llama.cpp` runtime binary.
-    pub fn start_auto_install_runtime(&mut self) {
+    pub fn runtime_for(&self, engine: ModelEngine) -> Option<&RuntimeBinary> {
+        self.runtimes.get(&engine).or_else(|| {
+            (engine == ModelEngine::LlamaCpp).then_some(self.runtime_binary.as_ref())?
+        })
+    }
+
+    /// Triggers one-click installation of the recommended runtime binary for `engine`.
+    pub fn start_auto_install_engine(&mut self, engine: ModelEngine) {
         if self.runtime_install_progress.is_some() {
             return;
         }
@@ -245,33 +254,41 @@ impl EnifApp {
             .hardware
             .resolve_backend(self.config.backend_preference);
         self.runtime_install_progress = Some((
+            engine,
             0,
             0,
             format!(
-                "Downloading llama.cpp runtime ({})…",
+                "Downloading {} runtime ({})…",
+                engine.label(),
                 backend.short_name().to_uppercase()
             ),
         ));
-        self.send(BackendCommand::InstallRuntime(backend));
+        self.send(BackendCommand::InstallRuntime { engine, backend });
     }
 
-    /// Loads a model, or seamlessly auto-installs the recommended runtime first and loads it
-    /// immediately upon completion if `llama-server` isn't installed yet.
+    /// Triggers one-click installation of the recommended `llama.cpp` runtime binary.
+    pub fn start_auto_install_runtime(&mut self) {
+        self.start_auto_install_engine(ModelEngine::LlamaCpp);
+    }
+
+    /// Loads a model, or seamlessly auto-installs the matching engine runtime first and loads it
+    /// immediately upon completion if that runtime isn't installed yet.
     pub fn load_model_by_id(&mut self, model_id: &str) {
         let Some(model) = self.local_models.iter().find(|m| m.id == model_id).cloned() else {
             self.push_toast(format!("Model '{model_id}' not found"), true);
             return;
         };
 
-        if self.runtime_binary.is_none() {
+        if self.runtime_for(model.engine).is_none() {
             let backend = self
                 .hardware
                 .resolve_backend(self.config.backend_preference);
             self.pending_load_after_install = Some(model.id.clone());
-            self.start_auto_install_runtime();
+            self.start_auto_install_engine(model.engine);
             self.push_toast(
                 format!(
-                    "Installing the {} runtime — {} loads automatically when it's ready",
+                    "Installing {} ({}) — {} loads automatically when it's ready",
+                    model.engine.label(),
                     backend.short_name().to_uppercase(),
                     model.display_name
                 ),
@@ -356,40 +373,57 @@ impl EnifApp {
                     self.hardware = *hw;
                 }
                 BackendEvent::RuntimeDiscovered(bin) => {
-                    self.runtime_binary = bin;
+                    self.runtime_binary = bin.clone();
+                    if let Some(b) = bin {
+                        self.runtimes.insert(ModelEngine::LlamaCpp, b);
+                    } else {
+                        self.runtimes.remove(&ModelEngine::LlamaCpp);
+                    }
+                }
+                BackendEvent::RuntimesDiscovered(map) => {
+                    self.runtime_binary = map.get(&ModelEngine::LlamaCpp).cloned();
+                    self.runtimes = map;
                 }
                 BackendEvent::RuntimeInstallProgress {
+                    engine,
                     downloaded,
                     total,
                     message,
                 } => {
-                    self.runtime_install_progress = Some((downloaded, total, message));
+                    self.runtime_install_progress = Some((engine, downloaded, total, message));
                 }
-                BackendEvent::RuntimeInstalled(res) => {
+                BackendEvent::RuntimeInstalled { engine, result } => {
                     self.runtime_install_progress = None;
-                    match res {
+                    match result {
                         Ok(bin) => {
                             let ver = bin.version.as_deref().unwrap_or("latest").to_string();
                             let backend_name = bin.backend.short_name().to_uppercase();
-                            self.runtime_binary = Some(bin);
+                            if engine == ModelEngine::LlamaCpp {
+                                self.runtime_binary = Some(bin.clone());
+                            }
+                            self.runtimes.insert(engine, bin);
                             if let Some(pending_id) = self.pending_load_after_install.take() {
                                 self.push_toast(
                                     format!(
-                                        "Installed llama.cpp {ver} ({backend_name}) — loading model…"
+                                        "Installed {} {ver} ({backend_name}) — loading model…",
+                                        engine.label()
                                     ),
                                     false,
                                 );
                                 self.load_model_by_id(&pending_id);
                             } else {
                                 self.push_toast(
-                                    format!("Installed llama.cpp {ver} ({backend_name})"),
+                                    format!("Installed {} {ver} ({backend_name})", engine.label()),
                                     false,
                                 );
                             }
                         }
                         Err(err) => {
                             self.pending_load_after_install = None;
-                            self.push_toast(format!("Runtime install failed: {err}"), true);
+                            self.push_toast(
+                                format!("{} install failed: {err}", engine.label()),
+                                true,
+                            );
                         }
                     }
                 }
@@ -764,7 +798,7 @@ impl EnifApp {
         let text_w = (rect.right() - 20.0 - actions_w - text_left).max(200.0);
 
         let (title, sub) = match &installing {
-            Some((_, _, msg)) => (
+            Some((_, _, _, msg)) => (
                 msg.clone(),
                 format!(
                     "Enif loads your model automatically as soon as the {backend} runtime is ready."
@@ -806,7 +840,7 @@ impl EnifApp {
                 .layout(Layout::right_to_left(Align::Center)),
         );
         match installing {
-            Some((done, total, _)) => {
+            Some((_, done, total, _)) => {
                 let frac = (total > 0).then(|| (done as f32 / total as f32).clamp(0.0, 1.0));
                 let label = if total > 0 {
                     format!(

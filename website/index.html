@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Enif: server-first local AI model host</title>
-  <meta name="description" content="Enif is a free, open-source, cross-platform desktop UI and CLI in Rust for hosting and managing local GGUF AI models on llama.cpp. OpenAI-compatible API, multi-model VRAM slots, Hugging Face GGUF manager, and oversized MoE offloading.">
+  <meta name="description" content="Enif is a free, open-source, cross-platform desktop UI, web UI and CLI in Rust for hosting local AI models (LLMs, embeddings, rerankers, Whisper STT and Stable Diffusion) on one shared GPU scheduler.">
   <meta name="color-scheme" content="dark light">
   <meta name="theme-color" content="#0a0c10" media="(prefers-color-scheme: dark)">
   <meta name="theme-color" content="#f5f7fa" media="(prefers-color-scheme: light)">
@@ -45,7 +45,7 @@
       <div class="hero-copy">
         <p class="kicker"><span class="pill" data-release="pill">Beta</span> Open-source Rust desktop app &amp; CLI for Windows, macOS and Linux</p>
         <h1 id="hero-title">Host local AI models. <em>Server-first, zero bloat.</em></h1>
-        <p class="lede">Enif turns your GPU into a clean, observable OpenAI-compatible model host powered by <code>llama.cpp</code>—with multi-model VRAM slots, live request telemetry, GGUF discovery and smart oversized MoE offloading.</p>
+        <p class="lede">Enif turns your GPU into a clean, observable OpenAI-compatible model host across <code>llama.cpp</code>, <code>whisper.cpp</code> and <code>stable-diffusion.cpp</code>—with unified VRAM scheduling, pinned always-hot models, live request &amp; GPU telemetry, and oversized MoE offloading.</p>
         <div class="cta">
           <a class="btn btn-primary" href="#download" data-release="primary">Download Enif</a>
           <a class="btn btn-ghost" href="https://github.com/rennerdo30/enif">View on GitHub</a>
@@ -71,8 +71,8 @@
         <div class="prose">
           <p class="eyebrow"><span class="dot dot-blue"></span>Model Library</p>
           <h2 id="models-title">Your GGUFs, zero lock-in</h2>
-          <p>Point Enif at any existing folder of <code>.gguf</code> files or import individual weights—multi-part shards and <code>mmproj</code> vision projectors are grouped automatically without copying files around.</p>
-          <p>Enif reads GGUF v2/v3 headers directly to display accurate parameter counts, context limits, Mixture-of-Experts layouts (such as <code>MOE 256×8</code>), and real-time GPU fit gauges before you click Load.</p>
+          <p>Point Enif at any existing folder of <code>.gguf</code>, Whisper GGML <code>.bin</code>, or Stable Diffusion <code>.safetensors</code>/<code>.ckpt</code> weights—multi-part shards, <code>mmproj</code> vision projectors and FLUX/SDXL VAE, CLIP and T5 companions are paired automatically without copying files around.</p>
+          <p>Enif inspects headers directly to display parameter counts, context limits, Mixture-of-Experts layouts (such as <code>MOE 256×8</code>), <code>STT</code> / <code>IMAGE</code> / <code>PINNED</code> badges, and real-time GPU fit gauges before you click Load.</p>
         </div>
         <figure class="shot">
           <img src="assets/shots/models.webp" width="1380" height="860" loading="lazy" alt="Enif Models Library showing local GGUF models with quantization tags, MOE 256x8 badge, on-disk size, GPU fit gauges and load controls.">
@@ -99,16 +99,20 @@
     </section>
 
     <section class="band" aria-labelledby="hw-title">
-      <div class="split split-rev">
+      <div class="band-head">
+        <p class="eyebrow"><span class="dot dot-gold"></span>Hardware, Companion Engines &amp; Presets</p>
+        <h2 id="hw-title">One-click runtimes, pinned residency, live VRAM budgets</h2>
+        <p class="intro">Enif detects discrete GPUs, unified memory and rich CPU telemetry, installs <code>llama.cpp</code> (Official or Enif fork), <code>whisper.cpp</code> and <code>stable-diffusion.cpp</code> in one click, and lets you tune engine-specific launch presets and pinned residency against a live VRAM budget.</p>
+      </div>
+      <div class="pair">
         <figure class="shot">
-          <img src="assets/shots/hardware.webp" width="1380" height="860" loading="lazy" alt="Enif Hardware and Runtime view showing RX 9070 XT VRAM telemetry, CPU/RAM meters, one-click Vulkan runtime installer and Load Preset Studio with MoE offload controls and live VRAM budget bar.">
+          <img src="assets/shots/hardware.webp" width="1380" height="860" loading="lazy" alt="Enif Hardware and Runtime view showing GPU/CPU telemetry, llama.cpp Official and Enif fork channels, and one-click Companion Engines for whisper.cpp and stable-diffusion.cpp.">
+          <figcaption>GPU/CPU telemetry and one-click companion engines.</figcaption>
         </figure>
-        <div class="prose">
-          <p class="eyebrow"><span class="dot dot-gold"></span>Hardware &amp; Preset Studio</p>
-          <h2 id="hw-title">One-click runtimes, live VRAM budgets</h2>
-          <p>Enif detects your discrete GPUs, unified memory and CPU cores, then fetches the matching official <code>llama.cpp</code> binary (CUDA, Vulkan, ROCm, Metal or CPU)—or lets you point to any custom <code>llama-server</code> build.</p>
-          <p>Tune context length, Flash Attention, K/V cache quantization, parallel slots and MoE offload policy per model while watching weights, KV cache and compute reserves update live against your GPU ceiling.</p>
-        </div>
+        <figure class="shot">
+          <img src="assets/shots/presets.webp" width="1380" height="860" loading="lazy" alt="Enif Load Preset Studio showing per-model GPU offload, KV cache quant, MoE hot-expert pinning, pinned residency and live VRAM budget bar.">
+          <figcaption>Dedicated Preset Studio with pinned residency and live VRAM budget.</figcaption>
+        </figure>
       </div>
     </section>
 
@@ -147,8 +151,8 @@
           <h2 id="api-title">Built for your tools, editors and agents</h2>
           <p>Point any OpenAI-compatible client at <code>http://127.0.0.1:1234/v1</code> (or bind <code>0.0.0.0</code> for your LAN with an optional Bearer key). Enif handles JIT auto-loading on incoming requests, multi-model slots and automatic idle VRAM eviction.</p>
           <ul class="ticks">
-            <li><strong>Endpoints:</strong> <code>/v1/chat/completions</code>, <code>/v1/completions</code>, <code>/v1/embeddings</code>, <code>/v1/models</code>, plus <code>/v1/responses</code> and <code>/v1/messages</code> shims</li>
-            <li><strong>Full CLI:</strong> <code>enif serve</code>, <code>ls</code>, <code>ps</code>, <code>load</code>, <code>unload</code>, <code>search</code>, <code>pull</code>, <code>hw</code>, <code>runtime</code></li>
+            <li><strong>Endpoints:</strong> <code>/v1/chat/completions</code>, <code>/v1/completions</code>, <code>/v1/embeddings</code>, <code>/v1/rerank</code>, <code>/v1/audio/transcriptions</code>, <code>/v1/audio/translations</code>, <code>/v1/images/generations</code>, <code>/v1/images/edits</code>, <code>/v1/models</code>, plus <code>/v1/responses</code> and Anthropic <code>/v1/messages</code></li>
+            <li><strong>Full CLI:</strong> <code>enif serve</code>, <code>ls</code>, <code>ps</code>, <code>load</code>, <code>unload</code>, <code>tune</code>, <code>search</code>, <code>pull</code>, <code>hw</code>, <code>runtime</code></li>
             <li><strong>Test Playground:</strong> Built-in scratchpad to measure TTFT and tok/s against the live endpoint</li>
           </ul>
         </div>

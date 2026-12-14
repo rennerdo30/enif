@@ -21,6 +21,6 @@ pub use models::{
     is_auxiliary_gguf_filename, scan_model_directories, with_variants,
 };
 pub use vram::{
-    MoeOffloadAction, MoePlan, VramEstimate, VramFitLevel, cpu_pinned_bytes, estimate_vram_fit,
-    gpu_weight_bytes, moe_layer_split, resolve_moe_plan,
+    MoeOffloadAction, MoePlan, VramEstimate, VramFitLevel, cpu_pinned_bytes, estimate_model_vram,
+    estimate_vram_fit, gpu_weight_bytes, moe_layer_split, resolve_moe_plan,
 };

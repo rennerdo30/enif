@@ -565,8 +565,12 @@ fn draw_models_panel(app: &mut EnifApp, ui: &mut Ui) {
                     let mut px = tx + 12.0;
                     painter.galley(pos2(px, y2 - sg.size().y / 2.0), sg.clone(), status_col);
                     px += sg.size().x + 10.0;
-                    let pills =
-                        preset_pills(&slot.preset, slot.moe_plan.as_ref(), &slot.launch_notes);
+                    let pills = preset_pills(
+                        slot.engine,
+                        &slot.preset,
+                        slot.moe_plan.as_ref(),
+                        &slot.launch_notes,
+                    );
                     for pill in pills {
                         let g = painter.layout_no_wrap(
                             pill,
@@ -690,11 +694,50 @@ fn draw_models_panel(app: &mut EnifApp, ui: &mut Ui) {
 }
 
 fn preset_pills(
+    engine: enif_core::ModelEngine,
     preset: &enif_core::LoadPreset,
     moe_plan: Option<&enif_core::MoePlan>,
     notes: &[LaunchNote],
 ) -> Vec<String> {
     let mut v = Vec::new();
+    if preset.keep_loaded {
+        v.push("Pinned".into());
+    }
+    match engine {
+        enif_core::ModelEngine::WhisperCpp => {
+            v.push("STT".into());
+            v.push(if preset.gpu_layers == Some(0) {
+                "CPU".into()
+            } else {
+                "GPU".into()
+            });
+            if preset.flash_attention {
+                v.push("FA".into());
+            }
+            if let Some(lang) = preset
+                .whisper_language
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                v.push(format!("lang {lang}"));
+            }
+            return v;
+        }
+        enif_core::ModelEngine::StableDiffusionCpp => {
+            v.push("IMAGE".into());
+            if preset.sd_offload_to_cpu {
+                v.push("CPU offload".into());
+            }
+            if preset.sd_vae_tiling {
+                v.push("VAE tile".into());
+            }
+            if let Some(steps) = preset.sd_steps {
+                v.push(format!("{steps} steps"));
+            }
+            return v;
+        }
+        enif_core::ModelEngine::LlamaCpp => {}
+    }
     v.push(match preset.gpu_layers {
         None => "GPU all".to_string(),
         Some(0) => "CPU".to_string(),

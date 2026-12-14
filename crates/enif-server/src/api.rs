@@ -13,7 +13,9 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use chrono::{Duration as ChronoDuration, Utc};
-use enif_core::{AppConfig, BackendPreference, LoadPreset, Role, VramEstimate, estimate_vram_fit};
+use enif_core::{
+    AppConfig, BackendPreference, LoadPreset, Role, VramEstimate, estimate_model_vram,
+};
 use enif_hf::HfGgufOption;
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
@@ -833,9 +835,8 @@ async fn estimate_preset(
         .cloned()
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Model not found"))?;
     let hw = c.state().hardware.read().await.clone();
-    Ok(Json(estimate_vram_fit(
-        model.total_bytes,
-        model.metadata.as_ref(),
+    Ok(Json(estimate_model_vram(
+        &model,
         &req.preset,
         hw.total_vram_bytes(),
         hw.ram_available_bytes,

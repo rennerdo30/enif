@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-use crate::config::{BackendPreference, LoadPreset, MoeDirectIoMode, MoeOffloadMode};
+use crate::config::{BackendPreference, LoadPreset, ModelEngine, MoeDirectIoMode, MoeOffloadMode};
 use crate::gguf::GgufMetadata;
+use crate::models::LocalModel;
 
 const MIB: u64 = 1024 * 1024;
 /// Rough recurrent (SSM / linear attention) state per slot and layer, in bytes per embedding
@@ -618,6 +619,87 @@ pub fn estimate_vram_fit(
         recommended_gpu_layers,
         total_layers: layers,
         moe_plan,
+    }
+}
+
+/// Engine-aware VRAM estimate for any scanned [`LocalModel`] (LLM, Whisper STT, or Stable Diffusion).
+///
+/// Whisper and Stable Diffusion models have no LLM KV cache: Whisper reserves its model weights plus
+/// ~256 MiB runtime buffers (or 0 VRAM when forced to CPU), while Stable Diffusion reserves model +
+/// companion encoder weights (or diffusion weights only when `sd_offload_to_cpu` is enabled) plus a
+/// 512 MiB–1 GiB latent/activation reserve.
+pub fn estimate_model_vram(
+    model: &LocalModel,
+    preset: &LoadPreset,
+    available_vram_bytes: u64,
+    available_ram_bytes: u64,
+) -> VramEstimate {
+    match model.engine {
+        ModelEngine::LlamaCpp => estimate_vram_fit(
+            model.total_bytes,
+            model.metadata.as_ref(),
+            preset,
+            available_vram_bytes,
+            available_ram_bytes,
+        ),
+        ModelEngine::WhisperCpp => {
+            let cpu_only = preset.gpu_layers == Some(0);
+            let weights = if cpu_only { 0 } else { model.total_bytes };
+            let compute = if cpu_only { 0 } else { 256 * MIB };
+            let total = weights.saturating_add(compute);
+            let fit = if cpu_only || (available_vram_bytes > 0 && total <= available_vram_bytes) {
+                VramFitLevel::FullGpu
+            } else if total <= available_vram_bytes.saturating_add(available_ram_bytes) {
+                VramFitLevel::PartialOffload
+            } else {
+                VramFitLevel::TooLarge
+            };
+            VramEstimate {
+                weights_bytes: weights,
+                kv_cache_bytes: 0,
+                compute_overhead_bytes: compute,
+                total_required_bytes: total,
+                available_vram_bytes,
+                available_ram_bytes,
+                fit,
+                recommended_gpu_layers: None,
+                total_layers: None,
+                moe_plan: None,
+            }
+        }
+        ModelEngine::StableDiffusionCpp => {
+            let companion_bytes = model.sd_components.as_ref().map_or(0, |c| c.total_bytes);
+            let weights = if preset.sd_offload_to_cpu {
+                model.total_bytes
+            } else {
+                model.total_bytes.saturating_add(companion_bytes)
+            };
+            let compute = if preset.sd_vae_tiling {
+                512 * MIB
+            } else {
+                1024 * MIB
+            };
+            let total = weights.saturating_add(compute);
+            let fit = if available_vram_bytes > 0 && total <= available_vram_bytes {
+                VramFitLevel::FullGpu
+            } else if total <= available_vram_bytes.saturating_add(available_ram_bytes) {
+                VramFitLevel::PartialOffload
+            } else {
+                VramFitLevel::TooLarge
+            };
+            VramEstimate {
+                weights_bytes: weights,
+                kv_cache_bytes: 0,
+                compute_overhead_bytes: compute,
+                total_required_bytes: total,
+                available_vram_bytes,
+                available_ram_bytes,
+                fit,
+                recommended_gpu_layers: None,
+                total_layers: None,
+                moe_plan: None,
+            }
+        }
     }
 }
 

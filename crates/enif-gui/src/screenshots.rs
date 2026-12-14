@@ -6,12 +6,16 @@
 //! Run:
 //! `ENIF_SCREENSHOT_DIR=./screenshots cargo test -p enif-gui --features screenshots render_all_screenshots -- --ignored --nocapture`
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use chrono::{Duration, Utc};
 use eframe::egui::vec2;
 use egui_kittest::Harness;
-use enif_core::{AppConfig, BackendPreference, GgufMetadata, KvCacheQuant, LoadPreset, LocalModel};
+use enif_core::{
+    AppConfig, BackendPreference, GgufMetadata, KvCacheQuant, LoadPreset, LocalModel, ModelEngine,
+    SdModelComponents,
+};
 use enif_hf::{DownloadStatus, DownloadTaskInfo, HfFilePart, HfGgufOption, HfRepoSummary};
 use enif_hw::{GpuInfo, GpuVendor, HardwareSnapshot};
 use enif_runtime::{LoadedSlotInfo, RuntimeBinary, RuntimeSource, SlotStatus};
@@ -366,8 +370,51 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             draft_bytes: 0,
             variant_of: None,
             source_repo: Some("unsloth/Qwen4-35B-A3B-GGUF".into()),
-            engine: enif_core::ModelEngine::LlamaCpp,
+            engine: ModelEngine::LlamaCpp,
             sd_components: None,
+        },
+        LocalModel {
+            id: "whisper/ggml-large-v3-turbo".into(),
+            display_name: "ggml-large-v3-turbo".into(),
+            path: PathBuf::from("models/whisper/ggml-large-v3-turbo.bin"),
+            shard_paths: vec![PathBuf::from("models/whisper/ggml-large-v3-turbo.bin")],
+            total_bytes: 1_620_000_000,
+            modified_at: Some(now - Duration::hours(10)),
+            quant: Some("F16".into()),
+            metadata: None,
+            mmproj_path: None,
+            mmproj_bytes: 0,
+            draft_path: None,
+            draft_bytes: 0,
+            variant_of: None,
+            source_repo: Some("ggerganov/whisper.cpp".into()),
+            engine: ModelEngine::WhisperCpp,
+            sd_components: None,
+        },
+        LocalModel {
+            id: "flux/flux1-schnell-Q4_K_S".into(),
+            display_name: "flux1-schnell-Q4_K_S".into(),
+            path: PathBuf::from("models/flux/flux1-schnell-Q4_K_S.gguf"),
+            shard_paths: vec![PathBuf::from("models/flux/flux1-schnell-Q4_K_S.gguf")],
+            total_bytes: 6_810_000_000,
+            modified_at: Some(now - Duration::days(1)),
+            quant: Some("Q4_K_S".into()),
+            metadata: None,
+            mmproj_path: None,
+            mmproj_bytes: 0,
+            draft_path: None,
+            draft_bytes: 0,
+            variant_of: None,
+            source_repo: Some("city96/FLUX.1-schnell-gguf".into()),
+            engine: ModelEngine::StableDiffusionCpp,
+            sd_components: Some(SdModelComponents {
+                vae_path: Some(PathBuf::from("models/flux/ae.safetensors")),
+                clip_l_path: Some(PathBuf::from("models/flux/clip_l.safetensors")),
+                clip_g_path: None,
+                t5xxl_path: Some(PathBuf::from("models/flux/t5xxl_fp8_e4m3fn.safetensors")),
+                llm_path: None,
+                total_bytes: 5_400_000_000,
+            }),
         },
     ];
 
@@ -380,8 +427,34 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
     let embed_preset = LoadPreset {
         context_length: 8192,
         embeddings: true,
+        keep_loaded: true,
+        load_on_startup: true,
         ..Default::default()
     };
+    let whisper_preset = LoadPreset {
+        keep_loaded: true,
+        load_on_startup: true,
+        flash_attention: true,
+        whisper_language: Some("en".into()),
+        ..Default::default()
+    };
+    let sd_preset = LoadPreset {
+        sd_offload_to_cpu: true,
+        sd_vae_tiling: true,
+        sd_steps: Some(4),
+        sd_cfg_scale: Some(1.0),
+        ..Default::default()
+    };
+    config.model_presets.insert(
+        "nomic-ai/nomic-embed-text-v1.5-Q8_0".into(),
+        embed_preset.clone(),
+    );
+    config
+        .model_presets
+        .insert("whisper/ggml-large-v3-turbo".into(), whisper_preset.clone());
+    config
+        .model_presets
+        .insert("flux/flux1-schnell-Q4_K_S".into(), sd_preset);
 
     let slots = vec![
         LoadedSlotInfo {
@@ -434,6 +507,31 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             requests_served: 128,
             recent_logs: Vec::new(),
         },
+        LoadedSlotInfo {
+            slot_id: Uuid::new_v4(),
+            model_id: "whisper/ggml-large-v3-turbo".into(),
+            display_name: "ggml-large-v3-turbo".into(),
+            model_path: local_models[4].path.clone(),
+            port: 51214,
+            pid: Some(18530),
+            engine: ModelEngine::WhisperCpp,
+            backend: BackendPreference::Vulkan,
+            preset: whisper_preset,
+            moe_plan: None,
+            launch_notes: Vec::new(),
+            estimated_vram_bytes: 1_940_000_000,
+            vram_breakdown: Some(enif_runtime::VramBreakdown {
+                weights_bytes: 1_620_000_000,
+                kv_cache_bytes: 0,
+                compute_bytes: 320_000_000,
+            }),
+            measured_vram_bytes: Some(1_860_000_000),
+            status: SlotStatus::Ready,
+            loaded_at: now - Duration::minutes(18),
+            last_used_at: now - Duration::seconds(24),
+            requests_served: 19,
+            recent_logs: Vec::new(),
+        },
     ];
 
     let first_log_id = Uuid::new_v4();
@@ -454,6 +552,26 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             tokens_per_sec: Some(66.1),
             request_preview: "Write a clean Rust function using tokio::select! to race a graceful shutdown signal against an axum server.".into(),
             response_preview: "Here is a concise pattern using `tokio::sync::oneshot` and `axum::serve(...).with_graceful_shutdown(...)` so connections drain cleanly...".into(),
+            error: None,
+            node: None,
+            ..Default::default()
+        },
+        RequestLogEntry {
+            id: Uuid::new_v4(),
+            timestamp: now - Duration::seconds(24),
+            method: "POST".into(),
+            path: "/v1/audio/transcriptions".into(),
+            model: "whisper/ggml-large-v3-turbo".into(),
+            status: 200,
+            streaming: false,
+            duration_ms: 184,
+            ttft_ms: None,
+            queue_ms: None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            tokens_per_sec: None,
+            request_preview: "voice-note.wav (4.2s, en)".into(),
+            response_preview: "Deploy the updated scheduler build to the GPU server and keep Whisper pinned.".into(),
             error: None,
             node: None,
             ..Default::default()
@@ -626,6 +744,44 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
         completed_files: Vec::new(),
     }];
 
+    let llama_bin = runtime_installed.then(|| RuntimeBinary {
+        engine: ModelEngine::LlamaCpp,
+        path: PathBuf::from("runtime/vulkan/enif-b1/llama-server.exe"),
+        backend: BackendPreference::Vulkan,
+        version: Some("enif-b1".into()),
+        source: RuntimeSource::Managed,
+        channel: Some(enif_core::RuntimeChannel::EnifFork),
+        capabilities: enif_runtime::RuntimeCapabilities { moe_pin: true },
+    });
+    let mut runtimes = HashMap::new();
+    if let Some(bin) = &llama_bin {
+        runtimes.insert(ModelEngine::LlamaCpp, bin.clone());
+        runtimes.insert(
+            ModelEngine::WhisperCpp,
+            RuntimeBinary {
+                engine: ModelEngine::WhisperCpp,
+                path: PathBuf::from("runtime/whisper/vulkan/b5907/whisper-server.exe"),
+                backend: BackendPreference::Vulkan,
+                version: Some("b5907".into()),
+                source: RuntimeSource::Managed,
+                channel: None,
+                capabilities: Default::default(),
+            },
+        );
+        runtimes.insert(
+            ModelEngine::StableDiffusionCpp,
+            RuntimeBinary {
+                engine: ModelEngine::StableDiffusionCpp,
+                path: PathBuf::from("runtime/sd/vulkan/master-1243/sd-server.exe"),
+                backend: BackendPreference::Vulkan,
+                version: Some("master-1243".into()),
+                source: RuntimeSource::Managed,
+                channel: None,
+                capabilities: Default::default(),
+            },
+        );
+    }
+
     EnifApp {
         bridge: None,
         custom_chrome: true,
@@ -637,15 +793,8 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
         server_endpoint: "http://127.0.0.1:1234/v1".into(),
         server_error: None,
         hardware: hw,
-        runtime_binary: runtime_installed.then(|| RuntimeBinary {
-            engine: enif_core::ModelEngine::LlamaCpp,
-            path: PathBuf::from("runtime/vulkan/llama-server.exe"),
-            backend: BackendPreference::Vulkan,
-            version: Some("b5412".into()),
-            source: RuntimeSource::Managed,
-            channel: Some(enif_core::RuntimeChannel::Official),
-            capabilities: Default::default(),
-        }),
+        runtime_binary: llama_bin,
+        runtimes,
         runtime_install_progress: None,
         pending_load_after_install: None,
         local_models,
@@ -665,6 +814,13 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
                         phase: enif_runtime::ModelPhase::Ready,
                         in_flight: 0,
                         vram_bytes: 1_230_000_000,
+                        pinned: true,
+                    },
+                    enif_runtime::ScheduledModel {
+                        model_id: "whisper/ggml-large-v3-turbo".into(),
+                        phase: enif_runtime::ModelPhase::Ready,
+                        in_flight: 0,
+                        vram_bytes: 1_940_000_000,
                         pinned: true,
                     },
                 ],
@@ -750,6 +906,7 @@ fn render_all_screenshots() {
             true,
             FULL,
             true,
+            None::<&str>,
         ),
         (
             "02_server_first_run_onboarding.png",
@@ -758,6 +915,7 @@ fn render_all_screenshots() {
             false,
             FULL,
             true,
+            None,
         ),
         (
             "03_models_local.png",
@@ -766,6 +924,7 @@ fn render_all_screenshots() {
             true,
             FULL,
             true,
+            None,
         ),
         (
             "04_models_discover_hf.png",
@@ -774,6 +933,7 @@ fn render_all_screenshots() {
             true,
             FULL,
             true,
+            None,
         ),
         (
             "05_models_downloads.png",
@@ -782,6 +942,7 @@ fn render_all_screenshots() {
             true,
             FULL,
             true,
+            None,
         ),
         (
             "06_presets.png",
@@ -790,6 +951,7 @@ fn render_all_screenshots() {
             true,
             FULL,
             true,
+            None,
         ),
         (
             "06b_hardware_runtime.png",
@@ -798,6 +960,25 @@ fn render_all_screenshots() {
             true,
             FULL,
             true,
+            None,
+        ),
+        (
+            "06c_presets_whisper.png",
+            NavTab::Presets,
+            ModelsSubTab::Local,
+            true,
+            FULL,
+            true,
+            Some("whisper/ggml-large-v3-turbo"),
+        ),
+        (
+            "06d_presets_sd.png",
+            NavTab::Presets,
+            ModelsSubTab::Local,
+            true,
+            FULL,
+            true,
+            Some("flux/flux1-schnell-Q4_K_S"),
         ),
         (
             "07_playground.png",
@@ -806,6 +987,7 @@ fn render_all_screenshots() {
             true,
             FULL,
             true,
+            None,
         ),
         (
             "08_server_compact.png",
@@ -814,6 +996,7 @@ fn render_all_screenshots() {
             true,
             COMPACT,
             true,
+            None,
         ),
         (
             "09_server_light.png",
@@ -822,10 +1005,11 @@ fn render_all_screenshots() {
             true,
             FULL,
             false,
+            None,
         ),
     ];
 
-    for (file_name, nav, subtab, runtime_installed, size, dark) in cases {
+    for (file_name, nav, subtab, runtime_installed, size, dark, preset_target) in cases {
         let mut harness = Harness::builder()
             .with_size(size)
             .with_pixels_per_point(1.0)
@@ -837,6 +1021,9 @@ fn render_all_screenshots() {
                 install_theme(&cc.egui_ctx);
                 apply_palette(&cc.egui_ctx, dark);
                 let mut app = fixture_app(nav, subtab, runtime_installed);
+                if let Some(target) = preset_target {
+                    app.selected_preset_target = Some(target.to_string());
+                }
                 app.dark = dark;
                 app
             });

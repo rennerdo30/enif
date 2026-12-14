@@ -398,11 +398,11 @@ enif --server-url http://127.0.0.1:1234 health
 
 ## enif runtime
 
-Manages the llama.cpp `llama-server` binary that Enif starts for each model. These commands work on this machine's runtime folder (`runtime_dir`) and do not contact the server. See [Installation](installation.md) for choosing a backend.
+Manages the `llama.cpp` (`llama-server`), `whisper.cpp` (`whisper-server`), and `stable-diffusion.cpp` (`sd-server`) binaries that Enif starts for each model. These commands work on this machine's runtime folder (`runtime_dir`) and do not contact the server. See [Installation](installation.md) for choosing a backend.
 
 ### enif runtime status
 
-Shows the `llama-server` binary Enif would use, in this order: `custom_llama_server_path` from the config, an installed build for the configured backend, any other installed build, then `llama-server` on `PATH`.
+Shows the active binaries Enif would use for `llama.cpp`, `whisper.cpp`, and `stable-diffusion.cpp`, checking the configured custom path first, then managed builds in `runtime_dir`, then `PATH`.
 
 ```text
 enif runtime status
@@ -420,18 +420,20 @@ Found llama-server:
 
 ### enif runtime install
 
-Downloads a llama.cpp prebuilt release for this OS, CPU architecture and backend from GitHub and activates it.
+Downloads a prebuilt release for `llama.cpp`, `whisper.cpp`, or `stable-diffusion.cpp` matching this OS, CPU architecture, and backend from GitHub and activates it.
 
 ```text
-enif runtime install [--backend <auto|cuda|vulkan|rocm|metal|cpu>]
+enif runtime install [--engine <llama|whisper|sd>]
+                     [--backend <auto|cuda|vulkan|rocm|metal|cpu>]
                      [--channel <official|enif-fork>] [--build <TAG>]
 ```
 
 | Flag | Default | Meaning |
 |---|---|---|
+| `--engine <…>` | `llama` | Engine to install: `llama` (`llama.cpp`), `whisper` (`ggml-org/whisper.cpp`), or `sd` (`leejet/stable-diffusion.cpp`). |
 | `--backend <…>` | `auto` | Backend to install. `auto` follows `backend_preference` from `config.toml`; when that is `auto` too, it uses the backend recommended for the detected hardware (see `enif hw`). |
-| `--channel <…>` | `runtime_channel` from `config.toml` (`official`) | Release repository: `official` (`ggml-org/llama.cpp`) or `enif-fork` (`rennerdo30/llama.cpp`, adds hot-expert pinning, expert profiling, and Linux CUDA builds). Saves the channel for future updates. |
-| `--build <TAG>` | `runtime_build` from `config.toml`, else the newest release | llama.cpp build to install, for example `b13171` or `enif-b1`. Also saves the tag as `runtime_build` (the pin), like the build field in the web UI. |
+| `--channel <…>` | `runtime_channel` from `config.toml` (`official`) | Release repository for `llama`: `official` (`ggml-org/llama.cpp`) or `enif-fork` (`rennerdo30/llama.cpp`, adds hot-expert pinning, expert profiling, and Linux CUDA builds). Saves the channel for future updates. |
+| `--build <TAG>` | `runtime_build` from `config.toml`, else the newest release | Build tag to install, for example `b13171` or `enif-b1`. For `llama`, also saves the tag as `runtime_build` (the pin), like the build field in the web UI. |
 
 Each build goes into its own folder, `<runtime_dir>/<backend>/<tag>/`. The new build becomes active only after `llama-server --version` runs successfully; if it cannot start on this system (for example because the system C library is too old), the previously active build stays active and the command fails with the reason. The build that was active before is kept for rollback; older builds are removed.
 
@@ -444,6 +446,8 @@ enif runtime install
 enif runtime install --backend vulkan
 enif runtime install --channel enif-fork
 enif runtime install --backend cuda --build b13171
+enif runtime install --engine whisper
+enif runtime install --engine sd
 ```
 
 `--build` pins the build: the command saves it as `runtime_build` in [`config.toml`](configuration.md#top-level-settings) and prints `Pinned build <tag>`. Later installs without `--build`, and the web UI's install button, then install that build until you change or clear the pin. A server that is already running reads the pin only after a restart.

@@ -53,7 +53,7 @@ The rail footer shows the runtime (backend and build, or *not installed*), your 
 The home view.
 
 - **Key numbers**: **GPU memory** in use, **Models loaded** out of the slot limit, **Throughput** (average tokens per second of recent requests), **First token** (median latency in ms) and **Queue** (waiting requests and the oldest wait).
-- **Models in memory**: a bar of planned VRAM per loaded model, then one row per model with its state (**Ready**, **Loading**, **Unloading**, **Finishing**, **Error**), chips for GPU layers, KV cache type, direct I/O and MTP limits (*MTP off*, *MTP ≤2*; see [Load presets](presets.md#speculative-decoding-mtp)), and buttons to unload it or edit its load preset. **Unload all** clears everything. A model picker at the bottom loads another model (**Load**, or **Install & load** while no runtime exists).
+- **Models in memory**: a bar of planned VRAM per loaded model, then one row per model with its state (**Ready**, **Loading**, **Unloading**, **Finishing**, **Error**), chips for pinned residency, engine (`STT`, `IMAGE`), GPU layers, KV cache type, direct I/O and MTP limits (*MTP off*, *MTP ≤2*; see [Load presets](presets.md#speculative-decoding-mtp)), and buttons to unload it or edit its load preset. **Unload all** clears everything. A model picker at the bottom loads another model (**Load**, or **Install & load** while no runtime exists).
 - **Connect**: the `/v1` endpoint with **Copy** (or **Start server** when it is stopped), two plain-language facts about access (*"Only this computer can connect"* or *"Reachable from your network"*, and whether an API key is required), and a client snippet for **curl**, **Python** or **TypeScript** with a copy button.
 - **Live requests**: the latest `/v1` requests with time, status, endpoint, model, speed and tokens. Filter by model or endpoint, **Clear** the list, and select a request to see prefill and decode speed and previews of the prompt and response.
 
@@ -77,7 +77,7 @@ The *"API key required"* fact in the Connect panel only reflects this shared key
 ### Models
 
 - **Rescan** re-reads all model folders. **Add folder** picks an existing folder of `.gguf` files and adds it to the additional model folders. **Import GGUF** picks a single file and adds it to the library where it is (the file is not copied).
-- **Library**: installed models with name, size on disk and GPU fit (**Fits on GPU**, **Partial offload**, **NVMe stream**, **Too large**), badges for MoE layouts, embedding and vision models and models in memory, and **Load** / **Unload**.
+- **Library**: installed models (GGUF LLMs/embeddings/rerankers, Whisper GGML `.bin`, and Stable Diffusion `.safetensors`/`.ckpt`/`.gguf`) with name, size on disk and GPU fit (**Fits on GPU**, **Partial offload**, **NVMe stream**, **Too large**), badges for MoE layouts, `STT`, `IMAGE`, `EMBED`, `RERANK`, `PINNED`, `VISION`, and `IN MEMORY`, and **Load** / **Unload** (automatically installing the matching engine runtime if needed).
 - **Discover**: search the Hugging Face Hub by model family or paste an exact `org/repo`; **Popular** chips start common searches. Pick a repository to compare its quantizations with their GPU fit, then **Download**. Gated repositories need a Hugging Face token (`hf_token` in `config.toml`, or the web UI's Settings).
 - **Downloads**: the download queue with speed, progress, SHA-256 verification, **Pause**, **Resume**, **Cancel** and **Clear finished**. Finished models appear in the library on their own.
 
@@ -85,14 +85,19 @@ See [Models](models.md) for folders, multi-part files and vision projectors.
 
 ### Presets
 
-- **Load preset studio**: pick **Global default preset** or a model under **Applies to**, adjust GPU offload, context length, flash attention, batch sizes, memory options, MoE offload, expert cache and hot-expert pinning, KV cache types, CPU threads, RoPE scaling, multi-GPU split, parallel slots and direct I/O, then **Save preset**. A **VRAM budget** chart shows how weights, KV cache and compute buffers fit your GPU. [Load presets](presets.md) explains each setting.
+- **Load preset studio**: pick **Global default preset** or a model under **Applies to** to edit engine-specific settings and save:
+  - **llama.cpp models**: GPU offload, context length, flash attention, batch sizes, memory options (`mmap`, `mlock`, `Embed`, `Rerank`), MoE offload, expert cache and hot-expert pinning, KV cache types, CPU threads, RoPE scaling, multi-GPU split, parallel slots, direct I/O, and **Residency** (`Keep loaded (pin)` and `Load on startup`).
+  - **whisper.cpp models**: Residency (`Keep loaded (pin)`, `Load on startup`), GPU acceleration, flash attention, default language, CPU threads, and extra CLI arguments.
+  - **stable-diffusion.cpp models**: Residency, CPU offload for text encoders, VAE tiling, diffusion flash attention, default steps, default CFG scale, CPU threads, extra CLI arguments, and paired companion components (`VAE`, `CLIP-L`, `CLIP-G`, `T5-XXL`, `LLM`).
+- A live **VRAM budget** bar shows how weights, KV cache (for LLMs) and compute buffers fit your GPU. [Load presets](presets.md) explains each setting.
 
-Some preset settings exist only in the web UI's preset studio: speculative decoding (MTP), prompt cache options, default sampling, the context warning, extra arguments, and auto-tune.
+Some advanced LLM preset settings exist only in the web UI's preset studio: speculative decoding (MTP), prompt cache options, default sampling, the context warning, and auto-tune.
 
 ### Hardware & Runtime
 
-- One card per GPU (integrated, discrete or unified memory) and one for the CPU, with live memory use and hover hardware telemetry.
+- One card per GPU (integrated, discrete or unified memory) and one for the CPU, with live memory use and hover hardware telemetry (clocks, temperature, L2/L3 cache, PCIe link, driver/firmware, SIMD instruction sets).
 - **Inference runtime**: the **Accelerator backend** (**Auto**, **CUDA**, **Vulkan**, **ROCm**, **Metal**, **CPU**), **Release channel** (**Official** or **Enif fork**), the active binary, **Install** or **Update *BACKEND* runtime**, and **Use custom binary…** to point Enif at your own `llama-server`. Installs honour a pinned build (`runtime_build` in `config.toml`, set with `enif runtime install --build` or in the web UI). Runtime build pinning and rollback are in the web UI and the CLI.
+- **Companion engines**: one-click **Install** / **Update** and **Custom binary…** controls for **Speech-to-text (`whisper.cpp`)** and **Image generation (`stable-diffusion.cpp`)**, sharing the same GPU scheduler and backend preference.
 
 ### Playground
 

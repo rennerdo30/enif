@@ -1,8 +1,9 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use enif_core::{AppConfig, BackendPreference, LoadPreset, LocalModel};
+use enif_core::{AppConfig, BackendPreference, LoadPreset, LocalModel, ModelEngine};
 use enif_hf::{DownloadTaskInfo, HfGgufOption, HfRepoSummary};
 use enif_hw::HardwareSnapshot;
 use enif_runtime::{LoadedSlotInfo, RuntimeBinary, SchedulerSnapshot};
@@ -24,12 +25,17 @@ pub enum BackendEvent {
     ServerError(String),
     HardwareUpdated(Box<HardwareSnapshot>),
     RuntimeDiscovered(Option<RuntimeBinary>),
+    RuntimesDiscovered(HashMap<ModelEngine, RuntimeBinary>),
     RuntimeInstallProgress {
+        engine: ModelEngine,
         downloaded: u64,
         total: u64,
         message: String,
     },
-    RuntimeInstalled(Result<RuntimeBinary, String>),
+    RuntimeInstalled {
+        engine: ModelEngine,
+        result: Result<RuntimeBinary, String>,
+    },
     LocalModelsUpdated(Vec<LocalModel>),
     SlotsUpdated(Vec<LoadedSlotInfo>),
     ModelLoadFinished {
@@ -85,7 +91,10 @@ pub enum BackendCommand {
     ResumeDownload(uuid::Uuid),
     CancelDownload(uuid::Uuid),
     ClearFinishedDownloads,
-    InstallRuntime(BackendPreference),
+    InstallRuntime {
+        engine: ModelEngine,
+        backend: BackendPreference,
+    },
     CheckAppUpdate {
         force: bool,
     },
@@ -109,7 +118,7 @@ pub struct BackendBridge {
 /// Translates shared `ControlEvent`s into the desktop UI's `BackendEvent`s.
 struct EventMapper {
     event_tx: mpsc::UnboundedSender<BackendEvent>,
-    install_finished_ok: bool,
+    install_finished_engine: Option<ModelEngine>,
 }
 
 impl EventMapper {
@@ -123,27 +132,34 @@ impl EventMapper {
                 }
             }
             ControlEvent::Hardware(hw) => BackendEvent::HardwareUpdated(hw),
-            ControlEvent::Runtime(bin) => {
-                if self.install_finished_ok
-                    && let Some(bin) = bin.clone()
+            ControlEvent::Runtime(bin) => BackendEvent::RuntimeDiscovered(bin),
+            ControlEvent::Runtimes(runtimes) => {
+                if let Some(engine) = self.install_finished_engine.take()
+                    && let Some(bin) = runtimes.get(&engine).cloned()
                 {
-                    self.install_finished_ok = false;
-                    let _ = self.event_tx.send(BackendEvent::RuntimeInstalled(Ok(bin)));
+                    let _ = self.event_tx.send(BackendEvent::RuntimeInstalled {
+                        engine,
+                        result: Ok(bin),
+                    });
                 }
-                BackendEvent::RuntimeDiscovered(bin)
+                BackendEvent::RuntimesDiscovered(runtimes)
             }
-            ControlEvent::Runtimes(_) => return,
             ControlEvent::RuntimeInstall(status) => {
                 if status.active {
                     BackendEvent::RuntimeInstallProgress {
+                        engine: status.engine,
                         downloaded: status.downloaded,
                         total: status.total,
                         message: status.message,
                     }
                 } else if let Some(err) = status.error {
-                    BackendEvent::RuntimeInstalled(Err(err))
+                    self.install_finished_engine = None;
+                    BackendEvent::RuntimeInstalled {
+                        engine: status.engine,
+                        result: Err(err),
+                    }
                 } else {
-                    self.install_finished_ok = true;
+                    self.install_finished_engine = Some(status.engine);
                     return;
                 }
             }
@@ -191,11 +207,12 @@ impl BackendBridge {
                         event_tx.send(BackendEvent::HardwareUpdated(Box::new(snapshot.hardware)));
                     let _ = event_tx.send(BackendEvent::LocalModelsUpdated(snapshot.models));
                     let _ = event_tx.send(BackendEvent::RuntimeDiscovered(snapshot.runtime));
+                    let _ = event_tx.send(BackendEvent::RuntimesDiscovered(snapshot.runtimes));
 
                     {
                         let mut mapper = EventMapper {
                             event_tx: event_tx.clone(),
-                            install_finished_ok: false,
+                            install_finished_engine: None,
                         };
                         let config_source = controller.clone();
                         let config_tx = event_tx.clone();
@@ -322,8 +339,10 @@ async fn handle_command(
         BackendCommand::ResumeDownload(id) => controller.resume_download(id),
         BackendCommand::CancelDownload(id) => controller.cancel_download(id),
         BackendCommand::ClearFinishedDownloads => controller.clear_finished_downloads(),
-        BackendCommand::InstallRuntime(backend) => {
-            controller.install_runtime(backend, None, None).await;
+        BackendCommand::InstallRuntime { engine, backend } => {
+            controller
+                .install_engine_runtime(engine, backend, None, None)
+                .await;
         }
         BackendCommand::CheckAppUpdate { force } => {
             let event_tx = event_tx.clone();

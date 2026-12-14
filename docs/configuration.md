@@ -90,6 +90,8 @@ These keys stand at the top of the file, before any `[section]`.
 | `extra_model_dirs` | list of paths | `[]` | More folders to scan, for example a second disk or another tool's model folder. Models there are listed and loaded but nothing is downloaded into them. |
 | `runtime_dir` | path | `<data dir>/runtime` | Where Enif installs llama.cpp builds (`<runtime_dir>/<backend>/<build>/`). |
 | `custom_llama_server_path` | path | none | Use this `llama-server` binary instead of the managed builds, for example one you compiled yourself. Ignored if the file does not exist. |
+| `custom_whisper_server_path` | path | none | Use this `whisper-server` binary instead of the managed `whisper.cpp` build. |
+| `custom_sd_server_path` | path | none | Use this `sd-server` binary instead of the managed `stable-diffusion.cpp` build. |
 | `runtime_channel` | `"official"` or `"enif_fork"` | `"official"` | Release repository for `enif runtime install` and the web UI: `"official"` (`ggml-org/llama.cpp`) or `"enif_fork"` (`rennerdo30/llama.cpp`, adds hot-expert pinning, expert profiling, and Linux CUDA builds). |
 | `runtime_build` | string | none | llama.cpp build to install, for example `"b13171"` or `"enif-b1"`. Used by `enif runtime install` and the web UI's install button when no build is given. None means the newest release. |
 | `backend_preference` | `"auto"`, `"cuda"`, `"vulkan"`, `"rocm"`, `"metal"`, `"cpu"` | `"auto"` | Which installed llama.cpp backend to run. `auto` picks the one recommended for the detected GPUs. |
@@ -231,6 +233,14 @@ The full explanation of each field, with advice on when to change it, is in [Loa
 | `split_mode` | `"layer"`, `"row"`, `"none"` | `"layer"` | `--split-mode` | How a model spreads over several GPUs. |
 | `tensor_split` | string | none | `--tensor-split` | Share per GPU, for example `"1,1"` or `"60,40"`. |
 | `embeddings` | bool | `false` | `--embeddings` | Enable the embeddings endpoint for this model. |
+| `reranking` | bool | `false` | `--reranking` | Enable `/v1/rerank` and `/v1/reranking` for this model (auto-enabled for reranker GGUFs). |
+| `keep_loaded` | bool | `false` | scheduler | Pin this model in VRAM so LRU eviction and idle TTL never unload it. |
+| `load_on_startup` | bool | `false` | startup | Automatically load this model when Enif starts. |
+| `whisper_language` | string | none (`auto`) | `-l` | Default ISO language code for `whisper-server` (`en`, `de`, `ja`, etc.). |
+| `sd_offload_to_cpu` | bool | `false` | `--offload-to-cpu` | Keep Stable Diffusion text encoders in RAM between steps to save VRAM. |
+| `sd_vae_tiling` | bool | `false` | `--vae-tiling` | Enable VAE tiling to lower peak VRAM at high image resolutions. |
+| `sd_steps` | integer | none (model default) | `--steps` | Default denoising steps for `sd-server`. |
+| `sd_cfg_scale` | float | none (model default) | `--cfg-scale` | Default guidance scale for `sd-server`. |
 | `parallel_slots` | integer | none (llama.cpp decides) | `-np` | Requests the model serves at once. |
 | `kv_unified` | bool | `false` | `--kv-unified` | One KV cache shared by all slots, so one request can use the whole context. |
 | `speculative` | `"off"`, `"mtp"` | `"off"` | `--spec-type draft-mtp` | Speculative decoding with multi-token prediction. Runs one request at a time. |

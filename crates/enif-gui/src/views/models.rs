@@ -4,7 +4,7 @@ use eframe::egui::{
     Align, Align2, CornerRadius, Layout, Rect, ScrollArea, Sense, Stroke, StrokeKind, Ui, pos2,
     vec2,
 };
-use enif_core::{VramFitLevel, estimate_vram_fit, format_bytes, format_params};
+use enif_core::{ModelEngine, VramFitLevel, estimate_model_vram, format_bytes, format_params};
 use enif_hf::{DownloadStatus, HfGgufOption};
 
 use super::{fit_color, format_count, format_eta, model_org, short_model_name, slot_index};
@@ -117,7 +117,7 @@ fn draw_library(app: &mut EnifApp, ui: &mut Ui, h: f32) {
         panel_header(
             ui,
             "Installed models",
-            Some("GGUF files Enif can serve"),
+            Some("Local models Enif can serve"),
             |ui| {
                 text_field(
                     ui,
@@ -232,13 +232,7 @@ fn draw_library(app: &mut EnifApp, ui: &mut Ui, h: f32) {
                     );
                     let slot = slot_index(app, &m.id);
                     let preset = app.config.preset_for(&m.id);
-                    let fit = estimate_vram_fit(
-                        m.total_bytes,
-                        m.metadata.as_ref(),
-                        &preset,
-                        total_vram,
-                        total_ram,
-                    );
+                    let fit = estimate_model_vram(m, &preset, total_vram, total_ram);
 
                     // Name + tags.
                     let x0 = r.left() + 4.0;
@@ -311,17 +305,54 @@ fn draw_library(app: &mut EnifApp, ui: &mut Ui, h: f32) {
                         );
                         tx = tr.right() + 5.0;
                     }
-                    let params = m
-                        .parameter_count()
-                        .map(format_params)
-                        .unwrap_or_else(|| "—".into());
-                    let mut meta = vec![m.architecture().to_string(), format!("{params} params")];
-                    if let Some(l) = m.block_count() {
-                        meta.push(format!("{l} layers"));
-                    }
-                    if let Some(c) = m.context_length() {
-                        meta.push(format!("{}K ctx", c / 1024));
-                    }
+                    let mut meta = match m.engine {
+                        ModelEngine::WhisperCpp => {
+                            vec!["whisper.cpp".to_string(), "speech-to-text".to_string()]
+                        }
+                        ModelEngine::StableDiffusionCpp => {
+                            let mut parts = vec![
+                                "stable-diffusion.cpp".to_string(),
+                                "image generation".to_string(),
+                            ];
+                            if let Some(sd) = &m.sd_components {
+                                let mut comps = Vec::new();
+                                if sd.vae_path.is_some() {
+                                    comps.push("VAE");
+                                }
+                                if sd.clip_l_path.is_some() {
+                                    comps.push("CLIP-L");
+                                }
+                                if sd.clip_g_path.is_some() {
+                                    comps.push("CLIP-G");
+                                }
+                                if sd.t5xxl_path.is_some() {
+                                    comps.push("T5-XXL");
+                                }
+                                if sd.llm_path.is_some() {
+                                    comps.push("LLM");
+                                }
+                                if !comps.is_empty() {
+                                    parts.push(comps.join(" + "));
+                                }
+                            }
+                            parts
+                        }
+                        ModelEngine::LlamaCpp => {
+                            let params = m
+                                .parameter_count()
+                                .map(format_params)
+                                .unwrap_or_else(|| "—".into());
+                            let mut parts =
+                                vec![m.architecture().to_string(), format!("{params} params")];
+                            if let Some(l) = m.block_count() {
+                                parts.push(format!("{l} layers"));
+                            }
+                            if let Some(c) = m.context_length() {
+                                parts.push(format!("{}K ctx", c / 1024));
+                            }
+                            parts
+                        }
+                    };
                     if let Some(org) = model_org(&m.id) {
                         meta.push(org.to_string());
                     }
@@ -393,12 +424,9 @@ fn draw_library(app: &mut EnifApp, ui: &mut Ui, h: f32) {
                                 unload_id = Some(m.id.clone());
                             }
                         } else {
-                            let label = if app.runtime_binary.is_none() {
-                                "Install & load"
-                            } else {
-                                "Load"
-                            };
-                            let icon = if app.runtime_binary.is_none() {
+                            let missing_rt = app.runtime_for(m.engine).is_none();
+                            let label = if missing_rt { "Install & load" } else { "Load" };
+                            let icon = if missing_rt {
                                 IconKind::Download
                             } else {
                                 IconKind::Play

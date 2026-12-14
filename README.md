@@ -2,9 +2,9 @@
 
 # Enif
 
-A fast, server-first, cross-platform desktop app, web UI and CLI in Rust for hosting and managing local AI models on top of `llama.cpp`.
+A fast, server-first, cross-platform desktop app, web UI and CLI in Rust for hosting and managing local AI models—LLMs, embeddings, rerankers, speech-to-text, and image generation—on one shared GPU scheduler.
 
-Enif focuses on **local OpenAI-compatible model hosting**—multi-model VRAM slots, a model-swap request queue, live request/token telemetry, JIT auto-loading, idle VRAM eviction, GGUF management, and oversized Mixture-of-Experts (MoE) offloading—without turning into a bloated chat wrapper. Run it on your desktop, or on headless GPU servers managed from the browser with accounts and single sign-on, and spread requests across several of them in cluster mode. Website: **[rennerdo30.github.io/enif](https://rennerdo30.github.io/enif/)**.
+Enif focuses on **local OpenAI-compatible model hosting**—multi-engine VRAM slots (`llama.cpp`, `whisper.cpp`, `stable-diffusion.cpp`), pinned residency for always-hot utility models, a model-swap request queue, live request/GPU telemetry, JIT auto-loading, idle VRAM eviction, GGUF/GGML/Safetensors management, and oversized Mixture-of-Experts (MoE) offloading—without turning into a bloated chat wrapper. Run it on your desktop, or on headless GPU servers managed from the browser with accounts and single sign-on, and spread requests across several of them in cluster mode. Website: **[rennerdo30.github.io/enif](https://rennerdo30.github.io/enif/)**.
 
 ![Enif desktop app, Local Server: GPU memory, loaded models, throughput, first-token latency and queue at a glance, models in memory, connection snippets and live requests](docs/images/server.webp)
 
@@ -22,12 +22,12 @@ Enif focuses on **local OpenAI-compatible model hosting**—multi-model VRAM slo
 
 | | |
 |---|---|
-| ![Models Library: installed GGUFs with MoE badges, VRAM fit gauges and one-click load/unload](docs/images/models.webp) | ![Hardware & Runtime: GPU/CPU telemetry, one-click llama.cpp backend install and Load Preset Studio with MoE offload and VRAM budget](docs/images/hardware.webp) |
-| **Models Library** scans your local GGUF folders (grouping multi-part shards and `mmproj` vision projectors automatically), detects MoE expert layouts, and shows live GPU fit before you load. | **Hardware & Preset Studio** detects NVIDIA CUDA, AMD Vulkan/ROCm, Apple Metal and CPU hardware, installs official `llama.cpp` binaries in one click, and tunes context, KV quant and MoE offloading with a live VRAM budget bar. |
-| ![Discover: Hugging Face Hub GGUF search with per-quantization GPU fit estimates](docs/images/discover.webp) | ![Light theme: Local Server view in light mode](docs/images/server-light.webp) |
-| **Hugging Face Hub** discovery compares quantizations against your GPU VRAM before downloading, with resumable transfers and SHA-256 verification. | **Dark & Light themes** with native window chrome, a lightweight **Playground** tab for quick endpoint sanity checks, and full CLI parity via `enif`. |
+| ![Models Library: installed LLMs, embeddings, Whisper STT and Stable Diffusion models with MoE, Pinned and VRAM fit gauges](docs/images/models.webp) | ![Presets Studio: per-model launch settings, pinned residency, MoE offload and live VRAM budget](docs/images/presets.webp) |
+| **Models Library** scans local GGUF, Whisper GGML `.bin`, and Stable Diffusion `.safetensors`/`.ckpt`/`.gguf` folders (auto-grouping shards, `mmproj` projectors, and VAE/CLIP/T5 companions), detects MoE layouts, and shows live GPU fit before you load. | **Load Preset Studio** tunes context, KV quant, embeddings/reranking, pinned residency & startup auto-load, MoE offloading, and Whisper/Stable Diffusion engine parameters with a live VRAM budget bar. |
+| ![Hardware & Runtime: GPU/CPU telemetry, llama.cpp channel selector and Companion Engines (whisper.cpp & stable-diffusion.cpp)](docs/images/hardware.webp) | ![Discover: Hugging Face Hub GGUF search with per-quantization GPU fit estimates](docs/images/discover.webp) |
+| **Hardware & Companion Engines** detects NVIDIA CUDA, AMD Vulkan/ROCm, Apple Metal and CPU/RAM telemetry, and installs `llama.cpp` (Official or Enif fork), `whisper.cpp` and `stable-diffusion.cpp` in one click. | **Hugging Face Hub** discovery compares quantizations against your GPU VRAM before downloading, with resumable transfers, SHA-256 verification, and **Dark & Light themes** with full CLI parity via `enif`. |
 
-Also: a **browser management UI** with the same views for headless servers; OpenAI-compatible `/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings` plus `/v1/responses` and `/v1/messages` compatibility shims; named, scoped API keys; CORS toggle; LAN (`0.0.0.0`) or localhost binding; curl / Python / TypeScript snippets ready to copy; and verified in-app updates against `SHA256SUMS.txt` on Windows.
+Also: a **browser management UI** with the same views for headless servers; OpenAI-compatible `/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/rerank`, `/v1/audio/transcriptions`, `/v1/audio/translations`, `/v1/images/generations`, `/v1/images/edits`, plus `/v1/responses` and Anthropic `/v1/messages` compatibility shims; named, scoped API keys; CORS toggle; LAN (`0.0.0.0`) or localhost binding; curl / Python / TypeScript snippets ready to copy; and verified in-app updates against `SHA256SUMS.txt` on Windows.
 
 ## Install
 
@@ -40,12 +40,13 @@ Also: a **browser management UI** with the same views for headless servers; Open
 ## Features
 
 - **Server-first gateway:** One-click OpenAI-compatible HTTP server (`http://127.0.0.1:1234/v1` by default) with live TTFT, completion token/s throughput sparkline, request/response inspector, JIT model loading on incoming API requests, and configurable idle VRAM unload. Works as an OpenAI connection in Open WebUI and any OpenAI SDK.
-- **Smart request queue:** When a requested model doesn't fit next to the loaded ones (slot count and estimated VRAM), requests wait instead of failing. Busy models finish their running requests before they're swapped out, every request waiting for a model runs in the same load, concurrent requests share one load, and the oldest request decides the next swap so no model starves.
+- **Unified multi-engine GPU scheduler:** Share one GPU cleanly across LLMs (`llama.cpp`), embeddings & `/v1/rerank`, speech-to-text (`whisper.cpp` on `/v1/audio/transcriptions` & `/translations`), and image generation (`stable-diffusion.cpp` on `/v1/images/generations` & `/edits`). Pin always-hot utility models (`keep_loaded`) and preload them on startup (`load_on_startup`) while larger models swap smoothly on demand.
+- **Smart request queue:** When a requested model doesn't fit next to the loaded ones (slot count and estimated VRAM), requests wait instead of failing. Pinned models stay resident, busy models finish their running requests before they're swapped out, every request waiting for a model runs in the same load, concurrent requests share one load, and the oldest request decides the next swap so no model starves.
 - **Cluster mode for several GPU servers:** One Enif server load-balances `/v1` across others. Each request goes to the server that already has the model loaded or can load it with the least waiting; a busy model gets a second copy on a server with free GPU memory, failed servers are skipped, and `/v1/models` lists every server's models. Add nodes and watch their GPUs, loaded models and requests on the web UI's Cluster page ([guide](docs/cluster.md)).
-- **Providers and routing presets:** Use OpenAI-compatible, Anthropic and Gemini APIs next to your local models, and define model names such as `coder` that try local models first and fall back to the cloud, with rules for long prompts, tools, images and reasoning. Streams, tools and usage are translated between protocols, and `/v1/messages` serves coding agents that speak the Anthropic API ([guide](docs/providers-and-routing.md)).
+- **Providers and routing presets:** Use OpenAI-compatible, Anthropic and Gemini APIs next to your local models, and define model names such as `coder` that try local models first and fall back to the cloud, with rules for long prompts, tools, images and reasoning effort levels plus per-preset/per-rule `reasoning_effort`, `temperature`, `top_p`, and `max_tokens` settings. Streams, tools and usage are translated between protocols, and `/v1/messages` serves coding agents that speak the Anthropic API ([guide](docs/providers-and-routing.md)).
 - **Usage & GPU statistics:** Requests, tokens, prompt cache hits, latency percentiles, generation and prefill speed, failures and cost over up to 90 days—by model, client, server and preset—plus continuous per-GPU utilization, VRAM, temperature and power history over time.
-- **Web UI and multi-user access:** Manage a headless server from the browser: dashboard, cluster nodes, models, Hugging Face downloads, runtime install, load presets, playground, settings. Local accounts, OpenID Connect single sign-on (GitLab, Keycloak, Authentik, Entra ID, Google) with group-to-role mapping, reverse-proxy authentication, viewer/operator/admin roles and scoped API keys.
-- **Hardware-native runtimes:** Auto-detects discrete & integrated GPUs (live load, VRAM, temperature, power, clocks, PCIe link, driver and VBIOS/firmware), installs matching official `llama.cpp` prebuilt binaries (CUDA, Vulkan, ROCm, Metal, CPU), or points to custom builds (including the `rennerdo30/llama.cpp` `enif` fork with automatic capability detection).
+- **Web UI and multi-user access:** Manage a headless server from the browser: dashboard, cluster nodes, models, Hugging Face downloads, runtime & companion engine installs, load presets, playground, settings. Local accounts, OpenID Connect single sign-on (GitLab, Keycloak, Authentik, Entra ID, Google) with group-to-role mapping, reverse-proxy authentication, viewer/operator/admin roles and scoped API keys.
+- **Hardware-native runtimes:** Auto-detects discrete & integrated GPUs (live load, VRAM, temperature, power, clocks, PCIe link, driver and VBIOS/firmware) and rich CPU/host telemetry (clocks, temp, L2/L3 cache, topology, SIMD instruction sets), installs matching prebuilt `llama.cpp` (Official or `rennerdo30/llama.cpp` `enif` fork), `whisper.cpp`, and `stable-diffusion.cpp` binaries in one click, or points to custom builds.
 - **Oversized MoE hosting & auto-tune:** Parses GGUF Mixture-of-Experts metadata (`expert_count`, `expert_used_count`, `expert_feed_forward_length`, `leading_dense_block_count`, `attention.{key,value}_length`) to automatically configure `-ncmoe` / `-cmoe`, `--moe-cache-mib`, `--moe-cache-cpu-share`, `--moe-pin-mib` / `--moe-expert-stats` hot-expert pinning, `--no-repack` on Apple Silicon/ARM64, and `LLAMA_MOE_CACHE_DIRECT_IO` NVMe streaming—plus `enif tune` to benchmark and apply the fastest settings per model.
 - **Zero lock-in GGUF library:** Link any existing folder of `.gguf` files, import individual files, or pull straight from Hugging Face Hub with pre-download VRAM fit estimates and SHA-256 verification.
 - **CLI parity:** Run headless servers, inspect hardware, search/pull models, manage loaded slots, accounts, API keys and the background service (systemd or launchd) from any terminal with `enif`.
@@ -60,8 +61,11 @@ The full documentation is in [`docs/`](docs/README.md): [getting started](docs/g
 # Inspect GPUs, VRAM, RAM and recommended backend
 enif hw
 
-# Install or check the managed llama.cpp runtime
+# Install or check the managed runtimes (llama.cpp, whisper.cpp, stable-diffusion.cpp)
 enif runtime install
+enif runtime install --channel enif-fork
+enif runtime install --engine whisper
+enif runtime install --engine sd
 enif runtime status
 
 # Search and download GGUF models from Hugging Face Hub
