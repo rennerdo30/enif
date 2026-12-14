@@ -341,7 +341,8 @@ uninstall() {
         say "No $mode installation found in $app_dir"
     fi
     if [ "$purge" -eq 1 ]; then
-        if ask "Delete ALL models, runtimes, accounts and settings in $data_dir?" n; then
+        # --purge with --yes is an explicit request; only an interactive run asks.
+        if [ "$assume_yes" -eq 1 ] || ask "Delete ALL models, runtimes, accounts and settings in $data_dir?" n; then
             rm -rf "$data_dir"
             if [ "$mode" = "user" ]; then rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/enif"; fi
             if [ "$mode" = "system" ] && id enif >/dev/null 2>&1; then

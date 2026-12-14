@@ -351,6 +351,17 @@ where
         )));
     }
 
+    // Releases without a Linux CUDA build fall back to the Vulkan build (it runs on NVIDIA too);
+    // install and report it as what it is.
+    let backend = if backend == BackendPreference::Cuda && asset.name.contains("vulkan") {
+        tracing::warn!(
+            "llama.cpp {} has no CUDA build for this system; installing the Vulkan build",
+            release.tag_name
+        );
+        BackendPreference::Vulkan
+    } else {
+        backend
+    };
     let backend_dir = runtime_dir.join(backend.short_name());
     let build_dir = backend_dir.join(&release.tag_name);
     // A fresh folder per build; a half-finished earlier attempt is discarded.

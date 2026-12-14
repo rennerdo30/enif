@@ -93,8 +93,6 @@ These keys stand at the top of the file, before any `[section]`.
 | `runtime_build` | string | none | llama.cpp build to install, for example `"b13171"`. Used by `enif runtime install` and the web UI's install button when no build is given. None means the newest release. |
 | `backend_preference` | `"auto"`, `"cuda"`, `"vulkan"`, `"rocm"`, `"metal"`, `"cpu"` | `"auto"` | Which installed llama.cpp backend to run. `auto` picks the one recommended for the detected GPUs. |
 | `hf_token` | string, **secret** | none | Hugging Face token for gated repositories and higher rate limits. Used by search and downloads. |
-| `minimize_to_tray` | bool | `true` | Desktop app setting. Currently not used by any component. |
-| `run_at_login` | bool | `false` | Desktop app setting. Currently not used by any component. |
 
 How Enif finds `llama-server`: `custom_llama_server_path` first, then the active build for the resolved backend in `runtime_dir`, then any other installed backend, then `llama-server` on `PATH`. See [Installation](installation.md).
 

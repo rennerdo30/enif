@@ -437,13 +437,46 @@ impl Default for ServerConfig {
 }
 
 impl ServerConfig {
+    /// Address a client on this machine uses: wildcard binds become loopback, IPv6 is bracketed.
     pub fn base_url(&self) -> String {
-        let display_host = if self.host == "0.0.0.0" {
-            "127.0.0.1"
-        } else {
-            &self.host
+        let host = self.host.trim().trim_matches(['[', ']']);
+        let display_host = match host {
+            "0.0.0.0" | "" => "127.0.0.1".to_string(),
+            "::" => "[::1]".to_string(),
+            h if h.contains(':') => format!("[{h}]"),
+            h => h.to_string(),
         };
         format!("http://{display_host}:{}", self.port)
+    }
+
+    /// The settings to write to the config file. Values given on the `enif serve` command line
+    /// (`applied`, replacing `file`) apply to that run only: a field that still holds its
+    /// command-line value is saved with the file's value; a field changed since is saved as is.
+    pub fn without_overrides(&self, applied: &ServerConfig, file: &ServerConfig) -> ServerConfig {
+        fn keep<T: PartialEq + Clone>(current: &T, applied: &T, file: &T) -> T {
+            if applied != file && current == applied {
+                file.clone()
+            } else {
+                current.clone()
+            }
+        }
+        ServerConfig {
+            host: keep(&self.host, &applied.host, &file.host),
+            port: keep(&self.port, &applied.port, &file.port),
+            cors_enabled: keep(
+                &self.cors_enabled,
+                &applied.cors_enabled,
+                &file.cors_enabled,
+            ),
+            api_key: keep(&self.api_key, &applied.api_key, &file.api_key),
+            jit_load: keep(&self.jit_load, &applied.jit_load, &file.jit_load),
+            idle_ttl_secs: keep(
+                &self.idle_ttl_secs,
+                &applied.idle_ttl_secs,
+                &file.idle_ttl_secs,
+            ),
+            ..self.clone()
+        }
     }
 
     pub fn api_v1_url(&self) -> String {
@@ -826,8 +859,6 @@ pub struct AppConfig {
     pub default_preset: LoadPreset,
     pub model_presets: BTreeMap<String, LoadPreset>,
     pub hf_token: Option<String>,
-    pub minimize_to_tray: bool,
-    pub run_at_login: bool,
     pub web: WebConfig,
     pub auth: AuthConfig,
     pub cluster: ClusterConfig,
@@ -852,8 +883,6 @@ impl Default for AppConfig {
             default_preset: LoadPreset::default(),
             model_presets: BTreeMap::new(),
             hf_token: None,
-            minimize_to_tray: true,
-            run_at_login: false,
             web: WebConfig::default(),
             auth: AuthConfig::default(),
             cluster: ClusterConfig::default(),
@@ -896,10 +925,22 @@ impl AppConfig {
         match Self::load_from(&path) {
             Ok(cfg) => cfg,
             Err(err) => {
-                tracing::warn!(
-                    "Failed to read config at {}: {err}; using defaults",
-                    path.display()
-                );
+                // Saving later writes the defaults over the file, so keep the broken one.
+                let backup = path.with_file_name(format!(
+                    "config.invalid-{}.toml",
+                    chrono::Utc::now().format("%Y%m%d-%H%M%S")
+                ));
+                match std::fs::copy(&path, &backup) {
+                    Ok(_) => tracing::warn!(
+                        "Failed to read config at {}: {err}; using defaults. The file was copied to {}",
+                        path.display(),
+                        backup.display()
+                    ),
+                    Err(_) => tracing::warn!(
+                        "Failed to read config at {}: {err}; using defaults",
+                        path.display()
+                    ),
+                }
                 Self::default()
             }
         }
@@ -941,7 +982,27 @@ pub fn write_private_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
         std::io::Write::write_all(&mut file, contents)?;
         file.sync_all()?;
     }
+    #[cfg(unix)]
+    keep_owner(path, &tmp);
     std::fs::rename(&tmp, path)
+}
+
+/// Gives the new file the owner of the file it replaces (or of its folder). Without this, an
+/// admin running `enif user …` as root on a system install leaves a root-owned `auth.json` that
+/// the service account cannot read. Only root can change owners; for others this is a no-op.
+#[cfg(unix)]
+fn keep_owner(path: &Path, tmp: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let reference = std::fs::metadata(path).or_else(|_| {
+        path.parent()
+            .map_or(Err(std::io::ErrorKind::NotFound.into()), std::fs::metadata)
+    });
+    if let (Ok(want), Ok(have)) = (reference, std::fs::metadata(tmp))
+        && (want.uid() != have.uid() || want.gid() != have.gid())
+        && let Err(err) = std::os::unix::fs::chown(tmp, Some(want.uid()), Some(want.gid()))
+    {
+        tracing::debug!("Cannot keep the owner of {}: {err}", path.display());
+    }
 }
 
 /// Directory override for headless/service installs (`ENIF_HOME`): config, auth data,
@@ -980,4 +1041,51 @@ pub fn default_models_dir() -> PathBuf {
 
 pub fn default_runtime_dir() -> PathBuf {
     default_data_dir().join("runtime")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_urls_for_wildcard_and_ipv6_binds() {
+        let mut s = ServerConfig {
+            port: 1234,
+            ..ServerConfig::default()
+        };
+        for (host, url) in [
+            ("0.0.0.0", "http://127.0.0.1:1234"),
+            ("::", "http://[::1]:1234"),
+            ("[::]", "http://[::1]:1234"),
+            ("fe80::1", "http://[fe80::1]:1234"),
+            ("gpu-server-1", "http://gpu-server-1:1234"),
+        ] {
+            s.host = host.into();
+            assert_eq!(s.base_url(), url, "{host}");
+        }
+    }
+
+    #[test]
+    fn command_line_values_are_not_saved_but_later_edits_are() {
+        let file = ServerConfig {
+            port: 1234,
+            host: "127.0.0.1".into(),
+            ..ServerConfig::default()
+        };
+        let applied = ServerConfig {
+            port: 8080,
+            host: "0.0.0.0".into(),
+            ..file.clone()
+        };
+        // An admin changes an unrelated setting and, separately, the host.
+        let current = ServerConfig {
+            jit_load: !file.jit_load,
+            host: "10.0.0.5".into(),
+            ..applied.clone()
+        };
+        let saved = current.without_overrides(&applied, &file);
+        assert_eq!(saved.port, 1234, "flag value stays out of the file");
+        assert_eq!(saved.host, "10.0.0.5", "an edit after start is saved");
+        assert_eq!(saved.jit_load, !file.jit_load, "other edits are saved");
+    }
 }

@@ -192,17 +192,13 @@ fn find_aux(
     {
         return Some(found.clone());
     }
-    let mut current = dir;
-    while current != root {
-        current = current.parent()?;
-        if !current.starts_with(root) {
-            return None;
-        }
-        if let Some(found) = map.get(current) {
-            return Some(found.clone());
-        }
+    // One level up covers repositories that keep quantizations in subfolders. Going further (or
+    // to the models folder itself) would attach a stray projector to unrelated models.
+    let parent = dir.parent()?;
+    if dir == root || parent == root || !parent.starts_with(root) {
+        return None;
     }
-    None
+    map.get(parent).cloned()
 }
 
 fn file_len(path: Option<&PathBuf>) -> u64 {
@@ -571,9 +567,23 @@ mod tests {
         // A projector outside the scan root must not be picked up.
         let other = tempfile::tempdir().unwrap();
         std::fs::write(other.path().join("mmproj-other.gguf"), b"x").unwrap();
+        // Nor a stray one in the models folder or an organisation folder above other models.
+        std::fs::write(tmp.path().join("mmproj-stray.gguf"), b"x").unwrap();
+        let text_repo = tmp.path().join("bartowski").join("Llama-GGUF").join("Q4");
+        std::fs::create_dir_all(&text_repo).unwrap();
+        std::fs::write(tmp.path().join("bartowski").join("mmproj-org.gguf"), b"x").unwrap();
+        std::fs::write(text_repo.join("Llama-Q4_K_M.gguf"), b"weights").unwrap();
 
-        let models = scan_model_directories(&[tmp.path().to_path_buf()]);
-        assert_eq!(models.len(), 1);
+        let mut models = scan_model_directories(&[tmp.path().to_path_buf()]);
+        assert_eq!(models.len(), 2);
+        let text = models
+            .iter()
+            .position(|m| m.id.contains("Llama"))
+            .expect("text model");
+        assert!(
+            models.remove(text).mmproj_path.is_none(),
+            "stray projectors stay unattached"
+        );
         assert_eq!(
             models[0].mmproj_path.as_deref(),
             Some(repo.join("mmproj-F16.gguf").as_path())

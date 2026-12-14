@@ -822,6 +822,11 @@ async fn verify_sha256(path: &Path, expected: &str, file_name: &str) -> Result<(
         let _ = write!(&mut actual, "{b:02x}");
     }
     if !actual.eq_ignore_ascii_case(expected.trim()) {
+        // The bytes are wrong, so resuming would only append to a corrupt file: start over.
+        drop(file);
+        if let Err(err) = tokio::fs::remove_file(path).await {
+            tracing::warn!("Cannot delete corrupt download {}: {err}", path.display());
+        }
         return Err(HfError::Sha256Mismatch {
             file: file_name.to_string(),
             expected: expected.to_string(),

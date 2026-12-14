@@ -415,6 +415,11 @@ impl EnifApp {
                 BackendEvent::SchedulerUpdated(snapshot) => {
                     self.scheduler = snapshot;
                 }
+                BackendEvent::ConfigUpdated(cfg) => {
+                    // Settings changed elsewhere (web UI, auto-tune, API): adopt them so the
+                    // next save from this window does not write an old copy back.
+                    self.config = *cfg;
+                }
                 BackendEvent::RequestLogsUpdated(logs) => {
                     self.request_logs = logs;
                 }

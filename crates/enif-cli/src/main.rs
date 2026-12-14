@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use enif_core::{
-    AppConfig, BackendPreference, KvCacheQuant, LoadPreset, MoeDirectIoMode, MoeOffloadMode,
-    estimate_vram_fit, format_bytes, format_params, scan_model_directories,
+    AppConfig, BackendPreference, KvCacheQuant, MoeDirectIoMode, MoeOffloadMode, estimate_vram_fit,
+    format_bytes, format_params, scan_model_directories,
 };
 use enif_hf::{HfClient, download_option_blocking};
 use enif_hw::detect_hardware;
@@ -212,7 +212,10 @@ impl From<CliBackend> for BackendPreference {
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliKvQuant {
     F16,
+    /// Also accepted as `q8_0`, the spelling of `config.toml` and llama.cpp.
+    #[value(alias = "q8_0")]
     Q8_0,
+    #[value(alias = "q4_0")]
     Q4_0,
 }
 
@@ -230,7 +233,9 @@ impl From<CliKvQuant> for KvCacheQuant {
 enum CliMoeOffload {
     Auto,
     Off,
+    #[value(alias = "all_cpu")]
     AllCpu,
+    #[value(alias = "first_n_layers", alias = "first_n")]
     FirstN,
 }
 
@@ -400,6 +405,7 @@ async fn run(
             idle_ttl,
             model,
         } => {
+            let file_server = config.server.clone();
             if let Some(h) = host {
                 config.server.host = h;
             }
@@ -432,6 +438,7 @@ async fn run(
                 Arc::clone(&auth),
                 ControllerOptions::default(),
             );
+            controller.set_command_line_overrides(config.server.clone(), file_server);
             controller.spawn_background_tasks();
             let snapshot = controller.snapshot().await;
             let hw = &snapshot.hardware;
@@ -482,16 +489,11 @@ async fn run(
             }
 
             if let Some(m_query) = model {
-                if let Some(found) = snapshot
-                    .models
-                    .iter()
-                    .find(|m| m.id.eq_ignore_ascii_case(&m_query) || m.id.contains(&m_query))
-                {
-                    println!("Pre-loading model '{}'...", found.id);
-                    controller.load_model(&found.id, None).await?;
-                    println!("Loaded '{}'.", found.id);
-                } else {
-                    eprintln!("warning: startup model '{m_query}' not found in local library");
+                // Same matching as `/v1`: the exact id, or a part that matches exactly one model.
+                println!("Pre-loading model '{m_query}'...");
+                match controller.load_model(&m_query, None).await {
+                    Ok(slot) => println!("Loaded '{}'.", slot.model_id),
+                    Err(err) => eprintln!("warning: startup model '{m_query}' not loaded: {err}"),
                 }
             }
 
@@ -681,35 +683,48 @@ Shutting down Enif server..."
             moe_cache_cpu_share,
             moe_direct_io,
         } => {
-            let mut preset: LoadPreset = config.preset_for(&model);
+            // Only the flags given are sent; the server applies them to the model's saved preset.
+            let mut overrides = serde_json::Map::new();
+            let mut set = |key: &str, value: serde_json::Value| {
+                overrides.insert(key.to_string(), value);
+            };
             if let Some(ngl) = gpu_layers {
-                preset.gpu_layers = Some(ngl);
+                set("gpu_layers", serde_json::json!(ngl));
             }
             if let Some(c) = ctx {
-                preset.context_length = c;
+                set("context_length", serde_json::json!(c));
             }
             if let Some(kv) = kv_quant {
-                let q = KvCacheQuant::from(kv);
-                preset.kv_cache_k = q;
-                preset.kv_cache_v = q;
+                let q = serde_json::to_value(KvCacheQuant::from(kv))?;
+                set("kv_cache_k", q.clone());
+                set("kv_cache_v", q);
             }
             if no_flash_attention {
-                preset.flash_attention = false;
+                set("flash_attention", serde_json::json!(false));
             }
             if let Some(offload) = moe_offload {
-                preset.moe_offload = MoeOffloadMode::from(offload);
+                set(
+                    "moe_offload",
+                    serde_json::to_value(MoeOffloadMode::from(offload))?,
+                );
             }
             if let Some(n) = moe_cpu_layers {
-                preset.moe_cpu_layers = Some(n);
+                set("moe_cpu_layers", serde_json::json!(n));
             }
             if let Some(mib) = moe_cache_mib {
-                preset.moe_cache_mib = Some(mib);
+                set("moe_cache_mib", serde_json::json!(mib));
             }
             if let Some(share) = moe_cache_cpu_share {
-                preset.moe_cache_cpu_share = Some(share.clamp(0.0, 1.0));
+                set(
+                    "moe_cache_cpu_share",
+                    serde_json::json!(share.clamp(0.0, 1.0)),
+                );
             }
             if let Some(dio) = moe_direct_io {
-                preset.moe_direct_io = MoeDirectIoMode::from(dio);
+                set(
+                    "moe_direct_io",
+                    serde_json::to_value(MoeDirectIoMode::from(dio))?,
+                );
             }
 
             let http = control_client(api_key.as_deref())?;
@@ -717,7 +732,7 @@ Shutting down Enif server..."
                 .post(format!("{server_base}/enif/models/load"))
                 .json(&serde_json::json!({
                     "model_id": model,
-                    "preset": preset
+                    "overrides": overrides
                 }))
                 .send()
                 .await?;
@@ -932,16 +947,17 @@ Shutting down Enif server..."
                     Ok(())
                 }
                 RuntimeAction::Rollback { backend } => {
-                    let pref = hw.resolve_backend(BackendPreference::from(backend));
+                    let pref = hw.resolve_backend(configured_backend(backend, &config));
                     let tag = rollback_runtime(&config.runtime_dir, pref)?;
                     println!(
-                        "Active {} runtime is now {tag}. Restart `enif serve` to use it.",
+                        "Active {} runtime is now {tag}. Models loaded from now on use it; loaded models keep their build until they reload.",
                         pref.label()
                     );
                     Ok(())
                 }
                 RuntimeAction::Install { backend, build } => {
-                    let pref = hw.resolve_backend(BackendPreference::from(backend));
+                    let pref = hw.resolve_backend(configured_backend(backend, &config));
+                    let pin = build.clone();
                     println!(
                         "Installing official llama.cpp runtime ({}) into {}...",
                         pref.label(),
@@ -972,10 +988,26 @@ Shutting down Enif server..."
                         bin.path.display(),
                         bin.version.as_deref().unwrap_or("latest")
                     );
+                    // `--build` pins the build, like the build field in the web UI.
+                    if let Some(pin) = pin.filter(|b| config.runtime_build.as_ref() != Some(b)) {
+                        config.runtime_build = Some(pin.clone());
+                        config.save()?;
+                        println!(
+                            "Pinned build {pin}; updates install it until you change the pin (restart a running server to pick it up)."
+                        );
+                    }
                     Ok(())
                 }
             }
         }
+    }
+}
+
+/// `--backend auto` follows the backend chosen in the configuration, like the server does.
+fn configured_backend(cli: CliBackend, config: &AppConfig) -> BackendPreference {
+    match BackendPreference::from(cli) {
+        BackendPreference::Auto => config.backend_preference,
+        explicit => explicit,
     }
 }
 

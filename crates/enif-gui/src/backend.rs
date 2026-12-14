@@ -18,6 +18,8 @@ pub enum BackendEvent {
     ServerStarted {
         endpoint: String,
     },
+    /// The saved configuration changed (also from the web UI or the API).
+    ConfigUpdated(Box<AppConfig>),
     ServerStopped,
     ServerError(String),
     HardwareUpdated(HardwareSnapshot),
@@ -193,9 +195,16 @@ impl BackendBridge {
                             event_tx: event_tx.clone(),
                             install_finished_ok: false,
                         };
+                        let config_source = controller.clone();
+                        let config_tx = event_tx.clone();
                         tokio::spawn(async move {
                             loop {
                                 match control_rx.recv().await {
+                                    Ok(ControlEvent::ConfigChanged) => {
+                                        let cfg = config_source.config().await;
+                                        let _ = config_tx
+                                            .send(BackendEvent::ConfigUpdated(Box::new(cfg)));
+                                    }
                                     Ok(event) => mapper.forward(event),
                                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,

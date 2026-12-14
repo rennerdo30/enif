@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use enif_core::{
-    AppConfig, BackendPreference, LoadPreset, LocalModel, import_local_gguf,
+    AppConfig, BackendPreference, LoadPreset, LocalModel, ServerConfig, import_local_gguf,
     scan_model_directories, with_variants,
 };
 use enif_hf::{
@@ -126,6 +126,9 @@ struct Inner {
     events: broadcast::Sender<ControlEvent>,
     options: ControllerOptions,
     tuner: Tuner,
+    /// `enif serve` flags: the server settings as applied and as read from the file. Saving
+    /// keeps the file's values for fields that still hold a flag's value.
+    command_line: Mutex<Option<(ServerConfig, ServerConfig)>>,
 }
 
 #[derive(Clone)]
@@ -175,7 +178,16 @@ impl Controller {
                 events,
                 options,
                 tuner: Tuner::default(),
+                command_line: Mutex::new(None),
             }),
+        }
+    }
+
+    /// Records that `applied` server settings came from command-line flags replacing `file`, so
+    /// saving the configuration does not make the flags permanent.
+    pub fn set_command_line_overrides(&self, applied: ServerConfig, file: ServerConfig) {
+        if let Ok(mut guard) = self.inner.command_line.lock() {
+            *guard = Some((applied, file));
         }
     }
 
@@ -438,7 +450,13 @@ impl Controller {
     /// Applies and persists a new configuration (gateway address changes need [`Self::start_gateway`]).
     pub async fn update_config(&self, cfg: AppConfig) -> Result<(), String> {
         if self.inner.options.persist_config {
-            cfg.save().map_err(|e| e.to_string())?;
+            let mut on_disk = cfg.clone();
+            if let Some((applied, file)) =
+                self.inner.command_line.lock().ok().and_then(|g| g.clone())
+            {
+                on_disk.server = cfg.server.without_overrides(&applied, &file);
+            }
+            on_disk.save().map_err(|e| e.to_string())?;
         }
         let dirs_changed = self.config().await.all_model_dirs() != cfg.all_model_dirs();
         self.apply_config(cfg.clone()).await;
@@ -607,7 +625,10 @@ impl Controller {
     pub async fn rollback_runtime(&self, backend: BackendPreference) -> Result<String, String> {
         let cfg = self.config().await;
         let hw = self.state().hardware.read().await.clone();
-        let resolved = hw.resolve_backend(backend);
+        let resolved = hw.resolve_backend(match backend {
+            BackendPreference::Auto => cfg.backend_preference,
+            explicit => explicit,
+        });
         let tag = enif_runtime::rollback_runtime(&cfg.runtime_dir, resolved)
             .map_err(|e| e.to_string())?;
         self.emit(ControlEvent::Runtime(discover_runtime(&cfg, &hw)));
@@ -634,7 +655,10 @@ impl Controller {
         }
         let cfg = self.config().await;
         let hw = self.state().hardware.read().await.clone();
-        let resolved = hw.resolve_backend(backend);
+        let resolved = hw.resolve_backend(match backend {
+            BackendPreference::Auto => cfg.backend_preference,
+            explicit => explicit,
+        });
         self.update_install(|s| {
             *s = RuntimeInstallStatus {
                 active: true,

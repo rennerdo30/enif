@@ -60,7 +60,13 @@ pub fn run(action: ServiceAction) -> CliResult {
         ServiceAction::Status { user } => {
             let mut args = scope_args(user);
             args.extend(["status", "--no-pager", UNIT_NAME]);
-            run_cmd("systemctl", &args).map(|_| ())
+            // `systemctl status` exits non-zero when the service is not running; pass that on
+            // so scripts can check the result.
+            if run_cmd("systemctl", &args)? {
+                Ok(())
+            } else {
+                Err("the Enif service is not running".into())
+            }
         }
     }
 }

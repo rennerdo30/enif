@@ -109,8 +109,30 @@ pub struct EnifStatusResponse {
 #[derive(Debug, Deserialize)]
 pub struct LoadModelRequest {
     pub model_id: String,
+    /// A complete preset that replaces the saved one for this load.
     #[serde(default)]
     pub preset: Option<LoadPreset>,
+    /// Preset fields to change for this load, applied on top of the model's saved preset
+    /// (e.g. `{"context_length": 32768}`); ignored when `preset` is given.
+    #[serde(default)]
+    pub overrides: Option<serde_json::Map<String, Value>>,
+}
+
+/// `saved` with the fields in `overrides` replaced.
+pub(crate) fn apply_preset_overrides(
+    saved: &LoadPreset,
+    overrides: &serde_json::Map<String, Value>,
+) -> Result<LoadPreset, String> {
+    let mut value = serde_json::to_value(saved).map_err(|e| e.to_string())?;
+    if let Some(obj) = value.as_object_mut() {
+        for (key, v) in overrides {
+            if !obj.contains_key(key) {
+                return Err(format!("Unknown preset field '{key}'"));
+            }
+            obj.insert(key.clone(), v.clone());
+        }
+    }
+    serde_json::from_value(value).map_err(|e| format!("Invalid preset override: {e}"))
 }
 
 #[derive(Debug, Deserialize)]
@@ -412,17 +434,42 @@ async fn handle_load_model(
     Extension(principal): Extension<Principal>,
     Json(req): Json<LoadModelRequest>,
 ) -> Response {
-    if let Some(preset) = &req.preset {
-        let saved = state.config.read().await.preset_for(&req.model_id);
-        if !extra_args_allowed(principal.role, &saved, preset) {
-            return openai_error(
-                StatusCode::FORBIDDEN,
-                "Only admins may change extra llama-server arguments",
-                "permission_error",
-            );
-        }
+    // Resolve partial names first so the saved preset of the right model is used.
+    let model_id = {
+        let models = state.models.read().await;
+        find_local_model(&models, &req.model_id).map(|m| m.id.clone())
+    };
+    let Some(model_id) = model_id else {
+        return openai_error(
+            StatusCode::NOT_FOUND,
+            &format!(
+                "No local model matches '{}', or several do; use the full model id",
+                req.model_id
+            ),
+            "model_not_found",
+        );
+    };
+    let saved = state.config.read().await.preset_for(&model_id);
+    let preset = match (req.preset, req.overrides) {
+        (Some(p), _) => Some(p),
+        (None, Some(o)) => match apply_preset_overrides(&saved, &o) {
+            Ok(p) => Some(p),
+            Err(msg) => {
+                return openai_error(StatusCode::BAD_REQUEST, &msg, "invalid_request_error");
+            }
+        },
+        (None, None) => None,
+    };
+    if let Some(preset) = &preset
+        && !extra_args_allowed(principal.role, &saved, preset)
+    {
+        return openai_error(
+            StatusCode::FORBIDDEN,
+            "Only admins may change extra llama-server arguments",
+            "permission_error",
+        );
     }
-    match state.load_model(&req.model_id, req.preset).await {
+    match state.load_model(&model_id, preset).await {
         Ok(slot) => (StatusCode::OK, Json(slot)).into_response(),
         Err(err) => openai_error(StatusCode::INTERNAL_SERVER_ERROR, &err, "server_error"),
     }

@@ -220,14 +220,25 @@ pub fn run_key(action: KeyAction) -> Result<(), Box<dyn std::error::Error>> {
             println!("Store it now; it is not shown again.");
         }
         KeyAction::Revoke { key } => {
-            let id = store
-                .read(|d| {
-                    d.api_keys
-                        .iter()
-                        .find(|k| k.id.to_string() == key || k.name == key)
-                        .map(|k| k.id)
-                })
-                .ok_or(StoreError::KeyNotFound)?;
+            // Names need not be unique: an ambiguous name must not revoke an arbitrary key.
+            let matches: Vec<_> = store.read(|d| {
+                d.api_keys
+                    .iter()
+                    .filter(|k| k.id.to_string() == key || k.name == key)
+                    .map(|k| k.id)
+                    .collect()
+            });
+            let id = match matches.as_slice() {
+                [] => return Err(StoreError::KeyNotFound.into()),
+                [id] => *id,
+                _ => {
+                    return Err(format!(
+                        "{} keys are named '{key}'; revoke one by its id (see `enif apikey list`)",
+                        matches.len()
+                    )
+                    .into());
+                }
+            };
             store.write(|d| d.revoke_api_key(id))?;
             println!("Revoked.");
         }

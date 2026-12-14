@@ -7,8 +7,8 @@
 ;
 ; The in-app updater runs this setup with /S /UPDATE: it waits up to 30 s for
 ; running Enif processes to close, replaces the binaries, and starts Enif again.
-; Uninstall removes only installed files; models and settings in
-; %LOCALAPPDATA%\rennerdo30\enif stay untouched.
+; Uninstall removes only installed files; settings in %APPDATA%\rennerdo30\enif\config
+; and models, runtimes and accounts in %LOCALAPPDATA%\rennerdo30\enif\data stay untouched.
 
 !macro REQUIRE name
   !ifndef ${name}
