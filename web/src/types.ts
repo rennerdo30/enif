@@ -382,6 +382,41 @@ export interface VramEstimate {
   moe_plan: MoePlan | null
 }
 
+export type ProviderKind = 'open_ai' | 'anthropic' | 'gemini'
+
+export interface ProviderModel {
+  id: string
+  input_price_per_mtok?: number | null
+  output_price_per_mtok?: number | null
+  cached_price_per_mtok?: number | null
+  context_length?: number | null
+}
+
+export interface ProviderView {
+  name: string
+  kind: ProviderKind
+  base_url: string
+  has_key: boolean
+  enabled: boolean
+  models: ProviderModel[]
+  headers: string[]
+}
+
+export type RouteCondition =
+  | { type: 'long_context'; min_tokens: number }
+  | { type: 'tools' }
+  | { type: 'images' }
+  | { type: 'reasoning' }
+
+export interface RoutePreset {
+  name: string
+  description: string
+  aliases: string[]
+  targets: string[]
+  rules: { when: RouteCondition; targets: string[] }[]
+  enabled: boolean
+}
+
 export type StatsRange = '24h' | '7d' | '30d' | '90d'
 
 export interface StatsTotals {

@@ -1,6 +1,8 @@
 import { useState, type ReactNode } from 'react'
 import {
   ChartColumn,
+  Cloud,
+  Route as RouteIcon,
   Cpu,
   KeyRound,
   Layers,
@@ -21,6 +23,8 @@ import { setTheme, useTheme } from '../theme'
 import { AccessView } from '../views/Access'
 import { ClusterView } from '../views/Cluster'
 import { StatsView } from '../views/Stats'
+import { ProvidersView } from '../views/Providers'
+import { RoutingView } from '../views/Routing'
 import { HardwareView } from '../views/Hardware'
 import { ModelsView } from '../views/Models'
 import { PlaygroundView } from '../views/Playground'
@@ -57,6 +61,8 @@ export function Shell() {
       icon: <Network className="size-4" />,
       badge: snapshot.cluster.enabled ? snapshot.cluster.nodes.filter((n) => n.health === 'online').length : 0,
     },
+    { route: 'routing', path: '/routing', label: t('nav.routing'), icon: <RouteIcon className="size-4" /> },
+    { route: 'providers', path: '/providers', label: t('nav.providers'), icon: <Cloud className="size-4" /> },
     { route: 'models', path: '/models', label: t('nav.models'), icon: <Layers className="size-4" />, badge: activeDownloads },
     { route: 'hardware', path: '/hardware', label: t('nav.hardware'), icon: <Cpu className="size-4" /> },
   ]
@@ -74,6 +80,10 @@ export function Shell() {
     switch (route) {
       case 'stats':
         return <StatsView />
+      case 'routing':
+        return <RoutingView />
+      case 'providers':
+        return <ProvidersView />
       case 'cluster':
         return <ClusterView />
       case 'models':

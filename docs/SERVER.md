@@ -151,6 +151,26 @@ How a request is routed:
 
 Each worker still queues and swaps models for its own GPUs, so the rules in [Model scheduling and queueing](#model-scheduling-and-queueing) apply per server. Worker keys are stored in the master's `config.toml` and are never returned by the API. Use HTTPS or a private network between master and workers.
 
+## External providers and routing presets
+
+**Providers** add model APIs next to your own GPUs. Open **Providers → Add provider**, pick a template (OpenAI, OpenRouter, Anthropic, Gemini, DeepSeek, Groq, Mistral, Together, Ollama) or enter any OpenAI-compatible address, paste the API key, choose **Load models** and tick the models to offer. Clients then call them as `<provider>/<model>`, e.g. `openrouter/meta-llama/llama-4-maverick`. Three API types are supported: OpenAI-compatible, the Anthropic Messages API and the Gemini API. Requests, responses and streams (tools, images, reasoning, token usage and prompt caching) are translated as needed. Keys are stored in `config.toml` and never returned by the API.
+
+**Routing presets** are model names that Enif resolves itself. A preset has:
+
+- **Targets**: an ordered fallback list of local models, cluster models or provider models. The first one that answers serves the request; unavailable models, unreachable providers, rate limits and server errors move on to the next.
+- **Rules** (optional), checked in order: when the prompt is long (estimated tokens), the request uses tools, contains images or asks for reasoning, the rule's own targets are used.
+- **Aliases** (optional): other model names, with `*` wildcards, that land on the preset. This lets clients with fixed model names use your routing, e.g. alias `claude-*-haiku-*` to a small local model.
+
+Presets and provider models appear in `/v1/models`, and the Statistics page breaks requests down by preset, server and provider, with estimated cost where prices are known (OpenRouter reports them; set others in the provider's model list).
+
+**Coding agents that speak the Anthropic API** (e.g. Claude Code) can use Enif directly: `/v1/messages` supports streaming, tools and images for every target. Point the agent at Enif and give it an Inference API key:
+
+```bash
+export ANTHROPIC_BASE_URL=http://<enif-host>:1234
+export ANTHROPIC_AUTH_TOKEN=<enif inference key>
+export ANTHROPIC_MODEL=coder        # a routing preset
+```
+
 ## Connecting Open WebUI and other clients
 
 Open WebUI: **Admin Settings → Connections → OpenAI API → +**
