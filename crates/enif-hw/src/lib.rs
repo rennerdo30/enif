@@ -113,7 +113,9 @@ impl HardwareSnapshot {
 }
 
 pub struct HardwareMonitor {
-    sys: System,
+    /// `None` when the OS refused to provide system information; snapshots then report
+    /// zeroed CPU/RAM figures instead of failing the whole hardware probe.
+    sys: Option<System>,
 }
 
 impl Default for HardwareMonitor {
@@ -124,33 +126,44 @@ impl Default for HardwareMonitor {
 
 impl HardwareMonitor {
     pub fn new() -> Self {
-        let mut sys = System::new();
-        sys.refresh_memory();
-        sys.refresh_cpu_all();
+        let sys = match System::new() {
+            Ok(mut sys) => {
+                sys.refresh_memory();
+                sys.refresh_cpu_all();
+                Some(sys)
+            }
+            Err(err) => {
+                tracing::warn!("system information unavailable: {err}");
+                None
+            }
+        };
         Self { sys }
     }
 
     pub fn snapshot(&mut self) -> HardwareSnapshot {
-        self.sys.refresh_memory();
-        self.sys.refresh_cpu_usage();
-
-        let ram_total_bytes = self.sys.total_memory();
-        let ram_available_bytes = self.sys.available_memory();
+        let (ram_total_bytes, ram_available_bytes, cpu_brand, cpu_logical_cores, cpu_usage_percent) =
+            match self.sys.as_mut() {
+                Some(sys) => {
+                    sys.refresh_memory();
+                    sys.refresh_cpu_usage();
+                    let brand = sys
+                        .cpus()
+                        .first()
+                        .map(|c| c.brand().trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    (
+                        sys.total_memory(),
+                        sys.available_memory(),
+                        brand,
+                        sys.cpus().len().max(1),
+                        sys.global_cpu_usage(),
+                    )
+                }
+                None => (0, 0, None, 1, 0.0),
+            };
         let ram_used_bytes = ram_total_bytes.saturating_sub(ram_available_bytes);
-
-        let cpu_brand = self
-            .sys
-            .cpus()
-            .first()
-            .map(|c| c.brand().trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "Unknown CPU".to_string());
-        let cpu_logical_cores = self.sys.cpus().len().max(1);
-        let cpu_physical_cores = self
-            .sys
-            .physical_core_count()
-            .unwrap_or(cpu_logical_cores);
-        let cpu_usage_percent = self.sys.global_cpu_usage();
+        let cpu_brand = cpu_brand.unwrap_or_else(|| "Unknown CPU".to_string());
+        let cpu_physical_cores = System::physical_core_count().unwrap_or(cpu_logical_cores);
 
         let gpus = detect_gpus(ram_total_bytes, ram_available_bytes);
         let recommended_backend = recommend_backend(&gpus);

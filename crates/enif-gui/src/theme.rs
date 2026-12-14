@@ -254,7 +254,7 @@ pub fn apply_palette(ctx: &egui::Context, dark: bool) {
     visuals.extreme_bg_color = pal.input;
     visuals.text_edit_bg_color = Some(pal.input);
     visuals.faint_bg_color = pal.raised;
-    visuals.code_bg_color = pal.input;
+    visuals.code.bg_color = pal.input;
     visuals.window_stroke = Stroke::new(1.0, pal.line);
     visuals.window_corner_radius = CornerRadius::same(metrics::PANEL_RADIUS);
     visuals.menu_corner_radius = CornerRadius::same(8);
