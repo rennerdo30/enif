@@ -60,11 +60,28 @@ pub struct LoadedSlotInfo {
     #[serde(default)]
     pub moe_plan: Option<MoePlan>,
     pub estimated_vram_bytes: u64,
+    /// What the planned GPU memory consists of.
+    #[serde(default)]
+    pub vram_breakdown: Option<VramBreakdown>,
+    /// GPU memory the `llama-server` process actually uses, when the driver reports it.
+    #[serde(default)]
+    pub measured_vram_bytes: Option<u64>,
     pub status: SlotStatus,
     pub loaded_at: DateTime<Utc>,
     pub last_used_at: DateTime<Utc>,
     pub requests_served: u64,
     pub recent_logs: Vec<String>,
+}
+
+/// Planned GPU memory of a loaded model, by purpose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VramBreakdown {
+    /// Model weights placed on the GPU.
+    pub weights_bytes: u64,
+    /// KV cache for the context length and parallel slots.
+    pub kv_cache_bytes: u64,
+    /// Compute buffers and runtime overhead.
+    pub compute_bytes: u64,
 }
 
 impl LoadedSlotInfo {
@@ -149,6 +166,24 @@ impl RuntimeManager {
             .values()
             .find(|s| s.info.status == SlotStatus::Ready)
             .map(|s| s.info.model_id.clone())
+    }
+
+    /// Process ids of running model slots.
+    pub async fn slot_pids(&self) -> Vec<u32> {
+        self.slots
+            .read()
+            .await
+            .values()
+            .filter_map(|s| s.info.pid)
+            .collect()
+    }
+
+    /// Stores measured GPU memory per process id (slots without a reading are cleared).
+    pub async fn set_measured_vram(&self, usage: &std::collections::HashMap<u32, u64>) {
+        let mut guard = self.slots.write().await;
+        for slot in guard.values_mut() {
+            slot.info.measured_vram_bytes = slot.info.pid.and_then(|pid| usage.get(&pid).copied());
+        }
     }
 
     pub async fn touch_slot(&self, model_id: &str) {
@@ -242,7 +277,7 @@ impl RuntimeManager {
             });
         }
 
-        let estimated_vram_bytes = slot_vram_from_spec(
+        let (estimated_vram_bytes, vram_breakdown) = slot_vram_plan(
             model,
             &preset,
             spec.moe_plan.as_ref(),
@@ -262,6 +297,8 @@ impl RuntimeManager {
             preset: preset.clone(),
             moe_plan: spec.moe_plan,
             estimated_vram_bytes,
+            vram_breakdown: Some(vram_breakdown),
+            measured_vram_bytes: None,
             status: SlotStatus::Loading,
             loaded_at: now,
             last_used_at: now,
@@ -375,22 +412,24 @@ pub fn estimate_slot_vram_bytes(
         available_vram_bytes,
         available_ram_bytes,
     );
-    slot_vram_from_spec(
+    slot_vram_plan(
         model,
         preset,
         spec.moe_plan.as_ref(),
         available_vram_bytes,
         available_ram_bytes,
     )
+    .0
 }
 
-fn slot_vram_from_spec(
+/// Planned GPU memory of a slot and what it consists of (MoE offloading keeps experts on the CPU).
+fn slot_vram_plan(
     model: &LocalModel,
     preset: &LoadPreset,
     moe_plan: Option<&MoePlan>,
     available_vram_bytes: u64,
     available_ram_bytes: u64,
-) -> u64 {
+) -> (u64, VramBreakdown) {
     let estimate = estimate_vram_fit(
         model.total_bytes,
         model.metadata.as_ref(),
@@ -398,9 +437,20 @@ fn slot_vram_from_spec(
         available_vram_bytes,
         available_ram_bytes,
     );
-    moe_plan
+    let total = moe_plan
         .filter(|p| p.action.is_offloading())
-        .map_or(estimate.total_required_bytes, |p| p.estimated_vram_bytes)
+        .map_or(estimate.total_required_bytes, |p| p.estimated_vram_bytes);
+    let fixed = estimate
+        .kv_cache_bytes
+        .saturating_add(estimate.compute_overhead_bytes);
+    let breakdown = VramBreakdown {
+        weights_bytes: total.saturating_sub(fixed),
+        kv_cache_bytes: estimate.kv_cache_bytes.min(total),
+        compute_bytes: estimate
+            .compute_overhead_bytes
+            .min(total.saturating_sub(estimate.kv_cache_bytes)),
+    };
+    (total, breakdown)
 }
 
 fn allocate_loopback_port() -> Result<u16, RuntimeError> {

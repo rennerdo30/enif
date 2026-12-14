@@ -124,6 +124,8 @@ export interface Slot {
   preset: LoadPreset
   moe_plan: MoePlan | null
   estimated_vram_bytes: number
+  vram_breakdown?: { weights_bytes: number; kv_cache_bytes: number; compute_bytes: number } | null
+  measured_vram_bytes?: number | null
   status: SlotStatus
   loaded_at: string
   last_used_at: string

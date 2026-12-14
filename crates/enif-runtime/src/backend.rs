@@ -271,6 +271,8 @@ mod tests {
                 has_chat_template: true,
                 split_count: Some(2),
                 split_index: Some(0),
+                full_attention_interval: None,
+                kv_heads_per_layer: None,
             }),
             mmproj_path: None,
             source_repo: None,

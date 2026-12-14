@@ -30,6 +30,8 @@ use crate::{ServerHandle, start_server};
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 const TELEMETRY_INTERVAL: Duration = Duration::from_secs(2);
+/// Per-process GPU memory is measured every this many telemetry ticks (it runs `nvidia-smi`).
+const VRAM_MEASURE_EVERY_TICKS: u64 = 3;
 const HF_SEARCH_LIMIT: usize = 20;
 /// Lets the HTTP response that requested a gateway restart reach the client first.
 const RESTART_DELAY: Duration = Duration::from_millis(300);
@@ -193,6 +195,7 @@ impl Controller {
         let mut prev_completed = self.completed_downloads();
         let mut prev_log_head: Option<Uuid> = None;
         let mut prev_downloads_active = false;
+        let mut vram_tick: u64 = 0;
         loop {
             tick.tick().await;
             let monitor = Arc::clone(&self.inner.monitor);
@@ -203,6 +206,10 @@ impl Controller {
             {
                 *self.state().hardware.write().await = snap.clone();
                 self.emit(ControlEvent::Hardware(snap));
+            }
+            vram_tick += 1;
+            if vram_tick.is_multiple_of(VRAM_MEASURE_EVERY_TICKS) {
+                self.measure_slot_vram().await;
             }
             self.emit(ControlEvent::Slots(self.state().runtime.list_slots().await));
             self.emit(ControlEvent::Scheduler(self.state().scheduler.snapshot()));
@@ -237,6 +244,27 @@ impl Controller {
                 self.rescan_models().await;
             }
             prev_completed = completed;
+        }
+    }
+
+    /// Reads how much GPU memory each model process really uses (NVIDIA driver, Linux DRM).
+    async fn measure_slot_vram(&self) {
+        let pids = self.state().runtime.slot_pids().await;
+        if pids.is_empty() {
+            return;
+        }
+        let nvidia = self
+            .state()
+            .hardware
+            .read()
+            .await
+            .gpus
+            .iter()
+            .any(|g| g.vendor == enif_hw::GpuVendor::Nvidia);
+        match tokio::task::spawn_blocking(move || enif_hw::process_vram_usage(&pids, nvidia)).await
+        {
+            Ok(usage) => self.state().runtime.set_measured_vram(&usage).await,
+            Err(err) => tracing::debug!("GPU memory measurement failed: {err}"),
         }
     }
 

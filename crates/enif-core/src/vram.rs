@@ -125,7 +125,6 @@ fn compute_kv_and_overhead(
         let layers = meta.block_count.unwrap_or(32);
         let embed = meta.embedding_length.unwrap_or(4096);
         let heads = meta.attention_head_count.unwrap_or(32).max(1);
-        let kv_heads = meta.attention_head_count_kv.unwrap_or(heads).max(1);
         let default_head_dim = (embed / heads).max(64);
         let k_dim = meta
             .attention_key_length
@@ -134,11 +133,11 @@ fn compute_kv_and_overhead(
         let v_dim = meta.attention_value_length.unwrap_or(k_dim).max(32);
         let k_bpe = preset.kv_cache_k.bytes_per_element();
         let v_bpe = preset.kv_cache_v.bytes_per_element();
-        let per_token_per_layer =
-            f64::from(kv_heads) * (f64::from(k_dim) * k_bpe + f64::from(v_dim) * v_bpe);
-        let kv_bytes =
-            ((f64::from(layers) * (ctx as f64) * (parallel as f64) * per_token_per_layer) as u64)
-                .max(16 * MIB);
+        // Only layers with attention keep a KV cache (hybrid models skip their recurrent layers).
+        let per_token =
+            meta.kv_head_layers() as f64 * (f64::from(k_dim) * k_bpe + f64::from(v_dim) * v_bpe);
+        let kv_bytes = ((ctx as f64) * (parallel as f64) * per_token) as u64;
+        let kv_bytes = kv_bytes.max(16 * MIB);
         (Some(layers), kv_bytes)
     } else {
         // Pre-download fallback when only file size is known (~12% of weights at 8K ctx, scaled linearly).
@@ -455,6 +454,8 @@ mod tests {
             has_chat_template: true,
             split_count: Some(2),
             split_index: Some(0),
+            full_attention_interval: None,
+            kv_heads_per_layer: None,
         }
     }
 

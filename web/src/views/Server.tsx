@@ -8,6 +8,7 @@ import {
   Card,
   CopyButton,
   EmptyState,
+  Meter,
   Select,
   Segmented,
   Stat,
@@ -21,6 +22,24 @@ import type { ModelPhase, RequestLog, Slot } from '../types'
 
 const MAX_TABLE_ROWS = 60
 const RECENT_FOR_STATS = 20
+const VRAM_WARN_SHARE = 0.9
+
+/** GPU memory a model takes: measured by the driver when available, otherwise Enif's plan. */
+function slotBytes(slot: Slot): number {
+  return slot.measured_vram_bytes ?? slot.estimated_vram_bytes
+}
+
+/**
+ * Splits GPU memory into Enif's models, other applications and free space. "Other" is only
+ * known when every model's usage is measured; planned figures can exceed what is really used.
+ */
+function gpuMemory(slots: Slot[], hwUsed: number, total: number) {
+  const models = slots.reduce((a, s) => a + slotBytes(s), 0)
+  const allMeasured = slots.every((s) => s.measured_vram_bytes != null)
+  const other = allMeasured && hwUsed > 0 ? Math.max(0, hwUsed - models) : 0
+  const used = Math.max(hwUsed, models + other)
+  return { other, used, free: Math.max(0, total - used) }
+}
 
 function median(values: number[]): number | null {
   if (values.length === 0) return null
@@ -103,8 +122,10 @@ function SlotsCard() {
   const [quick, setQuick] = useState<string>('')
   const hw = snapshot.hardware
   const gpus = hw.gpus.filter((g) => !g.is_integrated)
-  const total = (gpus.length ? gpus : hw.gpus).reduce((a, g) => a + g.vram_total_bytes, 0)
-  const used = snapshot.slots.reduce((a, s) => a + s.estimated_vram_bytes, 0)
+  const shown = gpus.length ? gpus : hw.gpus
+  const total = shown.reduce((a, g) => a + g.vram_total_bytes, 0)
+  const memory = gpuMemory(snapshot.slots, shown.reduce((a, g) => a + g.vram_used_bytes, 0), total)
+  const sameGpuModel = gpus.every((g) => g.name === gpus[0]?.name)
   const phases = new Map(snapshot.scheduler.models.map((m) => [m.model_id, m]))
   const loadedIds = new Set(snapshot.slots.map((s) => s.model_id))
   const candidates = snapshot.models.filter((m) => !loadedIds.has(m.id))
@@ -132,20 +153,62 @@ function SlotsCard() {
           <VramBar
             total={total}
             budget={snapshot.scheduler.vram_budget_bytes}
-            segments={snapshot.slots.map((s, i) => ({
-              key: s.slot_id,
-              label: s.display_name,
-              bytes: s.estimated_vram_bytes,
-              color: slotColor(i),
-            }))}
+            segments={[
+              ...snapshot.slots.map((s, i) => ({
+                key: s.slot_id,
+                label: s.display_name,
+                bytes: slotBytes(s),
+                color: slotColor(i),
+              })),
+              ...(memory.other > 0
+                ? [{ key: '__other', label: t('server.otherApps'), bytes: memory.other, color: 'var(--text-4)' }]
+                : []),
+            ]}
           />
-          <div className="mt-2 flex justify-between text-xs text-text-3">
-            <span>
-              {t('server.gpuMemory')} <span className="tabular text-text-2">{formatBytes(used, 1)}</span> {t('common.of')}{' '}
-              <span className="tabular text-text-2">{formatBytes(total, 1)}</span>
+          <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-text-3">
+            {snapshot.slots.map((s, i) => (
+              <span key={s.slot_id} className="inline-flex items-center gap-1.5">
+                <span className="slot-swatch size-2 rounded-sm" style={{ background: slotColor(i) }} />
+                <span className="max-w-[220px] truncate text-text-2">{s.display_name}</span>
+                <span className="tabular">{formatBytes(slotBytes(s), 1)}</span>
+              </span>
+            ))}
+            {memory.other > 0 && (
+              <span className="inline-flex items-center gap-1.5" title={t('server.otherAppsHint')}>
+                <span className="size-2 rounded-sm bg-text-4" />
+                <span className="text-text-2">{t('server.otherApps')}</span>
+                <span className="tabular">{formatBytes(memory.other, 1)}</span>
+              </span>
+            )}
+            <span className="tabular ml-auto">
+              {t('server.memorySummary', { used: formatBytes(memory.used, 1), total: formatBytes(total, 1), free: formatBytes(memory.free, 1) })}
             </span>
-            <span className="tabular">{t('server.free', { size: formatBytes(Math.max(0, total - used), 1) })}</span>
           </div>
+          {gpus.length > 1 && (
+            <div className="mt-3 grid gap-x-6 gap-y-2 sm:grid-cols-2 lg:grid-cols-3">
+              {gpus.map((g) => (
+                <div key={g.index} className="min-w-0">
+                  <div className="flex justify-between gap-2 text-xs">
+                    <span className="truncate text-text-2" title={g.name}>
+                      {t('server.gpuN', { n: g.index })}
+                      {/* Identical cards need no name per row; mixed setups show which is which. */}
+                      {!sameGpuModel && <span className="text-text-3"> {g.name}</span>}
+                    </span>
+                    <span className="tabular shrink-0 text-text-3">
+                      {formatBytes(g.vram_used_bytes, 1)} / {formatBytes(g.vram_total_bytes, 0)}
+                    </span>
+                  </div>
+                  <Meter
+                    className="mt-1"
+                    value={g.vram_used_bytes}
+                    max={g.vram_total_bytes}
+                    tone={g.vram_used_bytes / Math.max(1, g.vram_total_bytes) > VRAM_WARN_SHARE ? 'amber' : 'accent'}
+                    label={g.name}
+                  />
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -178,10 +241,32 @@ function SlotsCard() {
                     {slot.moe_plan?.is_moe && slot.moe_plan.action !== 'none' && <span>{t('slot.moeOffload')}</span>}
                     <span>{t('slot.served', { count: slot.requests_served })}</span>
                   </div>
+                  {slot.vram_breakdown && (
+                    <div className="tabular mt-0.5 text-xs text-text-3">
+                      {t('slot.plan', {
+                        weights: formatBytes(slot.vram_breakdown.weights_bytes, 1),
+                        kv: formatBytes(slot.vram_breakdown.kv_cache_bytes, 1),
+                        compute: formatBytes(slot.vram_breakdown.compute_bytes, 1),
+                        kvType: slot.preset.kv_cache_k === slot.preset.kv_cache_v
+                          ? slot.preset.kv_cache_k
+                          : `${slot.preset.kv_cache_k}/${slot.preset.kv_cache_v}`,
+                      })}
+                    </div>
+                  )}
                   {typeof slot.status === 'object' && <div className="mt-1 text-xs text-red">{slot.status.error}</div>}
                 </div>
                 <div className="hidden shrink-0 text-right text-xs sm:block">
-                  <div className="tabular font-medium text-text">{formatBytes(slot.estimated_vram_bytes, 2)}</div>
+                  <div
+                    className="tabular font-medium text-text"
+                    title={slot.measured_vram_bytes != null ? t('slot.measuredHint') : t('slot.plannedHint')}
+                  >
+                    {formatBytes(slotBytes(slot), 1)}{' '}
+                    <span className="font-normal text-text-3">
+                      {slot.measured_vram_bytes != null
+                        ? t('slot.ofPlanned', { planned: formatBytes(slot.estimated_vram_bytes, 1) })
+                        : t('slot.planned')}
+                    </span>
+                  </div>
                   <div className="font-mono text-text-3">
                     {slot.backend.toUpperCase()} · :{slot.port}
                   </div>

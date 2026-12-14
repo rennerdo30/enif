@@ -10,7 +10,8 @@ pub use installer::{
     server_binary_name,
 };
 pub use manager::{
-    LoadedSlotInfo, RuntimeError, RuntimeManager, SlotStatus, estimate_slot_vram_bytes,
+    LoadedSlotInfo, RuntimeError, RuntimeManager, SlotStatus, VramBreakdown,
+    estimate_slot_vram_bytes,
 };
 pub use scheduler::{
     HardwareProbe, Lease, ModelPhase, QueuedRequest, ScheduleError, ScheduledModel, Scheduler,

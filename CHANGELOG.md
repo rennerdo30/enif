@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **New: see what fills GPU memory.** The Models in memory card shows each model's real GPU memory use (measured through the NVIDIA driver, or the kernel's DRM accounting for AMD and Intel on Linux), memory taken by other applications, free space, a meter per GPU on multi-GPU servers, and what each model's plan consists of (weights, KV cache with its type, compute buffers).
+- **Fixed: KV cache estimates for hybrid models.** Models that mix attention with recurrent or linear-attention layers (Qwen3-Next and newer Qwen hybrids, Jamba-style models) only reserve KV cache for their attention layers, so long contexts no longer look several times larger than they are and no longer block other models from loading.
+
 ## 0.1.0-beta.3
 
 - **New: cluster mode for several GPU servers.** One Enif server can load-balance `/v1` requests across other Enif servers: requests go to the server that already has the model loaded or can load it with the least waiting, busy models get a second copy on a server with free GPU memory, failed servers are skipped, and `/v1/models` lists every server's models. Add nodes and watch their GPUs, loaded models and requests on the new **Cluster** page; the request log shows which node served each request.

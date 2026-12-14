@@ -462,9 +462,125 @@ fn detect_nvidia_smi() -> Vec<GpuInfo> {
     gpus
 }
 
+const MIB: u64 = 1024 * 1024;
+const KIB: u64 = 1024;
+
+/// Measured GPU memory per process, for the given process ids.
+///
+/// Uses `nvidia-smi --query-compute-apps` when `query_nvidia` is set (works on Linux and Windows
+/// with the NVIDIA driver) and, on Linux, the kernel's per-client DRM accounting in
+/// `/proc/<pid>/fdinfo` (amdgpu, i915/xe). Processes without a reading are absent.
+pub fn process_vram_usage(pids: &[u32], query_nvidia: bool) -> std::collections::HashMap<u32, u64> {
+    let mut usage = std::collections::HashMap::new();
+    if pids.is_empty() {
+        return usage;
+    }
+    if query_nvidia {
+        for (pid, bytes) in nvidia_process_usage() {
+            if pids.contains(&pid) {
+                *usage.entry(pid).or_insert(0) += bytes;
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    for pid in pids {
+        if !usage.contains_key(pid)
+            && let Some(bytes) = drm_fdinfo_vram(*pid)
+        {
+            usage.insert(*pid, bytes);
+        }
+    }
+    usage
+}
+
+/// `(pid, bytes)` per process and GPU from `nvidia-smi`.
+fn nvidia_process_usage() -> Vec<(u32, u64)> {
+    let Ok(out) = std::process::Command::new("nvidia-smi")
+        .args([
+            "--query-compute-apps=pid,used_memory",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_nvidia_process_usage(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_nvidia_process_usage(stdout: &str) -> Vec<(u32, u64)> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let (pid, mem) = line.split_once(',')?;
+            // Windows WDDM reports "[N/A]" for per-process memory; such lines are skipped.
+            let mib = mem.trim().parse::<u64>().ok()?;
+            Some((pid.trim().parse::<u32>().ok()?, mib * MIB))
+        })
+        .collect()
+}
+
+/// Sums `drm-memory-vram` over the process's distinct DRM clients.
+#[cfg(target_os = "linux")]
+fn drm_fdinfo_vram(pid: u32) -> Option<u64> {
+    let dir = std::fs::read_dir(format!("/proc/{pid}/fdinfo")).ok()?;
+    let mut clients = std::collections::HashMap::<String, u64>::new();
+    for entry in dir.flatten() {
+        let Ok(text) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        if let Some((client, bytes)) = parse_drm_fdinfo(&text) {
+            clients.insert(client, bytes);
+        }
+    }
+    (!clients.is_empty()).then(|| clients.values().sum())
+}
+
+/// `(client id, VRAM bytes)` from one fdinfo file, if it describes a DRM client.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_drm_fdinfo(text: &str) -> Option<(String, u64)> {
+    let mut client = None;
+    let mut vram = None;
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        match key.trim() {
+            "drm-client-id" => client = Some(value.trim().to_string()),
+            "drm-memory-vram" | "drm-resident-vram0" | "drm-total-vram0" => {
+                let mut parts = value.split_whitespace();
+                let amount = parts.next()?.parse::<u64>().ok()?;
+                let unit = match parts.next() {
+                    Some("KiB") => KIB,
+                    Some("MiB") => MIB,
+                    Some("GiB") => MIB * KIB,
+                    _ => 1,
+                };
+                vram = Some(vram.unwrap_or(0).max(amount * unit));
+            }
+            _ => {}
+        }
+    }
+    Some((client?, vram?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_process_vram_readings() {
+        let rows = parse_nvidia_process_usage("4242, 23510\n4242, 22000\n77, [N/A]\n");
+        assert_eq!(rows, vec![(4242, 23510 * MIB), (4242, 22000 * MIB)]);
+        let fdinfo = "pos:\t0\ndrm-driver:\tamdgpu\ndrm-client-id:\t17\ndrm-memory-vram:\t1048576 KiB\ndrm-memory-gtt:\t2048 KiB\n";
+        assert_eq!(
+            parse_drm_fdinfo(fdinfo),
+            Some(("17".to_string(), 1024 * MIB))
+        );
+        assert_eq!(parse_drm_fdinfo("pos:\t0\nflags:\t02\n"), None);
+    }
 
     #[test]
     fn detects_hardware_snapshot_cleanly() {

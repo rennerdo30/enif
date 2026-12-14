@@ -9,6 +9,8 @@ use thiserror::Error;
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 const MAX_STRING_LEN: u64 = 16 * 1024 * 1024;
 const MAX_ARRAY_KEEP: usize = 32;
+/// Integer arrays up to this length are kept (per-layer values); longer ones (tokenizer data) are skipped.
+const MAX_KEPT_INT_ARRAY: u64 = 1_024;
 
 #[derive(Debug, Error)]
 pub enum GgufError {
@@ -63,7 +65,34 @@ pub struct GgufMetadata {
     pub has_chat_template: bool,
     pub split_count: Option<u32>,
     pub split_index: Option<u32>,
+    /// Hybrid attention: every N-th layer is full attention, the rest keep no KV cache.
+    #[serde(default)]
+    pub full_attention_interval: Option<u32>,
+    /// Per-layer KV head counts when the model stores them as an array (0 = no KV cache).
+    #[serde(default)]
+    pub kv_heads_per_layer: Option<Vec<u32>>,
 }
+
+impl GgufMetadata {
+    /// Sum of KV heads over all layers that keep a KV cache.
+    pub fn kv_head_layers(&self) -> u64 {
+        if let Some(per_layer) = self.kv_heads_per_layer.as_ref().filter(|v| !v.is_empty()) {
+            return per_layer.iter().map(|h| u64::from(*h)).sum();
+        }
+        let layers = u64::from(self.block_count.unwrap_or(DEFAULT_LAYERS));
+        let heads = self.attention_head_count.unwrap_or(DEFAULT_HEADS).max(1);
+        let kv_heads = u64::from(self.attention_head_count_kv.unwrap_or(heads).max(1));
+        let attention_layers = match self.full_attention_interval {
+            Some(interval) if interval > 1 => (layers / u64::from(interval)).max(1),
+            _ => layers,
+        };
+        attention_layers * kv_heads
+    }
+}
+
+/// Fallbacks when a GGUF header lacks layer or head counts.
+const DEFAULT_LAYERS: u32 = 32;
+const DEFAULT_HEADS: u32 = 32;
 
 impl GgufMetadata {
     /// Returns true when the GGUF header advertises a Mixture-of-Experts architecture (`expert_count > 1`).
@@ -127,6 +156,8 @@ enum ScalarValue {
     Bool(#[allow(dead_code)] bool),
     String(String),
     ArrayLen(u64),
+    /// Small integer arrays (per-layer values such as `attention.head_count_kv` on hybrid models).
+    UIntArray(Vec<u64>),
 }
 
 impl ScalarValue {
@@ -223,9 +254,25 @@ pub fn parse_gguf_reader<R: Read>(reader: &mut R) -> Result<GgufMetadata, GgufEr
     let context_length = arch_get("context_length").and_then(ScalarValue::as_u32);
     let embedding_length = arch_get("embedding_length").and_then(ScalarValue::as_u32);
     let attention_head_count = arch_get("attention.head_count").and_then(ScalarValue::as_u32);
+    // Hybrid models list KV heads per layer; 0 marks a recurrent/linear-attention layer.
+    let kv_heads_per_layer: Option<Vec<u32>> = match arch_get("attention.head_count_kv") {
+        Some(ScalarValue::UIntArray(values)) => Some(
+            values
+                .iter()
+                .map(|v| u32::try_from(*v).unwrap_or(u32::MAX))
+                .collect(),
+        ),
+        _ => None,
+    };
     let attention_head_count_kv = arch_get("attention.head_count_kv")
         .and_then(ScalarValue::as_u32)
+        .or_else(|| {
+            kv_heads_per_layer
+                .as_ref()
+                .and_then(|v| v.iter().copied().max())
+        })
         .or(attention_head_count);
+    let full_attention_interval = arch_get("full_attention_interval").and_then(ScalarValue::as_u32);
     let feed_forward_length = arch_get("feed_forward_length").and_then(ScalarValue::as_u32);
     let attention_key_length = arch_get("attention.key_length").and_then(ScalarValue::as_u32);
     let attention_value_length = arch_get("attention.value_length").and_then(ScalarValue::as_u32);
@@ -311,6 +358,8 @@ pub fn parse_gguf_reader<R: Read>(reader: &mut R) -> Result<GgufMetadata, GgufEr
         has_chat_template,
         split_count,
         split_index,
+        full_attention_interval,
+        kv_heads_per_layer,
     })
 }
 
@@ -334,6 +383,7 @@ fn is_interesting_key(key: &str) -> bool {
         || key.ends_with(".leading_dense_block_count")
         || key.ends_with(".vocab_size")
         || key.ends_with(".pooling_type")
+        || key.ends_with(".full_attention_interval")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -422,6 +472,11 @@ fn skip_gguf_string<R: Read>(r: &mut R) -> Result<(), GgufError> {
     skip_exact(r, len)
 }
 
+/// Integer element types (u8–i32, u64, i64).
+fn is_integer_type(value_type: u32) -> bool {
+    matches!(value_type, 0..=5 | 10 | 11)
+}
+
 fn fixed_type_width(value_type: u32) -> Option<u64> {
     match value_type {
         0 | 1 | 7 => Some(1), // u8, i8, bool
@@ -446,6 +501,17 @@ fn read_gguf_value<R: Read>(r: &mut R, value_type: u32) -> Result<ScalarValue, G
         9 => {
             let elem_type = read_u32(r)?;
             let count = read_u64(r)?;
+            if is_integer_type(elem_type) && count <= MAX_KEPT_INT_ARRAY {
+                let mut values = Vec::with_capacity(count as usize);
+                for _ in 0..count {
+                    match read_gguf_value(r, elem_type)? {
+                        ScalarValue::UInt(v) => values.push(v),
+                        ScalarValue::Int(v) => values.push(u64::try_from(v).unwrap_or(0)),
+                        _ => values.push(0),
+                    }
+                }
+                return Ok(ScalarValue::UIntArray(values));
+            }
             if let Some(width) = fixed_type_width(elem_type) {
                 skip_exact(r, count.saturating_mul(width))?;
             } else if elem_type == 8 {
@@ -688,6 +754,57 @@ mod tests {
             params > 30_000_000_000 && params < 40_000_000_000,
             "params={params}"
         );
+    }
+
+    #[test]
+    fn hybrid_models_count_only_attention_layers_for_kv() {
+        let header = |kv_count: u64| {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"GGUF");
+            buf.extend_from_slice(&3u32.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            buf.extend_from_slice(&kv_count.to_le_bytes());
+            buf
+        };
+        let push_str = |buf: &mut Vec<u8>, k: &str, v: &str| {
+            write_str(buf, k);
+            buf.extend_from_slice(&8u32.to_le_bytes());
+            write_str(buf, v);
+        };
+        let push_u32 = |buf: &mut Vec<u8>, k: &str, v: u32| {
+            write_str(buf, k);
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        };
+
+        // Interval form: 48 layers, every 4th is full attention, 2 KV heads.
+        let mut buf = header(4);
+        push_str(&mut buf, "general.architecture", "qwen3next");
+        push_u32(&mut buf, "qwen3next.block_count", 48);
+        push_u32(&mut buf, "qwen3next.attention.head_count_kv", 2);
+        push_u32(&mut buf, "qwen3next.full_attention_interval", 4);
+        let meta = parse_gguf_reader(&mut Cursor::new(buf)).expect("interval gguf");
+        assert_eq!(meta.full_attention_interval, Some(4));
+        assert_eq!(meta.kv_head_layers(), 12 * 2);
+
+        // Per-layer form: KV heads listed per layer, 0 for recurrent layers.
+        let mut buf = header(3);
+        push_str(&mut buf, "general.architecture", "jamba");
+        push_u32(&mut buf, "jamba.block_count", 8);
+        write_str(&mut buf, "jamba.attention.head_count_kv");
+        buf.extend_from_slice(&9u32.to_le_bytes()); // array
+        buf.extend_from_slice(&4u32.to_le_bytes()); // of u32
+        buf.extend_from_slice(&8u64.to_le_bytes());
+        for heads in [0u32, 0, 0, 8, 0, 0, 0, 8] {
+            buf.extend_from_slice(&heads.to_le_bytes());
+        }
+        let meta = parse_gguf_reader(&mut Cursor::new(buf)).expect("per-layer gguf");
+        assert_eq!(
+            meta.kv_heads_per_layer.as_deref(),
+            Some(&[0, 0, 0, 8, 0, 0, 0, 8][..])
+        );
+        assert_eq!(meta.attention_head_count_kv, Some(8));
+        assert_eq!(meta.kv_head_layers(), 16);
     }
 
     #[test]
