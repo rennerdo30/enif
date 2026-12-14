@@ -607,6 +607,127 @@ impl Default for ClusterConfig {
     }
 }
 
+/// Wire protocol of an external model provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    /// Any `/chat/completions` endpoint (OpenAI, OpenRouter, DeepSeek, Groq, Mistral, Ollama, ...).
+    #[default]
+    OpenAi,
+    /// Anthropic Messages API.
+    Anthropic,
+    /// Google Gemini `generateContent` API.
+    Gemini,
+}
+
+impl ProviderKind {
+    pub fn default_base_url(self) -> &'static str {
+        match self {
+            Self::OpenAi => "https://api.openai.com/v1",
+            Self::Anthropic => "https://api.anthropic.com/v1",
+            Self::Gemini => "https://generativelanguage.googleapis.com/v1beta",
+        }
+    }
+}
+
+/// A model an external provider offers through Enif.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProviderModel {
+    /// The provider's model id (e.g. `gpt-5.1`, `claude-sonnet-4-5`); clients use `<provider>/<id>`.
+    pub id: String,
+    /// US dollars per million input tokens (for cost statistics).
+    pub input_price_per_mtok: Option<f64>,
+    /// US dollars per million output tokens.
+    pub output_price_per_mtok: Option<f64>,
+    /// US dollars per million cached input tokens (defaults to the input price).
+    pub cached_price_per_mtok: Option<f64>,
+    pub context_length: Option<u64>,
+}
+
+/// An external model API that requests can be routed to.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProviderConfig {
+    /// Unique name; models appear as `<name>/<model id>`.
+    pub name: String,
+    pub kind: ProviderKind,
+    /// API base URL (including the version path, e.g. `https://openrouter.ai/api/v1`).
+    pub base_url: String,
+    /// API key; never returned by the management API.
+    pub api_key: Option<String>,
+    pub enabled: bool,
+    /// Models exposed to clients.
+    pub models: Vec<ProviderModel>,
+    /// Extra HTTP headers sent with every request (e.g. attribution headers some gateways want).
+    pub headers: BTreeMap<String, String>,
+}
+
+impl Default for ProviderConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            kind: ProviderKind::OpenAi,
+            base_url: ProviderKind::OpenAi.default_base_url().to_string(),
+            api_key: None,
+            enabled: true,
+            models: Vec::new(),
+            headers: BTreeMap::new(),
+        }
+    }
+}
+
+/// When a routing rule applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "type")]
+pub enum RouteCondition {
+    /// The prompt is estimated at `min_tokens` or more.
+    LongContext { min_tokens: u64 },
+    /// The request offers tools (function calling).
+    Tools,
+    /// The request contains images.
+    Images,
+    /// The client asks for reasoning (Anthropic `thinking` or OpenAI `reasoning_effort`).
+    Reasoning,
+}
+
+/// Sends matching requests to other targets than the preset's default list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteRule {
+    pub when: RouteCondition,
+    /// Ordered fallback list of model ids for matching requests.
+    pub targets: Vec<String>,
+}
+
+/// A virtual model: clients ask for its name, Enif picks the target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoutePreset {
+    /// Model name clients use (shown in `/v1/models`).
+    pub name: String,
+    pub description: String,
+    /// Other model names that map to this preset; `*` matches any text (e.g. `claude-*-haiku-*`).
+    pub aliases: Vec<String>,
+    /// Ordered fallback list: local models, cluster models or `<provider>/<model>`.
+    pub targets: Vec<String>,
+    /// Checked in order; the first matching rule's targets are used.
+    pub rules: Vec<RouteRule>,
+    pub enabled: bool,
+}
+
+impl Default for RoutePreset {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            description: String::new(),
+            aliases: Vec::new(),
+            targets: Vec::new(),
+            rules: Vec::new(),
+            enabled: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -624,6 +745,10 @@ pub struct AppConfig {
     pub web: WebConfig,
     pub auth: AuthConfig,
     pub cluster: ClusterConfig,
+    /// External model APIs requests can be routed to.
+    pub providers: Vec<ProviderConfig>,
+    /// Virtual models with fallback lists and routing rules.
+    pub presets: Vec<RoutePreset>,
 }
 
 impl Default for AppConfig {
@@ -643,6 +768,8 @@ impl Default for AppConfig {
             web: WebConfig::default(),
             auth: AuthConfig::default(),
             cluster: ClusterConfig::default(),
+            providers: Vec::new(),
+            presets: Vec::new(),
         }
     }
 }

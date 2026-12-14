@@ -2,6 +2,7 @@
 //! Messages API and the Gemini `generateContent` API, including server-sent event streams.
 
 pub mod anthropic;
+pub mod gemini;
 
 use serde_json::{Value, json};
 

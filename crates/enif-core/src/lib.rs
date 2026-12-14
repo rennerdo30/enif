@@ -5,8 +5,9 @@ pub mod vram;
 
 pub use config::{
     AppConfig, AuthConfig, BackendPreference, ClusterConfig, ClusterNode, ConfigError,
-    KvCacheQuant, LoadPreset, MoeDirectIoMode, MoeOffloadMode, OidcConfig, ProxyAuthConfig, Role,
-    RopeScaling, ServerConfig, SplitMode, WebConfig, default_config_path, default_data_dir,
+    KvCacheQuant, LoadPreset, MoeDirectIoMode, MoeOffloadMode, OidcConfig, ProviderConfig,
+    ProviderKind, ProviderModel, ProxyAuthConfig, Role, RopeScaling, RouteCondition, RoutePreset,
+    RouteRule, ServerConfig, SplitMode, WebConfig, default_config_path, default_data_dir,
     default_models_dir, default_runtime_dir, write_private_file,
 };
 pub use gguf::{

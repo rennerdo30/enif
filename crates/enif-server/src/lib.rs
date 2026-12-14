@@ -4,9 +4,9 @@ mod api;
 pub mod auth;
 pub mod cluster;
 pub mod control;
+mod forward;
 mod gateway;
-// Protocol translators; the Anthropic and Gemini parts are wired up by the provider layer.
-#[allow(dead_code)]
+mod providers;
 mod translate;
 pub mod usage;
 mod web;
@@ -269,6 +269,283 @@ mod tests {
             .await
             .expect("status");
         assert_eq!(with_key.status(), 200);
+
+        controller.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[derive(Default)]
+    struct ProviderSeen {
+        openai_model: Option<String>,
+        openai_auth: Option<String>,
+        anthropic_key: Option<String>,
+        gemini_key: Option<String>,
+    }
+
+    /// One server speaking all three provider protocols under different base paths.
+    async fn spawn_mock_providers(seen: Arc<std::sync::Mutex<ProviderSeen>>) -> String {
+        use axum::extract::State;
+        use axum::http::HeaderMap;
+        use axum::response::IntoResponse;
+        use axum::routing::post;
+
+        fn header(h: &HeaderMap, name: &str) -> Option<String> {
+            h.get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        }
+        fn sse(lines: &[Value]) -> axum::response::Response {
+            let mut body = String::new();
+            for l in lines {
+                body.push_str(&format!("data: {l}\n\n"));
+            }
+            ([("content-type", "text/event-stream")], body).into_response()
+        }
+
+        let app = axum::Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(
+                    |State(seen): State<Arc<std::sync::Mutex<ProviderSeen>>>, h: HeaderMap, axum::Json(b): axum::Json<Value>| async move {
+                        {
+                            let mut s = seen.lock().expect("seen");
+                            s.openai_model = b["model"].as_str().map(str::to_string);
+                            s.openai_auth = header(&h, "authorization");
+                        }
+                        if b["stream"] == true {
+                            let chunk = |d: Value| serde_json::json!({ "id": "c", "object": "chat.completion.chunk", "choices": [{ "index": 0, "delta": d, "finish_reason": null }] });
+                            let mut lines = vec![chunk(serde_json::json!({ "content": "Hel" })), chunk(serde_json::json!({ "content": "lo" }))];
+                            lines.push(serde_json::json!({ "id": "c", "choices": [], "usage": { "prompt_tokens": 9, "completion_tokens": 2 } }));
+                            let body = format!(
+                                "{}data: [DONE]\n\n",
+                                lines.iter().map(|l| format!("data: {l}\n\n")).collect::<String>()
+                            );
+                            return ([("content-type", "text/event-stream")], body).into_response();
+                        }
+                        axum::Json(serde_json::json!({
+                            "id": "x", "object": "chat.completion", "model": b["model"],
+                            "choices": [{ "index": 0, "finish_reason": "stop", "message": { "role": "assistant", "content": "Hello" } }],
+                            "usage": { "prompt_tokens": 10, "completion_tokens": 2, "prompt_tokens_details": { "cached_tokens": 4 } }
+                        }))
+                        .into_response()
+                    },
+                ),
+            )
+            .route(
+                "/anthropic/messages",
+                post(
+                    |State(seen): State<Arc<std::sync::Mutex<ProviderSeen>>>, h: HeaderMap, axum::Json(b): axum::Json<Value>| async move {
+                        seen.lock().expect("seen").anthropic_key = header(&h, "x-api-key");
+                        assert_eq!(header(&h, "anthropic-version").as_deref(), Some("2023-06-01"));
+                        assert!(b["max_tokens"].is_u64(), "Anthropic requires max_tokens");
+                        axum::Json(serde_json::json!({
+                            "id": "msg_1", "type": "message", "role": "assistant", "model": b["model"],
+                            "content": [{ "type": "text", "text": "from claude" }],
+                            "stop_reason": "end_turn",
+                            "usage": { "input_tokens": 7, "output_tokens": 3 }
+                        }))
+                    },
+                ),
+            )
+            .route(
+                "/gemini/models/{*call}",
+                post(
+                    |State(seen): State<Arc<std::sync::Mutex<ProviderSeen>>>, h: HeaderMap| async move {
+                        seen.lock().expect("seen").gemini_key = header(&h, "x-goog-api-key");
+                        sse(&[
+                            serde_json::json!({ "candidates": [{ "content": { "role": "model", "parts": [{ "text": "ge" }] } }] }),
+                            serde_json::json!({
+                                "candidates": [{ "content": { "role": "model", "parts": [{ "text": "m" }] }, "finishReason": "STOP" }],
+                                "usageMetadata": { "promptTokenCount": 5, "candidatesTokenCount": 2 }
+                            }),
+                        ])
+                    },
+                ),
+            )
+            .with_state(seen);
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind providers");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn presets_and_providers_route_translate_and_fall_back() {
+        use enif_core::{ProviderConfig, ProviderKind, ProviderModel, RoutePreset};
+
+        let seen = Arc::new(std::sync::Mutex::new(ProviderSeen::default()));
+        let mock = spawn_mock_providers(Arc::clone(&seen)).await;
+        let provider = |name: &str,
+                        kind: ProviderKind,
+                        base: String,
+                        key: &str,
+                        models: Vec<ProviderModel>| ProviderConfig {
+            name: name.into(),
+            kind,
+            base_url: base,
+            api_key: Some(key.into()),
+            models,
+            ..ProviderConfig::default()
+        };
+        let mut cfg = AppConfig::default();
+        cfg.server.port = 0;
+        cfg.providers = vec![
+            // Nothing listens on port 1: the preset must fall back to the next target.
+            provider(
+                "dead",
+                ProviderKind::OpenAi,
+                "http://127.0.0.1:1/v1".into(),
+                "x",
+                vec![],
+            ),
+            provider(
+                "oai",
+                ProviderKind::OpenAi,
+                format!("{mock}/v1"),
+                "pk",
+                vec![ProviderModel {
+                    id: "model-a".into(),
+                    input_price_per_mtok: Some(2.0),
+                    output_price_per_mtok: Some(8.0),
+                    ..ProviderModel::default()
+                }],
+            ),
+            provider(
+                "anth",
+                ProviderKind::Anthropic,
+                format!("{mock}/anthropic"),
+                "ak",
+                vec![],
+            ),
+            provider(
+                "gem",
+                ProviderKind::Gemini,
+                format!("{mock}/gemini"),
+                "gk",
+                vec![],
+            ),
+        ];
+        cfg.presets = vec![RoutePreset {
+            name: "coder".into(),
+            aliases: vec!["claude-*-haiku*".into()],
+            targets: vec!["dead/x".into(), "oai/model-a".into()],
+            ..RoutePreset::default()
+        }];
+        let (auth, dir) = temp_auth();
+        let controller = Controller::new(
+            cfg,
+            auth,
+            ControllerOptions {
+                persist_config: false,
+            },
+        );
+        let endpoint = controller.start_gateway(None).await.expect("gateway");
+        let base = endpoint.trim_end_matches("/v1").to_string();
+        let client = reqwest::Client::new();
+        let post =
+            |path: &str, body: Value| client.post(format!("{base}{path}")).json(&body).send();
+
+        // 1. Preset with fallback past an unreachable provider.
+        let r: Value = post("/v1/chat/completions", serde_json::json!({ "model": "coder", "messages": [{ "role": "user", "content": "hi" }] }))
+            .await
+            .expect("chat")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(r["choices"][0]["message"]["content"], "Hello");
+        {
+            let s = seen.lock().expect("seen");
+            assert_eq!(s.openai_model.as_deref(), Some("model-a"));
+            assert_eq!(s.openai_auth.as_deref(), Some("Bearer pk"));
+        }
+        let log = controller
+            .state()
+            .recent_logs()
+            .into_iter()
+            .next()
+            .expect("log");
+        assert_eq!(log.provider.as_deref(), Some("oai"));
+        assert_eq!(log.preset.as_deref(), Some("coder"));
+        assert_eq!(log.model, "oai/model-a");
+        assert_eq!(log.cached_tokens, Some(4));
+        let expected_cost = (6.0 * 2.0 + 4.0 * 2.0 + 2.0 * 8.0) / 1_000_000.0;
+        assert!((log.cost_usd.expect("cost") - expected_cost).abs() < 1e-12);
+
+        // 2. Anthropic client, streaming, alias → preset → OpenAI provider: Anthropic events back.
+        let text = post(
+            "/v1/messages",
+            serde_json::json!({ "model": "claude-3-5-haiku-latest", "max_tokens": 50, "stream": true,
+                                 "messages": [{ "role": "user", "content": "hi" }] }),
+        )
+        .await
+        .expect("messages")
+        .text()
+        .await
+        .expect("text");
+        assert!(text.contains("event: message_start"), "{text}");
+        assert!(text.contains("\"text_delta\""), "{text}");
+        assert!(text.contains("Hel"), "{text}");
+        assert!(text.contains("event: message_stop"), "{text}");
+
+        // 3. OpenAI client → native Anthropic provider.
+        let r: Value = post("/v1/chat/completions", serde_json::json!({ "model": "anth/claude-x", "messages": [{ "role": "user", "content": "hi" }] }))
+            .await
+            .expect("anthropic")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(r["choices"][0]["message"]["content"], "from claude");
+        assert_eq!(r["usage"]["prompt_tokens"], 7);
+        assert_eq!(
+            seen.lock().expect("seen").anthropic_key.as_deref(),
+            Some("ak")
+        );
+
+        // 4. OpenAI client, streaming → Gemini provider.
+        let text = post(
+            "/v1/chat/completions",
+            serde_json::json!({ "model": "gem/gem-1", "stream": true, "messages": [{ "role": "user", "content": "hi" }] }),
+        )
+        .await
+        .expect("gemini")
+        .text()
+        .await
+        .expect("text");
+        assert!(text.contains("\"ge\"") && text.contains("[DONE]"), "{text}");
+        assert_eq!(seen.lock().expect("seen").gemini_key.as_deref(), Some("gk"));
+
+        // 5. Presets and provider models are advertised.
+        let models: Value = client
+            .get(format!("{base}/v1/models"))
+            .send()
+            .await
+            .expect("models")
+            .json()
+            .await
+            .expect("json");
+        let ids: Vec<&str> = models["data"]
+            .as_array()
+            .expect("data")
+            .iter()
+            .filter_map(|m| m["id"].as_str())
+            .collect();
+        assert!(
+            ids.contains(&"coder") && ids.contains(&"oai/model-a"),
+            "{ids:?}"
+        );
+
+        let stats = controller.state().usage.report(usage::StatsRange::Day);
+        assert_eq!(stats.totals.requests, 4);
+        assert!(
+            stats
+                .by_preset
+                .iter()
+                .any(|b| b.key == "coder" && b.totals.requests == 2)
+        );
 
         controller.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);

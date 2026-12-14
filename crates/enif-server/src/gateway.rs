@@ -14,7 +14,6 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
-use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use enif_core::{AppConfig, LoadPreset, LocalModel, Role};
 use enif_hw::HardwareSnapshot;
@@ -22,16 +21,14 @@ use enif_runtime::{
     Lease, LoadedSlotInfo, RuntimeBinary, RuntimeManager, ScheduleError, Scheduler,
     SchedulerSnapshot, SlotStatus, estimate_slot_vram_bytes,
 };
-use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{RwLock, broadcast};
-use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
 use crate::auth::{AuthError, AuthService, AuthSource, ClientInfo, Principal};
 use crate::cluster::{self, Candidate, ClusterManager, NodeModel, Route};
-use crate::translate::UsageInfo;
+use crate::forward::{self, Endpoint, InferenceCall};
 use crate::usage::UsageStore;
 
 const MAX_REQUEST_LOGS: usize = 250;
@@ -39,10 +36,6 @@ const LOG_CHANNEL_CAPACITY: usize = 128;
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Seconds clients are told to wait after a queue timeout or a full queue.
 const RETRY_AFTER_SECS: &str = "5";
-/// Other nodes tried after a worker fails to answer before the client sees an error.
-const MAX_FAILOVERS: usize = 2;
-/// Largest error body read back from a routing failure to log its message.
-const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RequestLogEntry {
@@ -248,7 +241,11 @@ pub fn inference_routes(state: ServerState) -> Router {
         .route("/v1/completions", post(handle_completions))
         .route("/v1/embeddings", post(handle_embeddings))
         .route("/v1/responses", post(handle_responses_shim))
-        .route("/v1/messages", post(handle_anthropic_messages_shim))
+        .route("/v1/messages", post(handle_anthropic_messages))
+        .route(
+            "/v1/messages/count_tokens",
+            post(handle_anthropic_count_tokens),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             inference_auth_middleware,
@@ -495,6 +492,33 @@ async fn handle_list_models(State(state): State<ServerState>) -> Json<Value> {
         }
     }
 
+    let cfg = state.config.read().await.clone();
+    for preset in cfg
+        .presets
+        .iter()
+        .filter(|p| p.enabled && !p.name.is_empty())
+    {
+        data.push(json!({
+            "id": preset.name,
+            "object": "model",
+            "created": 0,
+            "owned_by": "enif",
+            "enif_state": "preset",
+            "enif_targets": preset.targets,
+        }));
+    }
+    for provider in cfg.providers.iter().filter(|p| p.enabled) {
+        for model in &provider.models {
+            data.push(json!({
+                "id": format!("{}/{}", provider.name, model.id),
+                "object": "model",
+                "created": 0,
+                "owned_by": provider.name,
+                "enif_state": "provider",
+            }));
+        }
+    }
+
     Json(json!({
         "object": "list",
         "data": data,
@@ -506,7 +530,8 @@ async fn handle_chat_completions(
     Extension(client): Extension<RequestClient>,
     Json(payload): Json<Value>,
 ) -> Response {
-    proxy_inference_request(state, "/v1/chat/completions", payload, client.0).await
+    let call = InferenceCall::openai("/v1/chat/completions", Endpoint::Chat, payload, client.0);
+    forward::run(&state, call).await
 }
 
 async fn handle_completions(
@@ -514,7 +539,8 @@ async fn handle_completions(
     Extension(client): Extension<RequestClient>,
     Json(payload): Json<Value>,
 ) -> Response {
-    proxy_inference_request(state, "/v1/completions", payload, client.0).await
+    let call = InferenceCall::openai("/v1/completions", Endpoint::Completions, payload, client.0);
+    forward::run(&state, call).await
 }
 
 async fn handle_embeddings(
@@ -522,122 +548,26 @@ async fn handle_embeddings(
     Extension(client): Extension<RequestClient>,
     Json(payload): Json<Value>,
 ) -> Response {
-    proxy_inference_request(state, "/v1/embeddings", payload, client.0).await
+    let call = InferenceCall::openai("/v1/embeddings", Endpoint::Embeddings, payload, client.0);
+    forward::run(&state, call).await
 }
 
-/// Result of a non-streaming chat call made on behalf of a compatibility shim.
-struct ShimReply {
-    status: StatusCode,
-    model: String,
-    text: String,
-    prompt_tokens: Option<u64>,
-    completion_tokens: Option<u64>,
+/// Anthropic Messages API (`/v1/messages`): streaming, tools and images, for any target.
+async fn handle_anthropic_messages(
+    State(state): State<ServerState>,
+    Extension(client): Extension<RequestClient>,
+    Json(payload): Json<Value>,
+) -> Response {
+    forward::run(&state, InferenceCall::anthropic(payload, client.0)).await
 }
 
-/// Runs `chat_body` against `/v1/chat/completions` of the model's slot and records the request.
-async fn shim_chat(
-    state: &ServerState,
-    client: &Option<String>,
-    path: &'static str,
-    model: &str,
-    payload: &Value,
-    chat_body: Value,
-) -> Result<ShimReply, Response> {
-    let started = Instant::now();
-    let req_preview = preview_request(payload);
-    let upstream = resolve_upstream(state, model, &[]).await?;
-    let resolved_model = upstream.model_id.clone();
-    let queue_ms = upstream.queue_ms;
-    let node = upstream.node.clone();
-    let mut chat_body = chat_body;
-    chat_body["model"] = Value::String(resolved_model.clone());
-    let resp = match upstream
-        .request(&state.http, "/v1/chat/completions")
-        .json(&chat_body)
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(err) => {
-            return Err(record_and_return_err(
-                state,
-                client.clone(),
-                path,
-                &resolved_model,
-                started,
-                req_preview,
-                StatusCode::BAD_GATEWAY,
-                &format!("Upstream error: {err}"),
-            ));
-        }
-    };
-    let status = resp.status();
-    let body: Value = match resp.json().await {
-        Ok(v) => v,
-        Err(err) => {
-            return Err(record_and_return_err(
-                state,
-                client.clone(),
-                path,
-                &resolved_model,
-                started,
-                req_preview,
-                StatusCode::BAD_GATEWAY,
-                &format!("Invalid upstream JSON: {err}"),
-            ));
-        }
-    };
-    drop(upstream);
-    let mut usage = UsageInfo::default();
-    usage.absorb(&body);
-
-    let text = body
-        .pointer("/choices/0/message/content")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let prompt_tokens = body.pointer("/usage/prompt_tokens").and_then(Value::as_u64);
-    let completion_tokens = body
-        .pointer("/usage/completion_tokens")
-        .and_then(Value::as_u64);
-    let generation_secs = started.elapsed().as_secs_f64() - queue_ms.unwrap_or(0) as f64 / 1000.0;
-    let tps = completion_tokens
-        .and_then(|c| (generation_secs > 0.0).then_some(c as f64 / generation_secs));
-
-    state.record_log(RequestLogEntry {
-        id: Uuid::new_v4(),
-        timestamp: Utc::now(),
-        method: "POST".into(),
-        path: path.into(),
-        model: resolved_model.clone(),
-        status: status.as_u16(),
-        streaming: false,
-        duration_ms: elapsed_ms(started),
-        ttft_ms: None,
-        queue_ms,
-        prompt_tokens,
-        completion_tokens,
-        tokens_per_sec: tps,
-        request_preview: req_preview,
-        response_preview: truncate_preview(&text, 360),
-        error: (!status.is_success()).then(|| format!("Upstream HTTP {}", status.as_u16())),
-        node,
-        client: client.clone(),
-        cached_tokens: usage.cached_tokens,
-        prefill_tps: usage.prefill_tps,
-        ..Default::default()
-    });
-
-    Ok(ShimReply {
-        status,
-        model: resolved_model,
-        text,
-        prompt_tokens,
-        completion_tokens,
-    })
+/// Anthropic `count_tokens`: an estimate (clients use it to decide when to compact context).
+async fn handle_anthropic_count_tokens(Json(payload): Json<Value>) -> Json<Value> {
+    let openai = crate::translate::anthropic::request_to_openai(&payload);
+    Json(json!({ "input_tokens": forward::estimate_prompt_tokens(&openai) }))
 }
 
-/// OpenAI `/v1/responses` compatibility shim mapped onto `/v1/chat/completions`.
+/// OpenAI `/v1/responses` compatibility shim mapped onto chat completions (non-streaming).
 async fn handle_responses_shim(
     State(state): State<ServerState>,
     Extension(client): Extension<RequestClient>,
@@ -648,15 +578,12 @@ async fn handle_responses_shim(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-
     let mut messages = Vec::new();
     if let Some(inst) = payload.get("instructions").and_then(Value::as_str) {
         messages.push(json!({ "role": "system", "content": inst }));
     }
     match payload.get("input") {
-        Some(Value::String(s)) => {
-            messages.push(json!({ "role": "user", "content": s }));
-        }
+        Some(Value::String(s)) => messages.push(json!({ "role": "user", "content": s })),
         Some(Value::Array(items)) => {
             for item in items {
                 if let Some(role) = item.get("role").and_then(Value::as_str)
@@ -668,470 +595,67 @@ async fn handle_responses_shim(
         }
         _ => {}
     }
-
-    let mut chat_body = json!({
-        "model": model,
-        "messages": messages,
-        "stream": false,
-    });
+    let mut chat_body = json!({ "model": model, "messages": messages, "stream": false });
     if let Some(t) = payload.get("temperature") {
         chat_body["temperature"] = t.clone();
     }
     if let Some(m) = payload.get("max_output_tokens") {
         chat_body["max_tokens"] = m.clone();
     }
-
-    let reply = match shim_chat(
-        &state,
-        &client.0,
-        "/v1/responses",
-        &model,
-        &payload,
-        chat_body,
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(resp) => return resp,
-    };
-    let (input, output) = (
-        reply.prompt_tokens.unwrap_or(0),
-        reply.completion_tokens.unwrap_or(0),
-    );
+    let call = InferenceCall::openai("/v1/responses", Endpoint::Chat, chat_body, client.0);
+    let resp = forward::run(&state, call).await;
+    if !resp.status().is_success() {
+        return resp;
+    }
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap_or_default();
+    let body: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+    let text = body
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let input = body
+        .pointer("/usage/prompt_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output = body
+        .pointer("/usage/completion_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let out = json!({
         "id": format!("resp_{}", Uuid::new_v4().simple()),
         "object": "response",
         "created_at": Utc::now().timestamp(),
         "status": "completed",
-        "model": reply.model,
+        "model": body.get("model").cloned().unwrap_or_else(|| json!(model)),
         "output": [{
             "type": "message",
             "role": "assistant",
-            "content": [{ "type": "output_text", "text": reply.text }]
+            "content": [{ "type": "output_text", "text": text }]
         }],
-        "output_text": reply.text,
-        "usage": {
-            "input_tokens": input,
-            "output_tokens": output,
-            "total_tokens": input + output
-        }
+        "output_text": text,
+        "usage": { "input_tokens": input, "output_tokens": output, "total_tokens": input + output }
     });
-    (reply.status, Json(out)).into_response()
-}
-
-/// Anthropic-style `/v1/messages` compatibility shim mapped onto `/v1/chat/completions`.
-async fn handle_anthropic_messages_shim(
-    State(state): State<ServerState>,
-    Extension(client): Extension<RequestClient>,
-    Json(payload): Json<Value>,
-) -> Response {
-    let model = payload
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-
-    let mut messages = Vec::new();
-    if let Some(sys) = payload.get("system").and_then(Value::as_str) {
-        messages.push(json!({ "role": "system", "content": sys }));
-    }
-    if let Some(arr) = payload.get("messages").and_then(Value::as_array) {
-        for msg in arr {
-            let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
-            let content_text = match msg.get("content") {
-                Some(Value::String(s)) => s.clone(),
-                Some(Value::Array(blocks)) => blocks
-                    .iter()
-                    .filter_map(|b| b.get("text").and_then(Value::as_str))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                _ => String::new(),
-            };
-            messages.push(json!({ "role": role, "content": content_text }));
-        }
-    }
-
-    let mut chat_body = json!({
-        "model": model,
-        "messages": messages,
-        "stream": false,
-    });
-    if let Some(m) = payload.get("max_tokens") {
-        chat_body["max_tokens"] = m.clone();
-    }
-    if let Some(t) = payload.get("temperature") {
-        chat_body["temperature"] = t.clone();
-    }
-
-    let reply = match shim_chat(
-        &state,
-        &client.0,
-        "/v1/messages",
-        &model,
-        &payload,
-        chat_body,
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(resp) => return resp,
-    };
-    let out = json!({
-        "id": format!("msg_{}", Uuid::new_v4().simple()),
-        "type": "message",
-        "role": "assistant",
-        "model": reply.model,
-        "content": [{ "type": "text", "text": reply.text }],
-        "stop_reason": "end_turn",
-        "stop_sequence": null,
-        "usage": {
-            "input_tokens": reply.prompt_tokens.unwrap_or(0),
-            "output_tokens": reply.completion_tokens.unwrap_or(0)
-        }
-    });
-    (reply.status, Json(out)).into_response()
-}
-
-async fn proxy_inference_request(
-    state: ServerState,
-    path: &'static str,
-    payload: Value,
-    client: Option<String>,
-) -> Response {
-    let requested_model = payload
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let streaming = payload
-        .get("stream")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let req_preview = preview_request(&payload);
-    let started = Instant::now();
-
-    // Request usage stats on SSE streams so we capture exact token counts when upstream supports it.
-    let mut forward_payload = payload;
-    if streaming
-        && path == "/v1/chat/completions"
-        && let Some(obj) = forward_payload.as_object_mut()
-    {
-        obj.entry("stream_options")
-            .or_insert_with(|| json!({ "include_usage": true }));
-    }
-
-    let mut failed_nodes: Vec<String> = Vec::new();
-    let (upstream, upstream_resp) = loop {
-        let upstream = match resolve_upstream(&state, &requested_model, &failed_nodes).await {
-            Ok(u) => u,
-            Err(resp) => {
-                let status = resp.status();
-                // Keep the real reason (e.g. which model was missing) for logs and statistics.
-                let (parts, body) = resp.into_parts();
-                let bytes = axum::body::to_bytes(body, MAX_ERROR_BODY_BYTES)
-                    .await
-                    .unwrap_or_default();
-                let reason = Some(crate::translate::error_message(&bytes))
-                    .filter(|m| !m.trim().is_empty())
-                    .unwrap_or_else(|| {
-                        status
-                            .canonical_reason()
-                            .unwrap_or("Model unavailable")
-                            .to_string()
-                    });
-                let resp = Response::from_parts(parts, Body::from(bytes));
-                state.record_log(RequestLogEntry {
-                    id: Uuid::new_v4(),
-                    timestamp: Utc::now(),
-                    method: "POST".into(),
-                    path: path.into(),
-                    model: if requested_model.is_empty() {
-                        "(none)".into()
-                    } else {
-                        requested_model
-                    },
-                    status: status.as_u16(),
-                    streaming,
-                    duration_ms: elapsed_ms(started),
-                    ttft_ms: None,
-                    queue_ms: None,
-                    prompt_tokens: None,
-                    completion_tokens: None,
-                    tokens_per_sec: None,
-                    request_preview: req_preview,
-                    response_preview: String::new(),
-                    error: Some(reason),
-                    node: None,
-                    client: client.clone(),
-                    ..Default::default()
-                });
-                return resp;
-            }
-        };
-        let mut body = forward_payload.clone();
-        if let Some(obj) = body.as_object_mut()
-            && obj.contains_key("model")
-        {
-            obj.insert("model".into(), Value::String(upstream.model_id.clone()));
-        }
-        match upstream.request(&state.http, path).json(&body).send().await {
-            Ok(resp) => break (upstream, resp),
-            Err(err) => {
-                if let Some(node) = upstream.node.clone()
-                    && failed_nodes.len() < MAX_FAILOVERS
-                {
-                    tracing::warn!("Cluster node '{node}' failed ({err}); trying another node");
-                    state
-                        .cluster
-                        .mark_failed(&node, &cluster::describe_send_error(&err))
-                        .await;
-                    failed_nodes.push(node);
-                    continue;
-                }
-                return record_and_return_err(
-                    &state,
-                    client.clone(),
-                    path,
-                    &upstream.model_id,
-                    started,
-                    req_preview,
-                    StatusCode::BAD_GATEWAY,
-                    &format!("Failed to reach model backend: {err}"),
-                );
-            }
-        }
-    };
-    let resolved_model = upstream.model_id.clone();
-    let queue_ms = upstream.queue_ms;
-    let node = upstream.node.clone();
-
-    let status = upstream_resp.status();
-    let content_type = upstream_resp
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .cloned()
-        .unwrap_or_else(|| {
-            HeaderValue::from_static(if streaming {
-                "text/event-stream"
-            } else {
-                "application/json"
-            })
-        });
-
-    if streaming && status.is_success() {
-        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
-        let state_clone = state.clone();
-        let model_clone = resolved_model.clone();
-        let client_clone = client.clone();
-
-        tokio::spawn(async move {
-            // The slot stays busy (not evictable) until the stream ends.
-            let _upstream = upstream;
-            let mut stream = upstream_resp.bytes_stream();
-            let mut ttft_ms: Option<u64> = None;
-            let mut preview = String::new();
-            let mut chunk_tokens: u64 = 0;
-            let mut prompt_tokens: Option<u64> = None;
-            let mut completion_tokens: Option<u64> = None;
-            let mut line_buf = String::new();
-            let mut stream_err: Option<String> = None;
-            let mut usage_info = UsageInfo::default();
-
-            while let Some(item) = stream.next().await {
-                match item {
-                    Ok(chunk) => {
-                        if let Ok(text) = std::str::from_utf8(&chunk) {
-                            line_buf.push_str(text);
-                            while let Some(pos) = line_buf.find('\n') {
-                                let line = line_buf[..pos].trim().to_string();
-                                line_buf.drain(..=pos);
-                                if let Some(data) = line.strip_prefix("data: ")
-                                    && data != "[DONE]"
-                                    && let Ok(val) = serde_json::from_str::<Value>(data)
-                                {
-                                    usage_info.absorb(&val);
-                                    if let Some(delta) = val
-                                        .pointer("/choices/0/delta/content")
-                                        .and_then(Value::as_str)
-                                        .or_else(|| {
-                                            val.pointer("/choices/0/text").and_then(Value::as_str)
-                                        })
-                                        && !delta.is_empty()
-                                    {
-                                        if ttft_ms.is_none() {
-                                            ttft_ms = Some(started.elapsed().as_millis() as u64);
-                                        }
-                                        chunk_tokens = chunk_tokens.saturating_add(1);
-                                        if preview.len() < 360 {
-                                            preview.push_str(delta);
-                                        }
-                                    }
-                                    if let Some(pt) =
-                                        val.pointer("/usage/prompt_tokens").and_then(Value::as_u64)
-                                    {
-                                        prompt_tokens = Some(pt);
-                                    }
-                                    if let Some(ct) = val
-                                        .pointer("/usage/completion_tokens")
-                                        .and_then(Value::as_u64)
-                                    {
-                                        completion_tokens = Some(ct);
-                                    }
-                                }
-                            }
-                        }
-                        if tx.send(Ok(chunk)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(err) => {
-                        stream_err = Some(err.to_string());
-                        let _ = tx.send(Err(std::io::Error::other(err.to_string()))).await;
-                        break;
-                    }
-                }
-            }
-
-            let duration_ms = started.elapsed().as_millis() as u64;
-            let final_comp =
-                completion_tokens.or_else(|| (chunk_tokens > 0).then_some(chunk_tokens));
-            let gen_ms = duration_ms.saturating_sub(ttft_ms.unwrap_or(0)).max(1);
-            let tps = usage_info
-                .decode_tps
-                .or_else(|| final_comp.map(|c| (c as f64) / (gen_ms as f64 / 1000.0)));
-
-            state_clone.record_log(RequestLogEntry {
-                id: Uuid::new_v4(),
-                timestamp: Utc::now(),
-                method: "POST".into(),
-                path: path.into(),
-                model: model_clone,
-                status: status.as_u16(),
-                streaming: true,
-                duration_ms,
-                ttft_ms,
-                queue_ms,
-                prompt_tokens,
-                completion_tokens: final_comp,
-                tokens_per_sec: tps,
-                request_preview: req_preview,
-                response_preview: truncate_preview(&preview, 360),
-                error: stream_err,
-                node,
-                client: client_clone,
-                cached_tokens: usage_info.cached_tokens,
-                prefill_tps: usage_info.prefill_tps,
-                ..Default::default()
-            });
-        });
-
-        let body = Body::from_stream(ReceiverStream::new(rx));
-        let mut headers = HeaderMap::new();
-        headers.insert(header::CONTENT_TYPE, content_type);
-        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-        return (status, headers, body).into_response();
-    }
-
-    let bytes = upstream_resp.bytes().await;
-    drop(upstream);
-    let bytes = match bytes {
-        Ok(b) => b,
-        Err(err) => {
-            return record_and_return_err(
-                &state,
-                client.clone(),
-                path,
-                &resolved_model,
-                started,
-                req_preview,
-                StatusCode::BAD_GATEWAY,
-                &format!("Failed reading upstream body: {err}"),
-            );
-        }
-    };
-
-    let duration_ms = started.elapsed().as_millis() as u64;
-    let parsed: Option<Value> = serde_json::from_slice(&bytes).ok();
-    let mut usage_info = UsageInfo::default();
-    if let Some(v) = &parsed {
-        usage_info.absorb(v);
-    }
-    let prompt_tokens = parsed
-        .as_ref()
-        .and_then(|v| v.pointer("/usage/prompt_tokens").and_then(Value::as_u64));
-    let completion_tokens = parsed.as_ref().and_then(|v| {
-        v.pointer("/usage/completion_tokens")
-            .and_then(Value::as_u64)
-    });
-    let tps = completion_tokens.and_then(|c| {
-        let secs = started.elapsed().as_secs_f64();
-        (secs > 0.0).then_some(c as f64 / secs)
-    });
-    let tps = usage_info.decode_tps.or(tps);
-    let resp_preview = parsed
-        .as_ref()
-        .and_then(|v| {
-            v.pointer("/choices/0/message/content")
-                .or_else(|| v.pointer("/choices/0/text"))
-                .and_then(Value::as_str)
-                .map(|s| truncate_preview(s, 360))
-        })
-        .unwrap_or_else(|| truncate_preview(&String::from_utf8_lossy(&bytes), 240));
-
-    state.record_log(RequestLogEntry {
-        id: Uuid::new_v4(),
-        timestamp: Utc::now(),
-        method: "POST".into(),
-        path: path.into(),
-        model: resolved_model,
-        status: status.as_u16(),
-        streaming: false,
-        duration_ms,
-        ttft_ms: None,
-        queue_ms,
-        prompt_tokens,
-        completion_tokens,
-        tokens_per_sec: tps,
-        request_preview: req_preview,
-        response_preview: resp_preview,
-        error: (!status.is_success()).then(|| format!("Upstream HTTP {}", status.as_u16())),
-        node,
-        client,
-        cached_tokens: usage_info.cached_tokens,
-        prefill_tps: usage_info.prefill_tps,
-        ..Default::default()
-    });
-
-    let mut headers = HeaderMap::new();
-    headers.insert(header::CONTENT_TYPE, content_type);
-    (status, headers, bytes).into_response()
+    (status, Json(out)).into_response()
 }
 
 /// Where a request is sent: a local `llama-server` slot (holding a scheduler lease) or a cluster
 /// worker (counted as forwarding). Dropping it releases the slot or the forwarding count.
-struct Upstream {
-    base: String,
-    model_id: String,
-    bearer: Option<String>,
-    node: Option<String>,
-    queue_ms: Option<u64>,
+pub(crate) struct Upstream {
+    pub(crate) base: String,
+    pub(crate) model_id: String,
+    pub(crate) bearer: Option<String>,
+    pub(crate) node: Option<String>,
+    pub(crate) queue_ms: Option<u64>,
     _lease: Option<Lease>,
     _forwarding: Option<cluster::Forwarding>,
 }
 
-impl Upstream {
-    fn request(&self, http: &reqwest::Client, path: &str) -> reqwest::RequestBuilder {
-        let req = http.post(format!("{}{path}", self.base));
-        match &self.bearer {
-            Some(key) if !key.trim().is_empty() => req.bearer_auth(key.trim()),
-            _ => req,
-        }
-    }
-}
-
 /// Picks this server or a worker for `requested_model` (cluster mode), then admits locally if
 /// this server wins. `exclude` lists workers that already failed for this request.
-async fn resolve_upstream(
+pub(crate) async fn resolve_upstream(
     state: &ServerState,
     requested_model: &str,
     exclude: &[String],
@@ -1306,7 +830,7 @@ fn schedule_error_response(err: &ScheduleError) -> Response {
     resp
 }
 
-fn elapsed_ms(started: Instant) -> u64 {
+pub(crate) fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
@@ -1329,41 +853,6 @@ fn find_local_model<'a>(models: &'a [LocalModel], query: &str) -> Option<&'a Loc
         })
 }
 
-#[allow(clippy::too_many_arguments)] // replaced by a request context in the provider layer
-fn record_and_return_err(
-    state: &ServerState,
-    client: Option<String>,
-    path: &str,
-    model: &str,
-    started: Instant,
-    req_preview: String,
-    status: StatusCode,
-    msg: &str,
-) -> Response {
-    state.record_log(RequestLogEntry {
-        id: Uuid::new_v4(),
-        timestamp: Utc::now(),
-        method: "POST".into(),
-        path: path.into(),
-        model: model.into(),
-        status: status.as_u16(),
-        streaming: false,
-        duration_ms: started.elapsed().as_millis() as u64,
-        ttft_ms: None,
-        queue_ms: None,
-        prompt_tokens: None,
-        completion_tokens: None,
-        tokens_per_sec: None,
-        request_preview: req_preview,
-        response_preview: String::new(),
-        error: Some(msg.to_string()),
-        node: None,
-        client,
-        ..Default::default()
-    });
-    openai_error(status, msg, "server_error")
-}
-
 fn openai_error(status: StatusCode, message: &str, err_type: &str) -> Response {
     (
         status,
@@ -1378,7 +867,7 @@ fn openai_error(status: StatusCode, message: &str, err_type: &str) -> Response {
         .into_response()
 }
 
-fn preview_request(payload: &Value) -> String {
+pub(crate) fn preview_request(payload: &Value) -> String {
     if let Some(msgs) = payload.get("messages").and_then(Value::as_array)
         && let Some(last) = msgs.last()
         && let Some(text) = last.get("content").and_then(Value::as_str)
@@ -1394,7 +883,7 @@ fn preview_request(payload: &Value) -> String {
     truncate_preview(&payload.to_string(), 240)
 }
 
-fn truncate_preview(s: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_preview(s: &str, max_chars: usize) -> String {
     let clean = s.replace(['\r', '\n'], " ");
     if clean.chars().count() <= max_chars {
         clean

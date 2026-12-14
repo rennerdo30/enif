@@ -73,6 +73,13 @@ pub fn routes(controller: Controller) -> Router {
         .route("/api/keys", get(list_keys).post(create_key))
         .route("/api/keys/{id}", delete(revoke_key))
         .route("/api/cluster", get(cluster_view).put(cluster_settings))
+        .route("/api/providers", get(list_providers).post(add_provider))
+        .route("/api/providers/discover", post(discover_provider_models))
+        .route(
+            "/api/providers/{name}",
+            patch(update_provider).delete(remove_provider),
+        )
+        .route("/api/presets", get(list_presets).put(save_presets))
         .route("/api/cluster/nodes", post(add_node))
         .route(
             "/api/cluster/nodes/{name}",
@@ -577,6 +584,9 @@ fn redacted_config(cfg: &AppConfig, c: &Controller) -> Value {
         oidc_client_secret: clean.auth.oidc.effective_client_secret().is_some(),
     };
     clean.auth.oidc.client_secret = None;
+    for provider in &mut clean.providers {
+        provider.api_key = None;
+    }
     for node in &mut clean.cluster.nodes {
         node.api_key = None;
     }
@@ -631,6 +641,9 @@ async fn put_config(
     );
     // Nodes (and their keys) are managed through /api/cluster, never through the settings form.
     cfg.cluster.nodes = current.cluster.nodes.clone();
+    // Providers (with their keys) and presets have their own endpoints.
+    cfg.providers = current.providers.clone();
+    cfg.presets = current.presets.clone();
     if !cfg.auth.local_login && !cfg.auth.oidc.enabled && !cfg.auth.proxy.enabled {
         return Err(ApiError::bad_request(
             "Enable at least one sign-in method (local accounts, single sign-on or proxy)",
@@ -1309,4 +1322,318 @@ async fn test_node(
         }))),
         Err(error) => Ok(Json(json!({ "ok": false, "error": error }))),
     }
+}
+
+// ---------------------------------------------------------------------------
+// External providers
+// ---------------------------------------------------------------------------
+
+/// A provider as shown in the UI (the key is never returned).
+#[derive(Serialize)]
+struct ProviderView {
+    name: String,
+    kind: enif_core::ProviderKind,
+    base_url: String,
+    has_key: bool,
+    enabled: bool,
+    models: Vec<enif_core::ProviderModel>,
+    headers: Vec<String>,
+}
+
+impl From<&enif_core::ProviderConfig> for ProviderView {
+    fn from(p: &enif_core::ProviderConfig) -> Self {
+        Self {
+            name: p.name.clone(),
+            kind: p.kind,
+            base_url: p.base_url.clone(),
+            has_key: p.api_key.as_deref().is_some_and(|k| !k.trim().is_empty()),
+            enabled: p.enabled,
+            models: p.models.clone(),
+            // Header values may carry credentials; only names are shown.
+            headers: p.headers.keys().cloned().collect(),
+        }
+    }
+}
+
+async fn list_providers(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+) -> ApiResult<Json<Vec<ProviderView>>> {
+    p.require(Role::Viewer)?;
+    Ok(Json(
+        c.config()
+            .await
+            .providers
+            .iter()
+            .map(ProviderView::from)
+            .collect(),
+    ))
+}
+
+fn clean_models(models: Vec<enif_core::ProviderModel>) -> Vec<enif_core::ProviderModel> {
+    let mut models: Vec<_> = models
+        .into_iter()
+        .map(|mut m| {
+            m.id = m.id.trim().to_string();
+            m
+        })
+        .filter(|m| !m.id.is_empty())
+        .collect();
+    models.dedup_by(|a, b| a.id == b.id);
+    models
+}
+
+#[derive(Deserialize)]
+struct ProviderRequest {
+    name: String,
+    kind: enif_core::ProviderKind,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    models: Vec<enif_core::ProviderModel>,
+    #[serde(default)]
+    headers: std::collections::BTreeMap<String, String>,
+}
+
+async fn add_provider(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Json(req): Json<ProviderRequest>,
+) -> ApiResult<Json<Value>> {
+    p.require(Role::Admin)?;
+    let name = req.name.trim().to_string();
+    if !crate::providers::valid_name(&name) {
+        return Err(ApiError::bad_request(
+            "Provider names use letters, digits, '-', '_' or '.' (up to 48)",
+        ));
+    }
+    let base_url = req
+        .base_url
+        .map(|u| u.trim().trim_end_matches('/').to_string())
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| req.kind.default_base_url().to_string());
+    if !crate::providers::valid_base_url(&base_url) {
+        return Err(ApiError::bad_request(
+            "Enter the provider's API address, e.g. https://api.example.com/v1",
+        ));
+    }
+    let mut cfg = c.config().await;
+    if cfg
+        .providers
+        .iter()
+        .any(|x| x.name.eq_ignore_ascii_case(&name))
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            format!("A provider named '{name}' already exists"),
+        ));
+    }
+    cfg.providers.push(enif_core::ProviderConfig {
+        name: name.clone(),
+        kind: req.kind,
+        base_url,
+        api_key: req
+            .api_key
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty()),
+        enabled: true,
+        models: clean_models(req.models),
+        headers: req.headers,
+    });
+    c.update_config(cfg)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    tracing::info!("'{}' added provider '{name}'", p.username);
+    Ok(ok())
+}
+
+#[derive(Deserialize)]
+struct ProviderUpdate {
+    #[serde(default)]
+    base_url: Option<String>,
+    /// `""` removes the key; absent keeps it.
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    models: Option<Vec<enif_core::ProviderModel>>,
+    #[serde(default)]
+    headers: Option<std::collections::BTreeMap<String, String>>,
+}
+
+async fn update_provider(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Path(name): Path<String>,
+    Json(req): Json<ProviderUpdate>,
+) -> ApiResult<Json<Value>> {
+    p.require(Role::Admin)?;
+    let mut cfg = c.config().await;
+    let provider = cfg
+        .providers
+        .iter_mut()
+        .find(|x| x.name == name)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Provider not found"))?;
+    if let Some(url) = req.base_url {
+        let url = url.trim().trim_end_matches('/').to_string();
+        if !crate::providers::valid_base_url(&url) {
+            return Err(ApiError::bad_request(
+                "Enter the provider's API address, e.g. https://api.example.com/v1",
+            ));
+        }
+        provider.base_url = url;
+    }
+    if let Some(key) = req.api_key {
+        provider.api_key = Some(key.trim().to_string()).filter(|k| !k.is_empty());
+    }
+    if let Some(enabled) = req.enabled {
+        provider.enabled = enabled;
+    }
+    if let Some(models) = req.models {
+        provider.models = clean_models(models);
+    }
+    if let Some(headers) = req.headers {
+        provider.headers = headers;
+    }
+    c.update_config(cfg)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(ok())
+}
+
+async fn remove_provider(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Path(name): Path<String>,
+) -> ApiResult<Json<Value>> {
+    p.require(Role::Admin)?;
+    let mut cfg = c.config().await;
+    let before = cfg.providers.len();
+    cfg.providers.retain(|x| x.name != name);
+    if cfg.providers.len() == before {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "Provider not found"));
+    }
+    c.update_config(cfg)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    tracing::info!("'{}' removed provider '{name}'", p.username);
+    Ok(ok())
+}
+
+#[derive(Deserialize)]
+struct DiscoverRequest {
+    kind: enif_core::ProviderKind,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+    /// Use the stored key (and headers) of this provider when no key is given.
+    #[serde(default)]
+    name: Option<String>,
+}
+
+async fn discover_provider_models(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Json(req): Json<DiscoverRequest>,
+) -> ApiResult<Json<Value>> {
+    p.require(Role::Admin)?;
+    let cfg = c.config().await;
+    let stored = req
+        .name
+        .as_deref()
+        .and_then(|n| cfg.providers.iter().find(|x| x.name == n));
+    let base_url = req
+        .base_url
+        .map(|u| u.trim().trim_end_matches('/').to_string())
+        .filter(|u| !u.is_empty())
+        .or_else(|| stored.map(|s| s.base_url.clone()))
+        .unwrap_or_else(|| req.kind.default_base_url().to_string());
+    if !crate::providers::valid_base_url(&base_url) {
+        return Err(ApiError::bad_request(
+            "Enter the provider's API address, e.g. https://api.example.com/v1",
+        ));
+    }
+    let key = req
+        .api_key
+        .filter(|k| !k.trim().is_empty())
+        .or_else(|| stored.and_then(|s| s.api_key.clone()));
+    let headers = stored.map(|s| s.headers.clone()).unwrap_or_default();
+    match crate::providers::discover(
+        &c.state().http,
+        req.kind,
+        &base_url,
+        key.as_deref(),
+        &headers,
+    )
+    .await
+    {
+        Ok(models) => Ok(Json(json!({ "ok": true, "models": models }))),
+        Err(error) => Ok(Json(json!({ "ok": false, "error": error }))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Routing presets
+// ---------------------------------------------------------------------------
+
+async fn list_presets(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+) -> ApiResult<Json<Vec<enif_core::RoutePreset>>> {
+    p.require(Role::Viewer)?;
+    Ok(Json(c.config().await.presets))
+}
+
+async fn save_presets(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Json(presets): Json<Vec<enif_core::RoutePreset>>,
+) -> ApiResult<Json<Value>> {
+    p.require(Role::Admin)?;
+    let mut seen = std::collections::HashSet::new();
+    let mut cleaned = Vec::with_capacity(presets.len());
+    for mut preset in presets {
+        preset.name = preset.name.trim().to_string();
+        if !crate::providers::valid_name(&preset.name) {
+            return Err(ApiError::bad_request(
+                "Preset names use letters, digits, '-', '_' or '.' (up to 48)",
+            ));
+        }
+        if !seen.insert(preset.name.to_ascii_lowercase()) {
+            return Err(ApiError::bad_request(format!(
+                "Two presets are named '{}'",
+                preset.name
+            )));
+        }
+        let trim = |v: Vec<String>| -> Vec<String> {
+            v.into_iter()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect()
+        };
+        preset.targets = trim(preset.targets);
+        preset.aliases = trim(preset.aliases);
+        for rule in &mut preset.rules {
+            rule.targets = trim(std::mem::take(&mut rule.targets));
+        }
+        preset.rules.retain(|r| !r.targets.is_empty());
+        if preset.targets.is_empty() {
+            return Err(ApiError::bad_request(format!(
+                "Preset '{}' needs at least one target",
+                preset.name
+            )));
+        }
+        cleaned.push(preset);
+    }
+    let mut cfg = c.config().await;
+    cfg.presets = cleaned;
+    c.update_config(cfg)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    tracing::info!("'{}' saved routing presets", p.username);
+    Ok(ok())
 }
