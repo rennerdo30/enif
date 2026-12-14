@@ -912,7 +912,7 @@ curl -s -H "Authorization: Bearer $KEY" -H 'content-type: application/json' \
 
 #### POST /api/runtime/install
 
-Downloads and installs a `llama-server` build. Body: `{"backend": "cuda", "build": "b13171"}`. `backend` is `auto`, `cuda`, `vulkan`, `rocm`, `metal` or `cpu`; `auto` follows `backend_preference` from the configuration, and only when that is `auto` too the backend recommended for the hardware. On Linux x86_64, a release without a CUDA build gets its Vulkan build installed under `runtime/vulkan` instead, reported as Vulkan. `build` is optional (default: the pinned build, otherwise the newest). Returns `202 {"accepted": true}`; progress arrives as `runtime_install` events. `409` if an install is already running. See [Installation](installation.md) for how builds are verified and kept.
+Downloads and installs a `llama-server` build. Body: `{"backend": "cuda", "channel": "enif_fork", "build": "enif-b1"}`. `backend` is `auto`, `cuda`, `vulkan`, `rocm`, `metal` or `cpu`; `auto` follows `backend_preference` from the configuration, and only when that is `auto` too the backend recommended for the hardware. `channel` is optional: `"official"` (`ggml-org/llama.cpp`) or `"enif_fork"` (`rennerdo30/llama.cpp`), defaulting to `runtime_channel` from the configuration. On Linux x86_64, a release without a CUDA build gets its Vulkan build installed under `runtime/vulkan` instead, reported as Vulkan. `build` is optional (default: the pinned build, otherwise the newest). Returns `202 {"accepted": true}`; progress arrives as `runtime_install` events. `409` if an install is already running. See [Installation](installation.md) for how builds are verified and kept.
 
 #### POST /api/runtime/rollback
 

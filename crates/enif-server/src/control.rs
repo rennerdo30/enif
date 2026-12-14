@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use enif_core::{
-    AppConfig, BackendPreference, LoadPreset, LocalModel, ServerConfig, import_local_gguf,
-    scan_model_directories, with_variants,
+    AppConfig, BackendPreference, LoadPreset, LocalModel, RuntimeChannel, ServerConfig,
+    import_local_gguf, scan_model_directories, with_variants,
 };
 use enif_hf::{
     DownloadManager, DownloadStatus, DownloadTaskInfo, HfClient, HfGgufOption, HfRepoSummary,
@@ -649,10 +649,16 @@ impl Controller {
         self.emit(ControlEvent::RuntimeInstall(snapshot));
     }
 
-    /// Downloads and installs llama.cpp for `backend` in the background: `build` (e.g. `b13171`),
+    /// Downloads and installs llama.cpp for `backend` in the background: `channel` (`Official` or
+    /// `EnifFork`, defaulting to the configured channel), `build` (e.g. `b13171` or `enif-b1`),
     /// else the pinned build from the configuration, else the newest one. Returns `false` if an
     /// install is already running.
-    pub async fn install_runtime(&self, backend: BackendPreference, build: Option<String>) -> bool {
+    pub async fn install_runtime(
+        &self,
+        backend: BackendPreference,
+        channel: Option<RuntimeChannel>,
+        build: Option<String>,
+    ) -> bool {
         if self.runtime_install_status().active {
             return false;
         }
@@ -662,6 +668,7 @@ impl Controller {
             BackendPreference::Auto => cfg.backend_preference,
             explicit => explicit,
         });
+        let channel = channel.unwrap_or(cfg.runtime_channel);
         self.update_install(|s| {
             *s = RuntimeInstallStatus {
                 active: true,
@@ -677,6 +684,7 @@ impl Controller {
             let result = install_llama_cpp(
                 resolved,
                 &cfg.runtime_dir,
+                channel,
                 build.as_deref(),
                 move |downloaded, total, msg| {
                     progress.update_install(|s| {

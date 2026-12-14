@@ -19,7 +19,7 @@ import {
 import { formatBytes, formatNumber, t } from '../i18n'
 import { searchParam } from '../router'
 import { run, toast, useAppData, useCan } from '../state'
-import type { Backend, GpuDetails, KvQuant, LoadPreset, MoeDirectIo, MoeOffloadMode, SplitMode, VramEstimate } from '../types'
+import type { Backend, GpuDetails, KvQuant, LoadPreset, MoeDirectIo, MoeOffloadMode, RuntimeChannel, SplitMode, VramEstimate } from '../types'
 import { FitBadge } from './Models'
 import { TuneButton, TunePanel, useTuneStatus } from './Tune'
 
@@ -197,17 +197,26 @@ function RuntimeCard() {
   const runtime = snapshot.runtime
   const install = snapshot.runtime_install
   const [backend, setBackend] = useState<Backend>(config.config.backend_preference)
+  const savedChannel: RuntimeChannel = config.config.runtime_channel ?? 'official'
+  const [channel, setChannel] = useState<RuntimeChannel>(savedChannel)
   const pinned = config.config.runtime_build ?? ''
   const [build, setBuild] = useState(pinned)
   const pct = install.total > 0 ? (install.downloaded / install.total) * 100 : 0
-  // The build field is the pin: a changed value is saved first, so later installs (and the CLI) use it.
+  const changeChannel = (next: RuntimeChannel) => {
+    setChannel(next)
+    if (next !== savedChannel && build === pinned) setBuild('')
+  }
+  // Channel and build pin are saved before installing, so later updates and the CLI use them.
   const installRuntime = () =>
     run(async () => {
       const value = build.trim()
-      if (value !== pinned) {
-        await api.put('/api/config', { config: { ...config.config, runtime_build: value || null }, secrets: {} })
+      if (value !== pinned || channel !== savedChannel) {
+        await api.put('/api/config', {
+          config: { ...config.config, runtime_channel: channel, runtime_build: value || null },
+          secrets: {},
+        })
       }
-      await api.post('/api/runtime/install', { backend, build: value || null })
+      await api.post('/api/runtime/install', { backend, channel, build: value || null })
     })
   return (
     <Card
@@ -226,14 +235,31 @@ function RuntimeCard() {
             options={BACKENDS.map((b) => ({ value: b, label: b === 'auto' ? t('runtime.auto') : b.toUpperCase() }))}
           />
           <p className="text-xs text-text-3">{t('runtime.autoHint', { backend: snapshot.hardware.recommended_backend.toUpperCase() })}</p>
+          <div className="mt-1">
+            <Overline>{t('runtime.channel')}</Overline>
+          </div>
+          <Segmented<RuntimeChannel>
+            ariaLabel={t('runtime.channel')}
+            value={channel}
+            onChange={changeChannel}
+            disabled={!isAdmin || install.active}
+            options={[
+              { value: 'official', label: t('runtime.channel.official') },
+              { value: 'enif_fork', label: t('runtime.channel.enif_fork') },
+            ]}
+          />
+          <p className="text-xs text-text-3">{t(`runtime.channelHint.${channel}`)}</p>
         </div>
         <div className="flex min-w-0 flex-col gap-3">
           <Overline>{t('runtime.active')}</Overline>
           {runtime ? (
             <>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <Badge tone="accent">{runtime.backend.toUpperCase()}</Badge>
                 {runtime.version && <Badge>{runtime.version}</Badge>}
+                {(runtime.channel === 'enif_fork' || runtime.capabilities?.moe_pin) && (
+                  <Badge tone="green">{t('runtime.badgeFork')}</Badge>
+                )}
                 <Badge>{t(`runtime.source_${runtime.source}`)}</Badge>
               </div>
               <code className="truncate font-mono text-xs text-text-2" title={runtime.path}>

@@ -333,8 +333,9 @@ A summary line names the OS, the number of accelerators and the recommended back
 Enif runs models with llama.cpp's `llama-server`. This card shows **Ready** or **Not installed**, and:
 
 - **Accelerator backend**: **Auto**, **CUDA**, **VULKAN**, **ROCM**, **METAL** or **CPU**. *Auto* picks the recommended backend for this machine.
-- **Active binary**: backend, build, and where it comes from (**Managed by Enif**, **Custom binary** set in Settings, or **From PATH**), with its path.
-- **llama.cpp build** (admins): pin a build such as `b13171`, or leave it empty for the newest. A changed value is saved as the pin before installing, so later installs and the CLI use it too.
+- **Release channel** (admins): **Official** (`ggml-org/llama.cpp`) or **Enif fork** (`rennerdo30/llama.cpp`, adds hot-expert pinning, expert profiling, and Linux CUDA builds).
+- **Active binary**: backend, build, an **Enif fork** badge when running the fork (or any binary with `--moe-pin-mib`), and where it comes from (**Managed by Enif**, **Custom binary** set in Settings, or **From PATH**), with its path.
+- **llama.cpp build** (admins): pin a build such as `b13171` or `enif-b1`, or leave it empty for the newest. A changed value is saved as the pin before installing, so later installs and the CLI use it too.
 - **Install runtime** / **Update runtime** (admins) downloads and activates the build, with progress. A new build only becomes active after it starts successfully on this machine; otherwise the previous build stays and the error is shown.
 - **Roll back** (admins, managed runtimes only) switches to the previously installed build. Loaded models keep running on the old binary until they are reloaded.
 

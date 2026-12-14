@@ -90,7 +90,8 @@ These keys stand at the top of the file, before any `[section]`.
 | `extra_model_dirs` | list of paths | `[]` | More folders to scan, for example a second disk or another tool's model folder. Models there are listed and loaded but nothing is downloaded into them. |
 | `runtime_dir` | path | `<data dir>/runtime` | Where Enif installs llama.cpp builds (`<runtime_dir>/<backend>/<build>/`). |
 | `custom_llama_server_path` | path | none | Use this `llama-server` binary instead of the managed builds, for example one you compiled yourself. Ignored if the file does not exist. |
-| `runtime_build` | string | none | llama.cpp build to install, for example `"b13171"`. Used by `enif runtime install` and the web UI's install button when no build is given. None means the newest release. |
+| `runtime_channel` | `"official"` or `"enif_fork"` | `"official"` | Release repository for `enif runtime install` and the web UI: `"official"` (`ggml-org/llama.cpp`) or `"enif_fork"` (`rennerdo30/llama.cpp`, adds hot-expert pinning, expert profiling, and Linux CUDA builds). |
+| `runtime_build` | string | none | llama.cpp build to install, for example `"b13171"` or `"enif-b1"`. Used by `enif runtime install` and the web UI's install button when no build is given. None means the newest release. |
 | `backend_preference` | `"auto"`, `"cuda"`, `"vulkan"`, `"rocm"`, `"metal"`, `"cpu"` | `"auto"` | Which installed llama.cpp backend to run. `auto` picks the one recommended for the detected GPUs. |
 | `hf_token` | string, **secret** | none | Hugging Face token for gated repositories and higher rate limits. Used by search and downloads. |
 
@@ -383,6 +384,7 @@ models_dir = "/var/lib/enif/models"          # default: <data dir>/models
 extra_model_dirs = ["/mnt/nvme/gguf"]        # more folders to scan
 runtime_dir = "/var/lib/enif/runtime"        # default: <data dir>/runtime
 # custom_llama_server_path = "/opt/llama.cpp/build/bin/llama-server"
+runtime_channel = "official"                 # official | enif_fork
 runtime_build = "b13171"                     # pin a llama.cpp build; remove for the newest
 backend_preference = "auto"                  # auto | cuda | vulkan | rocm | metal | cpu
 # hf_token = "<hugging face token>"          # SECRET: only for gated repositories

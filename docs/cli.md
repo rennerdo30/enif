@@ -420,16 +420,18 @@ Found llama-server:
 
 ### enif runtime install
 
-Downloads an official llama.cpp prebuilt release for this OS, CPU architecture and backend from GitHub and activates it.
+Downloads a llama.cpp prebuilt release for this OS, CPU architecture and backend from GitHub and activates it.
 
 ```text
-enif runtime install [--backend <auto|cuda|vulkan|rocm|metal|cpu>] [--build <TAG>]
+enif runtime install [--backend <auto|cuda|vulkan|rocm|metal|cpu>]
+                     [--channel <official|enif-fork>] [--build <TAG>]
 ```
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `--backend <…>` | `auto` | Backend to install. `auto` follows `backend_preference` from `config.toml`; when that is `auto` too, it uses the backend recommended for the detected hardware (see `enif hw`). |
-| `--build <TAG>` | `runtime_build` from `config.toml`, else the newest release | llama.cpp build to install, for example `b13171`. Also saves the tag as `runtime_build` (the pin), like the build field in the web UI. |
+| `--channel <…>` | `runtime_channel` from `config.toml` (`official`) | Release repository: `official` (`ggml-org/llama.cpp`) or `enif-fork` (`rennerdo30/llama.cpp`, adds hot-expert pinning, expert profiling, and Linux CUDA builds). Saves the channel for future updates. |
+| `--build <TAG>` | `runtime_build` from `config.toml`, else the newest release | llama.cpp build to install, for example `b13171` or `enif-b1`. Also saves the tag as `runtime_build` (the pin), like the build field in the web UI. |
 
 Each build goes into its own folder, `<runtime_dir>/<backend>/<tag>/`. The new build becomes active only after `llama-server --version` runs successfully; if it cannot start on this system (for example because the system C library is too old), the previously active build stays active and the command fails with the reason. The build that was active before is kept for rollback; older builds are removed.
 
@@ -440,6 +442,7 @@ On Linux x86_64, some llama.cpp releases have no CUDA build. `--backend cuda` th
 ```bash
 enif runtime install
 enif runtime install --backend vulkan
+enif runtime install --channel enif-fork
 enif runtime install --backend cuda --build b13171
 ```
 

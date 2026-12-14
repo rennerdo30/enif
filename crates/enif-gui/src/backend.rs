@@ -321,7 +321,7 @@ async fn handle_command(
         BackendCommand::CancelDownload(id) => controller.cancel_download(id),
         BackendCommand::ClearFinishedDownloads => controller.clear_finished_downloads(),
         BackendCommand::InstallRuntime(backend) => {
-            controller.install_runtime(backend, None).await;
+            controller.install_runtime(backend, None, None).await;
         }
         BackendCommand::CheckAppUpdate { force } => {
             let event_tx = event_tx.clone();

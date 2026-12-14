@@ -436,6 +436,19 @@ fn draw_runtime(app: &mut EnifApp, ui: &mut Ui) {
                 } else {
                     format!("Install {} runtime", resolved.short_name().to_uppercase())
                 };
+                if segmented_h(
+                    ui,
+                    "runtime_channel",
+                    &mut app.config.runtime_channel,
+                    &[
+                        (enif_core::RuntimeChannel::Official, "Official"),
+                        (enif_core::RuntimeChannel::EnifFork, "Enif fork"),
+                    ],
+                    metrics::CONTROL_H_SM,
+                ) {
+                    app.config.runtime_build = None;
+                    app.save_config();
+                }
                 if button(ui, Btn::Primary, Some(IconKind::Download), &label).clicked() {
                     app.start_auto_install_runtime();
                 }

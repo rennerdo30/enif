@@ -7,9 +7,9 @@ pub use config::{
     AUTO_PARALLEL_SLOTS, AppConfig, AuthConfig, BackendPreference, ClusterConfig, ClusterNode,
     ConfigError, KvCacheQuant, LoadPreset, ModelVariant, MoeDirectIoMode, MoeOffloadMode,
     OidcConfig, ProviderConfig, ProviderKind, ProviderModel, ProxyAuthConfig, Role, RopeScaling,
-    RouteCondition, RoutePreset, RouteRule, ServerConfig, SpeculativeMode, SplitMode, WebConfig,
-    default_config_path, default_data_dir, default_models_dir, default_runtime_dir,
-    write_private_file,
+    RouteCondition, RoutePreset, RouteRule, RuntimeChannel, ServerConfig, SpeculativeMode,
+    SplitMode, WebConfig, default_config_path, default_data_dir, default_models_dir,
+    default_runtime_dir, write_private_file,
 };
 pub use gguf::{
     GgufError, GgufMetadata, bits_per_weight, file_type_to_label, infer_quant_from_filename,

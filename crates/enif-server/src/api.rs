@@ -1048,7 +1048,10 @@ async fn clear_downloads(State(c): State<Controller>, Authed(p): Authed) -> ApiR
 #[derive(Deserialize)]
 struct InstallRequest {
     backend: BackendPreference,
-    /// llama.cpp build such as `b13171` (default: the pinned build, else the newest).
+    /// Release channel (`official` or `enif_fork`); defaults to the configured channel.
+    #[serde(default)]
+    channel: Option<enif_core::RuntimeChannel>,
+    /// llama.cpp build such as `b13171` or `enif-b1` (default: the pinned build, else the newest).
     #[serde(default)]
     build: Option<String>,
 }
@@ -1060,7 +1063,11 @@ async fn install_runtime(
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     p.require(Role::Admin)?;
     if !c
-        .install_runtime(req.backend, req.build.filter(|b| !b.trim().is_empty()))
+        .install_runtime(
+            req.backend,
+            req.channel,
+            req.build.filter(|b| !b.trim().is_empty()),
+        )
         .await
     {
         return Err(ApiError::new(

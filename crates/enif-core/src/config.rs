@@ -864,6 +864,34 @@ impl Default for RoutePreset {
     }
 }
 
+/// Which GitHub repository `enif runtime install` downloads `llama-server` releases from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeChannel {
+    /// Official upstream `ggml-org/llama.cpp` releases.
+    #[default]
+    Official,
+    /// Enif's `rennerdo30/llama.cpp` `enif` fork (adds hot-expert pinning, expert profiling,
+    /// MoE cache scratch borrowing, and Linux CUDA builds).
+    EnifFork,
+}
+
+impl RuntimeChannel {
+    pub fn github_repo(self) -> &'static str {
+        match self {
+            Self::Official => "ggml-org/llama.cpp",
+            Self::EnifFork => "rennerdo30/llama.cpp",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Official => "Official",
+            Self::EnifFork => "Enif fork",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -871,7 +899,9 @@ pub struct AppConfig {
     pub extra_model_dirs: Vec<PathBuf>,
     pub runtime_dir: PathBuf,
     pub custom_llama_server_path: Option<PathBuf>,
-    /// llama.cpp build to install (e.g. `b13171`); `None` installs the newest one.
+    /// llama.cpp release channel (`official` or `enif_fork`).
+    pub runtime_channel: RuntimeChannel,
+    /// llama.cpp build to install (e.g. `b13171` or `enif-b1`); `None` installs the newest one.
     pub runtime_build: Option<String>,
     pub backend_preference: BackendPreference,
     pub server: ServerConfig,
@@ -896,6 +926,7 @@ impl Default for AppConfig {
             extra_model_dirs: Vec::new(),
             runtime_dir: default_runtime_dir(),
             custom_llama_server_path: None,
+            runtime_channel: RuntimeChannel::Official,
             runtime_build: None,
             backend_preference: BackendPreference::Auto,
             server: ServerConfig::default(),

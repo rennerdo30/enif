@@ -60,6 +60,8 @@ export interface Hardware {
   recommended_backend: Backend
 }
 
+export type RuntimeChannel = 'official' | 'enif_fork'
+
 export interface RuntimeCapabilities {
   moe_pin: boolean
 }
@@ -69,6 +71,7 @@ export interface RuntimeBinary {
   backend: Backend
   source: 'custom' | 'managed' | 'system_path'
   version: string | null
+  channel?: RuntimeChannel | null
   capabilities?: RuntimeCapabilities
 }
 
@@ -402,6 +405,7 @@ export interface AppConfig {
   extra_model_dirs: string[]
   runtime_dir: string
   custom_llama_server_path: string | null
+  runtime_channel?: RuntimeChannel
   runtime_build?: string | null
   backend_preference: Backend
   server: {

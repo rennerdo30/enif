@@ -4,17 +4,20 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
-use enif_core::{AppConfig, BackendPreference};
+use enif_core::{AppConfig, BackendPreference, RuntimeChannel};
 use enif_hw::HardwareSnapshot;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 
-const LLAMA_CPP_RELEASES_API: &str =
-    "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15";
-const LLAMA_CPP_RELEASE_BY_TAG_API: &str =
-    "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/";
+fn releases_api_url(channel: RuntimeChannel, build: Option<&str>) -> String {
+    let repo = channel.github_repo();
+    match build {
+        Some(tag) => format!("https://api.github.com/repos/{repo}/releases/tags/{tag}"),
+        None => format!("https://api.github.com/repos/{repo}/releases?per_page=15"),
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum InstallError {
@@ -58,6 +61,9 @@ pub struct RuntimeBinary {
     pub backend: BackendPreference,
     pub version: Option<String>,
     pub source: RuntimeSource,
+    /// Release channel for managed runtimes (`Official` or `EnifFork`).
+    #[serde(default)]
+    pub channel: Option<RuntimeChannel>,
     #[serde(default)]
     pub capabilities: RuntimeCapabilities,
 }
@@ -106,10 +112,13 @@ pub fn probe_capabilities(path: &Path) -> RuntimeCapabilities {
 /// Per-backend install record (`<runtime_dir>/<backend>/enif-runtime-meta.json`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct RuntimeMeta {
-    /// Active llama.cpp build (`b13171`).
+    /// Active llama.cpp build (`b13171` or `enif-b1`).
     tag: String,
     backend: BackendPreference,
     asset: String,
+    /// Release channel this active build came from.
+    #[serde(default)]
+    channel: RuntimeChannel,
     /// Build that was active before `tag`, kept for rollback.
     #[serde(default)]
     previous: Option<String>,
@@ -165,6 +174,7 @@ pub fn discover_runtime(config: &AppConfig, hw: &HardwareSnapshot) -> Option<Run
             backend: resolved,
             version: None,
             source: RuntimeSource::Custom,
+            channel: None,
         });
     }
 
@@ -194,6 +204,7 @@ pub fn discover_runtime(config: &AppConfig, hw: &HardwareSnapshot) -> Option<Run
             backend: resolved,
             version: None,
             source: RuntimeSource::SystemPath,
+            channel: None,
         });
     }
 
@@ -213,12 +224,17 @@ fn find_managed_in(runtime_dir: &Path, backend: BackendPreference) -> Option<Run
         .filter(|d| d.is_dir())
         .and_then(|d| find_binary_recursive(&d, server_binary_name(), 3))
         .or_else(|| find_binary_recursive(&dir, server_binary_name(), 3))?;
+    let (version, channel) = match meta {
+        Some(m) => (Some(m.tag), Some(m.channel)),
+        None => (None, None),
+    };
     Some(RuntimeBinary {
         capabilities: probe_capabilities(&exe),
         path: exe,
         backend,
-        version: meta.map(|m| m.tag),
+        version,
         source: RuntimeSource::Managed,
+        channel,
     })
 }
 
@@ -352,6 +368,7 @@ async fn verify_runtime(exe: &Path) -> Result<(), InstallError> {
 pub async fn install_llama_cpp<F>(
     backend: BackendPreference,
     runtime_dir: &Path,
+    channel: RuntimeChannel,
     build: Option<&str>,
     mut on_progress: F,
 ) -> Result<RuntimeBinary, InstallError>
@@ -364,11 +381,9 @@ where
         .build()?;
 
     let build = build.map(str::trim).filter(|b| !b.is_empty());
-    on_progress(0, 0, "Fetching llama.cpp releases from GitHub...");
-    let url = match build {
-        Some(tag) => format!("{LLAMA_CPP_RELEASE_BY_TAG_API}{tag}"),
-        None => LLAMA_CPP_RELEASES_API.to_string(),
-    };
+    let fetch_label = format!("Fetching {} releases from GitHub...", channel.github_repo());
+    on_progress(0, 0, &fetch_label);
+    let url = releases_api_url(channel, build);
     let resp = http
         .get(url)
         .header("Accept", "application/vnd.github+json")
@@ -521,6 +536,7 @@ where
         tag: release.tag_name.clone(),
         backend,
         asset: asset.name.clone(),
+        channel,
         previous: previous.clone(),
     };
     write_meta(&backend_dir, &meta)?;
@@ -536,6 +552,7 @@ where
         backend,
         version: Some(release.tag_name.clone()),
         source: RuntimeSource::Managed,
+        channel: Some(channel),
     })
 }
 
@@ -1002,6 +1019,7 @@ mod tests {
             tag: "b101".into(),
             backend: BackendPreference::Cuda,
             asset: "x".into(),
+            channel: RuntimeChannel::Official,
             previous: Some("b100".into()),
         };
         write_meta(&backend_dir, &meta).unwrap();
