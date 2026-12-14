@@ -843,7 +843,10 @@ pub(crate) fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-fn find_local_model<'a>(models: &'a [LocalModel], query: &str) -> Option<&'a LocalModel> {
+pub(crate) fn find_local_model<'a>(
+    models: &'a [LocalModel],
+    query: &str,
+) -> Option<&'a LocalModel> {
     let q = query.trim();
     models
         .iter()

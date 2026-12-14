@@ -8,7 +8,7 @@ mod forward;
 mod gateway;
 mod providers;
 mod translate;
-mod tuner;
+pub mod tuner;
 pub mod usage;
 mod web;
 

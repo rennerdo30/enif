@@ -1,5 +1,6 @@
 mod accounts;
 mod service;
+mod tune;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -105,6 +106,26 @@ enum Commands {
         model: Option<String>,
         #[arg(long)]
         all: bool,
+    },
+    /// Find faster load settings for a model by measuring them on the running server.
+    ///
+    /// Loads the model several times (micro-batch sizes; for MoE models also expert layers in
+    /// RAM and the expert cache), measures prompt and reply speed, and lists the results. Needs an
+    /// idle server: the run stops when other requests arrive. Examples:
+    /// `enif tune qwen3-30b`, `enif tune qwen3-30b --apply best`, `enif tune --apply 3`.
+    Tune {
+        /// Model to tune: its id or a unique part of it.
+        model: Option<String>,
+        /// Show the current or last run.
+        #[arg(long, conflicts_with_all = ["stop", "apply"])]
+        status: bool,
+        /// Stop the running run.
+        #[arg(long, conflicts_with = "apply")]
+        stop: bool,
+        /// Save a result as the model's preset: `best`, `replies`, `prompts` or a result number.
+        /// Together with a model, the result is saved when the run finishes.
+        #[arg(long, value_name = "CHOICE")]
+        apply: Option<String>,
     },
     /// Search Hugging Face Hub for GGUF model repositories.
     Search {
@@ -511,6 +532,26 @@ Shutting down Enif server..."
             );
             controller.shutdown().await;
             Ok(())
+        }
+
+        Commands::Tune {
+            model,
+            status,
+            stop,
+            apply,
+        } => {
+            let http = control_client(api_key.as_deref())?;
+            tune::run(
+                &http,
+                server_base,
+                tune::TuneArgs {
+                    model,
+                    status,
+                    stop,
+                    apply,
+                },
+            )
+            .await
         }
 
         Commands::Health => {

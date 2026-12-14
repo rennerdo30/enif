@@ -166,7 +166,14 @@ Each model has a load preset (Hardware & Runtime → Load preset studio). Beyond
 - **Default sampling** (temperature, top-p, top-k, min-p, presence and repeat penalty): the model vendor's recommended values; requests can still override them.
 - **Context warning**: warns when the context is set above a length where a model or llama.cpp build is known to slow down or lose quality. Contexts beyond the model's trained length are always flagged.
 
-**Auto-tune** (button in the preset studio, with a model selected) finds faster settings by measuring them. Enif loads the model several times. The saved preset runs first, then other micro-batch sizes. For mixture-of-experts models it also tries a few more and fewer expert layers in system RAM, and the expert cache switched on or off. Each time it measures prompt processing on a 4,096-token prompt and reply generation over 128 tokens (best of two runs, without prompt cache). The results table marks the best overall setting (the best combination of both speeds compared with the saved preset), the fastest replies and the fastest prompts, and **Apply** saves one as the model's preset. Settings that do not fit are listed as failed. A run takes about 5 to 15 minutes and needs an idle server. It stops as soon as other requests arrive, and afterwards the model is loaded or unloaded as it was before.
+**Auto-tune** (button in the preset studio, with a model selected) finds faster settings by measuring them. Enif loads the model several times. The saved preset runs first, then other micro-batch sizes. For mixture-of-experts models it also tries a few more and fewer expert layers in system RAM, and the expert cache switched on or off. Each time it measures prompt processing on a 4,096-token prompt and reply generation over 128 tokens (best of two runs, without prompt cache). The results table marks the best overall setting (the best combination of both speeds compared with the saved preset), the fastest replies and the fastest prompts, and **Apply** saves one as the model's preset. Settings that do not fit are listed as failed. A run takes about 5 to 15 minutes and needs an idle server. It stops as soon as other requests arrive, and afterwards the model is loaded or unloaded as it was before. The same is available on the command line:
+
+```bash
+enif tune qwen3-30b                # run and follow it live (Ctrl+C stops it)
+enif tune qwen3-30b --apply best   # run, then save the best overall result
+enif tune --status                 # show the current or last run
+enif tune --apply 3                # save result 3 of the last run (or replies, prompts)
+```
 
 **Variants** are extra configurations of one model file under their own name, e.g. a long-context or CPU-expert version next to the default one. Create one with the copy button on the Models page; it starts with the model's settings, appears as its own model (in `/v1/models`, routing presets and the scheduler) and has its own preset.
 

@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use enif_core::{GgufMetadata, LoadPreset, LocalModel, MoeOffloadAction, MoeOffloadMode};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
@@ -55,7 +55,7 @@ const LCG_MUL: u64 = 6_364_136_223_846_793_005;
 const LCG_INC: u64 = 1_442_695_040_888_963_407;
 const LCG_SHIFT: u32 = 33;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TunePhase {
     Running,
@@ -65,7 +65,7 @@ pub enum TunePhase {
 }
 
 /// Why a run stopped early.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TuneStop {
     Cancelled,
@@ -73,7 +73,7 @@ pub enum TuneStop {
 }
 
 /// One benchmarked configuration.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TuneTrial {
     pub preset: LoadPreset,
     pub baseline: bool,
@@ -88,7 +88,7 @@ pub struct TuneTrial {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TuneStatus {
     pub model_id: String,
     pub phase: TunePhase,
@@ -141,7 +141,7 @@ pub enum TuneError {
     AlreadyRunning,
     #[error("The server is busy; auto-tune needs it idle")]
     Busy,
-    #[error("Local model '{0}' not found")]
+    #[error("No local model matches '{0}', or several do; use the full model id")]
     ModelNotFound(String),
     #[error("No finished auto-tune result with that number")]
     NoSuchTrial,
@@ -183,14 +183,11 @@ impl Tuner {
         if server_busy(state, 0) {
             return Err(TuneError::Busy);
         }
-        let model = state
-            .models
-            .read()
-            .await
-            .iter()
-            .find(|m| m.id == model_id)
-            .cloned()
-            .ok_or_else(|| TuneError::ModelNotFound(model_id.to_string()))?;
+        let model = {
+            let models = state.models.read().await;
+            crate::gateway::find_local_model(&models, model_id).cloned()
+        }
+        .ok_or_else(|| TuneError::ModelNotFound(model_id.to_string()))?;
         let base = state.config.read().await.preset_for(&model.id);
         let is_moe = model.metadata.as_ref().is_some_and(GgufMetadata::is_moe);
         let status = TuneStatus {
