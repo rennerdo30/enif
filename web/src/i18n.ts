@@ -15,7 +15,10 @@ const en = {
   'common.loading': 'Loading…',
   'common.networkError': 'Cannot reach the Enif server. Check that it is running.',
   'common.of': 'of',
-  'common.toggleTheme': 'Switch between dark and light theme',
+  'common.theme': 'Theme: {name} (click to change)',
+  'common.theme.system': 'follow the system',
+  'common.theme.dark': 'dark',
+  'common.theme.light': 'light',
   'common.textSize': 'Text size: {size} (click to change)',
   'common.textSize.smaller': 'smaller',
   'common.textSize.default': 'default',
@@ -224,7 +227,7 @@ const en = {
   'role.operator': 'Operator',
   'role.admin': 'Admin',
   'role.viewerDesc': 'Sees models, telemetry and request logs.',
-  'role.operatorDesc': 'Viewer rights plus loading models, downloads, presets and the playground.',
+  'role.operatorDesc': 'Viewer rights plus loading models, downloads, load presets and the playground.',
   'role.adminDesc': 'Full control, including settings, runtime installs, users and API keys.',
 
   'scope.inference': 'Inference only',
@@ -427,6 +430,7 @@ const en = {
   'discover.filesSub': 'quantizations with estimated fit on this server',
   'discover.pickRepo': 'Pick a repository on the left',
   'discover.projector': 'Vision projector',
+  'discover.draft': 'MTP draft',
   'discover.parts': { one: '{count} part', other: '{count} parts' },
   'discover.download': 'Download',
 
@@ -525,6 +529,7 @@ const en = {
   'preset.speculativeHint': 'Multi-token prediction from an mtp-*.gguf draft or MTP heads in the model; runs one request at a time.',
   'preset.mtp': 'MTP',
   'preset.draftMax': 'draft tokens',
+  'preset.draftAuto': 'Automatic draft length',
   'tune.button': 'Auto-tune',
   'tune.title': 'Auto-tune {model}',
   'tune.explain':

@@ -31,6 +31,8 @@ const MAX_CONTEXT = 1_048_576
 const DEFAULT_CACHE_REUSE = 256
 /** llama.cpp's default RAM for saved prompt caches, as the starting value when set by hand. */
 const DEFAULT_PROMPT_CACHE_MIB = 8192
+/** Starting value when the MTP draft length is set by hand. */
+const DEFAULT_DRAFT_MAX = 3
 
 export function HardwareView() {
   const { snapshot } = useAppData()
@@ -358,7 +360,7 @@ function PresetStudio() {
               ]}
             />
             {preset.moe_offload === 'first_n_layers' && (
-              <NumberInput className="w-20" ariaLabel={t('preset.firstN')} value={preset.moe_cpu_layers ?? 0} min={0} max={maxLayers} onChange={(v) => set('moe_cpu_layers', v)} />
+              <NumberInput className="w-20" ariaLabel={t('preset.firstN')} value={preset.moe_cpu_layers ?? 1} min={1} max={maxLayers} onChange={(v) => set('moe_cpu_layers', v)} />
             )}
           </Row>
         </div>
@@ -418,8 +420,14 @@ function PresetStudio() {
             />
             {preset.speculative === 'mtp' && (
               <>
-                <span className="text-xs text-text-3">{t('preset.draftMax')}</span>
-                <NumberInput className="w-16" ariaLabel={t('preset.draftMax')} value={preset.spec_draft_max ?? 3} min={1} max={16} onChange={(v) => set('spec_draft_max', v)} />
+                <Toggle
+                  checked={preset.spec_draft_max == null}
+                  onChange={(auto) => set('spec_draft_max', auto ? null : DEFAULT_DRAFT_MAX)}
+                  label={t('preset.draftAuto')}
+                />
+                {preset.spec_draft_max != null && (
+                  <NumberInput className="w-16" ariaLabel={t('preset.draftMax')} value={preset.spec_draft_max} min={1} max={16} onChange={(v) => set('spec_draft_max', v)} />
+                )}
               </>
             )}
           </Row>

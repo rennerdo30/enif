@@ -160,7 +160,7 @@ function Library() {
                         </span>
                         {slot && <Badge tone="green">{t('models.inMemory')}</Badge>}
                         {moe && <Badge tone="violet">{t('models.moe', { experts: meta?.expert_count ?? 0, active: meta?.expert_used_count ?? 0 })}</Badge>}
-                        {meta?.supports_vision && <Badge tone="accent">{t('models.vision')}</Badge>}
+                        {(meta?.supports_vision || m.mmproj_path != null) && <Badge tone="accent">{t('models.vision')}</Badge>}
                         {meta?.is_embedding_model && <Badge>{t('models.embedding')}</Badge>}
                         {m.variant_of && (
                           <Badge title={m.variant_of}>{t('models.variantOf', { model: m.variant_of.split('/').pop() ?? m.variant_of })}</Badge>
@@ -259,12 +259,19 @@ function ImportForm({ onDone }: { onDone: () => void }) {
   )
 }
 
-function quickFit(bytes: number, vram: number, ram: number): FitLevel {
-  // Weights plus ~15% for KV cache and compute buffers at default settings.
-  const need = bytes * 1.15
+/** KV cache and compute buffers at default settings, on top of the weights. */
+const QUICK_FIT_OVERHEAD = 1.15
+/** Names of mixture-of-experts models (active-parameter suffix like A3B, or known families). */
+const MOE_NAME = /-a\d+(\.\d+)?b\b|moe|mixtral|gpt-oss|qwen3-?next|deepseek-(v3|r1)/i
+/** Speculative-decoding draft files (`mtp-*.gguf` and similar), mirroring the server's rule. */
+const MTP_FILE = /(^|[/_-])mtp([_-]|\.gguf$)/i
+
+function quickFit(name: string, bytes: number, vram: number, ram: number): FitLevel {
+  const need = bytes * QUICK_FIT_OVERHEAD
   if (vram > 0 && need <= vram) return 'full_gpu'
   if (need <= vram + ram) return 'partial_offload'
-  return 'nvme_streaming'
+  // Only MoE models can stream experts from disk; a dense model this large does not run.
+  return MOE_NAME.test(name) ? 'nvme_streaming' : 'too_large'
 }
 
 function Discover({ onStarted }: { onStarted: () => void }) {
@@ -353,19 +360,21 @@ function Discover({ onStarted }: { onStarted: () => void }) {
         {files.data && !files.isFetching && (
           <ul>
             {files.data.files
-              .filter((f) => !f.is_auxiliary)
+              // Vision projectors and MTP drafts are useful downloads; imatrix and vocab files are not.
+              .filter((f) => !f.is_auxiliary || f.is_mmproj || MTP_FILE.test(f.display_name))
               .map((f) => (
                 <li key={f.display_name} className="flex items-center gap-3 border-b border-line-soft px-[1.125rem] py-2.5 last:border-0">
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
                       <span className="truncate font-medium">{f.display_name}</span>
                       {f.is_mmproj && <Badge tone="accent">{t('discover.projector')}</Badge>}
+                      {!f.is_mmproj && f.is_auxiliary && <Badge tone="accent">{t('discover.draft')}</Badge>}
                       {f.parts.length > 1 && <Badge>{t('discover.parts', { count: f.parts.length })}</Badge>}
                     </div>
                     <div className="font-mono text-xs text-text-3">{f.quant ?? '–'}</div>
                   </div>
                   <span className="tabular text-xs text-text-2">{formatBytes(f.total_bytes, 1)}</span>
-                  {!f.is_mmproj && <FitBadge fit={quickFit(f.total_bytes, vram, hw.ram_total_bytes)} />}
+                  {!f.is_auxiliary && <FitBadge fit={quickFit(`${repo ?? ''}/${f.display_name}`, f.total_bytes, vram, hw.ram_total_bytes)} />}
                   <Button size="sm" icon={<DownloadIcon className="size-3.5" />} onClick={() => download(f)}>
                     {t('discover.download')}
                   </Button>

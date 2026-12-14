@@ -137,7 +137,7 @@ export function SettingsView() {
           <Field label={t('settings.idleUnload')}>
             <Select
               ariaLabel={t('settings.idleUnload')}
-              value={String(IDLE_OPTIONS.includes(srv.idle_ttl_secs) ? srv.idle_ttl_secs : srv.idle_ttl_secs)}
+              value={String(srv.idle_ttl_secs)}
               onChange={(v) => update((c) => void (c.server.idle_ttl_secs = Number(v)))}
               options={[...new Set([...IDLE_OPTIONS, srv.idle_ttl_secs])].map((s) => ({
                 value: String(s),

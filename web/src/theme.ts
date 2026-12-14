@@ -66,6 +66,20 @@ export function useTextSize(): TextSize {
   )
 }
 
+/** Order of the theme button: back to following the system after the two fixed themes. */
+export const THEME_CHOICES: ThemeChoice[] = ['system', 'dark', 'light']
+
+/** The theme the user picked, including "follow the system". */
+export function useThemeChoice(): ThemeChoice {
+  return useSyncExternalStore(
+    (cb) => {
+      listeners.add(cb)
+      return () => listeners.delete(cb)
+    },
+    stored,
+  )
+}
+
 export function useTheme(): 'dark' | 'light' {
   return useSyncExternalStore(
     (cb) => {

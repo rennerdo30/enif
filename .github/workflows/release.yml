@@ -1,8 +1,9 @@
 name: release
 
-# A version tag (vX.Y.Z or vX.Y.Z-beta.N) builds and tests Windows, macOS, and
-# Linux packages, writes SHA256SUMS.txt, and attaches them to a GitHub release
-# draft. Tags with "-" become prereleases.
+# A version tag (vX.Y.Z or vX.Y.Z-beta.N) builds Windows, macOS, and Linux
+# packages (the installers get a lifecycle test; unit tests and lints run in
+# ci.yml on every push), writes SHA256SUMS.txt, and attaches them to a GitHub
+# release draft. Tags with "-" become prereleases.
 on:
   push:
     tags: ['v*']

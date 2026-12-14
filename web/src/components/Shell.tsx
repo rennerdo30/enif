@@ -7,6 +7,7 @@ import {
   KeyRound,
   Layers,
   LogOut,
+  Monitor,
   Moon,
   ALargeSmall,
   Network,
@@ -20,7 +21,7 @@ import { api } from '../api'
 import { formatBytes, t } from '../i18n'
 import { navigate, routeOf, usePath, type Route } from '../router'
 import { AUTH_KEY, STATE_KEY, queryClient, run, useAppData, useCan } from '../state'
-import { TEXT_SIZES, setTextSize, setTheme, useTextSize, useTheme } from '../theme'
+import { TEXT_SIZES, THEME_CHOICES, setTextSize, setTheme, useTextSize, useThemeChoice } from '../theme'
 import { AccessView } from '../views/Access'
 import { ClusterView } from '../views/Cluster'
 import { StatsView } from '../views/Stats'
@@ -223,7 +224,7 @@ function UserFooter({ username, role, local }: { username: string; role: string 
 
 function TopBar() {
   const { snapshot } = useAppData()
-  const theme = useTheme()
+  const themeChoice = useThemeChoice()
   const textSize = useTextSize()
   const hw = snapshot.hardware
   const discrete = hw.gpus.filter((g) => !g.is_integrated)
@@ -254,12 +255,12 @@ function TopBar() {
         <ALargeSmall className="size-4" />
       </button>
       <button
-        aria-label={t('common.toggleTheme')}
-        title={t('common.toggleTheme')}
-        onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
+        aria-label={t('common.theme', { name: t(`common.theme.${themeChoice}`) })}
+        title={t('common.theme', { name: t(`common.theme.${themeChoice}`) })}
+        onClick={() => setTheme(THEME_CHOICES[(THEME_CHOICES.indexOf(themeChoice) + 1) % THEME_CHOICES.length])}
         className="rounded-md p-1.5 text-text-3 hover:bg-hover hover:text-text"
       >
-        {theme === 'dark' ? <Sun className="size-4" /> : <Moon className="size-4" />}
+        {themeChoice === 'system' ? <Monitor className="size-4" /> : themeChoice === 'dark' ? <Moon className="size-4" /> : <Sun className="size-4" />}
       </button>
     </header>
   )
