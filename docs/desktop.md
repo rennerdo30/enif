@@ -1,0 +1,176 @@
+# Desktop app
+
+The desktop app (`enif-gui`) runs Enif on the PC you are sitting at: it starts the local OpenAI-compatible server, loads models onto your GPU, and shows what is happening. This page covers what the app is for, its views, how it relates to `enif serve` and the web UI, where it keeps its files, and how it updates.
+
+## What it is for
+
+The desktop app is meant for local use on one machine. It covers the everyday tasks of hosting models for yourself:
+
+- start and stop the local API server,
+- find, download and load GGUF models,
+- install the llama.cpp runtime and tune load presets,
+- watch GPU memory, throughput and live requests,
+- send a quick test prompt.
+
+Server management features live in the [web UI](web-ui.md) only: usage statistics, cluster mode, external providers, routing presets, the full settings page, and users and API keys. The desktop app runs the same server, so you can open those pages in a browser while the app is running (see [Using the web UI next to the app](#using-the-web-ui-next-to-the-app)).
+
+For a machine that should serve models around the clock, or a headless GPU server, use `enif serve` instead; see [Installation](installation.md) and [Operations](operations.md).
+
+## Starting the app
+
+| Platform | How to start |
+|---|---|
+| Windows (setup) | **Enif** in the Start menu. The setup installs to `%LOCALAPPDATA%\Programs\enif` without admin rights. |
+| Windows (portable zip) | Run `enif-gui.exe` from the unpacked folder. |
+| macOS, Linux | Run `enif-gui` from the unpacked `.tar.gz` archive. On Linux, `install.sh --gui` also installs it. |
+
+`enif-gui --version` prints the version and exits.
+
+When the app starts it:
+
+1. reads the configuration and scans your model folders and hardware,
+2. starts the local server on the configured address (by default `http://127.0.0.1:1234/v1`) unless `server.auto_start_server` is `false` in `config.toml`,
+3. checks for updates in the background a few seconds later (see [Updating](#updating)).
+
+If no llama.cpp runtime is installed yet, a banner at the top of every page except Hardware & Runtime says *"Install the inference runtime to start serving"* and names the GPU it detected and the recommended backend. **Install *BACKEND* runtime** downloads the official prebuilt `llama-server` for your OS and GPU; **Choose backend** opens Hardware & Runtime. If you click **Load** on a model before a runtime exists, the app installs the recommended runtime first and then loads the model automatically.
+
+## Window layout
+
+**Title bar.** The Enif emblem, a status capsule with **Serving**, **Stopped** or **Error**, the configured `host:port`, and a **Start server** / **Stop** button. On the right: live **VRAM** and **RAM** meters and the theme toggle. On Windows the app draws its own Windows 11 style title bar with the usual minimize, maximize (including Snap Layouts) and close buttons; on macOS and Linux it uses the system's window decorations.
+
+**Navigation rail.** **Hosting**: Local Server, Models, Hardware & Runtime. **Utility**: Playground. Small badges show the number of ready models, active downloads (or the library size), and a **!** on Hardware & Runtime while no runtime is installed. Below 1180 px window width the rail collapses to icons.
+
+The rail footer shows the runtime (backend and build, or *not installed*), your main GPU, the app version and a **Check updates** link.
+
+**Toasts** in the bottom-right corner report results such as *"Loaded 'qwen3-30b-a3b' into VRAM"* or errors, and disappear after a few seconds.
+
+**Theme.** The app starts in your system's light or dark theme. The sun or moon button switches for the current session; the choice is not saved.
+
+## Views
+
+### Local Server
+
+The home view.
+
+- **Key numbers**: **GPU memory** in use, **Models loaded** out of the slot limit, **Throughput** (average tokens per second of recent requests), **First token** (median latency in ms) and **Queue** (waiting requests and the oldest wait).
+- **Models in memory**: a bar of planned VRAM per loaded model, then one row per model with its state (**Ready**, **Loading**, **Unloading**, **Finishing**, **Error**), chips for GPU layers, KV cache type, direct I/O and MTP limits (*MTP off*, *MTP ≤2*; see [Load presets](presets.md#speculative-decoding-mtp)), and buttons to unload it or edit its load preset. **Unload all** clears everything. A model picker at the bottom loads another model (**Load**, or **Install & load** while no runtime exists).
+- **Connect**: the `/v1` endpoint with **Copy** (or **Start server** when it is stopped), two plain-language facts about access (*"Only this computer can connect"* or *"Reachable from your network"*, and whether an API key is required), and a client snippet for **curl**, **Python** or **TypeScript** with a copy button.
+- **Live requests**: the latest `/v1` requests with time, status, endpoint, model, speed and tokens. Filter by model or endpoint, **Clear** the list, and select a request to see prefill and decode speed and previews of the prompt and response.
+
+#### Server settings
+
+**Server settings** in the Connect panel opens the network settings:
+
+| Setting | Effect |
+|---|---|
+| **This computer** / **Network** | Listen on `127.0.0.1` (only this PC) or `0.0.0.0` (other machines on your network can connect) |
+| **Port** | 1024 to 65535; default 1234 |
+| **Load models on request** | A request that names a local model loads it automatically |
+| **Allow browser apps (CORS)** | Lets browser-based clients from any origin call `/v1` |
+| **Unload idle models after** | **Never**, **5 min**, **30 min** or **1 h** |
+| **API key** | The shared API key for `/v1`; leave empty for open access. The eye button shows or hides it. |
+
+The toggles, the idle timeout and the API key are saved and take effect right away. Address and port changes apply when you click **Save and restart server**, which restarts the server; running requests are cut off. Before you choose **Network**, read [Security](security.md): anyone who can reach the port can use `/v1` unless a key is required.
+
+The *"API key required"* fact in the Connect panel only reflects this shared key. Named API keys created in the web UI also protect `/v1` (see [Security](security.md)), even when the panel says *"No API key required"*.
+
+### Models
+
+- **Rescan** re-reads all model folders. **Add folder** picks an existing folder of `.gguf` files and adds it to the additional model folders. **Import GGUF** picks a single file and adds it to the library where it is (the file is not copied).
+- **Library**: installed models with name, size on disk and GPU fit (**Fits on GPU**, **Partial offload**, **NVMe stream**, **Too large**), badges for MoE layouts, embedding and vision models and models in memory, and **Load** / **Unload**.
+- **Discover**: search the Hugging Face Hub by model family or paste an exact `org/repo`; **Popular** chips start common searches. Pick a repository to compare its quantizations with their GPU fit, then **Download**. Gated repositories need a Hugging Face token (`hf_token` in `config.toml`, or the web UI's Settings).
+- **Downloads**: the download queue with speed, progress, SHA-256 verification, **Pause**, **Resume**, **Cancel** and **Clear finished**. Finished models appear in the library on their own.
+
+See [Models](models.md) for folders, multi-part files and vision projectors.
+
+### Hardware & Runtime
+
+- One card per GPU (integrated, discrete or unified memory) and one for the CPU, with live memory use.
+- **Inference runtime**: the **Accelerator backend** (**Auto**, **CUDA**, **Vulkan**, **ROCm**, **Metal**, **CPU**), the active binary, **Install** or **Update *BACKEND* runtime**, and **Use custom binary…** to point Enif at your own `llama-server`. Installs honour a pinned build (`runtime_build` in `config.toml`, set with `enif runtime install --build` or in the web UI).
+- **Load preset studio**: pick **Global default preset** or a model under **Applies to**, adjust GPU offload, context length, flash attention, batch sizes, memory options, MoE offload and expert cache, KV cache types, CPU threads, RoPE scaling, multi-GPU split, parallel slots and direct I/O, then **Save preset**. A **VRAM budget** chart shows how weights, KV cache and compute buffers fit your GPU. [Load presets](presets.md) explains each setting.
+
+Some preset settings exist only in the web UI's preset studio: speculative decoding (MTP), prompt cache options, default sampling, the context warning, extra arguments, and auto-tune. Runtime pinning and rollback are in the web UI and the CLI.
+
+### Playground
+
+A quick check that a model answers: choose the **Target model**, set **Temperature**, **Max tokens** and an optional **System prompt**, type a prompt and press Enter. The reply streams in, and **Last run** shows first-token latency and tokens per second. Requests go through the same `/v1/chat/completions` endpoint your clients use, so the server must be running.
+
+The Playground sends the shared API key from Server settings when one is set. If `/v1` is protected only by named API keys, its requests are rejected; use the web UI's [Playground](web-ui.md#playground) instead, which uses your sign-in.
+
+## Using the web UI next to the app
+
+The desktop app runs the full Enif server, including the web UI (unless `web.enabled = false`). While the app is running, open `http://127.0.0.1:1234/` (or your configured port) in a browser to use Statistics, Cluster, Providers, Routing, Settings and Users & API keys.
+
+Until the first account exists, a browser on the same PC has full admin access without signing in. If you switch the server to **Network**, other machines can reach the web UI too, but they cannot manage anything until you create an admin account. See [Web UI](web-ui.md#signing-in-and-first-run-setup).
+
+> **Restart the app after changing settings in the web UI.** The desktop window reads the configuration once at startup and saves its own copy whenever you change a setting in the window. If you change settings in the web UI (for example add a provider, a routing preset or a cluster node, or apply an auto-tune result) while the app is open, restart the app before you change anything in the window, or the older copy in the window can overwrite those changes.
+
+## How the app relates to `enif serve`
+
+The desktop app and `enif serve` are two front ends for the same server code. Both:
+
+- read and write the same configuration file and data directory (see [Where settings and data live](#where-settings-and-data-live)),
+- use the same accounts and API keys,
+- listen on the configured address, `127.0.0.1:1234` by default.
+
+Because they share the port, run only one of them at a time with the same configuration. If `enif serve` (for example as a service) already holds the port, the desktop app's status shows **Error** with a message such as *"Failed to bind 127.0.0.1:1234"*. Either stop the other instance, or give one of them a different port (`enif serve --port 1235`, or **Server settings → Port** in the app).
+
+The `enif` CLI works against whichever one is running: `enif ps`, `enif load`, `enif unload` and `enif tune` talk to the server on the configured address. See [CLI](cli.md).
+
+## Minimizing, closing and running in the background
+
+- **Minimize** sends the window to the taskbar or dock. The server and loaded models keep running.
+- **Close** quits Enif: the server stops and the model processes it started are shut down. On Windows and Linux, model processes are also tied to the app's process, so they end even if the app crashes or is killed.
+- The app has no tray icon and no "run at login" option.
+
+If you want models available without the window open, run the headless server instead. On Linux, `enif service install` sets up a systemd service; on macOS it adds a launchd agent that starts Enif when you log in. See [Operations](operations.md).
+
+## Where settings and data live
+
+Settings are stored in `config.toml`; everything else is in the data directory. Both are per user:
+
+| Platform | Configuration file | Data directory |
+|---|---|---|
+| Windows | `%APPDATA%\rennerdo30\enif\config\config.toml` | `%LOCALAPPDATA%\rennerdo30\enif\data\` |
+| macOS | `~/Library/Application Support/dev.rennerdo30.enif/config.toml` | `~/Library/Application Support/dev.rennerdo30.enif/` |
+| Linux | `~/.config/enif/config.toml` (or `$XDG_CONFIG_HOME/enif/`) | `~/.local/share/enif/` (or `$XDG_DATA_HOME/enif/`) |
+
+If the `ENIF_HOME` environment variable is set, both the configuration file and the data live in that one directory instead.
+
+The data directory holds:
+
+| Path | Contents |
+|---|---|
+| `models/` | Default models folder (downloads go here) |
+| `runtime/` | Managed llama.cpp builds |
+| `auth.json` | Accounts, sessions and API keys |
+| `local-admin.token` | Token the `enif` CLI uses for admin commands on the same machine |
+| `usage/` | Usage statistics, one file per day |
+| `vram-learned.json` | GPU memory measured on earlier loads, used for planning |
+| `update-check` | Time of the last update check |
+
+The models and runtime folders can be moved in `config.toml` (`models_dir`, `extra_model_dirs`, `runtime_dir`); see [Configuration](configuration.md). Uninstalling Enif on Windows removes the program files only; your models, settings and accounts stay.
+
+## Logs
+
+The desktop app writes its log to the console only (no log file). On macOS and Linux, start `enif-gui` from a terminal to see it; set `RUST_LOG` to change the detail, for example `RUST_LOG=enif=debug enif-gui`. The default is `enif=info,warn`. For file logs, use `enif serve`, which writes daily log files to `<data directory>/logs`.
+
+## Updating
+
+The app checks GitHub Releases for a newer version once a day, a few seconds after it starts. **Check updates** in the rail footer checks immediately and reports the result, for example *"Enif 0.1.0 is up to date (stable channel)"*.
+
+When an update is found, a banner says *"Enif *version* is available"*:
+
+- **Installed Windows copies** (from the setup) offer **Install & restart**. The app downloads the new setup and `SHA256SUMS.txt`, refuses to continue unless the checksum matches, then runs the setup silently. The setup waits up to 30 seconds for Enif to close, replaces the program files and starts Enif again. Settings, models and accounts are not touched.
+- **Portable Windows copies, macOS and Linux** offer **Open release**, which opens the release page so you can download the new archive yourself. On Linux installs made with `install.sh`, run `install.sh update` instead.
+
+The dismiss button hides the banner until the next check.
+
+**Channels.** A beta build (for example `0.1.0-beta.4`) follows the beta channel and is offered the newest release, beta or stable. A stable build only sees stable releases. Two environment variables change this:
+
+| Variable | Effect |
+|---|---|
+| `ENIF_UPDATE_CHANNEL=stable` or `beta` | Follow that channel regardless of the installed version |
+| `ENIF_NO_UPDATE` (any value) | Turn update checks off; **Check updates** then says updates are disabled |
+
+The updater only contacts fixed GitHub URLs of the Enif repository and only downloads over HTTPS.

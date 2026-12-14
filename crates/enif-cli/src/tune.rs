@@ -347,6 +347,7 @@ mod tests {
             decode_tps: tg,
             prompt_tokens: None,
             error: None,
+            host_expert_mib: None,
         }
     }
 

@@ -42,6 +42,11 @@ const WORDS_PER_TEN_TOKENS: u32 = 10;
 /// Share (in percent) of the free context the prompt may use, in case a tokenizer splits the
 /// words into more tokens.
 const PROMPT_CONTEXT_PERCENT: u32 = 60;
+/// Expert cache tried when the best setting had none: this share (percent) of the experts in RAM.
+const TRY_CACHE_PERCENT: u64 = 10;
+/// Smallest expert cache worth trying, MiB.
+const MIN_TRY_CACHE_MIB: u64 = 512;
+const BYTES_PER_MIB: u64 = 1024 * 1024;
 /// Longest error text kept per trial.
 const MAX_ERROR_CHARS: usize = 300;
 const PROMPT_WORDS: [&str; 32] = [
@@ -86,6 +91,9 @@ pub struct TuneTrial {
     pub decode_tps: Option<f64>,
     pub prompt_tokens: Option<u64>,
     pub error: Option<String>,
+    /// Expert weights this trial kept in system RAM, MiB (sizes the expert cache to try).
+    #[serde(default)]
+    pub host_expert_mib: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -154,6 +162,7 @@ struct Measured {
     prefill_tps: f64,
     decode_tps: f64,
     prompt_tokens: Option<u64>,
+    host_expert_mib: Option<u64>,
 }
 
 enum TrialOutcome {
@@ -338,19 +347,14 @@ async fn run(job: &Arc<Job>, state: &ServerState, model: &LocalModel, base: Load
         }
 
         // Stage 3: expert cache on or off, for the best setting with experts in RAM.
-        match best_trial(job) {
-            Some(best) if best.moe_action.is_some_and(MoeOffloadAction::is_offloading) => {
-                let mut preset = pin_moe_plan(&best.preset, best.moe_action);
-                preset.moe_cache_mib = match best.moe_cache_mib {
-                    Some(mib) if mib > 0 => Some(0),
-                    _ => None,
-                };
+        match best_trial(job).and_then(|best| cache_variant(&best)) {
+            Some(preset) => {
                 if let Some(Some(stop)) = trial(job, state, model, preset, false).await {
                     break 'search Some(stop);
                 }
             }
-            _ if is_moe => job.update(|s| s.planned = s.planned.saturating_sub(1)),
-            _ => {}
+            None if is_moe => job.update(|s| s.planned = s.planned.saturating_sub(1)),
+            None => {}
         }
         None
     };
@@ -387,6 +391,25 @@ fn pin_moe_plan(preset: &LoadPreset, action: Option<MoeOffloadAction>) -> LoadPr
         _ => {}
     }
     out
+}
+
+/// The best trial's settings with the expert cache switched: off when it used one, otherwise a
+/// cache of a tenth of the experts in RAM. `None` when the trial kept no experts in RAM.
+fn cache_variant(best: &TuneTrial) -> Option<LoadPreset> {
+    if !best.moe_action.is_some_and(MoeOffloadAction::is_offloading) {
+        return None;
+    }
+    let cache = match best.moe_cache_mib {
+        Some(mib) if mib > 0 => 0,
+        _ => {
+            let host = best.host_expert_mib?;
+            let mib = (host * TRY_CACHE_PERCENT / 100).max(MIN_TRY_CACHE_MIB);
+            u32::try_from(mib).unwrap_or(u32::MAX)
+        }
+    };
+    let mut preset = pin_moe_plan(&best.preset, best.moe_action);
+    preset.moe_cache_mib = Some(cache);
+    Some(preset)
 }
 
 /// The best balanced trial so far.
@@ -449,6 +472,7 @@ async fn trial(
             decode_tps: None,
             prompt_tokens: None,
             error: None,
+            host_expert_mib: None,
         });
         s.planned = s.planned.max(s.trials.len());
         s.trials.len() - 1
@@ -471,6 +495,7 @@ async fn trial(
                     t.prefill_tps = Some(m.prefill_tps);
                     t.decode_tps = Some(m.decode_tps);
                     t.prompt_tokens = m.prompt_tokens;
+                    t.host_expert_mib = m.host_expert_mib;
                 }
                 rank(s);
             });
@@ -580,6 +605,11 @@ async fn measure(
         prefill_tps: best_pp,
         decode_tps: best_tg,
         prompt_tokens: measured_tokens,
+        host_expert_mib: slot
+            .moe_plan
+            .as_ref()
+            .filter(|p| p.action.is_offloading())
+            .map(|p| p.host_expert_bytes / BYTES_PER_MIB),
     })
 }
 
@@ -659,6 +689,7 @@ mod tests {
             decode_tps: tg,
             prompt_tokens: None,
             error: None,
+            host_expert_mib: None,
         }
     }
 
@@ -734,5 +765,34 @@ mod tests {
         );
         assert_eq!(p.moe_offload, MoeOffloadMode::FirstNLayers);
         assert_eq!(p.moe_cpu_layers, Some(7));
+    }
+
+    #[test]
+    fn cache_step_tries_a_real_cache_or_turns_it_off() {
+        let mut best = trial_with(Some(100.0), Some(10.0), true);
+        assert!(
+            cache_variant(&best).is_none(),
+            "nothing in RAM, nothing to cache"
+        );
+
+        best.moe_action = Some(MoeOffloadAction::FirstNLayers(12));
+        best.moe_cache_mib = Some(0);
+        best.host_expert_mib = Some(20_000);
+        let on = cache_variant(&best).expect("cache variant");
+        assert_eq!(
+            on.moe_cache_mib,
+            Some(2_000),
+            "a tenth of the experts in RAM"
+        );
+        assert_eq!(on.moe_cpu_layers, Some(12), "placement pinned");
+
+        best.host_expert_mib = Some(1_000);
+        assert_eq!(
+            cache_variant(&best).and_then(|p| p.moe_cache_mib),
+            Some(512)
+        );
+
+        best.moe_cache_mib = Some(4_096);
+        assert_eq!(cache_variant(&best).and_then(|p| p.moe_cache_mib), Some(0));
     }
 }

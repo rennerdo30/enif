@@ -1,0 +1,325 @@
+# Model library
+
+Enif serves GGUF models, the file format llama.cpp uses. This page explains where Enif looks for model files, how it turns files into models with ids, how to download models from Hugging Face or import files you already have, what Enif reads from each file, and how vision projectors, MTP drafts, variants and embedding models work.
+
+## Model folders
+
+Enif scans one main models folder and any number of additional folders.
+
+| Setting | `config.toml` | Default |
+|---|---|---|
+| Models folder | `models_dir` | `models` in the data directory |
+| Additional model folders | `extra_model_dirs` | none |
+
+The data directory is `ENIF_HOME` when that environment variable is set (system installs and the Docker image use `/var/lib/enif`), otherwise the per-user data folder of your OS:
+
+| OS | Default models folder |
+|---|---|
+| Linux | `~/.local/share/enif/models` |
+| Windows | `%LOCALAPPDATA%\rennerdo30\enif\data\models` |
+| macOS | `~/Library/Application Support/dev.rennerdo30.enif/models` |
+
+Change the folders in the web UI under **Settings → Storage** (*Models folder*, *Additional model folders*, separated by commas) or in `config.toml`:
+
+```toml
+models_dir = "/srv/enif/models"
+extra_model_dirs = ["/mnt/nvme/gguf", "/mnt/archive/gguf"]
+```
+
+The desktop app has **Add folder** on its Models page. Downloads always go into the main models folder. Additional folders are useful for an existing collection of GGUF files that other tools also use; Enif only reads them.
+
+Enif scans the folders at startup and again when:
+
+- you click **Rescan** (web UI, desktop app) or call `POST /api/models/rescan`,
+- a download finishes,
+- the folder settings change, a model is imported, or a variant is added or removed,
+- `enif pull` finishes on the same machine as a running server (it asks the server to rescan).
+
+## How files become models
+
+Enif walks every model folder recursively, up to six folders deep, following symbolic links, and collects files ending in `.gguf` (any case).
+
+### Auxiliary files are not models
+
+These files are skipped as models and used as helpers instead:
+
+| File name contains or matches | Used as |
+|---|---|
+| `mmproj` | [Vision projector](#vision-projectors-mmproj) |
+| `mtp` patterns (see below) | [MTP draft](#mtp-draft-models) |
+| `imatrix` | ignored (importance matrix for quantizing) |
+| starts with `vocab-` / `vocab_`, ends with `-vocab` / `_vocab` | ignored (vocabulary-only file) |
+
+### Split (sharded) files
+
+Large models are often published as several shards named `<name>-00001-of-00003.gguf`, `<name>-00002-of-00003.gguf` and so on. Enif groups shards in the same folder with the same base name into one model. The suffix must be exactly `-NNNNN-of-NNNNN` with five digits each. The model's size is the sum of all shards, and llama.cpp is started with the first shard (it finds the rest itself).
+
+Enif reads metadata from the first shard only. Because that shard's tensor table lists only its own part of the model, memory planning for sharded models is less exact than for single files (see [How the estimate works](presets.md#how-the-estimate-works)).
+
+### Model ids
+
+The **model id** is the name clients put in the `model` field of API requests, and the key for the model's preset.
+
+- If the file is at least two folders below a model folder, the id is `<first folder>/<second folder>/<base name>`.
+- Otherwise the id is the base name.
+
+The base name is the file name without `.gguf` and without the shard suffix. Hugging Face downloads land in `<models folder>/<org>/<repo>/`, so they get ids like `bartowski/Qwen2.5-Coder-14B-Instruct-GGUF/Qwen2.5-Coder-14B-Instruct-Q4_K_M`.
+
+| File (below a models folder) | Model id |
+|---|---|
+| `Mistral-7B-Instruct-Q4_K_M.gguf` | `Mistral-7B-Instruct-Q4_K_M` |
+| `imported/Mistral-7B-Instruct-Q4_K_M.gguf` | `Mistral-7B-Instruct-Q4_K_M` |
+| `unsloth/Qwen3-30B-A3B-GGUF/Qwen3-30B-A3B-Q4_K_M.gguf` | `unsloth/Qwen3-30B-A3B-GGUF/Qwen3-30B-A3B-Q4_K_M` |
+| `unsloth/Qwen3-30B-A3B-GGUF/UD-Q8_K_XL/Qwen3-30B-A3B-UD-Q8_K_XL-00001-of-00002.gguf` | `unsloth/Qwen3-30B-A3B-GGUF/Qwen3-30B-A3B-UD-Q8_K_XL` |
+
+Clients do not have to type the full id. Enif matches a requested name in this order: exact id, id ignoring case, display name ignoring case, and finally a part of the id, but only when exactly one model contains it. Keep base names unique across your folders: two files with the same base name directly in two different model folders get the same id.
+
+Moving or renaming a file changes its id, and the per-model preset stored under the old id no longer applies.
+
+### Display names
+
+The display name is the model's `general.name` from the GGUF header, or the base name when the header has none. Different quantizations of one model often share the same `general.name`, so several library rows can show the same name; the id below it is always unique.
+
+### Quantization labels
+
+The quantization label (`Q4_K_M`, `IQ4_XS`, `BF16`, ...) comes from the header's `general.file_type` first. Only when the header has none does Enif take it from the file name (for example `Q4_K_XL`, `Q6_K_L`). Files from quantizers with their own naming schemes can therefore show the base llama.cpp type in the library even if the file name says something else.
+
+## What Enif reads from a GGUF file
+
+Enif parses the header of every model (GGUF versions 2 and 3) without loading the weights:
+
+| Information | Source | Used for |
+|---|---|---|
+| Architecture | `general.architecture` | Library column, embedding and vision detection |
+| Name | `general.name` | Display name |
+| Quantization | `general.file_type`, else file name | Library column |
+| Parameter count | `general.parameter_count`, else the sum of the tensor table (single files), else an estimate from the layer sizes | Library column |
+| Layers, embedding size, attention heads, KV heads, key/value length | `<arch>.block_count`, `.embedding_length`, `.attention.*` | KV cache estimate, layer limits in the studio |
+| Trained context length | `<arch>.context_length` | Warning when the preset's context is longer |
+| Sliding window, hybrid layout, MLA rank | `.attention.sliding_window(_pattern)`, `.full_attention_interval`, `.attention.kv_lora_rank` | KV cache estimate, automatic cache checkpoints |
+| Experts (total and active per token), expert feed-forward size, leading dense layers | `.expert_count`, `.expert_used_count`, `.expert_feed_forward_length`, `.leading_dense_block_count` | MoE badge and [MoE plan](moe.md) |
+| MTP heads | `.nextn_predict_layers` | [Speculative decoding](presets.md#speculative-decoding-mtp) without a draft file |
+| Tensor table | names, types and shapes of every tensor | Exact weight and per-layer expert sizes |
+| Chat template present | `tokenizer.chat_template` | Model metadata (`has_chat_template`) |
+
+The **Models** page in the web UI shows, per model: display name and id, badges for *In memory*, *MoE* with experts × active experts (for example *MoE 128×8*), *Vision*, *Embedding* and *variant of ...*, then architecture, parameter count, quantization, size on disk and the [fit estimate](presets.md#fit-levels) for the model's preset.
+
+`enif ls` prints the same from the command line:
+
+```bash
+enif ls
+enif ls --dir /mnt/usb/gguf    # also scan another folder for this listing
+```
+
+```text
+MODEL ID                                     QUANT      PARAMS   SIZE       VRAM FIT
+--------------------------------------------------------------------------------------------
+unsloth/Qwen3-30B-A3B-GGUF/Qwen3-30B-A3B-Q…  Q4_K_M     31B      17.28 GiB  Partial Offload
+Mistral-7B-Instruct-Q4_K_M                   Q4_K_M     7.2B     4.07 GiB   Full GPU
+```
+
+`enif ls` reads the local `config.toml`, so run it on the server (as the service user with its `ENIF_HOME` for a system install).
+
+## Downloading from Hugging Face
+
+### Search
+
+**Web UI:** **Models → Discover** (Operator role). Search by name; results are GGUF repositories sorted by downloads, with a *Gated* badge for repositories that need an access grant. Typing an exact `org/repo` looks that repository up directly. Pick a repository to see its files: one row per quantization (shards grouped), with size, quantization and a quick fit estimate.
+
+**CLI:**
+
+```bash
+enif search "Qwen3 Coder"             # 12 results by default
+enif search "gemma 3" --limit 30      # up to 50
+```
+
+### Download
+
+Click **Download** on a file row. The **Downloads** tab shows progress, speed and status (*Queued*, *Downloading*, *Verifying*, *Completed*, *Paused*, *Cancelled*, *Failed*) and lets you pause, resume and cancel. When a download finishes, Enif rescans and the model appears in the library.
+
+Files go to `<models folder>/<org>/<repo>/<file name>`. Subfolders inside the repository are not recreated; all files of a repository land in one folder. Characters other than letters, digits, `-`, `_` and `.` in the org and repo names become `_`.
+
+**Resume.** Each file downloads to `<file name>.part` first and is renamed when complete. A paused, failed or interrupted download continues where it stopped, using an HTTP range request; starting the same download again after a server restart resumes from the existing `.part` file as well. A file that already exists with the expected size is skipped. **Cancel** on a running download deletes its partial file; a paused download that you cancel keeps its `.part` file until you delete it.
+
+**SHA256 verification.** Hugging Face publishes a SHA256 hash for every file stored in Git LFS, which covers GGUF weights. Enif hashes each downloaded file and compares it before renaming it (status *Verifying*). A mismatch fails the download with both hashes in the error. Delete the `.part` file before you try again, because a resumed download would only append to the corrupt file.
+
+The list of downloads lives in memory and is empty after a restart; the files stay.
+
+### Hugging Face token
+
+Gated repositories (for example models that require accepting a license) need a Hugging Face access token. Set it as an admin under **Settings → Storage → Hugging Face token**, or as `hf_token` in `config.toml`. Enif sends it as a bearer token for searches, file listings and downloads. The management API never returns it.
+
+```toml
+hf_token = "hf_..."
+```
+
+You also have to accept the model's terms on the Hugging Face website with the account that owns the token.
+
+### `enif pull`
+
+`enif pull` downloads a model from the command line:
+
+```bash
+enif pull bartowski/Qwen2.5-Coder-14B-Instruct-GGUF                 # picks a quantization
+enif pull bartowski/Qwen2.5-Coder-14B-Instruct-GGUF --quant Q5_K_M
+```
+
+- Without `--quant`, it takes the first of `Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0` the repository offers, else the smallest file.
+- `--quant` matches the quantization label (any case) or any file name that contains the text.
+- It prints the selected file, its estimated GPU memory and fit for the default preset, then a progress line. Interrupt it with Ctrl+C and run it again to resume.
+- Projectors and other auxiliary files are not offered.
+
+`enif pull` downloads on the machine where you run it, into the models folder of that machine's `config.toml`, and uses that file's `hf_token`. Afterwards it asks the server at `--server-url` (default: the local server address from the config) to rescan, which only helps when the server runs on the same machine. For a system install, run it as the service user so the file lands in the server's folder:
+
+```bash
+sudo -u enif ENIF_HOME=/var/lib/enif enif pull unsloth/Qwen3-30B-A3B-GGUF --quant Q4_K_M
+```
+
+For a remote server, download through its web UI instead.
+
+### Through the API
+
+The web UI's Discover tab uses these endpoints, which you can script (Operator role, see [API reference](api.md)):
+
+```bash
+# Search, then list a repository's files (each entry is a download "option")
+curl -H "Authorization: Bearer $ENIF_API_KEY" "http://<enif-host>:1234/api/hf/search?q=qwen3%20coder"
+curl -H "Authorization: Bearer $ENIF_API_KEY" "http://<enif-host>:1234/api/hf/files?repo=unsloth/Qwen3-30B-A3B-GGUF"
+
+# Start a download: post one option object from the file list unchanged
+curl -X POST -H "Authorization: Bearer $ENIF_API_KEY" -H "Content-Type: application/json" \
+  -d '{"option": { ...one entry of "files"... }}' http://<enif-host>:1234/api/downloads
+
+# List, pause, resume, cancel, clear finished
+curl -H "Authorization: Bearer $ENIF_API_KEY" http://<enif-host>:1234/api/downloads
+curl -X POST -H "Authorization: Bearer $ENIF_API_KEY" http://<enif-host>:1234/api/downloads/<id>/pause
+curl -X DELETE -H "Authorization: Bearer $ENIF_API_KEY" http://<enif-host>:1234/api/downloads
+```
+
+The file list from `/api/hf/files` includes projectors and MTP drafts (marked `is_mmproj` / `is_auxiliary`), so this is how you download those onto a headless server; the web UI's Discover tab and `enif pull` only list main model files. The desktop app lists them too (marked *MMPROJ* and *AUX*).
+
+## Importing files you already have
+
+Import adds a single `.gguf` file that is already on the server's disk.
+
+**Web UI:** **Models → Import** (Admin role). Enter the path as the server sees it, for example `/srv/models/model-Q4_K_M.gguf`, and choose whether to copy it.
+
+**Desktop app:** **Import GGUF** picks a file (linked, not copied); **Add folder** adds a whole folder.
+
+**API:**
+
+```bash
+curl -X POST -H "Authorization: Bearer $ENIF_API_KEY" -H "Content-Type: application/json" \
+  -d '{"path": "/srv/models/model-Q4_K_M.gguf", "copy": false}' \
+  http://<enif-host>:1234/api/models/import
+```
+
+| Mode | What happens | Use it when |
+|---|---|---|
+| Link (`copy: false`, default) | The file stays where it is. If its folder is not yet a model folder, Enif adds that folder to *Additional model folders* | The file is on a large disk you want to keep using, or other tools use it too |
+| Copy (`copy: true`) | The file is copied to `<models folder>/imported/` | You want everything in the models folder, for example before removing a USB drive |
+
+Linking adds the whole folder, so every other `.gguf` file in it (and in its subfolders) also appears in the library. Copy works on one file only; for a split model, link its folder or copy all shards into the models folder by hand and rescan.
+
+You can also simply place files in a model folder (any subfolder layout) and click **Rescan**.
+
+## Vision projectors (mmproj)
+
+Vision models need a projector file (`mmproj-*.gguf`) next to the language model weights. Enif finds it automatically and starts `llama-server` with `--mmproj <file>`.
+
+For each model, Enif looks for a file whose name contains `mmproj`:
+
+1. in the model's own folder,
+2. then in each parent folder, up to (and including) the model folder it was found in. Hugging Face repositories often keep the projector at their root and quantizations in subfolders; this finds it.
+
+It never looks outside the model folder. Keep one projector per folder. If a folder holds several, Enif uses one of them.
+
+Do not put a projector directly in the root of a model folder unless every model below it uses that projector: models in that folder and in all subfolders without their own projector would pick it up.
+
+A model counts as a vision model (badge *Vision*) when its GGUF header has vision keys or a vision architecture name. The projector's size is added to the model's planned GPU memory.
+
+To get a projector, download it with the desktop app or the [API](#through-the-api), or copy it into the model's folder by hand, then rescan.
+
+## MTP draft models
+
+Multi-token prediction (MTP) drafts speed up generation with [speculative decoding](presets.md#speculative-decoding-mtp). Enif treats a `.gguf` file as a draft when its name (without `.gguf`, any case) is `mtp`, starts with `mtp-` or `mtp_`, ends with `-mtp` or `_mtp`, or contains `-mtp-` or `_mtp_`. Example: `mtp-Qwen4-35B-A3B-BF16.gguf`.
+
+For each model, Enif looks for a draft:
+
+1. in the model's own folder,
+2. in a subfolder named `MTP` (any case) of the model's folder,
+3. in each parent folder up to the model folder.
+
+```text
+models/unsloth/Qwen4-35B-A3B-GGUF/
+├── mmproj-F16.gguf                         projector for every quantization below
+└── UD-Q8_K_XL/
+    ├── Qwen4-35B-A3B-UD-Q8_K_XL.gguf       the model
+    └── MTP/
+        └── mtp-Qwen4-35B-A3B.gguf          its draft
+```
+
+The draft is only used when the model's preset turns speculative decoding on. Models with MTP heads inside the file (header key `nextn_predict_layers`) need no draft file.
+
+## Model variants
+
+A **variant** is a second (third, ...) configuration of one model file under its own name, for example a long-context version with a quantized KV cache and experts in RAM next to the fast default version. A variant:
+
+- uses the same file as its base model,
+- appears as a model of its own in the library, `/v1/models`, [routing presets](providers-and-routing.md) and the scheduler,
+- has its own [load preset](presets.md) and its own [auto-tune](presets.md#auto-tune) results,
+- can be loaded at the same time as its base model if memory allows (each runs its own `llama-server`).
+
+### Creating a variant
+
+**Web UI:** on the Models page, click the copy button on a model row (Admin role). Enter the **Model name** (the id clients send; suggested: `<base id>-variant`) and an optional **Display name**. The variant starts with a copy of the base model's current preset, and the preset studio opens on it so you can change what makes it different.
+
+**API** (Admin role):
+
+```bash
+curl -X POST -H "Authorization: Bearer $ENIF_API_KEY" -H "Content-Type: application/json" \
+  -d '{"id": "qwen3-30b-long", "model": "unsloth/Qwen3-30B-A3B-GGUF/Qwen3-30B-A3B-Q4_K_M", "display_name": "Qwen3 30B (128K)"}' \
+  http://<enif-host>:1234/api/variants
+```
+
+Naming rules: letters, digits and `- _ . / : +`, up to 120 characters, not already used by another model (compared ignoring case). The base must be a real model file, not another variant.
+
+Variants are stored in `config.toml`, with their preset under their own id:
+
+```toml
+[[model_variants]]
+id = "qwen3-30b-long"
+model = "unsloth/Qwen3-30B-A3B-GGUF/Qwen3-30B-A3B-Q4_K_M"
+display_name = "Qwen3 30B (128K)"
+
+[model_presets.qwen3-30b-long]
+context_length = 131072
+kv_cache_k = "q8_0"
+kv_cache_v = "q8_0"
+moe_offload = "all_cpu"
+```
+
+If the base file disappears, the variant is hidden until it comes back. If a real model file later gets the same id, the file wins and the variant is hidden.
+
+### Removing a variant
+
+Click the trash button on the variant's row, or:
+
+```bash
+curl -X DELETE -H "Authorization: Bearer $ENIF_API_KEY" \
+  http://<enif-host>:1234/api/variants/qwen3-30b-long
+```
+
+This removes the variant and its preset and unloads it if it is loaded. The model file is kept.
+
+## Embedding models
+
+Enif treats a model as an embedding model (badge *Embedding*) when its architecture is `bert`, `nomic-bert`, `jina-bert-v2`, `bge` or `roberta`, or when its header defines a pooling type. Enif then always starts it with `--embeddings`, so it serves `/v1/embeddings`:
+
+```bash
+curl http://<enif-host>:1234/v1/embeddings \
+  -H "Authorization: Bearer $ENIF_API_KEY" -H "Content-Type: application/json" \
+  -d '{"model": "nomic-embed-text-v1.5.f16", "input": ["first text", "second text"]}'
+```
+
+Embedding models are small, so they usually fit next to a chat model. To use a chat model for embeddings as well, turn on **Embeddings** in its preset. See [Clients](clients.md) for connecting RAG tools.

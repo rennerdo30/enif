@@ -31,7 +31,7 @@ enif/
 ├── Dockerfile         # `cuda` / `cpu` server images
 └── docs/
     ├── SPEC.md
-    └── SERVER.md      # Server deployment, sign-in, reverse proxy and client guide
+    └── README.md      # Documentation index (installation, guides, CLI, configuration and API reference)
 ```
 
 ### Dependency Flow

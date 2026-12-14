@@ -31,8 +31,8 @@ Also: a **browser management UI** with the same views for headless servers; Open
 
 ## Install
 
-- **Linux server (one line):** `curl -fsSL https://raw.githubusercontent.com/rennerdo30/enif/main/install.sh | sudo sh -s -- --system` installs the headless server as a systemd service with the web UI on port 1234 and downloads the right llama.cpp build for your GPU. Drop `sudo` and `--system` to install for your user only. See the [server guide](docs/SERVER.md).
-- **Docker:** `docker run -d --gpus all -p 1234:1234 -v enif-data:/var/lib/enif ghcr.io/rennerdo30/enif:cuda` (or `:cpu`); see [`docker-compose.yml`](docker-compose.yml).
+- **Linux server (one line):** `curl -fsSL https://raw.githubusercontent.com/rennerdo30/enif/main/install.sh | sudo sh -s -- --system` installs the headless server as a systemd service with the web UI on port 1234 and downloads the right llama.cpp build for your GPU. Drop `sudo` and `--system` to install for your user only. See [Installation](docs/installation.md).
+- **Docker:** `docker run -d --gpus all -p 1234:1234 -v enif-data:/var/lib/enif ghcr.io/rennerdo30/enif:<version>-cuda` (or `-cpu`; the `cuda`, `cpu` and `latest` tags follow stable releases only); see [Docker](docs/installation.md#docker).
 - **Windows:** download `enif-<version>-setup.exe` (per-user install, no admin rights required, keeps itself up to date) or `enif-<version>-windows-x64.zip` (portable) from [Releases](https://github.com/rennerdo30/enif/releases).
 - **macOS (Apple Silicon) & Linux (x64):** download the matching `.tar.gz` archive from [Releases](https://github.com/rennerdo30/enif/releases) (contains both `enif-gui` and the `enif` CLI).
 - Every release ships with `SHA256SUMS.txt` covering every binary archive.
@@ -41,14 +41,18 @@ Also: a **browser management UI** with the same views for headless servers; Open
 
 - **Server-first gateway:** One-click OpenAI-compatible HTTP server (`http://127.0.0.1:1234/v1` by default) with live TTFT, completion token/s throughput sparkline, request/response inspector, JIT model loading on incoming API requests, and configurable idle VRAM unload. Works as an OpenAI connection in Open WebUI and any OpenAI SDK.
 - **Smart request queue:** When a requested model doesn't fit next to the loaded ones (slot count and estimated VRAM), requests wait instead of failing. Busy models finish their running requests before they're swapped out, every request waiting for a model runs in the same load, concurrent requests share one load, and the oldest request decides the next swap so no model starves.
-- **Cluster mode for several GPU servers:** One Enif server load-balances `/v1` across others. Each request goes to the server that already has the model loaded or can load it with the least waiting; a busy model gets a second copy on a server with free GPU memory, failed servers are skipped, and `/v1/models` lists every server's models. Add nodes and watch their GPUs, loaded models and requests on the web UI's Cluster page ([guide](docs/SERVER.md#several-gpu-servers-cluster)).
-- **Providers and routing presets:** Use OpenAI-compatible, Anthropic and Gemini APIs next to your local models, and define model names such as `coder` that try local models first and fall back to the cloud, with rules for long prompts, tools, images and reasoning. Streams, tools and usage are translated between protocols, and `/v1/messages` serves coding agents that speak the Anthropic API ([guide](docs/SERVER.md#external-providers-and-routing-presets)).
+- **Cluster mode for several GPU servers:** One Enif server load-balances `/v1` across others. Each request goes to the server that already has the model loaded or can load it with the least waiting; a busy model gets a second copy on a server with free GPU memory, failed servers are skipped, and `/v1/models` lists every server's models. Add nodes and watch their GPUs, loaded models and requests on the web UI's Cluster page ([guide](docs/cluster.md)).
+- **Providers and routing presets:** Use OpenAI-compatible, Anthropic and Gemini APIs next to your local models, and define model names such as `coder` that try local models first and fall back to the cloud, with rules for long prompts, tools, images and reasoning. Streams, tools and usage are translated between protocols, and `/v1/messages` serves coding agents that speak the Anthropic API ([guide](docs/providers-and-routing.md)).
 - **Usage statistics:** Requests, tokens, prompt cache hits, latency percentiles, generation and prefill speed, failures and cost over up to 90 days, by model, client, server and preset.
 - **Web UI and multi-user access:** Manage a headless server from the browser: dashboard, cluster nodes, models, Hugging Face downloads, runtime install, load presets, playground, settings. Local accounts, OpenID Connect single sign-on (GitLab, Keycloak, Authentik, Entra ID, Google) with group-to-role mapping, reverse-proxy authentication, viewer/operator/admin roles and scoped API keys.
 - **Hardware-native runtimes:** Auto-detects discrete & integrated GPUs, live VRAM/RAM usage, and installs the matching official `llama.cpp` prebuilt binary (CUDA, Vulkan, ROCm, Metal, CPU) or lets you point to any custom `llama-server` executable.
 - **Oversized MoE hosting:** Parses GGUF Mixture-of-Experts metadata (`expert_count`, `expert_used_count`, `expert_feed_forward_length`, `leading_dense_block_count`, `attention.{key,value}_length`) to automatically configure `-ncmoe` / `-cmoe`, `--moe-cache-mib`, `--moe-cache-cpu-share`, and `LLAMA_MOE_CACHE_DIRECT_IO` NVMe streaming when a model exceeds VRAM or host RAM.
 - **Zero lock-in GGUF library:** Link any existing folder of `.gguf` files, import individual files, or pull straight from Hugging Face Hub with pre-download VRAM fit estimates and SHA-256 verification.
 - **CLI parity:** Run headless servers, inspect hardware, search/pull models, manage loaded slots, accounts, API keys and the background service (systemd or launchd) from any terminal with `enif`.
+
+## Documentation
+
+The full documentation is in [`docs/`](docs/README.md): [getting started](docs/getting-started.md), [concepts](docs/concepts.md), guides for [models](docs/models.md), [load presets and auto-tune](docs/presets.md), [large MoE models](docs/moe.md), [scheduling](docs/scheduling.md), [clients](docs/clients.md), [providers and routing](docs/providers-and-routing.md), [cluster](docs/cluster.md), [security](docs/security.md) and [operations](docs/operations.md), plus references for the [CLI](docs/cli.md), [`config.toml`](docs/configuration.md) and the [HTTP API](docs/api.md).
 
 ## CLI Quick Reference
 
@@ -75,6 +79,9 @@ enif load unsloth/Qwen4-35B-A3B-UD-IQ1_S --ctx 16384 --moe-offload auto
 enif load gpt-oss-120b-Q4_K_M --moe-offload all-cpu --moe-cache-mib 4096 --moe-direct-io on
 enif ps
 enif unload --all
+
+# Measure load settings for a model and save the fastest
+enif tune qwen3-30b --apply best
 
 # Accounts, API keys and the systemd service (Linux)
 enif user add admin --role admin
