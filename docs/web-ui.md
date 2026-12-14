@@ -360,7 +360,7 @@ Operators can edit the fields and click **Save preset**. **Reset** discards unsa
 | **Context warning** | **Warn above** a length, for models or builds known to degrade beyond it |
 | **Flash attention** | Faster attention with less memory |
 | **Batch / micro-batch** | Prompt-processing batch sizes; the micro-batch is the chunk the GPU processes at once |
-| **Memory** | `mmap`, `mlock`, **Embeddings** mode |
+| **Memory** | `mmap`, `mlock`, **Embeddings** mode, **Reranking** mode |
 | **MoE offload** | Where mixture-of-experts weights go: **Auto**, **Off**, **All CPU** or **First N** layers' experts in system RAM (the layer count starts at 1) |
 | **KV cache K / V** | Cache quantization: `f16`, `q8_0`, `q4_0` |
 | **CPU threads** | **Auto** (physical cores) or a number |

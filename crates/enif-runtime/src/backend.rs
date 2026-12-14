@@ -214,6 +214,16 @@ impl InferenceBackend for LlamaServerBackend {
         available_vram_bytes: u64,
         available_ram_bytes: u64,
     ) -> LaunchSpec {
+        let reranking_mode = preset.reranking || model.is_rerank();
+        let embedding_mode = !reranking_mode && (preset.embeddings || model.is_embedding());
+        let batch_size = preset.batch_size.max(64);
+        // Non-causal encoder models (embedding/rerank) in llama.cpp require `ubatch >= batch`
+        // so full sequences fit inside a single physical batch without tripping `n_tokens > n_ubatch`.
+        let ubatch_size = if reranking_mode || embedding_mode {
+            preset.ubatch_size.max(batch_size)
+        } else {
+            preset.ubatch_size.max(32)
+        };
         let mut args = vec![
             "-m".to_string(),
             model.path.to_string_lossy().to_string(),
@@ -226,9 +236,9 @@ impl InferenceBackend for LlamaServerBackend {
             "-c".to_string(),
             preset.context_length.max(512).to_string(),
             "-b".to_string(),
-            preset.batch_size.max(64).to_string(),
+            batch_size.to_string(),
             "-ub".to_string(),
-            preset.ubatch_size.max(32).to_string(),
+            ubatch_size.to_string(),
             "--metrics".to_string(),
         ];
 
@@ -345,7 +355,9 @@ impl InferenceBackend for LlamaServerBackend {
         args.push("--split-mode".to_string());
         args.push(preset.split_mode.cli_value().to_string());
 
-        if preset.embeddings || model.is_embedding() {
+        if reranking_mode {
+            args.push("--reranking".to_string());
+        } else if embedding_mode {
             args.push("--embeddings".to_string());
         }
 
@@ -694,6 +706,7 @@ mod tests {
                 vocab_size: Some(248_000),
                 parameter_count: Some(35_000_000_000),
                 is_embedding_model: false,
+                is_rerank_model: false,
                 supports_vision: false,
                 has_chat_template: true,
                 split_count: Some(2),
@@ -781,5 +794,33 @@ mod tests {
         let metal_spec = metal.build_launch_spec(&model, &preset, 49152, 24 * GIB, 32 * GIB);
         assert!(metal_spec.args.iter().any(|a| a == "--no-repack"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn embedding_and_rerank_models_raise_ubatch_to_batch_size() {
+        let backend = LlamaServerBackend::new(BackendPreference::Vulkan);
+        let preset = LoadPreset {
+            batch_size: 2048,
+            ubatch_size: 512,
+            ..LoadPreset::default()
+        };
+
+        let mut embed_model = moe_model();
+        embed_model.id = "nomic-embed-text-v1.5".into();
+        embed_model.metadata.as_mut().unwrap().is_embedding_model = true;
+        let embed_spec =
+            backend.build_launch_spec(&embed_model, &preset, 49152, 16 * GIB, 32 * GIB);
+        assert!(embed_spec.args.iter().any(|a| a == "--embeddings"));
+        assert!(!embed_spec.args.iter().any(|a| a == "--reranking"));
+        assert!(embed_spec.args.windows(2).any(|w| w == ["-ub", "2048"]));
+
+        let mut rerank_model = moe_model();
+        rerank_model.id = "bge-reranker-v2-m3".into();
+        rerank_model.metadata.as_mut().unwrap().is_rerank_model = true;
+        let rerank_spec =
+            backend.build_launch_spec(&rerank_model, &preset, 49152, 16 * GIB, 32 * GIB);
+        assert!(rerank_spec.args.iter().any(|a| a == "--reranking"));
+        assert!(!rerank_spec.args.iter().any(|a| a == "--embeddings"));
+        assert!(rerank_spec.args.windows(2).any(|w| w == ["-ub", "2048"]));
     }
 }

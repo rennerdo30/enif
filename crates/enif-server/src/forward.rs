@@ -56,6 +56,7 @@ pub enum Endpoint {
     Chat,
     Completions,
     Embeddings,
+    Rerank,
 }
 
 impl Endpoint {
@@ -64,6 +65,7 @@ impl Endpoint {
             Self::Chat => "/chat/completions",
             Self::Completions => "/completions",
             Self::Embeddings => "/embeddings",
+            Self::Rerank => "/rerank",
         }
     }
 }
@@ -304,7 +306,7 @@ pub fn apply_route_settings(
     base: &RouteRequestSettings,
     rule: Option<&RouteRequestSettings>,
 ) {
-    if call.endpoint == Endpoint::Embeddings
+    if matches!(call.endpoint, Endpoint::Embeddings | Endpoint::Rerank)
         || (base.is_empty() && rule.is_none_or(RouteRequestSettings::is_empty))
     {
         return;

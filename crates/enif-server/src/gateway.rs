@@ -264,6 +264,8 @@ pub fn inference_routes(state: ServerState) -> Router {
         .route("/v1/chat/completions", post(handle_chat_completions))
         .route("/v1/completions", post(handle_completions))
         .route("/v1/embeddings", post(handle_embeddings))
+        .route("/v1/rerank", post(handle_rerank))
+        .route("/v1/reranking", post(handle_rerank))
         .route("/v1/responses", post(handle_responses_shim))
         .route("/v1/messages", post(handle_anthropic_messages))
         .route(
@@ -604,6 +606,15 @@ async fn handle_embeddings(
     Json(payload): Json<Value>,
 ) -> Response {
     let call = InferenceCall::openai("/v1/embeddings", Endpoint::Embeddings, payload, client.0);
+    forward::run(&state, call).await
+}
+
+async fn handle_rerank(
+    State(state): State<ServerState>,
+    Extension(client): Extension<RequestClient>,
+    Json(payload): Json<Value>,
+) -> Response {
+    let call = InferenceCall::openai("/v1/rerank", Endpoint::Rerank, payload, client.0);
     forward::run(&state, call).await
 }
 
@@ -950,6 +961,13 @@ pub(crate) fn preview_request(payload: &Value) -> String {
     }
     if let Some(input) = payload.get("input").and_then(Value::as_str) {
         return truncate_preview(input, 280);
+    }
+    if let Some(query) = payload.get("query").and_then(Value::as_str) {
+        let docs = payload
+            .get("documents")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        return truncate_preview(&format!("{query} ({docs} docs)"), 280);
     }
     truncate_preview(&payload.to_string(), 240)
 }

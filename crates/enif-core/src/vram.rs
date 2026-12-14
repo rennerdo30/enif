@@ -651,6 +651,7 @@ mod tests {
             vocab_size: Some(248_000),
             parameter_count: Some(35_000_000_000),
             is_embedding_model: false,
+            is_rerank_model: false,
             supports_vision: false,
             has_chat_template: true,
             split_count: Some(2),

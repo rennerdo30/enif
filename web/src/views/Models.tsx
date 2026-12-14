@@ -162,6 +162,7 @@ function Library() {
                         {moe && <Badge tone="violet">{t('models.moe', { experts: meta?.expert_count ?? 0, active: meta?.expert_used_count ?? 0 })}</Badge>}
                         {(meta?.supports_vision || m.mmproj_path != null) && <Badge tone="accent">{t('models.vision')}</Badge>}
                         {meta?.is_embedding_model && <Badge>{t('models.embedding')}</Badge>}
+                        {(meta?.is_rerank_model || m.id.toLowerCase().includes('rerank')) && <Badge>{t('models.rerank')}</Badge>}
                         {m.variant_of && (
                           <Badge title={m.variant_of}>{t('models.variantOf', { model: m.variant_of.split('/').pop() ?? m.variant_of })}</Badge>
                         )}

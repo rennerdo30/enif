@@ -275,6 +275,9 @@ fn draw_library(app: &mut EnifApp, ui: &mut Ui, h: f32) {
                     if m.is_embedding() {
                         tags.push(("EMBED".into(), pal.violet, pal.violet_soft));
                     }
+                    if m.is_rerank() {
+                        tags.push(("RERANK".into(), pal.violet, pal.violet_soft));
+                    }
                     if m.supports_vision() {
                         tags.push(("VISION".into(), pal.violet, pal.violet_soft));
                     }

@@ -86,6 +86,11 @@ impl LocalModel {
         self.metadata.as_ref().is_some_and(|m| m.is_embedding_model)
     }
 
+    pub fn is_rerank(&self) -> bool {
+        self.metadata.as_ref().is_some_and(|m| m.is_rerank_model)
+            || self.id.to_ascii_lowercase().contains("rerank")
+    }
+
     pub fn supports_vision(&self) -> bool {
         self.mmproj_path.is_some() || self.metadata.as_ref().is_some_and(|m| m.supports_vision)
     }

@@ -115,6 +115,7 @@ export interface GgufMetadata {
   expert_used_count: number | null
   parameter_count: number | null
   is_embedding_model: boolean
+  is_rerank_model?: boolean
   supports_vision: boolean
 }
 
@@ -149,6 +150,7 @@ export interface LoadPreset {
   split_mode: SplitMode
   tensor_split: string | null
   embeddings: boolean
+  reranking?: boolean
   parallel_slots: number | null
   kv_unified?: boolean
   speculative?: 'off' | 'mtp'

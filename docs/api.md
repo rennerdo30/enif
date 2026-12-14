@@ -161,6 +161,7 @@ Enif's canonical format is the OpenAI chat format. A request arrives as OpenAI o
 | `POST` | `/v1/chat/completions` | OpenAI chat completions, streaming and non-streaming |
 | `POST` | `/v1/completions` | OpenAI legacy text completions |
 | `POST` | `/v1/embeddings` | OpenAI embeddings |
+| `POST` | `/v1/rerank` | Reranking (also `/v1/reranking`; llama.cpp `--reranking`, Cohere/Jina-compatible JSON) |
 | `POST` | `/v1/responses` | Minimal OpenAI Responses shim (non-streaming) |
 | `POST` | `/v1/messages` | Anthropic Messages, streaming and non-streaming |
 | `POST` | `/v1/messages/count_tokens` | Anthropic token count (estimate) |
@@ -245,7 +246,7 @@ For Anthropic and Gemini providers the request is translated, and only fields wi
 | `response_format` (`json_object`, `json_schema`) | Dropped | `responseMimeType`, `responseJsonSchema` |
 | `user` | `metadata.user_id` | Dropped |
 
-Anthropic and Gemini providers only accept chat requests; `/v1/completions` and `/v1/embeddings` sent to them fail over to the next target.
+Anthropic and Gemini providers only accept chat requests; `/v1/completions`, `/v1/embeddings` and `/v1/rerank` sent to them fail over to the next target.
 
 **The response.** When the target speaks OpenAI, you receive its response body unchanged. For llama.cpp models this includes llama.cpp's `timings` object next to `usage`. Answers from Anthropic or Gemini providers are translated into a `chat.completion` with `message.content`, `message.tool_calls`, `message.reasoning_content` (thinking) and `usage`; their `model` field is the name you asked for.
 
@@ -285,12 +286,22 @@ curl -s -H "Authorization: Bearer $KEY" -H 'content-type: application/json' \
 
 ### POST /v1/embeddings
 
-Routed like chat and passed through unchanged. Enif starts `llama-server` with `--embeddings` when the GGUF file is an embedding model or the model's load preset has **Embeddings** turned on; other models reject embedding requests.
+Routed like chat and passed through unchanged. Enif starts `llama-server` with `--embeddings` (and raises `-ub` to at least `-b` so non-causal encoder inputs fit) when the GGUF file is an embedding model or the model's load preset has **Embeddings** turned on; other models reject embedding requests.
 
 ```bash
 curl -s -H "Authorization: Bearer $KEY" -H 'content-type: application/json' \
   -d '{"model":"bge-m3","input":["first text","second text"]}' \
   $ENIF/v1/embeddings
+```
+
+### POST /v1/rerank
+
+Also available at `/v1/reranking`. Routed like embeddings and passed through unchanged. Enif starts `llama-server` with `--reranking` (and `-ub >= -b`) automatically for reranker GGUFs (`pooling_type = rank` or `rerank` in the model name) or when **Reranking** is turned on in the model's load preset.
+
+```bash
+curl -s -H "Authorization: Bearer $KEY" -H 'content-type: application/json' \
+  -d '{"model":"bge-reranker-v2-m3","query":"local inference","documents":["first doc","second doc"],"top_n":2}' \
+  $ENIF/v1/rerank
 ```
 
 ### POST /v1/messages (Anthropic Messages API)

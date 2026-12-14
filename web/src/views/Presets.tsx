@@ -196,6 +196,7 @@ function PresetStudio() {
             <Toggle checked={preset.mmap} onChange={(v) => set('mmap', v)} label="mmap" />
             <Toggle checked={preset.mlock} onChange={(v) => set('mlock', v)} label="mlock" />
             <Toggle checked={preset.embeddings} onChange={(v) => set('embeddings', v)} label={t('preset.embeddings')} />
+            <Toggle checked={preset.reranking ?? false} onChange={(v) => set('reranking', v)} label={t('preset.reranking')} />
           </Row>
           <Row label={t('preset.moeOffload')} hint={t('preset.moeOffloadHint')}>
             <Segmented<MoeOffloadMode>

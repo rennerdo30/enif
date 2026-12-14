@@ -264,6 +264,8 @@ pub struct LoadPreset {
     pub tensor_split: Option<String>,
     /// Enable embedding extraction endpoint (`--embeddings`).
     pub embeddings: bool,
+    /// Enable reranking endpoint (`--reranking`, attaches rank pooling head).
+    pub reranking: bool,
     /// Concurrent request slots inside `llama-server` (`-np`); `None` lets llama.cpp decide
     /// (it then also shares one KV cache between the slots).
     pub parallel_slots: Option<u32>,
@@ -342,6 +344,7 @@ impl Default for LoadPreset {
             split_mode: SplitMode::Layer,
             tensor_split: None,
             embeddings: false,
+            reranking: false,
             parallel_slots: None,
             kv_unified: false,
             speculative: SpeculativeMode::Off,

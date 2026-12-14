@@ -19,6 +19,7 @@ Enif listens on port `1234` by default. Replace `<enif-host>` with the server's 
 | `POST /v1/chat/completions` | OpenAI | Chat, streaming, tools, images |
 | `POST /v1/completions` | OpenAI | Plain text completion |
 | `POST /v1/embeddings` | OpenAI | Embeddings |
+| `POST /v1/rerank` | OpenAI / Cohere | Document reranking (also `/v1/reranking`) |
 | `POST /v1/responses` | OpenAI | Basic compatibility only, see [Responses API](#responses-api) |
 | `POST /v1/messages` | Anthropic | Messages API with streaming, tools and images, for every target |
 | `POST /v1/messages/count_tokens` | Anthropic | Token estimate |

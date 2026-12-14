@@ -61,6 +61,8 @@ pub struct GgufMetadata {
     pub vocab_size: Option<u32>,
     pub parameter_count: Option<u64>,
     pub is_embedding_model: bool,
+    #[serde(default)]
+    pub is_rerank_model: bool,
     pub supports_vision: bool,
     pub has_chat_template: bool,
     pub split_count: Option<u32>,
@@ -492,10 +494,24 @@ pub fn parse_gguf_reader<R: Read>(reader: &mut R) -> Result<GgufMetadata, GgufEr
         .as_deref()
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let is_embedding_model = matches!(
-        arch_lower.as_str(),
-        "bert" | "nomic-bert" | "jina-bert-v2" | "bge" | "roberta"
-    ) || arch_get("pooling_type").is_some();
+    let name_lower = name.as_deref().unwrap_or_default().to_ascii_lowercase();
+    let pooling_type = arch_get("pooling_type").and_then(ScalarValue::as_u32);
+    // LLAMA_POOLING_TYPE_RANK == 4 in llama.h.
+    let is_rerank_model = pooling_type == Some(4) || name_lower.contains("rerank");
+    let is_embedding_model = !is_rerank_model
+        && (matches!(
+            arch_lower.as_str(),
+            "bert"
+                | "nomic-bert"
+                | "nomic-bert-moe"
+                | "jina-bert-v2"
+                | "jina-bert-v3"
+                | "bge"
+                | "roberta"
+                | "xlm-roberta"
+                | "modern-bert"
+                | "neo-bert"
+        ) || pooling_type.is_some());
 
     let supports_vision = has_vision_key
         || arch_lower.contains("vl")
@@ -532,6 +548,7 @@ pub fn parse_gguf_reader<R: Read>(reader: &mut R) -> Result<GgufMetadata, GgufEr
         vocab_size,
         parameter_count,
         is_embedding_model,
+        is_rerank_model,
         supports_vision,
         has_chat_template,
         split_count,
