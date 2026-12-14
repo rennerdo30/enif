@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-beta.3
 
 - **New: cluster mode for several GPU servers.** One Enif server can load-balance `/v1` requests across other Enif servers: requests go to the server that already has the model loaded or can load it with the least waiting, busy models get a second copy on a server with free GPU memory, failed servers are skipped, and `/v1/models` lists every server's models. Add nodes and watch their GPUs, loaded models and requests on the new **Cluster** page; the request log shows which node served each request.
 - **New logo.** A constellation mark (Enif, the bright star at the nose of Pegasus, joined to two neighbouring stars) across the desktop app, web UI, installer and website.
