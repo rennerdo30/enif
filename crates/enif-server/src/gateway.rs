@@ -41,6 +41,8 @@ const MAX_INFERENCE_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RequestLogEntry {
+    #[serde(skip)]
+    pub local_generation: Option<u64>,
     #[serde(default)]
     pub previous_targets: Vec<String>,
     #[serde(default)]
@@ -198,6 +200,18 @@ impl ServerState {
     }
 
     pub fn record_log(&self, entry: RequestLogEntry) {
+        if let Some(generation) = entry.local_generation {
+            self.scheduler.observe(
+                &entry.model,
+                generation,
+                (200..300).contains(&entry.status) && entry.error.is_none(),
+                entry.error.as_deref(),
+                entry
+                    .duration_ms
+                    .saturating_sub(entry.queue_ms.unwrap_or_default()),
+                entry.tokens_per_sec,
+            );
+        }
         self.usage.record(&entry);
         if let Ok(mut guard) = self.logs.lock() {
             if guard.len() >= MAX_REQUEST_LOGS {
@@ -914,7 +928,7 @@ pub(crate) struct Upstream {
     pub(crate) bearer: Option<String>,
     pub(crate) node: Option<String>,
     pub(crate) queue_ms: Option<u64>,
-    _lease: Option<Lease>,
+    pub(crate) _lease: Option<Lease>,
     _forwarding: Option<cluster::Forwarding>,
 }
 

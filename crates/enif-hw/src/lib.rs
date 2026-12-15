@@ -869,14 +869,33 @@ const KIB: u64 = 1024;
 /// with the NVIDIA driver) and, on Linux, the kernel's per-client DRM accounting in
 /// `/proc/<pid>/fdinfo` (amdgpu, i915/xe). Processes without a reading are absent.
 pub fn process_vram_usage(pids: &[u32], query_nvidia: bool) -> std::collections::HashMap<u32, u64> {
-    let mut usage = std::collections::HashMap::new();
+    process_memory(pids, query_nvidia).totals
+}
+
+#[derive(Default)]
+pub struct ProcessMemory {
+    pub totals: std::collections::HashMap<u32, u64>,
+    pub devices: std::collections::HashMap<u32, std::collections::BTreeMap<String, u64>>,
+}
+
+pub fn process_memory(pids: &[u32], query_nvidia: bool) -> ProcessMemory {
+    let mut result = ProcessMemory::default();
+    let usage = &mut result.totals;
     if pids.is_empty() {
-        return usage;
+        return result;
     }
     if query_nvidia {
-        for (pid, bytes) in nvidia_process_usage() {
+        for (pid, bytes, device) in nvidia_process_usage() {
             if pids.contains(&pid) {
                 *usage.entry(pid).or_insert(0) += bytes;
+                if let Some(uuid) = device {
+                    *result
+                        .devices
+                        .entry(pid)
+                        .or_default()
+                        .entry(uuid)
+                        .or_default() += bytes;
+                }
             }
         }
     }
@@ -888,14 +907,14 @@ pub fn process_vram_usage(pids: &[u32], query_nvidia: bool) -> std::collections:
             usage.insert(*pid, bytes);
         }
     }
-    usage
+    result
 }
 
-/// `(pid, bytes)` per process and GPU from `nvidia-smi`.
-fn nvidia_process_usage() -> Vec<(u32, u64)> {
+/// `(pid, bytes, UUID)` per process and GPU from `nvidia-smi`.
+fn nvidia_process_usage() -> Vec<(u32, u64, Option<String>)> {
     let Ok(out) = std::process::Command::new("nvidia-smi")
         .args([
-            "--query-compute-apps=pid,used_memory",
+            "--query-compute-apps=pid,used_memory,gpu_uuid",
             "--format=csv,noheader,nounits",
         ])
         .output()
@@ -908,14 +927,20 @@ fn nvidia_process_usage() -> Vec<(u32, u64)> {
     parse_nvidia_process_usage(&String::from_utf8_lossy(&out.stdout))
 }
 
-fn parse_nvidia_process_usage(stdout: &str) -> Vec<(u32, u64)> {
+fn parse_nvidia_process_usage(stdout: &str) -> Vec<(u32, u64, Option<String>)> {
     stdout
         .lines()
         .filter_map(|line| {
-            let (pid, mem) = line.split_once(',')?;
+            let mut fields = line.split(',').map(str::trim);
+            let pid = fields.next()?;
+            let mem = fields.next()?;
+            let uuid = fields
+                .next()
+                .filter(|id| id.starts_with("GPU-"))
+                .map(str::to_owned);
             // Windows WDDM reports "[N/A]" for per-process memory; such lines are skipped.
             let mib = mem.trim().parse::<u64>().ok()?;
-            Some((pid.trim().parse::<u32>().ok()?, mib * MIB))
+            Some((pid.trim().parse::<u32>().ok()?, mib.checked_mul(MIB)?, uuid))
         })
         .collect()
 }
@@ -1006,8 +1031,14 @@ mod tests {
 
     #[test]
     fn parses_process_vram_readings() {
-        let rows = parse_nvidia_process_usage("4242, 23510\n4242, 22000\n77, [N/A]\n");
-        assert_eq!(rows, vec![(4242, 23510 * MIB), (4242, 22000 * MIB)]);
+        let rows = parse_nvidia_process_usage("4242, 23510, GPU-1\n4242, 22000\n77, [N/A]\n");
+        assert_eq!(
+            rows,
+            vec![
+                (4242, 23510 * MIB, Some("GPU-1".into())),
+                (4242, 22000 * MIB, None)
+            ]
+        );
         let fdinfo = "pos:\t0\ndrm-driver:\tamdgpu\ndrm-client-id:\t17\ndrm-memory-vram:\t1048576 KiB\ndrm-memory-gtt:\t2048 KiB\n";
         assert_eq!(
             parse_drm_fdinfo(fdinfo),

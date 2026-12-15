@@ -185,6 +185,9 @@ impl Controller {
         let initial_hardware = hardware.clone();
         let mut state = ServerState::new(config, models, hardware, RuntimeManager::new(), auth);
         if options.persist_config {
+            state
+                .scheduler
+                .open_profiles(enif_core::default_data_dir().join("scheduling.json"));
             state.usage = UsageStore::open(enif_core::default_data_dir().join(USAGE_DIR));
             state
                 .runtime
@@ -323,6 +326,9 @@ impl Controller {
                 self.emit(ControlEvent::Hardware(Box::new(snap)));
             }
             vram_tick += 1;
+            let config = self.config().await;
+            let hardware = self.state().hardware.read().await.clone();
+            self.state().scheduler.recover(&config, &hardware).await;
             if vram_tick.is_multiple_of(VRAM_MEASURE_EVERY_TICKS) {
                 self.measure_slot_vram().await;
             }
@@ -379,9 +385,13 @@ impl Controller {
             .gpus
             .iter()
             .any(|g| g.vendor == enif_hw::GpuVendor::Nvidia);
-        match tokio::task::spawn_blocking(move || enif_hw::process_vram_usage(&pids, nvidia)).await
-        {
-            Ok(usage) => self.state().runtime.set_measured_vram(&usage).await,
+        match tokio::task::spawn_blocking(move || enif_hw::process_memory(&pids, nvidia)).await {
+            Ok(usage) => {
+                self.state().runtime.set_measured_vram(&usage.totals).await;
+                self.state()
+                    .scheduler
+                    .measure(&self.state().runtime.list_slots().await, &usage);
+            }
             Err(err) => tracing::debug!("GPU memory measurement failed: {err}"),
         }
     }
@@ -503,6 +513,7 @@ impl Controller {
 
     /// Stops the gateway and all model processes.
     pub async fn shutdown(&self) {
+        self.state().scheduler.close();
         self.stop_gateway().await;
         self.state().scheduler.unload_all().await;
         self.flush_usage().await;
@@ -511,7 +522,15 @@ impl Controller {
     /// Writes pending usage statistics to disk (file I/O off the async threads).
     pub async fn flush_usage(&self) {
         let usage = self.state().usage.clone();
-        if let Err(err) = tokio::task::spawn_blocking(move || usage.flush()).await {
+        let scheduler = self.state().scheduler.clone();
+        if let Err(err) = tokio::task::spawn_blocking(move || {
+            if let Err(e) = scheduler.flush_profiles() {
+                tracing::warn!("Cannot save scheduler profiles: {e}");
+            }
+            usage.flush()
+        })
+        .await
+        {
             tracing::warn!("Saving usage statistics failed: {err}");
         }
     }

@@ -1180,6 +1180,7 @@ mod tests {
         at: DateTime<Utc>,
     ) -> RequestLogEntry {
         RequestLogEntry {
+            local_generation: None,
             id: Uuid::new_v4(),
             timestamp: at,
             method: "POST".into(),

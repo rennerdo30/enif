@@ -21,7 +21,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use enif_core::{AppConfig, LoadPreset, LocalModel};
+mod learning;
+mod recovery;
 use enif_hw::HardwareSnapshot;
+pub use learning::{Placement, Profile};
+pub(crate) use recovery::is_oom;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::Notify;
@@ -57,6 +61,8 @@ pub enum ModelPhase {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScheduledModel {
+    #[serde(default)]
+    pub placement: Placement,
     pub model_id: String,
     pub phase: ModelPhase,
     pub in_flight: usize,
@@ -136,6 +142,11 @@ impl Limits {
 }
 
 struct ModelEntry {
+    placement: Placement,
+    slot: Option<uuid::Uuid>,
+    key: String,
+    oom: bool,
+    recovery: Option<(LocalModel, LoadPreset)>,
     device: Option<String>,
     task: &'static str,
     phase: ModelPhase,
@@ -152,6 +163,7 @@ struct ModelEntry {
 
 #[derive(Clone)]
 struct LoadRequest {
+    reason: String,
     launch_limit: Option<u64>,
     backend: enif_core::BackendPreference,
     model: LocalModel,
@@ -164,6 +176,14 @@ struct LoadRequest {
 impl LoadRequest {
     // Recompute against non-evictable memory. Never mutate the saved preset.
     fn adapt(&mut self, st: &State) -> Result<(), String> {
+        self.reason = if self.preset.cuda_device.is_some() {
+            "Preset GPU"
+        } else if self.backend == enif_core::BackendPreference::Cpu {
+            "CPU"
+        } else {
+            "Runtime placement"
+        }
+        .into();
         let Some(budget) = st.limits.vram_budget else {
             return Ok(());
         };
@@ -174,6 +194,7 @@ impl LoadRequest {
             .map(|m| m.vram_bytes)
             .sum();
         let mut room = budget.saturating_sub(pinned);
+        let fallback = self.cost(st, self.preset.cuda_device.as_deref()).0;
         let manual = self.preset.cuda_device.as_ref();
         let cuda = self.backend == enif_core::BackendPreference::Cuda
             && std::env::var_os("CUDA_VISIBLE_DEVICES").is_none();
@@ -210,6 +231,7 @@ impl LoadRequest {
                         id,
                         cap.saturating_sub(fixed),
                         cap.saturating_sub(held).min(g.vram_free_bytes),
+                        self.cost(st, Some(id)),
                     ))
                 })
                 .collect();
@@ -217,19 +239,37 @@ impl LoadRequest {
                 return Err("Selected GPU is no longer present".into());
             }
             let single = self.model.engine != enif_core::ModelEngine::LlamaCpp || manual.is_some();
-            if let Some((id, cap, _)) = devices
-                .iter()
-                .filter(|(_, _, free)| *free >= self.vram_bytes)
-                .min_by_key(|(_, _, free)| *free)
+            let candidates = || {
+                devices
+                    .iter()
+                    .filter(|(_, _, free, (bytes, _))| *free >= *bytes)
+            };
+            let compare =
+                candidates().count() > 1 && candidates().all(|(_, _, _, (_, time))| time.is_some());
+            if let Some((id, cap, _, (bytes, _))) = candidates()
+                .min_by_key(|(_, _, free, (_, time))| {
+                    if compare {
+                        time.unwrap_or_default()
+                    } else {
+                        *free
+                    }
+                })
                 .or_else(|| {
                     single
-                        .then(|| devices.iter().max_by_key(|(_, cap, _)| *cap))
+                        .then(|| devices.iter().max_by_key(|(_, cap, _, _)| *cap))
                         .flatten()
                 })
             {
+                if manual.is_none() {
+                    self.reason = if compare { "Learned speed" } else { "Best fit" }.into();
+                }
+                self.vram_bytes = *bytes;
                 room = room.min(*cap);
                 self.preset.cuda_device = Some((*id).clone());
             }
+        }
+        if self.preset.cuda_device.is_none() {
+            self.vram_bytes = fallback;
         }
         if self.vram_bytes <= room {
             return Ok(());
@@ -298,6 +338,9 @@ impl State {
     }
 }
 struct State {
+    knowledge: learning::Knowledge,
+    retries: HashMap<String, VecDeque<Instant>>,
+    closing: bool,
     history: VecDeque<SchedulingEvent>,
     models: HashMap<String, ModelEntry>,
     queue: VecDeque<Ticket>,
@@ -318,6 +361,7 @@ enum Action {
 }
 
 struct Inner {
+    writer: Mutex<()>,
     runtime: RuntimeManager,
     state: Mutex<State>,
     notify: Notify,
@@ -359,6 +403,9 @@ pub struct Lease {
 }
 
 impl Lease {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
     pub fn task(&self) -> &str {
         self.task
     }
@@ -394,7 +441,11 @@ impl Scheduler {
         Self {
             inner: Arc::new(Inner {
                 runtime,
+                writer: Mutex::new(()),
                 state: Mutex::new(State {
+                    knowledge: Default::default(),
+                    retries: Default::default(),
+                    closing: false,
                     history: VecDeque::new(),
                     models: HashMap::new(),
                     queue: VecDeque::new(),
@@ -458,6 +509,7 @@ impl Scheduler {
             });
         let request = LoadRequest {
             launch_limit: None,
+            reason: String::new(),
             backend,
             model: model.clone(),
             preset,
@@ -549,7 +601,7 @@ impl Scheduler {
         let id = st
             .models
             .iter()
-            .filter(|(_, e)| e.phase == ModelPhase::Ready && e.task == task)
+            .filter(|(_, e)| e.phase == ModelPhase::Ready && !e.oom && e.task == task)
             .max_by_key(|(_, e)| e.last_used)
             .map(|(id, _)| id.clone())?;
         self.inner.admit(&mut st, &id)
@@ -606,14 +658,7 @@ impl Scheduler {
     }
 
     pub async fn unload_all(&self) {
-        let ids: Vec<String> = self
-            .inner
-            .runtime
-            .list_slots()
-            .await
-            .into_iter()
-            .map(|s| s.model_id)
-            .collect();
+        let ids: Vec<_> = self.inner.lock().models.keys().cloned().collect();
         for id in ids {
             let _ = self.unload(&id).await;
         }
@@ -652,6 +697,7 @@ impl Scheduler {
                 in_flight: e.in_flight,
                 vram_bytes: e.vram_bytes,
                 pinned: e.pinned,
+                placement: e.placement.clone(),
             })
             .collect();
         models.sort_by(|a, b| a.model_id.cmp(&b.model_id));
@@ -733,7 +779,7 @@ impl Inner {
 
     fn admit(self: &Arc<Self>, st: &mut State, model_id: &str) -> Option<Lease> {
         let entry = st.models.get_mut(model_id)?;
-        if entry.phase != ModelPhase::Ready {
+        if entry.phase != ModelPhase::Ready || entry.oom {
             return None;
         }
         let upstream = entry.upstream.clone()?;
@@ -855,10 +901,22 @@ impl Inner {
                 });
                 let generation = st.next_id;
                 st.next_id += 1;
+                let key = request.key(device.map(String::as_str));
+                let profile = st.knowledge.profiles.get(&key).cloned().unwrap_or_default();
                 st.models.insert(
                     model_id.clone(),
                     ModelEntry {
                         phase: ModelPhase::Loading,
+                        placement: Placement {
+                            device: device.cloned(),
+                            reason: request.reason.clone(),
+                            profile,
+                            ..Default::default()
+                        },
+                        recovery: Some((request.model.clone(), request.preset.clone())),
+                        key,
+                        slot: None,
+                        oom: false,
                         generation,
                         in_flight: 0,
                         vram_bytes: request.vram_bytes,
@@ -971,24 +1029,54 @@ impl Inner {
         });
     }
 
-    async fn run_load(self: Arc<Self>, model_id: String, generation: u64, request: LoadRequest) {
+    async fn run_load(
+        self: Arc<Self>,
+        model_id: String,
+        generation: u64,
+        mut request: LoadRequest,
+    ) {
         let probe = self.hardware_probe.lock().ok().and_then(|g| g.clone());
         let hw = match probe {
             Some(probe) => tokio::task::spawn_blocking(move || probe())
                 .await
-                .unwrap_or(request.hw),
-            None => request.hw,
+                .unwrap_or_else(|_| request.hw.clone()),
+            None => request.hw.clone(),
         };
-        let result = self
-            .runtime
-            .load_model_with_limit(
-                &request.model,
-                request.preset,
-                &request.config,
-                &hw,
-                request.launch_limit,
-            )
-            .await;
+        let started = Instant::now();
+        let mut retried = false;
+        let result = loop {
+            let result = self
+                .runtime
+                .load_model_with_limit(
+                    &request.model,
+                    request.preset.clone(),
+                    &request.config,
+                    &hw,
+                    request.launch_limit,
+                )
+                .await;
+            if retried
+                || !request.config.server.auto_recovery
+                || !result.as_ref().is_err_and(|e| is_oom(&e.to_string()))
+                || !request.reduce_memory()
+            {
+                break result;
+            }
+            let mut st = self.lock();
+            if st.closing
+                || !st
+                    .models
+                    .get(&model_id)
+                    .is_some_and(|e| e.generation == generation && e.phase == ModelPhase::Loading)
+            {
+                break result;
+            }
+            retried = true;
+            st.record(
+                &model_id,
+                "Out of memory, retrying startup with CPU offload",
+            );
+        };
         let mut unload_again = false;
         {
             let mut st = self.lock();
@@ -998,18 +1086,36 @@ impl Inner {
                 .filter(|t| t.model_id == model_id)
                 .map(|t| t.id)
                 .collect();
+            let State {
+                knowledge, models, ..
+            } = &mut *st;
             match result {
                 Ok(slot) => {
-                    if !st.models.contains_key(&model_id) {
+                    if !models.contains_key(&model_id) {
                         // Forgotten while loading (e.g. unload all): do not leave it running untracked.
                         unload_again = true;
-                    } else if let Some(entry) = st.models.get_mut(&model_id)
+                    } else if let Some(entry) = models.get_mut(&model_id)
                         && entry.generation == generation
                     {
                         if entry.phase == ModelPhase::Unloading {
                             unload_again = true;
                         } else {
                             entry.phase = ModelPhase::Ready;
+                            if retried {
+                                entry.placement.reason = "OOM offload".into();
+                                entry.placement.recoveries += 1;
+                                entry.key = request.key(entry.device.as_deref());
+                                entry.placement.profile = knowledge
+                                    .profiles
+                                    .get(&entry.key)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                entry.recovery =
+                                    Some((request.model.clone(), request.preset.clone()));
+                            }
+                            entry.slot = Some(slot.slot_id);
+                            learning::loaded(entry, started.elapsed());
+                            knowledge.remember(entry);
                             entry.batch = batch;
                             entry.upstream = Some(slot.upstream_base_url());
                             if slot.estimated_vram_bytes > 0
@@ -1100,6 +1206,11 @@ mod tests {
 
     fn entry(phase: ModelPhase, in_flight: usize, vram: u64) -> ModelEntry {
         ModelEntry {
+            placement: Default::default(),
+            slot: None,
+            key: String::new(),
+            oom: false,
+            recovery: None,
             phase,
             generation: 1,
             in_flight,
@@ -1134,6 +1245,7 @@ mod tests {
             enqueued: Instant::now(),
             request: LoadRequest {
                 launch_limit: None,
+                reason: String::new(),
                 backend: enif_core::BackendPreference::Auto,
                 model,
                 preset: LoadPreset::default(),
@@ -1406,6 +1518,54 @@ mod tests {
         llm.vram_bytes = 7 * GIB;
         llm.adapt(&st).unwrap();
         assert_eq!(llm.preset.cuda_device.as_deref(), Some("GPU-0"));
+    }
+
+    #[test]
+    fn profiles_survive_restart_and_do_not_mix_generations_or_cards() {
+        let inner = scheduler_with(
+            vec![("alpha", entry(ModelPhase::Ready, 0, 1))],
+            vec![],
+            limits(2, None),
+        );
+        let scheduler = Scheduler { inner };
+        let mut r = ticket(1, "alpha", GIB).request;
+        let key = r.key(Some("GPU-1"));
+        scheduler.inner.lock().models.get_mut("alpha").unwrap().key = key.clone();
+        let path = std::env::temp_dir().join(format!("enif-{}.json", uuid::Uuid::new_v4()));
+        scheduler.open_profiles(path.clone());
+        scheduler.observe("alpha", 2, true, None, 800, Some(1.));
+        scheduler.observe("alpha", 1, true, None, 120, Some(32.));
+        scheduler.observe("alpha", 1, true, None, 120, Some(32.));
+        scheduler.flush_profiles().unwrap();
+        let second = Scheduler::new(RuntimeManager::new());
+        second.open_profiles(path.clone());
+        std::fs::remove_file(path).unwrap();
+        let st = second.inner.lock();
+        assert_eq!(st.knowledge.demand["alpha"].count, 2);
+        assert_eq!(r.cost(&st, Some("GPU-1")).1, Some(2000));
+        assert_eq!(r.cost(&st, Some("GPU-2")).1, None);
+        r.preset.gpu_layers = Some(0);
+        assert_eq!(r.cost(&st, Some("GPU-1")).1, None);
+    }
+
+    #[test]
+    fn automatic_recovery_is_bounded_and_respects_manual_settings() {
+        let mut r = ticket(1, "alpha", GIB).request;
+        r.backend = enif_core::BackendPreference::Cuda;
+        assert!(is_oom("error: cudaMalloc failed"));
+        assert!(!is_oom("bad input"));
+        assert!(r.reduce_memory());
+        assert!(!r.reduce_memory());
+        r.preset.gpu_layers = Some(10);
+        assert!(!r.reduce_memory());
+        assert_eq!(r.preset.gpu_layers, Some(10));
+        let inner = scheduler_with(vec![], vec![], limits(1, None));
+        let mut st = inner.lock();
+        let now = Instant::now();
+        assert!(st.retry_allowed("a", now));
+        assert!(st.retry_allowed("a", now));
+        assert!(!st.retry_allowed("a", now));
+        assert!(st.retry_allowed("a", now + Duration::from_secs(301)));
     }
 
     #[test]

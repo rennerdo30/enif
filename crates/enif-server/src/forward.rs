@@ -759,6 +759,7 @@ pub async fn run(state: &ServerState, mut call: InferenceCall) -> Response {
     );
     let (preset, targets) = (route.preset, route.targets);
     let mut log = RequestLogEntry {
+        local_generation: None,
         id: Uuid::new_v4(),
         timestamp: Utc::now(),
         method: "POST".into(),
@@ -856,6 +857,10 @@ pub async fn run(state: &ServerState, mut call: InferenceCall) -> Response {
         guard,
     } = *sent;
     log.model = model.clone();
+    log.local_generation = guard
+        .as_ref()
+        .and_then(|u| u._lease.as_ref())
+        .map(|l| l.generation());
     log.node = node;
     log.provider = provider.map(|p| p.name);
     log.queue_ms = queue_ms;
@@ -1237,6 +1242,7 @@ pub async fn run_multipart(state: &ServerState, call: MultipartCall) -> Response
     let route = plan(&cfg, &call.model, &json!({}));
     let (preset, targets) = (route.preset, route.targets);
     let mut log = RequestLogEntry {
+        local_generation: None,
         id: Uuid::new_v4(),
         timestamp: Utc::now(),
         method: "POST".into(),
@@ -1374,6 +1380,10 @@ pub async fn run_multipart(state: &ServerState, call: MultipartCall) -> Response
         ..
     } = *sent;
     log.model = model;
+    log.local_generation = guard
+        .as_ref()
+        .and_then(|u| u._lease.as_ref())
+        .map(|l| l.generation());
     log.node = node;
     log.provider = provider.map(|p| p.name);
     log.queue_ms = queue_ms;

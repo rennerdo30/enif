@@ -680,6 +680,7 @@ mod tests {
             slots: Vec::new(),
             scheduler: SchedulerSnapshot {
                 models: vec![ScheduledModel {
+                    placement: Default::default(),
                     model_id: WORKER_MODEL.into(),
                     phase: ModelPhase::Ready,
                     in_flight: 0,

@@ -452,6 +452,9 @@ pub struct ServerConfig {
     pub cors_enabled: bool,
     pub api_key: Option<String>,
     pub jit_load: bool,
+    pub auto_recovery: bool,
+    pub predictive_loading: bool,
+    pub automatic_health_checks: bool,
     /// Unload models idle longer than this many seconds (`0` disables auto-unload).
     pub idle_ttl_secs: u64,
     pub max_loaded_models: usize,
@@ -474,6 +477,9 @@ impl Default for ServerConfig {
             cors_enabled: true,
             api_key: None,
             jit_load: true,
+            auto_recovery: true,
+            predictive_loading: true,
+            automatic_health_checks: true,
             idle_ttl_secs: 1800,
             max_loaded_models: 4,
             auto_start_server: true,
@@ -518,6 +524,21 @@ impl ServerConfig {
                 &file.cors_enabled,
             ),
             api_key: keep(&self.api_key, &applied.api_key, &file.api_key),
+            auto_recovery: keep(
+                &self.auto_recovery,
+                &applied.auto_recovery,
+                &file.auto_recovery,
+            ),
+            predictive_loading: keep(
+                &self.predictive_loading,
+                &applied.predictive_loading,
+                &file.predictive_loading,
+            ),
+            automatic_health_checks: keep(
+                &self.automatic_health_checks,
+                &applied.automatic_health_checks,
+                &file.automatic_health_checks,
+            ),
             jit_load: keep(&self.jit_load, &applied.jit_load, &file.jit_load),
             idle_ttl_secs: keep(
                 &self.idle_ttl_secs,

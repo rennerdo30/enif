@@ -658,6 +658,7 @@ mod tests {
     fn fit_check_uses_budget_and_slot_count() {
         let snapshot = SchedulerSnapshot {
             models: vec![ScheduledModel {
+                placement: Default::default(),
                 model_id: "big".into(),
                 phase: ModelPhase::Ready,
                 in_flight: 2,

@@ -46,7 +46,11 @@ pub(crate) fn launch_vram(free: u64, limit: Option<u64>) -> u64 {
 }
 
 /// Stable key for a model loaded with a preset on a backend.
-fn learned_key(model_id: &str, backend: BackendPreference, preset: &LoadPreset) -> String {
+pub(crate) fn learned_key(
+    model_id: &str,
+    backend: BackendPreference,
+    preset: &LoadPreset,
+) -> String {
     let json = serde_json::to_string(preset).unwrap_or_default();
     let mut hash = FNV_OFFSET;
     for byte in json.bytes() {
@@ -268,6 +272,24 @@ impl RuntimeManager {
     }
 
     /// Process ids of running model slots.
+    pub(crate) async fn exited(&self) -> Vec<(Uuid, bool)> {
+        let mut slots = self.slots.write().await;
+        slots
+            .values_mut()
+            .filter_map(|slot| {
+                if slot.info.status != SlotStatus::Ready {
+                    return None;
+                }
+                slot.child.as_mut()?.try_wait().ok()??;
+                let oom = slot
+                    .logs
+                    .lock()
+                    .is_ok_and(|logs| crate::scheduler::is_oom(&summarize_exit_logs(&logs)));
+                Some((slot.info.slot_id, oom))
+            })
+            .collect()
+    }
+
     pub async fn slot_pids(&self) -> Vec<u32> {
         self.slots
             .read()

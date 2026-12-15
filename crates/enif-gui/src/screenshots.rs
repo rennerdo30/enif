@@ -536,7 +536,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
 
     let first_log_id = Uuid::new_v4();
     let request_logs = vec![
-        RequestLogEntry {
+        RequestLogEntry {local_generation:None,
             id: first_log_id,
             timestamp: now - Duration::seconds(14),
             method: "POST".into(),
@@ -556,7 +556,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             node: None,
             ..Default::default()
         },
-        RequestLogEntry {
+        RequestLogEntry {local_generation:None,
             id: Uuid::new_v4(),
             timestamp: now - Duration::seconds(24),
             method: "POST".into(),
@@ -576,7 +576,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             node: None,
             ..Default::default()
         },
-        RequestLogEntry {
+        RequestLogEntry {local_generation:None,
             id: Uuid::new_v4(),
             timestamp: now - Duration::seconds(48),
             method: "POST".into(),
@@ -596,7 +596,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             node: None,
             ..Default::default()
         },
-        RequestLogEntry {
+        RequestLogEntry {local_generation:None,
             id: Uuid::new_v4(),
             timestamp: now - Duration::minutes(2),
             method: "POST".into(),
@@ -616,7 +616,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             node: None,
             ..Default::default()
         },
-        RequestLogEntry {
+        RequestLogEntry {local_generation:None,
             id: Uuid::new_v4(),
             timestamp: now - Duration::minutes(4),
             method: "POST".into(),
@@ -636,7 +636,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             node: None,
             ..Default::default()
         },
-        RequestLogEntry {
+        RequestLogEntry {local_generation:None,
             id: Uuid::new_v4(),
             timestamp: now - Duration::minutes(6),
             method: "POST".into(),
@@ -803,21 +803,21 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
         scheduler: if runtime_installed {
             enif_runtime::SchedulerSnapshot {
                 models: vec![
-                    enif_runtime::ScheduledModel {
+                    enif_runtime::ScheduledModel {placement:Default::default(),
                         model_id: "bartowski/Qwen2.5-Coder-14B-Instruct-Q4_K_M".into(),
                         phase: enif_runtime::ModelPhase::Draining,
                         in_flight: 2,
                         vram_bytes: 9_920_000_000,
                         pinned: false,
                     },
-                    enif_runtime::ScheduledModel {
+                    enif_runtime::ScheduledModel {placement:Default::default(),
                         model_id: "nomic-ai/nomic-embed-text-v1.5-Q8_0".into(),
                         phase: enif_runtime::ModelPhase::Ready,
                         in_flight: 0,
                         vram_bytes: 1_230_000_000,
                         pinned: true,
                     },
-                    enif_runtime::ScheduledModel {
+                    enif_runtime::ScheduledModel {placement:Default::default(),
                         model_id: "whisper/ggml-large-v3-turbo".into(),
                         phase: enif_runtime::ModelPhase::Ready,
                         in_flight: 0,
