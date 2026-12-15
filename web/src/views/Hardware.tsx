@@ -20,8 +20,12 @@ import type { Backend, CpuDetails, GpuDetails, ModelEngine, RuntimeChannel } fro
 const BACKENDS: Backend[] = ['auto', 'cuda', 'vulkan', 'rocm', 'metal', 'cpu']
 
 export function HardwareView() {
-  const { snapshot } = useAppData()
+  const { snapshot, config } = useAppData()
   const hw = snapshot.hardware
+  const [backend, setBackend] = useState<Backend>(config.config.backend_preference)
+  useEffect(() => {
+    setBackend(config.config.backend_preference)
+  }, [config.config.backend_preference])
   // Keep old /hardware?preset=<id> links working after Presets moved to its own page.
   useEffect(() => {
     const preset = searchParam('preset')
@@ -76,8 +80,8 @@ export function HardwareView() {
           )}
         </Card>
       </div>
-      <RuntimeCard />
-      <CompanionEnginesCard />
+      <RuntimeCard backend={backend} onBackendChange={setBackend} />
+      <CompanionEnginesCard backend={backend} />
     </div>
   )
 }
@@ -251,12 +255,11 @@ function GpuDetailList({ details: d }: { details: GpuDetails }) {
   )
 }
 
-function RuntimeCard() {
+function RuntimeCard({ backend, onBackendChange }: { backend: Backend; onBackendChange: (next: Backend) => void }) {
   const { snapshot, config } = useAppData()
   const isAdmin = useCan('admin')
   const runtime = snapshot.runtime
   const install = snapshot.runtime_install
-  const [backend, setBackend] = useState<Backend>(config.config.backend_preference)
   const savedChannel: RuntimeChannel = config.config.runtime_channel ?? 'official'
   const [channel, setChannel] = useState<RuntimeChannel>(savedChannel)
   const pinned = config.config.runtime_build ?? ''
@@ -266,13 +269,18 @@ function RuntimeCard() {
     setChannel(next)
     if (next !== savedChannel && build === pinned) setBuild('')
   }
-  // Channel and build pin are saved before installing, so later updates and the CLI use them.
+  // Backend, channel and build pin are saved before installing, so companion engines and the CLI use them.
   const installRuntime = () =>
     run(async () => {
       const value = build.trim()
-      if (value !== pinned || channel !== savedChannel) {
+      if (value !== pinned || channel !== savedChannel || backend !== config.config.backend_preference) {
         await api.put('/api/config', {
-          config: { ...config.config, runtime_channel: channel, runtime_build: value || null },
+          config: {
+            ...config.config,
+            backend_preference: backend,
+            runtime_channel: channel,
+            runtime_build: value || null,
+          },
           secrets: {},
         })
       }
@@ -290,7 +298,7 @@ function RuntimeCard() {
           <Segmented
             ariaLabel={t('runtime.backend')}
             value={backend}
-            onChange={setBackend}
+            onChange={onBackendChange}
             disabled={!isAdmin || install.active}
             options={BACKENDS.map((b) => ({ value: b, label: b === 'auto' ? t('runtime.auto') : b.toUpperCase() }))}
           />
@@ -381,12 +389,21 @@ const COMPANION_ENGINES: { engine: Exclude<ModelEngine, 'llama_cpp'>; short: str
   { engine: 'stable_diffusion_cpp', short: 'stable-diffusion.cpp' },
 ]
 
-function CompanionEnginesCard() {
+function CompanionEnginesCard({ backend }: { backend: Backend }) {
   const { snapshot, config } = useAppData()
   const isAdmin = useCan('admin')
   const install = snapshot.runtime_install
-  const backend = config.config.backend_preference
   const pct = install.total > 0 ? (install.downloaded / install.total) * 100 : 0
+  const installEngine = (engine: Exclude<ModelEngine, 'llama_cpp'>) =>
+    run(async () => {
+      if (backend !== config.config.backend_preference) {
+        await api.put('/api/config', {
+          config: { ...config.config, backend_preference: backend },
+          secrets: {},
+        })
+      }
+      await api.post('/api/runtime/install', { engine, backend })
+    })
   return (
     <Card title={t('runtime.enginesTitle')} subtitle={t('runtime.enginesSubtitle')}>
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
@@ -433,7 +450,7 @@ function CompanionEnginesCard() {
                     icon={<Download className="size-3.5" />}
                     busy={installingThis}
                     disabled={install.active}
-                    onClick={() => run(() => api.post('/api/runtime/install', { engine, backend }))}
+                    onClick={() => installEngine(engine)}
                   >
                     {bin ? t('runtime.engineUpdate', { engine: short }) : t('runtime.engineInstall', { engine: short })}
                   </Button>

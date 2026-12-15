@@ -27,7 +27,7 @@ pub enum InstallError {
     Io(#[from] std::io::Error),
     #[error("Archive error: {0}")]
     Archive(String),
-    #[error("No compatible llama.cpp release asset found for {os}/{arch} ({backend:?})")]
+    #[error("No compatible runtime release asset found for {os}/{arch} ({backend:?})")]
     NoMatchingAsset {
         os: &'static str,
         arch: &'static str,
@@ -35,7 +35,7 @@ pub enum InstallError {
     },
     #[error("GitHub API returned status {0}: {1}")]
     ApiStatus(u16, String),
-    #[error("The downloaded llama-server does not start on this system: {0}")]
+    #[error("The downloaded runtime does not start on this system: {0}")]
     Verify(String),
 }
 
@@ -388,6 +388,11 @@ async fn verify_runtime(exe: &Path) -> Result<(), InstallError> {
     cmd.arg("--version")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     let output = match tokio::time::timeout(VERIFY_TIMEOUT, cmd.output()).await {
         Ok(Ok(out)) => out,
         Ok(Err(err)) => return Err(InstallError::Verify(err.to_string())),
@@ -664,11 +669,66 @@ where
     }
 }
 
+fn classify_companion_help_output(
+    success: bool,
+    status_desc: &str,
+    stdout: &str,
+    stderr: &str,
+) -> Result<(), String> {
+    if success {
+        return Ok(());
+    }
+    let text = format!("{stderr}\n{stdout}");
+    let lower = text.to_ascii_lowercase();
+    let has_glibc_err = text.contains("GLIBC_") || text.contains("GLIBCXX_");
+    let has_loader_err = has_glibc_err
+        || lower.contains("error while loading shared libraries")
+        || lower.contains("cannot open shared object")
+        || lower.contains("dyld:")
+        || lower.contains("library not loaded")
+        || lower.contains("symbol not found")
+        || lower.contains("entry point not found");
+    let looks_like_help = !has_loader_err
+        && (lower.contains("usage")
+            || lower.contains("--help")
+            || lower.contains("--port")
+            || lower.contains("--listen-port"));
+    if looks_like_help {
+        return Ok(());
+    }
+    let detail: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(VERIFY_ERROR_LINES)
+        .collect();
+    let hint = if has_glibc_err {
+        " This build needs a newer C/C++ runtime library (glibc) than this system has."
+    } else if has_loader_err {
+        " A shared library is missing (for CUDA builds: the CUDA runtime or driver; for Vulkan builds: libvulkan1)."
+    } else if detail.is_empty() {
+        " A required shared library or DLL may be missing (for CUDA builds: the CUDA runtime or driver)."
+    } else {
+        ""
+    };
+    let summary = if detail.is_empty() {
+        format!("exited with {status_desc}")
+    } else {
+        detail.join(" / ")
+    };
+    Err(format!("{summary}.{hint}"))
+}
+
 async fn verify_companion_binary(exe: &Path) -> Result<(), InstallError> {
     let mut cmd = tokio::process::Command::new(exe);
     cmd.arg("--help")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     let output = match tokio::time::timeout(VERIFY_TIMEOUT, cmd.output()).await {
         Ok(Ok(out)) => out,
         Ok(Err(err)) => return Err(InstallError::Verify(err.to_string())),
@@ -679,13 +739,15 @@ async fn verify_companion_binary(exe: &Path) -> Result<(), InstallError> {
             )));
         }
     };
-    if output.status.success() || !output.stdout.is_empty() || !output.stderr.is_empty() {
-        return Ok(());
-    }
-    Err(InstallError::Verify(format!(
-        "exited with {}",
-        output.status
-    )))
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    classify_companion_help_output(
+        output.status.success(),
+        &output.status.to_string(),
+        &stdout,
+        &stderr,
+    )
+    .map_err(InstallError::Verify)
 }
 
 async fn install_companion_engine<F>(
@@ -709,8 +771,8 @@ where
     }
 
     let http = reqwest::Client::builder()
-        .user_agent("Enif-Model-Server/0.1")
-        .timeout(Duration::from_secs(600))
+        .user_agent(concat!("enif/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(15))
         .build()?;
 
     let url = match build {
@@ -718,7 +780,11 @@ where
         None => format!("https://api.github.com/repos/{repo}/releases?per_page=15"),
     };
     on_progress(0, 0, &format!("Fetching {} releases...", engine.label()));
-    let resp = http.get(&url).send().await?;
+    let resp = http
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await?;
     if !resp.status().is_success() {
         let code = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
@@ -758,6 +824,16 @@ where
             release.tag_name
         )));
     }
+    if effective_backend != backend {
+        tracing::warn!(
+            "{} {} has no {} build for {os}/{arch}; installing {} build ({})",
+            engine.label(),
+            release.tag_name,
+            backend.label(),
+            effective_backend.label(),
+            asset.name
+        );
+    }
 
     let root = engine_runtime_root(runtime_dir, engine);
     let backend_dir = root.join(effective_backend.short_name());
@@ -783,10 +859,15 @@ where
     on_progress(1, 1, &format!("Extracting {}...", engine.label()));
     let archive_clone = archive_path.clone();
     let dest_clone = build_dir.clone();
-    tokio::task::spawn_blocking(move || extract_archive(&archive_clone, &dest_clone))
-        .await
-        .map_err(|e| InstallError::Archive(e.to_string()))??;
+    let extracted =
+        tokio::task::spawn_blocking(move || extract_archive(&archive_clone, &dest_clone))
+            .await
+            .map_err(|e| InstallError::Archive(e.to_string()));
     let _ = tokio::fs::remove_file(&archive_path).await;
+    if let Err(err) = extracted.and_then(|r| r) {
+        let _ = tokio::fs::remove_dir_all(&build_dir).await;
+        return Err(err);
+    }
 
     let bin_name = engine.binary_name();
     let exe = find_binary_recursive(&build_dir, bin_name, 3).ok_or_else(|| {
@@ -797,17 +878,15 @@ where
         .parent()
         .map_or_else(|| build_dir.clone(), Path::to_path_buf);
 
-    // Windows CUDA sd-server ships companion CUDA runtime DLLs in `cudart-sd-bin-win-cu12-x64.zip`.
-    if engine == ModelEngine::StableDiffusionCpp
-        && effective_backend == BackendPreference::Cuda
-        && let Some(cudart) = release
-            .assets
-            .iter()
-            .find(|a| a.name.to_ascii_lowercase().starts_with("cudart-sd-"))
+    // CUDA companion builds (e.g. `sd-server` on Windows) ship CUDA runtime libraries in a
+    // separate `cudart-*` archive that must live alongside the server binary.
+    if effective_backend == BackendPreference::Cuda
+        && let Some(cudart) =
+            select_companion_cudart(&release.assets, engine, &asset.name, os, arch)
     {
         let cudart_path = backend_dir.join(&cudart.name);
         let label = format!("Downloading CUDA runtime {}...", cudart.name);
-        if download(
+        if let Err(err) = download(
             &http,
             &cudart.browser_download_url,
             &cudart_path,
@@ -816,20 +895,43 @@ where
             &mut on_progress,
         )
         .await
-        .is_ok()
         {
-            let staging = backend_dir.join(format!(".{}-cudart", release.tag_name));
-            let (c_clone, s_clone, d_clone) =
-                (cudart_path.clone(), staging.clone(), exe_dir.clone());
-            let _ = tokio::task::spawn_blocking(move || -> Result<(), InstallError> {
-                extract_archive(&c_clone, &s_clone)?;
-                merge_libraries(&s_clone, &d_clone)?;
-                let _ = std::fs::remove_dir_all(&s_clone);
-                Ok(())
-            })
-            .await;
+            let _ = tokio::fs::remove_file(&cudart_path).await;
+            let _ = tokio::fs::remove_dir_all(&build_dir).await;
+            tracing::warn!(
+                "CUDA runtime download failed for {} ({}): {err}",
+                engine.label(),
+                cudart.name
+            );
+            return Err(InstallError::Archive(format!(
+                "Failed to download CUDA runtime {}: {err}",
+                cudart.name
+            )));
         }
+        on_progress(1, 1, "Extracting CUDA runtime libraries...");
+        let staging = backend_dir.join(format!(".{}-cudart", release.tag_name));
+        let (c_clone, s_clone, d_clone) = (cudart_path.clone(), staging.clone(), exe_dir.clone());
+        let merged = tokio::task::spawn_blocking(move || -> Result<(), InstallError> {
+            let res = extract_archive(&c_clone, &s_clone)
+                .and_then(|()| merge_libraries(&s_clone, &d_clone));
+            let _ = std::fs::remove_dir_all(&s_clone);
+            res
+        })
+        .await
+        .map_err(|e| InstallError::Archive(e.to_string()));
         let _ = tokio::fs::remove_file(&cudart_path).await;
+        if let Err(err) = merged.and_then(|r| r) {
+            let _ = tokio::fs::remove_dir_all(&build_dir).await;
+            tracing::warn!(
+                "CUDA runtime extraction failed for {} ({}): {err}",
+                engine.label(),
+                cudart.name
+            );
+            return Err(InstallError::Archive(format!(
+                "Failed to install CUDA runtime {}: {err}",
+                cudart.name
+            )));
+        }
     }
 
     #[cfg(unix)]
@@ -878,6 +980,107 @@ where
     })
 }
 
+fn is_archive_name(lower: &str) -> bool {
+    lower.ends_with(".zip") || lower.ends_with(".tar.gz") || lower.ends_with(".tgz")
+}
+
+fn matches_os(lower: &str, os: &str) -> bool {
+    match os {
+        "windows" => {
+            !lower.contains("darwin")
+                && (lower.contains("-win")
+                    || lower.contains("_win")
+                    || lower.contains("windows")
+                    || lower.starts_with("win"))
+        }
+        "linux" => lower.contains("linux") || lower.contains("ubuntu"),
+        "macos" => lower.contains("macos") || lower.contains("darwin"),
+        _ => false,
+    }
+}
+
+fn matches_arch(lower: &str, arch: &str) -> bool {
+    match arch {
+        "x86_64" => lower.contains("x86_64") || lower.contains("x64"),
+        "aarch64" => lower.contains("aarch64") || lower.contains("arm64"),
+        _ => false,
+    }
+}
+
+fn has_gpu_tag(lower: &str) -> bool {
+    lower.contains("cuda")
+        || lower.contains("vulkan")
+        || lower.contains("rocm")
+        || lower.contains("hip")
+        || lower.contains("opencl")
+        || lower.contains("sycl")
+}
+
+fn cuda_major_hint(lower: &str) -> Option<&'static str> {
+    if lower.contains("cuda-12") || lower.contains("cuda12") || lower.contains("cu12") {
+        Some("12")
+    } else if lower.contains("cuda-13") || lower.contains("cuda13") || lower.contains("cu13") {
+        Some("13")
+    } else if lower.contains("cuda-11") || lower.contains("cuda11") || lower.contains("cu11") {
+        Some("11")
+    } else {
+        None
+    }
+}
+
+fn find_cuda_asset<'a, F>(assets: &'a [GhAsset], base_filter: F) -> Option<&'a GhAsset>
+where
+    F: Fn(&str) -> bool,
+{
+    let try_pred = |extra: &dyn Fn(&str) -> bool| -> Option<&'a GhAsset> {
+        assets.iter().find(|a| {
+            let n = a.name.to_ascii_lowercase();
+            !n.starts_with("cudart-") && is_archive_name(&n) && base_filter(&n) && extra(&n)
+        })
+    };
+    try_pred(&|n| n.contains("cuda-12") || n.contains("cuda12"))
+        .or_else(|| try_pred(&|n| n.contains("cuda-13") || n.contains("cuda13")))
+        .or_else(|| try_pred(&|n| n.contains("cuda")))
+}
+
+fn select_companion_cudart<'a>(
+    assets: &'a [GhAsset],
+    engine: ModelEngine,
+    main_name: &str,
+    os: &str,
+    arch: &str,
+) -> Option<&'a GhAsset> {
+    if let Some(exact) = select_cudart_companion(assets, main_name) {
+        return Some(exact);
+    }
+    let engine_prefix = match engine {
+        ModelEngine::StableDiffusionCpp => "cudart-sd-",
+        ModelEngine::WhisperCpp => "cudart-whisper-",
+        ModelEngine::LlamaCpp => "cudart-llama-",
+    };
+    let main_lower = main_name.to_ascii_lowercase();
+    let major = cuda_major_hint(&main_lower);
+    let matches_base = |a: &&GhAsset| -> bool {
+        let n = a.name.to_ascii_lowercase();
+        n.starts_with(engine_prefix)
+            && is_archive_name(&n)
+            && matches_os(&n, os)
+            && matches_arch(&n, arch)
+    };
+    if let Some(m) = major {
+        assets
+            .iter()
+            .find(|a| matches_base(a) && cuda_major_hint(&a.name.to_ascii_lowercase()) == Some(m))
+            .or_else(|| {
+                assets.iter().find(|a| {
+                    matches_base(a) && cuda_major_hint(&a.name.to_ascii_lowercase()).is_none()
+                })
+            })
+    } else {
+        assets.iter().find(matches_base)
+    }
+}
+
 fn select_whisper_asset<'a>(
     assets: &'a [GhAsset],
     os: &str,
@@ -885,26 +1088,91 @@ fn select_whisper_asset<'a>(
     backend: BackendPreference,
 ) -> Option<(&'a GhAsset, BackendPreference)> {
     let find = |pred: &dyn Fn(&str) -> bool| -> Option<&'a GhAsset> {
-        assets.iter().find(|a| pred(&a.name.to_ascii_lowercase()))
+        assets.iter().find(|a| {
+            let n = a.name.to_ascii_lowercase();
+            !n.starts_with("cudart-") && is_archive_name(&n) && pred(&n)
+        })
     };
     match (os, arch) {
         ("windows", "x86_64") => {
-            if backend == BackendPreference::Cuda
-                && let Some(a) = find(&|n| n.contains("win-cuda-12") && n.ends_with("-x64.zip"))
-                    .or_else(|| find(&|n| n.contains("win-cuda-") && n.ends_with("-x64.zip")))
-            {
-                return Some((a, BackendPreference::Cuda));
-            }
-            find(&|n| n == "whisper-blas-bin-x64.zip")
-                .or_else(|| find(&|n| n == "whisper-bin-x64.zip"))
-                .map(|a| (a, BackendPreference::Cpu))
+            let gpu_pick = match backend {
+                BackendPreference::Cuda => {
+                    find_cuda_asset(assets, |n| matches_os(n, os) && matches_arch(n, arch))
+                        .map(|a| (a, BackendPreference::Cuda))
+                        .or_else(|| {
+                            find(&|n| {
+                                matches_os(n, os) && matches_arch(n, arch) && n.contains("vulkan")
+                            })
+                            .map(|a| (a, BackendPreference::Vulkan))
+                        })
+                }
+                BackendPreference::Vulkan => {
+                    find(&|n| matches_os(n, os) && matches_arch(n, arch) && n.contains("vulkan"))
+                        .map(|a| (a, BackendPreference::Vulkan))
+                }
+                BackendPreference::Rocm => {
+                    find(&|n| matches_os(n, os) && matches_arch(n, arch) && n.contains("rocm"))
+                        .map(|a| (a, BackendPreference::Rocm))
+                }
+                _ => None,
+            };
+            gpu_pick.or_else(|| {
+                find(&|n| n == "whisper-blas-bin-x64.zip")
+                    .or_else(|| find(&|n| n == "whisper-bin-x64.zip"))
+                    .or_else(|| find(&|n| n.contains("win-cpu") && matches_arch(n, arch)))
+                    .map(|a| (a, BackendPreference::Cpu))
+            })
         }
-        ("windows", "aarch64") => find(&|n| n.contains("win-cpu-arm64") && n.ends_with(".zip"))
-            .map(|a| (a, BackendPreference::Cpu)),
-        ("linux", "x86_64") => find(&|n| n.contains("ubuntu-x64") && n.ends_with(".tar.gz"))
-            .map(|a| (a, BackendPreference::Cpu)),
-        ("linux", "aarch64") => find(&|n| n.contains("ubuntu-arm64") && n.ends_with(".tar.gz"))
-            .map(|a| (a, BackendPreference::Cpu)),
+        ("windows", "aarch64") => {
+            let gpu_pick = match backend {
+                BackendPreference::Cuda => {
+                    find_cuda_asset(assets, |n| matches_os(n, os) && matches_arch(n, arch))
+                        .map(|a| (a, BackendPreference::Cuda))
+                }
+                BackendPreference::Vulkan => {
+                    find(&|n| matches_os(n, os) && matches_arch(n, arch) && n.contains("vulkan"))
+                        .map(|a| (a, BackendPreference::Vulkan))
+                }
+                _ => None,
+            };
+            gpu_pick.or_else(|| {
+                find(&|n| n.contains("win-cpu-arm64") && n.ends_with(".zip"))
+                    .map(|a| (a, BackendPreference::Cpu))
+            })
+        }
+        ("linux", "x86_64") | ("linux", "aarch64") => {
+            let gpu_pick = match backend {
+                BackendPreference::Cuda => {
+                    find_cuda_asset(assets, |n| matches_os(n, os) && matches_arch(n, arch))
+                        .map(|a| (a, BackendPreference::Cuda))
+                        .or_else(|| {
+                            find(&|n| {
+                                matches_os(n, os) && matches_arch(n, arch) && n.contains("vulkan")
+                            })
+                            .map(|a| (a, BackendPreference::Vulkan))
+                        })
+                }
+                BackendPreference::Vulkan => {
+                    find(&|n| matches_os(n, os) && matches_arch(n, arch) && n.contains("vulkan"))
+                        .map(|a| (a, BackendPreference::Vulkan))
+                }
+                BackendPreference::Rocm => {
+                    find(&|n| matches_os(n, os) && matches_arch(n, arch) && n.contains("rocm"))
+                        .map(|a| (a, BackendPreference::Rocm))
+                        .or_else(|| {
+                            find(&|n| {
+                                matches_os(n, os) && matches_arch(n, arch) && n.contains("vulkan")
+                            })
+                            .map(|a| (a, BackendPreference::Vulkan))
+                        })
+                }
+                _ => None,
+            };
+            gpu_pick.or_else(|| {
+                find(&|n| matches_os(n, os) && matches_arch(n, arch) && !has_gpu_tag(n))
+                    .map(|a| (a, BackendPreference::Cpu))
+            })
+        }
         _ => None,
     }
 }
@@ -915,54 +1183,74 @@ fn select_sd_asset<'a>(
     arch: &str,
     backend: BackendPreference,
 ) -> Option<(&'a GhAsset, BackendPreference)> {
+    let is_sd = |n: &str| n.starts_with("sd-") && is_archive_name(n);
     let find = |pred: &dyn Fn(&str) -> bool| -> Option<&'a GhAsset> {
         assets.iter().find(|a| {
             let n = a.name.to_ascii_lowercase();
-            n.starts_with("sd-") && (n.ends_with(".zip") || n.ends_with(".tar.gz")) && pred(&n)
+            is_sd(&n) && pred(&n)
         })
     };
     match (os, arch) {
-        ("windows", "x86_64") => match backend {
-            BackendPreference::Cuda => find(&|n| n.contains("win-cuda") && n.contains("x64"))
-                .map(|a| (a, BackendPreference::Cuda))
-                .or_else(|| {
-                    find(&|n| n.contains("win-vulkan") && n.contains("x64"))
+        ("windows", "x86_64") | ("windows", "aarch64") => match backend {
+            BackendPreference::Cuda => find_cuda_asset(assets, |n| {
+                is_sd(n) && matches_os(n, os) && matches_arch(n, arch)
+            })
+            .map(|a| (a, BackendPreference::Cuda))
+            .or_else(|| {
+                find(&|n| matches_os(n, os) && matches_arch(n, arch) && n.contains("vulkan"))
+                    .map(|a| (a, BackendPreference::Vulkan))
+            }),
+            BackendPreference::Vulkan => {
+                find(&|n| matches_os(n, os) && matches_arch(n, arch) && n.contains("vulkan"))
+                    .map(|a| (a, BackendPreference::Vulkan))
+            }
+            BackendPreference::Rocm => {
+                find(&|n| matches_os(n, os) && matches_arch(n, arch) && n.contains("rocm"))
+                    .map(|a| (a, BackendPreference::Rocm))
+                    .or_else(|| {
+                        find(&|n| {
+                            matches_os(n, os) && matches_arch(n, arch) && n.contains("vulkan")
+                        })
                         .map(|a| (a, BackendPreference::Vulkan))
-                }),
-            BackendPreference::Vulkan => find(&|n| n.contains("win-vulkan") && n.contains("x64"))
-                .map(|a| (a, BackendPreference::Vulkan)),
-            BackendPreference::Rocm => find(&|n| n.contains("win-rocm") && n.contains("x64"))
-                .map(|a| (a, BackendPreference::Rocm))
-                .or_else(|| {
-                    find(&|n| n.contains("win-vulkan") && n.contains("x64"))
-                        .map(|a| (a, BackendPreference::Vulkan))
-                }),
-            _ => find(&|n| n.contains("win-cpu") && n.contains("x64"))
+                    })
+            }
+            _ => find(&|n| n.contains("win-cpu") && matches_arch(n, arch))
                 .map(|a| (a, BackendPreference::Cpu)),
         }
         .or_else(|| {
-            find(&|n| n.contains("win-cpu") && n.contains("x64"))
+            find(&|n| n.contains("win-cpu") && matches_arch(n, arch))
                 .map(|a| (a, BackendPreference::Cpu))
         }),
-        ("linux", "x86_64") => match backend {
-            BackendPreference::Rocm => find(&|n| n.contains("linux") && n.contains("rocm"))
-                .map(|a| (a, BackendPreference::Rocm)),
-            BackendPreference::Vulkan | BackendPreference::Cuda => {
-                find(&|n| n.contains("linux") && n.contains("vulkan"))
+        ("linux", "x86_64") | ("linux", "aarch64") => match backend {
+            BackendPreference::Cuda => find_cuda_asset(assets, |n| {
+                is_sd(n) && matches_os(n, os) && matches_arch(n, arch)
+            })
+            .map(|a| (a, BackendPreference::Cuda))
+            .or_else(|| {
+                find(&|n| matches_os(n, os) && matches_arch(n, arch) && n.contains("vulkan"))
+                    .map(|a| (a, BackendPreference::Vulkan))
+            }),
+            BackendPreference::Rocm => {
+                find(&|n| matches_os(n, os) && matches_arch(n, arch) && n.contains("rocm"))
+                    .map(|a| (a, BackendPreference::Rocm))
+                    .or_else(|| {
+                        find(&|n| {
+                            matches_os(n, os) && matches_arch(n, arch) && n.contains("vulkan")
+                        })
+                        .map(|a| (a, BackendPreference::Vulkan))
+                    })
+            }
+            BackendPreference::Vulkan => {
+                find(&|n| matches_os(n, os) && matches_arch(n, arch) && n.contains("vulkan"))
                     .map(|a| (a, BackendPreference::Vulkan))
             }
             _ => None,
         }
         .or_else(|| {
-            find(&|n| {
-                n.contains("linux")
-                    && !n.contains("vulkan")
-                    && !n.contains("rocm")
-                    && !n.contains("cuda")
-            })
-            .map(|a| (a, BackendPreference::Cpu))
+            find(&|n| matches_os(n, os) && matches_arch(n, arch) && !has_gpu_tag(n))
+                .map(|a| (a, BackendPreference::Cpu))
         }),
-        ("macos", "aarch64") => find(&|n| n.contains("macos") && n.contains("arm64"))
+        ("macos", "aarch64") => find(&|n| matches_os(n, os) && matches_arch(n, arch))
             .map(|a| (a, BackendPreference::Metal)),
         _ => None,
     }
@@ -1563,19 +1851,27 @@ mod tests {
 
     #[test]
     fn selects_whisper_and_sd_release_assets() {
-        let whisper_assets: Vec<GhAsset> = [
+        let mk = |names: &[&str]| -> Vec<GhAsset> {
+            names
+                .iter()
+                .map(|name| GhAsset {
+                    name: (*name).to_string(),
+                    browser_download_url: format!("https://example.invalid/{name}"),
+                    size: 1000,
+                })
+                .collect()
+        };
+
+        let whisper_assets = mk(&[
+            "whisper-bin-ubuntu-arm64.tar.gz",
             "whisper-bin-ubuntu-x64.tar.gz",
+            "whisper-bin-win-cpu-arm64.zip",
+            "whisper-bin-win-cuda-11.8.0-x64.zip",
             "whisper-bin-win-cuda-12.4.0-x64.zip",
+            "whisper-bin-win-cuda-13.5-arm64.zip",
             "whisper-blas-bin-x64.zip",
             "whisper-bin-x64.zip",
-        ]
-        .into_iter()
-        .map(|name| GhAsset {
-            name: name.to_string(),
-            browser_download_url: format!("https://example.invalid/{name}"),
-            size: 1000,
-        })
-        .collect();
+        ]);
         assert_eq!(
             select_whisper_asset(
                 &whisper_assets,
@@ -1590,12 +1886,82 @@ mod tests {
             ))
         );
         assert_eq!(
+            select_whisper_asset(
+                &whisper_assets,
+                "windows",
+                "aarch64",
+                BackendPreference::Cuda
+            )
+            .map(|(a, b)| (a.name.as_str(), b)),
+            Some((
+                "whisper-bin-win-cuda-13.5-arm64.zip",
+                BackendPreference::Cuda
+            ))
+        );
+        assert_eq!(
+            select_whisper_asset(
+                &whisper_assets,
+                "windows",
+                "aarch64",
+                BackendPreference::Cpu
+            )
+            .map(|(a, b)| (a.name.as_str(), b)),
+            Some(("whisper-bin-win-cpu-arm64.zip", BackendPreference::Cpu))
+        );
+        assert_eq!(
             select_whisper_asset(&whisper_assets, "linux", "x86_64", BackendPreference::Cuda)
                 .map(|(a, b)| (a.name.as_str(), b)),
             Some(("whisper-bin-ubuntu-x64.tar.gz", BackendPreference::Cpu))
         );
+        // If upstream adds Linux CUDA whisper builds, prefer them over CPU.
+        let whisper_linux_cuda = mk(&[
+            "cudart-whisper-bin-ubuntu-cuda-12.8-x64.tar.gz",
+            "whisper-bin-ubuntu-cuda-12.8-x64.tar.gz",
+            "whisper-bin-ubuntu-x64.tar.gz",
+        ]);
+        assert_eq!(
+            select_whisper_asset(
+                &whisper_linux_cuda,
+                "linux",
+                "x86_64",
+                BackendPreference::Cuda
+            )
+            .map(|(a, b)| (a.name.as_str(), b)),
+            Some((
+                "whisper-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                BackendPreference::Cuda
+            ))
+        );
+        assert_eq!(
+            select_companion_cudart(
+                &whisper_linux_cuda,
+                ModelEngine::WhisperCpp,
+                "whisper-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                "linux",
+                "x86_64",
+            )
+            .map(|a| a.name.as_str()),
+            Some("cudart-whisper-bin-ubuntu-cuda-12.8-x64.tar.gz")
+        );
+        // Prefer CUDA 13 over 11 when CUDA 12 is absent.
+        let whisper_cu11_cu13 = mk(&[
+            "whisper-bin-win-cuda-11.8.0-x64.zip",
+            "whisper-bin-win-cuda-13.5-x64.zip",
+        ]);
+        assert_eq!(
+            select_whisper_asset(
+                &whisper_cu11_cu13,
+                "windows",
+                "x86_64",
+                BackendPreference::Cuda
+            )
+            .map(|(a, b)| (a.name.as_str(), b)),
+            Some(("whisper-bin-win-cuda-13.5-x64.zip", BackendPreference::Cuda))
+        );
 
-        let sd_assets: Vec<GhAsset> = [
+        let sd_assets = mk(&[
+            "cudart-sd-bin-linux-cu12-x64.tar.gz",
+            "cudart-sd-bin-win-cu13-x64.zip",
             "cudart-sd-bin-win-cu12-x64.zip",
             "sd-master-999f489-bin-Darwin-macOS-26.7.3-arm64.zip",
             "sd-master-999f489-bin-Linux-Ubuntu-24.04-x86_64-rocm-10.1.0.zip",
@@ -1604,19 +1970,69 @@ mod tests {
             "sd-master-999f489-bin-win-cpu-x64.zip",
             "sd-master-999f489-bin-win-cuda12-x64.zip",
             "sd-master-999f489-bin-win-vulkan-x64.zip",
-        ]
-        .into_iter()
-        .map(|name| GhAsset {
-            name: name.to_string(),
-            browser_download_url: format!("https://example.invalid/{name}"),
-            size: 1000,
-        })
-        .collect();
+        ]);
         assert_eq!(
             select_sd_asset(&sd_assets, "windows", "x86_64", BackendPreference::Cuda)
                 .map(|(a, b)| (a.name.as_str(), b)),
             Some((
                 "sd-master-999f489-bin-win-cuda12-x64.zip",
+                BackendPreference::Cuda
+            ))
+        );
+        // Companion cudart matches OS, arch, and CUDA major version (not just the first cudart-sd-*).
+        assert_eq!(
+            select_companion_cudart(
+                &sd_assets,
+                ModelEngine::StableDiffusionCpp,
+                "sd-master-999f489-bin-win-cuda12-x64.zip",
+                "windows",
+                "x86_64",
+            )
+            .map(|a| a.name.as_str()),
+            Some("cudart-sd-bin-win-cu12-x64.zip")
+        );
+        // Never download a conflicting CUDA major version cudart (e.g. cu13 for a cuda12 binary).
+        let mismatched_cudart = mk(&["cudart-sd-bin-win-cu13-x64.zip"]);
+        assert!(
+            select_companion_cudart(
+                &mismatched_cudart,
+                ModelEngine::StableDiffusionCpp,
+                "sd-master-999f489-bin-win-cuda12-x64.zip",
+                "windows",
+                "x86_64",
+            )
+            .is_none()
+        );
+        // Darwin archives must never match Windows even if they contain a GPU tag.
+        let darwin_vulkan = mk(&["sd-master-999f489-bin-Darwin-macOS-26.7.3-arm64-vulkan.zip"]);
+        assert!(
+            select_sd_asset(
+                &darwin_vulkan,
+                "windows",
+                "aarch64",
+                BackendPreference::Vulkan
+            )
+            .is_none()
+        );
+        assert_eq!(
+            select_sd_asset(&sd_assets, "linux", "x86_64", BackendPreference::Cuda)
+                .map(|(a, b)| (a.name.as_str(), b)),
+            Some((
+                "sd-master-999f489-bin-Linux-Ubuntu-24.04-x86_64-vulkan.zip",
+                BackendPreference::Vulkan
+            ))
+        );
+        // If upstream adds a Linux CUDA SD build, prefer it over Vulkan.
+        let sd_linux_cuda = mk(&[
+            "sd-master-999f489-bin-Linux-Ubuntu-24.04-x86_64-cuda12.zip",
+            "sd-master-999f489-bin-Linux-Ubuntu-24.04-x86_64-vulkan.zip",
+            "sd-master-999f489-bin-Linux-Ubuntu-24.04-x86_64.zip",
+        ]);
+        assert_eq!(
+            select_sd_asset(&sd_linux_cuda, "linux", "x86_64", BackendPreference::Cuda)
+                .map(|(a, b)| (a.name.as_str(), b)),
+            Some((
+                "sd-master-999f489-bin-Linux-Ubuntu-24.04-x86_64-cuda12.zip",
                 BackendPreference::Cuda
             ))
         );
@@ -1636,5 +2052,40 @@ mod tests {
                 BackendPreference::Metal
             ))
         );
+    }
+
+    #[test]
+    fn companion_binary_verification_rejects_loader_errors() {
+        assert!(
+            classify_companion_help_output(true, "exit status: 0", "usage: sd-server", "").is_ok()
+        );
+        assert!(
+            classify_companion_help_output(
+                false,
+                "exit status: 1",
+                "",
+                "usage: whisper-server [options]\n  --port PORT"
+            )
+            .is_ok()
+        );
+        let missing_so = classify_companion_help_output(
+            false,
+            "exit status: 127",
+            "",
+            "./sd-server: error while loading shared libraries: libcudart.so.12: cannot open shared object file: No such file or directory",
+        )
+        .unwrap_err();
+        assert!(missing_so.contains("shared library"), "{missing_so}");
+        let old_glibc = classify_companion_help_output(
+            false,
+            "exit status: 1",
+            "",
+            "./whisper-server: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.38' not found",
+        )
+        .unwrap_err();
+        assert!(old_glibc.contains("glibc"), "{old_glibc}");
+        let missing_dll =
+            classify_companion_help_output(false, "exit code: 0xc0000135", "", "").unwrap_err();
+        assert!(missing_dll.contains("0xc0000135"), "{missing_dll}");
     }
 }

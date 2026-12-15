@@ -36,7 +36,7 @@ FROM ${ENIF_BIN} AS bin
 
 FROM nvidia/cuda:12.9.2-runtime-ubuntu24.04 AS cuda
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates libgomp1 \
+    && apt-get install -y --no-install-recommends ca-certificates libgomp1 libvulkan1 \
     && rm -rf /var/lib/apt/lists/* \
     && (userdel -r ubuntu 2>/dev/null || true) \
     && useradd --uid 1000 --create-home --home-dir /var/lib/enif --shell /usr/sbin/nologin enif
@@ -45,7 +45,7 @@ COPY docker/entrypoint.sh /usr/local/bin/enif-entrypoint
 ENV ENIF_HOME=/var/lib/enif \
     ENIF_AUTO_RUNTIME=cuda \
     NVIDIA_VISIBLE_DEVICES=all \
-    NVIDIA_DRIVER_CAPABILITIES=compute,utility
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics
 USER enif
 WORKDIR /var/lib/enif
 VOLUME /var/lib/enif
