@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.0-beta.9
+
+- **Companion engine CUDA downloads and verification.** Fixed `whisper.cpp` and `stable-diffusion.cpp` runtime installation on CUDA systems: Windows ARM64 now selects upstream CUDA Whisper builds instead of CPU, Linux matchers check for CUDA builds before falling back, companion `cudart` archives match OS, architecture and CUDA major version (and report errors instead of failing silently), large CUDA archive downloads no longer time out at 600 s, and startup verification now rejects binaries that fail with missing shared libraries or glibc errors.
+- **CUDA Docker image GPU support for `stable-diffusion.cpp`.** The `cuda` container image now includes `libvulkan1` and enables the `graphics` NVIDIA driver capability so `sd-server`'s Linux Vulkan build can use NVIDIA GPUs inside Docker.
+- **Web UI backend selector.** Switching the backend in Hardware & Runtime now applies to companion engine installs too and persists the preference.
+
 ## 0.1.0-beta.8
 
 - **Automatic GPU placement learns from use.** Enif remembers memory, load time and request performance by model, preset and GPU. The web server dashboard and desktop Statistics show placement decisions, memory measurements and planned allocations.
