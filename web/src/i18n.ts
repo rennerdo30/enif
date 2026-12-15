@@ -740,6 +740,7 @@ const en = {
   'playground.subtitle': 'Quick checks against this server’s /v1 API',
   'playground.check': 'Run sample',
   'playground.checkHint': 'Sends one real inference request. This can load or swap models. The speech sample uses one second of silence.',
+  'playground.checkHintSpeech': 'Sends one real inference request. This can load or swap models. The sample speaks a short sentence.',
   'playground.sample': 'A red apple on a wooden table',
   'playground.candidates': 'Documents to rank, one per line',
   'playground.examples': 'Fresh fruit\nA railway station',

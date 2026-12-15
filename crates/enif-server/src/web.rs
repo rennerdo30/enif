@@ -14,8 +14,10 @@ const INDEX: &str = "index.html";
 /// Hashed build assets never change, so browsers may cache them for a year.
 const IMMUTABLE_CACHE: &str = "public, max-age=31536000, immutable";
 const NO_CACHE: &str = "no-cache";
-const CSP: &str = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; \
-                   connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+/// `media-src blob:` lets the Playground play speech it fetched from `/v1/audio/speech`.
+const CSP: &str = "default-src 'self'; img-src 'self' data:; media-src 'self' blob:; \
+                   style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; \
+                   base-uri 'none'; form-action 'self'";
 const MISSING_UI: &str = "<!doctype html><meta charset=utf-8><title>Enif</title>\
 <body style=\"font-family:sans-serif;max-width:40rem;margin:4rem auto;line-height:1.5\">\
 <h1>Enif web UI not built</h1><p>This binary was compiled without the web UI. Build it with \

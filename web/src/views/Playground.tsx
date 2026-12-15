@@ -304,7 +304,7 @@ function ModelCheck({model,task,disabled,setChecking}:{model:string;task:string;
         {!chat&&<Button variant="primary" disabled={disabled||(audio?!file:!input.trim())||(rank&&!docs.trim())} onClick={()=>run(false)}>{t('playground.send')}</Button>}
         <Button size="sm" disabled={disabled} onClick={()=>run(true)}>{t('playground.check')}</Button>
       </>}
-      <span className="max-w-full text-xs text-text-3">{t('playground.checkHint')}</span>
+      <span className="max-w-full text-xs text-text-3">{t(speech?'playground.checkHintSpeech':'playground.checkHint')}</span>
     </div>
     {error&&<p role="alert" className="text-sm text-red [overflow-wrap:anywhere]">{error}</p>}
     {result&&<pre className="max-h-64 overflow-auto rounded-lg bg-raised p-3 text-xs whitespace-pre-wrap [overflow-wrap:anywhere]">{result}</pre>}
