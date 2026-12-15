@@ -1,173 +1,607 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" class="no-js">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Enif — One server for local AI</title>
-  <meta name="description" content="Host language models, embeddings, rerankers, speech and image generation on your own hardware. Manage your GPUs from the browser, desktop or CLI.">
-  <meta name="theme-color" content="#f6faff">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self'; style-src 'self'; script-src 'self'; connect-src https://api.github.com; base-uri 'none'; form-action 'none'">
+  <title>Enif · Your GPUs. Your models. One API.</title>
+  <meta name="description" content="Enif is a free, open-source model server for your own hardware. Host chat, embedding, reranking, speech and image models behind one OpenAI-compatible API, with a GPU scheduler, cluster routing and cloud fallback.">
+  <meta name="theme-color" content="#edf2f9" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#03050a" media="(prefers-color-scheme: dark)">
+  <meta name="color-scheme" content="light dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self'; style-src 'self'; script-src 'self'; connect-src https://api.github.com; base-uri 'none'; form-action 'none'; object-src 'none'">
   <link rel="canonical" href="https://enif.renner.dev/">
   <link rel="icon" href="favicon.ico" sizes="any">
   <link rel="icon" href="assets/logo.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="assets/icon-180.png">
   <link rel="manifest" href="site.webmanifest">
-  <meta property="og:title" content="Enif — One server for local AI">
-  <meta property="og:description" content="Host language models, embeddings, rerankers, speech and image generation on your own hardware. Manage your GPUs from the browser, desktop or CLI.">
+  <meta property="og:title" content="Enif · Your GPUs. Your models. One API.">
+  <meta property="og:description" content="A free, open-source model server for your own hardware: chat, embeddings, reranking, speech and images behind one OpenAI-compatible API.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://enif.renner.dev/">
   <meta property="og:image" content="https://enif.renner.dev/assets/og.jpg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Enif: Your GPUs. Your models. One API.">
   <meta name="twitter:card" content="summary_large_image">
-  <link rel="stylesheet" href="style.css?v=8">
-  <script src="releases.js?v=8" defer></script>
+  <link rel="stylesheet" href="style.css?v=10">
+  <script src="theme.js?v=10"></script>
+  <script src="site.js?v=10" defer></script>
+  <script src="scheduler.js?v=10" defer></script>
+  <script type="module" src="world.js?v=10"></script>
 </head>
 <body>
+  <svg class="sprite" aria-hidden="true" focusable="false">
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3.5v11.5m-5-5 5 5 5-5M4.5 17v3h15v-3"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2m0 15v2M4.6 4.6 6 6m12 12 1.4 1.4M2.5 12h2m15 0h2M4.6 19.4 6 18M18 6l1.4-1.4"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.6A8.2 8.2 0 1 1 9.4 4a6.6 6.6 0 0 0 10.6 10.6Z"/></symbol>
+    <symbol id="i-system" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12.5" rx="2"/><path d="M8.5 20.5h7M12 16.5v4"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M15 9V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h3"/></symbol>
+    <symbol id="i-pin" viewBox="0 0 24 24"><path d="M9 3.5h6l-1 5.5 3.5 3.5v2h-11v-2L10 9 9 3.5ZM12 14.5v6"/></symbol>
+    <symbol id="i-queue" viewBox="0 0 24 24"><path d="M4 6h11M4 12h11M4 18h7M18 15v6m-3-3h6"/></symbol>
+    <symbol id="i-finish" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12.5 2.8 2.8L16.5 9"/></symbol>
+    <symbol id="i-gauge" viewBox="0 0 24 24"><path d="M3.8 18a9 9 0 1 1 16.4 0M12 14l4.5-4.5"/><circle cx="12" cy="14.5" r="1.4"/></symbol>
+    <symbol id="i-chip" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5" rx=".8"/><path d="M9 2.5V6m6-3.5V6M9 18v3.5m6-3.5v3.5M2.5 9H6m-3.5 6H6m12-6h3.5M18 15h3.5"/></symbol>
+    <symbol id="i-recover" viewBox="0 0 24 24"><path d="M20 11A8 8 0 0 0 5.6 6.4L3.5 8.5M3.5 4v4.5H8M4 13a8 8 0 0 0 14.4 4.6l2.1-2.1M20.5 20v-4.5H16"/></symbol>
+    <symbol id="i-users" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c0-3.6 2.9-6 6.5-6s6.5 2.4 6.5 6M16 4.6a3.5 3.5 0 0 1 0 6.8M18 14.3c2.1.7 3.5 2.8 3.5 5.7"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 19 6v5.5c0 4.6-3 8-7 9.5-4-1.5-7-4.9-7-9.5V6l7-3Z"/><path d="m9 12 2.2 2.2L15.5 10"/></symbol>
+    <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4.5"/><path d="M11.2 11.8 20 3m-3.5 3.5 2.5 2.5M14 9l2 2"/></symbol>
+    <symbol id="i-chart" viewBox="0 0 24 24"><path d="M3.5 20.5h17M6.5 17v-6m5 6V6m5 11v-8.5"/></symbol>
+    <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M3 12h4l2.5-6 4.5 12 2.5-6H21"/></symbol>
+    <symbol id="i-server" viewBox="0 0 24 24"><rect x="3.5" y="4" width="17" height="7" rx="1.6"/><rect x="3.5" y="13" width="17" height="7" rx="1.6"/><path d="M7.5 7.5h.01M7.5 16.5h.01"/></symbol>
+    <symbol id="i-verified" viewBox="0 0 24 24"><path d="M14 3.5H6.5a1 1 0 0 0-1 1v15a1 1 0 0 0 1 1h11a1 1 0 0 0 1-1V8L14 3.5Z"/><path d="M14 3.5V8h4.5M9 14l2 2 4-4"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M7.5 5v14l11-7-11-7Z"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8.5 5v14m7-14v14"/></symbol>
+    <symbol id="i-burst" viewBox="0 0 24 24"><path d="M13 2.5 4.5 14h7l-1 7.5L19 10h-7l1-7.5Z"/></symbol>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M4 5h16v11H9.5L4 20V5Z"/></symbol>
+    <symbol id="i-embed" viewBox="0 0 24 24"><circle cx="6" cy="18" r="2"/><circle cx="12" cy="8" r="2"/><circle cx="18" cy="15" r="2"/><path d="m7 16 4-6.2m2.2.3 3.5 3.8"/></symbol>
+    <symbol id="i-rerank" viewBox="0 0 24 24"><path d="M4 6h9M4 12h6M4 18h3M17.5 4v16m-3.5-3.5 3.5 3.5 3.5-3.5"/></symbol>
+    <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/></symbol>
+    <symbol id="i-image" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><circle cx="9" cy="10" r="1.8"/><path d="m20.5 15.5-5-5-9.5 9"/></symbol>
+    <symbol id="i-agent" viewBox="0 0 24 24"><path d="m8 9-3 3 3 3m8-6 3 3-3 3M13.5 6l-3 12"/></symbol>
+    <symbol id="i-laptop" viewBox="0 0 24 24"><rect x="4.5" y="5" width="15" height="10.5" rx="1.5"/><path d="M2.5 19h19"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3m5.5 0H17"/></symbol>
+    <symbol id="i-box" viewBox="0 0 24 24"><path d="M12 2.5 3.5 7v10l8.5 4.5 8.5-4.5V7L12 2.5Z"/><path d="M3.5 7 12 11.5 20.5 7M12 11.5v10"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 2.5 14 10l7.5 2-7.5 2-2 7.5-2-7.5-7.5-2 7.5-2 2-7.5Z"/></symbol>
+  </svg>
+
   <a class="skip" href="#main">Skip to content</a>
-  <header class="wrap">
-    <a class="brand" href="./"><img src="assets/logo.svg" alt="" width="37" height="37">Enif</a>
-    <nav aria-label="Main">
-      <a href="./#features">Features</a>
-      <a href="./#benchmarks">Benchmarks</a>
-      <a href="./#api">API</a>
-      <a href="https://github.com/rennerdo30/enif/tree/main/docs">Docs</a>
-    </nav>
-    <a class="github" href="https://github.com/rennerdo30/enif">GitHub ↗</a>
-    <a class="button small" href="./#download">Download</a>
+  <div class="flash" aria-hidden="true"></div>
+  <div class="grain" aria-hidden="true"></div>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand" href="#top" aria-label="Enif home"><img src="assets/logo.svg" alt="" width="32" height="32"><span>Enif</span></a>
+      <nav class="nav" id="nav" aria-label="Main">
+        <a href="#api">API</a>
+        <a href="#scheduler">Scheduler</a>
+        <a href="#moe">Big models</a>
+        <a href="#cluster">Cluster</a>
+        <a href="https://github.com/rennerdo30/enif/blob/main/docs/README.md">Docs</a>
+        <a href="https://github.com/rennerdo30/enif">GitHub</a>
+      </nav>
+      <div class="header-actions">
+        <button class="icon-btn theme-btn" type="button" data-theme-toggle aria-label="Theme: system">
+          <svg class="i i-system" aria-hidden="true"><use href="#i-system"/></svg>
+          <svg class="i i-sun" aria-hidden="true"><use href="#i-sun"/></svg>
+          <svg class="i i-moon" aria-hidden="true"><use href="#i-moon"/></svg>
+        </button>
+        <a class="btn btn-primary btn-sm" href="#download">Download</a>
+        <button class="icon-btn menu-btn" type="button" data-menu aria-controls="nav" aria-expanded="false" aria-label="Menu">
+          <svg class="i" aria-hidden="true"><use href="#i-menu"/></svg>
+        </button>
+      </div>
+    </div>
   </header>
+
+  <nav class="rail" aria-label="Chapters" data-rail>
+    <a href="#top" data-for="hero"><b>00</b><span>Enif</span></a>
+    <a href="#api" data-for="api"><b>01</b><span>One API</span></a>
+    <a href="#scheduler" data-for="scheduler"><b>02</b><span>Scheduler</span></a>
+    <a href="#moe" data-for="moe"><b>03</b><span>Big models</span></a>
+    <a href="#cluster" data-for="cluster"><b>04</b><span>Cluster</span></a>
+    <a href="#apps" data-for="screens"><b>05</b><span>Apps</span></a>
+    <a href="#teams" data-for="team"><b>06</b><span>Teams</span></a>
+    <a href="#download" data-for="download"><b>07</b><span>Download</span></a>
+  </nav>
+
   <main id="main">
-    <section class="hero" id="top" aria-labelledby="headline">
-      <div class="wrap">
-        <a class="release" href="https://github.com/rennerdo30/enif/releases" data-release="notes"><span data-version>v0.1.0-beta.8</span> Release notes →</a>
-        <h1 id="headline">One server for <em>local AI.</em></h1>
-        <p>Run language, speech and image models on your own hardware. Enif manages GPU memory and loads the right model for each request.</p>
-        <div class="actions">
-          <a class="button" href="#download" data-primary>
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>
-            <span>Download Enif</span>
-          </a>
-          <a class="button secondary" href="https://github.com/rennerdo30/enif/blob/main/docs/getting-started.md">Get started <span aria-hidden="true">↗</span></a>
+    <!-- 00 Hero -->
+    <section class="chapter chapter-hero" id="top" data-chapter="hero" aria-labelledby="hero-title">
+      <div class="stage">
+        <div class="fallback-sky" aria-hidden="true"><div class="stars"></div></div>
+        <div class="wrap stage-grid">
+          <div class="copy">
+            <a class="pill" href="https://github.com/rennerdo30/enif/releases" data-release="notes">
+              <span class="pill-tag" data-version>v0.1.0-beta.8</span>
+              <span>What's new</span>
+              <svg class="i" aria-hidden="true"><use href="#i-arrow"/></svg>
+            </a>
+            <h1 class="hero-title" id="hero-title"><span class="line">Your GPUs.</span><span class="line">Your models.</span><span class="line accent">One API.</span></h1>
+            <p class="hero-lead">Enif hosts chat, embedding, reranking, speech and image models on your own hardware. It keeps what you need in GPU memory, swaps the rest on demand and serves everything through one OpenAI-compatible endpoint.</p>
+            <div class="hero-actions">
+              <a class="btn btn-primary btn-lg" href="#download" data-primary>
+                <svg class="i" aria-hidden="true"><use href="#i-download"/></svg>
+                <span>Download Enif</span>
+              </a>
+              <a class="btn btn-ghost btn-lg" href="https://github.com/rennerdo30/enif/blob/main/docs/getting-started.md">
+                <span>Get started</span>
+                <svg class="i" aria-hidden="true"><use href="#i-arrow"/></svg>
+              </a>
+            </div>
+            <p class="hero-meta"><span>Windows</span><span>macOS</span><span>Linux</span><span>Docker</span><span class="hero-meta-strong">Free and open source · MIT</span></p>
+          </div>
+          <figure class="hero-art">
+            <svg class="pegasus" viewBox="0 0 720 560" aria-hidden="true" focusable="false">
+              <defs>
+                <radialGradient id="enif-halo"><stop offset="0" stop-color="#ffd978" stop-opacity=".55"/><stop offset=".45" stop-color="#f4be4f" stop-opacity=".14"/><stop offset="1" stop-color="#f4be4f" stop-opacity="0"/></radialGradient>
+              </defs>
+              <g class="pegasus-lines">
+                <path pathLength="1" d="M100.5 118.7L334.5 152.5"/><path pathLength="1" d="M334.5 152.5L330.2 359.5"/>
+                <path pathLength="1" d="M330.2 359.5L57.8 348.2"/><path pathLength="1" d="M57.8 348.2L100.5 118.7"/>
+                <path pathLength="1" d="M330.2 359.5L422.4 429.4"/><path pathLength="1" d="M422.4 429.4L555.1 504"/>
+                <path pathLength="1" d="M555.1 504L662.2 436.2"/><path pathLength="1" d="M334.5 152.5L407.8 115.9"/>
+                <path pathLength="1" d="M407.8 115.9L522.4 56"/><path pathLength="1" d="M334.5 152.5L384.6 208.6"/>
+                <path pathLength="1" d="M384.6 208.6L397.7 225"/><path pathLength="1" d="M397.7 225L543.5 186.5"/>
+                <path pathLength="1" d="M543.5 186.5L629.8 170.8"/>
+              </g>
+              <g class="pegasus-stars">
+                <circle cx="555.1" cy="504" r="2.49"/><circle cx="422.4" cy="429.4" r="2.63"/><circle cx="330.2" cy="359.5" r="3.6"/>
+                <circle cx="334.5" cy="152.5" r="3.66"/><circle cx="57.8" cy="348.2" r="3.23"/><circle cx="100.5" cy="118.7" r="4.04"/>
+                <circle cx="407.8" cy="115.9" r="3.11"/><circle cx="522.4" cy="56" r="1.7"/><circle cx="384.6" cy="208.6" r="2.51"/>
+                <circle cx="397.7" cy="225" r="2.05"/><circle cx="543.5" cy="186.5" r="2.25"/><circle cx="629.8" cy="170.8" r="1.86"/>
+              </g>
+              <g class="pegasus-labels">
+                <text x="342.2" y="350.5">Markab</text><text x="346.5" y="143.5">Scheat</text><text x="69.8" y="339.2">Algenib</text>
+                <text x="112.5" y="109.7">Alpheratz</text><text x="410.4" y="420.4" text-anchor="end">Homam</text>
+                <text x="543.1" y="495.0" text-anchor="end">Biham</text><text x="395.8" y="106.9" text-anchor="end">Matar</text>
+              </g>
+              <g class="enif-star" transform="translate(662.2 436.2)">
+                <circle class="enif-halo" r="58" fill="url(#enif-halo)"/>
+                <path class="enif-ray" d="M0-30 4.2-4.2 30 0 4.2 4.2 0 30-4.2 4.2-30 0-4.2-4.2Z"/>
+                <path class="enif-ray-small" d="M0-13 2-2 13 0 2 2 0 13-2 2-13 0-2-2Z" transform="rotate(45)"/>
+                <circle class="enif-core" r="5.5"/>
+              </g>
+              <g class="enif-label" transform="translate(686.2 396.2)">
+                <text class="enif-name" text-anchor="end">Enif</text>
+                <text class="enif-coords" y="18" text-anchor="end">ε Peg · 21h 44m · +09° 53′</text>
+              </g>
+            </svg>
+            <figcaption>Enif, ε Pegasi, is the bright star at the nose of Pegasus.</figcaption>
+          </figure>
         </div>
-        <a class="platforms" href="#download">Windows, macOS, Linux &amp; Docker <span aria-hidden="true">↓</span></a>
-        <figure>
-          <a class="screen" href="assets/shots/web.webp" title="Open full-size screenshot">
-            <img src="assets/shots/web.webp" width="1440" height="837" fetchpriority="high" alt="Local server with a pinned Whisper model, a language model and two GPUs">
-          </a>
-          <figcaption aria-label="Product screenshots">
-            <a href="assets/shots/web.webp" data-description="Local server with a pinned Whisper model, a language model and two GPUs">Dashboard</a>
-            <a href="assets/shots/settings.webp" data-description="Settings for recovery, predictive loads and inference checks">Scheduling</a>
-            <a href="assets/shots/cluster.webp" data-description="GPU usage, worker health and selected model transfers">Cluster</a>
-            <a href="assets/shots/presets.webp" data-description="Desktop load preset with memory budget and engine settings">Presets</a>
-            <a href="assets/shots/server.webp" data-description="Desktop server status and request history">Desktop</a>
-          </figcaption>
-          <small aria-live="polite">Example dashboard data. Select a screenshot to see it full size.</small>
-        </figure>
+        <a class="scroll-cue" href="#api"><span>Scroll to fly through Enif</span><i aria-hidden="true"></i></a>
       </div>
     </section>
 
-    <section class="wrap section" id="features">
-      <span class="eyebrow">GPU scheduling</span>
-      <h2>Keep speech ready. Let larger models take turns.</h2>
-      <div class="columns">
-        <article>
-          <h3>Pin what matters</h3>
-          <p>Set Whisper to <strong>Always ready</strong> in Presets. It loads at startup and stays in memory while language models, embeddings, rerankers and image models share the remaining space.</p>
-          <a href="https://github.com/rennerdo30/enif/blob/main/docs/presets.md">Set up a preset →</a>
-        </article>
-        <article>
-          <h3>Plan with real usage</h3>
-          <p>Enif learns how much memory each model uses and how fast it runs on each GPU. On compatible CUDA systems, it uses that history to choose between cards that fit.</p>
-          <a href="https://github.com/rennerdo30/enif/blob/main/docs/scheduling.md#automatic-scheduling">How placement works →</a>
-        </article>
-        <article>
-          <h3>Recover after a crash</h3>
-          <p>Enif can restart a failed engine and retry an automatic load with more work on the CPU. Your preset stays intact. Interrupted requests return an error so the client can decide whether to retry.</p>
-          <a href="https://github.com/rennerdo30/enif/blob/main/docs/operations.md">Run a server →</a>
-        </article>
-      </div>
-    </section>
-
-    <section class="band">
-      <div class="wrap split">
-        <div>
-          <span class="eyebrow">Model library</span>
-          <h2>Find a model that fits.</h2>
-          <p>Use an existing folder or compare quantizations on Hugging Face before downloading. Enif groups shards and companion files, then estimates GPU memory for your settings.</p>
-          <a href="assets/shots/discover.webp">Discovery</a> · <a href="assets/shots/downloads.webp">Downloads</a> · <a href="assets/shots/hardware.webp">Runtimes</a>
+    <!-- 01 One API -->
+    <section class="chapter" id="api" data-chapter="api" aria-labelledby="api-title">
+      <div class="stage">
+        <div class="wrap stage-grid">
+          <header class="copy">
+            <p class="kicker"><b>01</b>One API</p>
+            <h2 id="api-title">One endpoint for every kind of model.</h2>
+            <p class="lead">Point any OpenAI SDK at Enif and name a model. If it is not loaded yet, the request waits while Enif loads it. Clients that speak the Anthropic Messages API use the same server.</p>
+          </header>
+          <div class="hud">
+            <div class="explorer" data-tabs>
+              <div class="explorer-tabs" role="tablist" aria-label="Endpoints">
+                <button class="explorer-tab k-chat" type="button" role="tab" id="ep-tab-chat" aria-controls="ep-chat" aria-selected="true" data-kind="chat"><svg class="i" aria-hidden="true"><use href="#i-chat"/></svg>Chat</button>
+                <button class="explorer-tab k-embed" type="button" role="tab" id="ep-tab-embed" aria-controls="ep-embed" aria-selected="false" tabindex="-1" data-kind="embed"><svg class="i" aria-hidden="true"><use href="#i-embed"/></svg>Embed</button>
+                <button class="explorer-tab k-rerank" type="button" role="tab" id="ep-tab-rerank" aria-controls="ep-rerank" aria-selected="false" tabindex="-1" data-kind="rerank"><svg class="i" aria-hidden="true"><use href="#i-rerank"/></svg>Rerank</button>
+                <button class="explorer-tab k-speech" type="button" role="tab" id="ep-tab-speech" aria-controls="ep-speech" aria-selected="false" tabindex="-1" data-kind="speech"><svg class="i" aria-hidden="true"><use href="#i-mic"/></svg>Speech</button>
+                <button class="explorer-tab k-image" type="button" role="tab" id="ep-tab-image" aria-controls="ep-image" aria-selected="false" tabindex="-1" data-kind="image"><svg class="i" aria-hidden="true"><use href="#i-image"/></svg>Images</button>
+                <button class="explorer-tab k-agent" type="button" role="tab" id="ep-tab-messages" aria-controls="ep-messages" aria-selected="false" tabindex="-1"><svg class="i" aria-hidden="true"><use href="#i-agent"/></svg>Messages</button>
+              </div>
+              <div class="explorer-panel" role="tabpanel" id="ep-chat" aria-labelledby="ep-tab-chat">
+                <div class="code">
+                  <div class="code-head"><span><b>POST</b> /v1/chat/completions · llama.cpp</span><button class="copy-btn" type="button" data-copy="#code-chat"><svg class="i" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></div>
+                  <pre id="code-chat"><code>curl http://127.0.0.1:1234/v1/chat/completions \
+  -H "Authorization: Bearer $ENIF_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "qwen3-coder-30b", "stream": true,
+       "messages": [{"role": "user", "content": "Explain a KV cache."}]}'</code></pre>
+                  <pre class="code-out"><code>data: {"choices":[{"delta":{"content":"It stores the attention"}}]}
+data: {"choices":[{"delta":{"content":" keys and values of earlier tokens"}}]}
+data: [DONE]</code></pre>
+                </div>
+              </div>
+              <div class="explorer-panel" role="tabpanel" id="ep-embed" aria-labelledby="ep-tab-embed">
+                <div class="code">
+                  <div class="code-head"><span><b>POST</b> /v1/embeddings · llama.cpp</span><button class="copy-btn" type="button" data-copy="#code-embed"><svg class="i" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></div>
+                  <pre id="code-embed"><code>curl http://127.0.0.1:1234/v1/embeddings \
+  -H "Content-Type: application/json" \
+  -d '{"model": "nomic-embed-text-v1.5",
+       "input": ["local models", "one API"]}'</code></pre>
+                  <pre class="code-out"><code>{"object": "list", "data": [
+  {"object": "embedding", "index": 0, "embedding": [0.0213, -0.0457, …]},
+  {"object": "embedding", "index": 1, "embedding": [-0.0132, 0.0371, …]}]}</code></pre>
+                </div>
+              </div>
+              <div class="explorer-panel" role="tabpanel" id="ep-rerank" aria-labelledby="ep-tab-rerank">
+                <div class="code">
+                  <div class="code-head"><span><b>POST</b> /v1/rerank · llama.cpp</span><button class="copy-btn" type="button" data-copy="#code-rerank"><svg class="i" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></div>
+                  <pre id="code-rerank"><code>curl http://127.0.0.1:1234/v1/rerank \
+  -H "Content-Type: application/json" \
+  -d '{"model": "bge-reranker-v2-m3", "top_n": 2,
+       "query": "How do I keep Whisper loaded?",
+       "documents": ["Pin it in Presets.", "Enif runs on Linux."]}'</code></pre>
+                  <pre class="code-out"><code>{"results": [{"index": 0, "relevance_score": 0.97},
+             {"index": 1, "relevance_score": 0.02}]}</code></pre>
+                </div>
+              </div>
+              <div class="explorer-panel" role="tabpanel" id="ep-speech" aria-labelledby="ep-tab-speech">
+                <div class="code">
+                  <div class="code-head"><span><b>POST</b> /v1/audio/transcriptions · whisper.cpp</span><button class="copy-btn" type="button" data-copy="#code-speech"><svg class="i" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></div>
+                  <pre id="code-speech"><code>curl http://127.0.0.1:1234/v1/audio/transcriptions \
+  -F model=whisper-large-v3-turbo \
+  -F file=@standup.wav</code></pre>
+                  <pre class="code-out"><code>{"text": "Let's ship the beta on Friday."}</code></pre>
+                </div>
+              </div>
+              <div class="explorer-panel" role="tabpanel" id="ep-image" aria-labelledby="ep-tab-image">
+                <div class="code">
+                  <div class="code-head"><span><b>POST</b> /v1/images/generations · stable-diffusion.cpp</span><button class="copy-btn" type="button" data-copy="#code-image"><svg class="i" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></div>
+                  <pre id="code-image"><code>curl http://127.0.0.1:1234/v1/images/generations \
+  -H "Content-Type: application/json" \
+  -d '{"model": "flux1-schnell", "size": "1024x1024",
+       "prompt": "a lighthouse under a starry sky",
+       "response_format": "b64_json"}'</code></pre>
+                  <pre class="code-out"><code>{"created": 1765784400, "data": [{"b64_json": "iVBORw0KGgoAAAANSUhEUg…"}]}</code></pre>
+                </div>
+              </div>
+              <div class="explorer-panel" role="tabpanel" id="ep-messages" aria-labelledby="ep-tab-messages">
+                <div class="code">
+                  <div class="code-head"><span><b>POST</b> /v1/messages · Anthropic format, every target</span><button class="copy-btn" type="button" data-copy="#code-messages"><svg class="i" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></div>
+                  <pre id="code-messages"><code>curl http://127.0.0.1:1234/v1/messages \
+  -H "x-api-key: $ENIF_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "coder", "max_tokens": 1024,
+       "messages": [{"role": "user", "content": "Name three sorting algorithms."}]}'</code></pre>
+                  <pre class="code-out"><code>{"type": "message", "role": "assistant", "stop_reason": "end_turn",
+ "content": [{"type": "text", "text": "Quicksort, mergesort and heapsort."}]}</code></pre>
+                </div>
+              </div>
+            </div>
+            <p class="hud-note">Works with OpenAI SDKs, Open WebUI, LangChain and coding agents that speak the Anthropic API. <a href="https://github.com/rennerdo30/enif/blob/main/docs/clients.md">Client setup</a></p>
+          </div>
         </div>
-        <a href="assets/shots/models.webp"><img src="assets/shots/models.webp" loading="lazy" width="1380" height="860" alt="Desktop model library with format badges and GPU fit estimates"></a>
       </div>
-      <div class="wrap split">
-        <div>
-          <span class="eyebrow">Cluster</span>
-          <h2>One address for multiple servers.</h2>
-          <p>Send requests to a worker that already has the model loaded. To share files too, enable imports on a trusted worker and select the models to copy. Enif checks each bundle before adding it to the library.</p>
-          <a href="https://github.com/rennerdo30/enif/blob/main/docs/cluster.md#automatic-model-copies">Connect a worker →</a>
+    </section>
+
+    <!-- 02 Scheduler -->
+    <section class="chapter" id="scheduler" data-chapter="scheduler" aria-labelledby="scheduler-title">
+      <div class="stage">
+        <div class="wrap stage-grid">
+          <header class="copy">
+            <p class="kicker"><b>02</b>GPU scheduler</p>
+            <h2 id="scheduler-title">Pin what matters. Swap the rest.</h2>
+            <ul class="rules">
+              <li><svg class="i" aria-hidden="true"><use href="#i-pin"/></svg><span><b>Always ready.</b> Pinned models load at startup and never unload.</span></li>
+              <li><svg class="i" aria-hidden="true"><use href="#i-queue"/></svg><span><b>Fair queue.</b> The oldest request decides the next swap.</span></li>
+              <li><svg class="i" aria-hidden="true"><use href="#i-finish"/></svg><span><b>Answers finish.</b> Busy models drain before they unload.</span></li>
+              <li><svg class="i" aria-hidden="true"><use href="#i-gauge"/></svg><span><b>Planned from the file.</b> Kept under 95% of GPU memory, then measured.</span></li>
+              <li><svg class="i" aria-hidden="true"><use href="#i-recover"/></svg><span><b>Self-healing.</b> Crashed engines restart; recurring work preloads.</span></li>
+            </ul>
+          </header>
+          <div class="hud">
+            <div class="sim" id="sim" role="region" aria-label="Simulation of the Enif GPU scheduler" data-sim>
+              <div class="sim-bar">
+                <span class="sim-status"><span class="dot"></span>Serving</span>
+                <code class="sim-url">127.0.0.1:1234/v1</code>
+                <span class="sim-tag">Live simulation · example models</span>
+                <button class="sim-btn" type="button" data-sim-toggle hidden>
+                  <svg class="i i-pause" aria-hidden="true"><use href="#i-pause"/></svg>
+                  <svg class="i i-play" aria-hidden="true"><use href="#i-play"/></svg>
+                  <span data-sim-toggle-label>Pause</span>
+                </button>
+              </div>
+              <div class="sim-main">
+                <div class="sim-col sim-requests">
+                  <div class="sim-head"><h3>Requests</h3><span class="sim-queue" data-sim-queue>1 waiting</span></div>
+                  <ol class="req-list" data-sim-reqs>
+                    <li class="req k-image is-queued"><span class="req-client">Design tool</span><span class="req-model">flux1-schnell</span><code class="req-ep">/v1/images/generations</code><span class="req-state">Waiting 0.6 s</span></li>
+                    <li class="req k-chat is-running"><span class="req-client">Coding agent</span><span class="req-model">qwen3-coder-30b</span><code class="req-ep">/v1/messages</code><span class="req-state">Running</span></li>
+                    <li class="req k-chat is-running"><span class="req-client">Chat app</span><span class="req-model">qwen3-coder-30b</span><code class="req-ep">/v1/chat/completions</code><span class="req-state">Running</span></li>
+                    <li class="req k-speech is-done"><span class="req-client">Meeting notes</span><span class="req-model">whisper-large-v3-turbo</span><code class="req-ep">/v1/audio/transcriptions</code><span class="req-state">200 · 900 ms</span></li>
+                    <li class="req k-rerank is-done"><span class="req-client">Search</span><span class="req-model">bge-reranker-v2-m3</span><code class="req-ep">/v1/rerank</code><span class="req-state">200 · 300 ms</span></li>
+                  </ol>
+                </div>
+                <div class="sim-col sim-gpus">
+                  <div class="gpu" data-gpu="0">
+                    <div class="gpu-head"><b>GPU 0</b><span class="gpu-use" data-gpu-use>18.2 / 24 GiB</span></div>
+                    <div class="gpu-bar" data-gpu-bar>
+                      <div class="seg k-chat is-busy w-qwen"><span class="seg-name">qwen3-coder</span><span class="seg-meta">2 running</span></div>
+                      <div class="gpu-free"></div>
+                    </div>
+                  </div>
+                  <div class="gpu" data-gpu="1">
+                    <div class="gpu-head"><b>GPU 1</b><span class="gpu-use" data-gpu-use>12.2 / 16 GiB</span></div>
+                    <div class="gpu-bar" data-gpu-bar>
+                      <div class="seg k-speech is-ready is-pinned w-whisper"><span class="seg-name">whisper</span><span class="seg-meta">Pinned</span></div>
+                      <div class="seg k-embed is-ready w-embed"><span class="seg-name">embed</span><span class="seg-meta">Ready</span></div>
+                      <div class="seg k-rerank is-ready w-rerank"><span class="seg-name">rerank</span><span class="seg-meta">Ready</span></div>
+                      <div class="seg k-image is-loading w-flux"><span class="seg-name">flux1-schnell</span><span class="seg-meta">Loading</span></div>
+                      <div class="gpu-free"></div>
+                    </div>
+                  </div>
+                  <dl class="sim-stats">
+                    <div><dt>Served</dt><dd data-stat="served">428</dd></div>
+                    <div><dt>Running</dt><dd data-stat="running">2</dd></div>
+                    <div><dt>In memory</dt><dd data-stat="loaded">5 models</dd></div>
+                    <div><dt>Swaps</dt><dd data-stat="swaps">37</dd></div>
+                  </dl>
+                </div>
+              </div>
+              <ol class="sim-log" data-sim-log aria-label="Scheduler decisions">
+                <li><time>14:02:11</time><span>Loading flux1-schnell on GPU 1, the smallest GPU with room</span></li>
+                <li><time>14:02:11</time><span>Unloading gemma-3-12b for flux1-schnell: idle and least recently used</span></li>
+                <li><time>14:02:11</time><span>Kept whisper-large-v3-turbo loaded: it is pinned</span></li>
+              </ol>
+              <div class="sim-controls" data-sim-controls hidden>
+                <span class="sim-controls-label">Send</span>
+                <button class="chip-btn k-chat" type="button" data-send="chat"><svg class="i" aria-hidden="true"><use href="#i-chat"/></svg>Chat</button>
+                <button class="chip-btn k-embed" type="button" data-send="embed"><svg class="i" aria-hidden="true"><use href="#i-embed"/></svg>Embed</button>
+                <button class="chip-btn k-speech" type="button" data-send="speech"><svg class="i" aria-hidden="true"><use href="#i-mic"/></svg>Speech</button>
+                <button class="chip-btn k-image" type="button" data-send="image"><svg class="i" aria-hidden="true"><use href="#i-image"/></svg>Image</button>
+                <button class="chip-btn k-chat" type="button" data-send="big"><svg class="i" aria-hidden="true"><use href="#i-chip"/></svg>gpt-oss-20b</button>
+                <button class="chip-btn" type="button" data-send="burst"><svg class="i" aria-hidden="true"><use href="#i-burst"/></svg>Burst of 6</button>
+              </div>
+            </div>
+            <p class="hud-note"><span data-sim-note>The simulation replays Enif's scheduling rules with example models and shortened load times.</span> <a href="https://github.com/rennerdo30/enif/blob/main/docs/scheduling.md">How scheduling works</a></p>
+          </div>
         </div>
-        <a href="assets/shots/cluster.webp"><img src="assets/shots/cluster.webp" loading="lazy" width="1440" height="912" alt="Cluster dashboard showing the transfer status for a worker"></a>
       </div>
     </section>
 
-    <section class="wrap split section" id="api">
-      <div>
-        <span class="eyebrow">OpenAI-compatible API</span>
-        <h2>Use your existing client.</h2>
-        <p>Start the gateway and list the models it offers. Use a returned ID for inference, or create a routing preset to give your apps a stable name while you switch models.</p>
-        <a href="https://github.com/rennerdo30/enif/blob/main/docs/api.md">API reference ↗</a> · <a href="https://github.com/rennerdo30/enif/blob/main/docs/clients.md">Client setup ↗</a> · <a href="assets/shots/playground.webp">Playground</a>
-      </div>
-      <pre aria-label="List models on a local server with API key authentication"><code><span># In a shell with ENIF_API_KEY set</span>
-curl http://127.0.0.1:1234/v1/models \
-  -H "Authorization: Bearer $ENIF_API_KEY"</code></pre>
-    </section>
-
-    <section id="benchmarks" class="night">
-      <div class="wrap section">
-        <span class="eyebrow">Benchmarks</span>
-        <h2>When the model outgrows the GPU.</h2>
-        <p>On a Radeon RX 9070 XT with 16 GiB of VRAM and 64 GiB of system RAM, Qwen3-Coder-Next (45.2 GiB, Q4_K_M) decoded at <strong>8.44 tokens/s</strong> with 36 expert layers on the CPU. See how placement changes throughput on this machine and on Apple Silicon.</p>
-        <div class="charts">
-          <a href="assets/benchmarks/moe-oversized-comparison.svg">16 GiB Radeon · Oversized models ↗</a>
-          <a href="assets/benchmarks/moe-ncmoe-scaling.svg">16 GiB Radeon · Layer placement ↗</a>
-          <a href="assets/benchmarks/mac-mini-features.svg">32 GB Mac mini · Cache and tuning ↗</a>
-          <a href="assets/benchmarks/mac-mini-moe-oversized.svg">32 GB Mac mini · Oversized models ↗</a>
+    <!-- 03 Mixture of experts -->
+    <section class="chapter" id="moe" data-chapter="moe" aria-labelledby="moe-title">
+      <div class="stage">
+        <div class="wrap stage-grid">
+          <header class="copy">
+            <p class="kicker"><b>03</b>Mixture-of-experts offload</p>
+            <h2 id="moe-title">45 GiB of model. 16 GiB of VRAM.</h2>
+            <p class="lead">Each token uses only a few experts. Enif keeps attention and shared weights on the GPU and parks expert weights in system RAM, layer by layer, planned for your hardware.</p>
+            <p class="verdict"><span class="v-before">All experts on the GPU: does not fit</span><span class="v-after">Experts of 36 layers in RAM: runs at 8.44 tok/s</span></p>
+          </header>
+          <div class="hud">
+            <div class="bench" data-tabs>
+              <div class="bench-tabs" role="tablist" aria-label="Benchmarks">
+                <button type="button" role="tab" id="b-tab-1" aria-controls="b-1" aria-selected="true">45 GiB · 16 GiB GPU</button>
+                <button type="button" role="tab" id="b-tab-2" aria-controls="b-2" aria-selected="false" tabindex="-1">20 GiB · 16 GiB GPU</button>
+                <button type="button" role="tab" id="b-tab-3" aria-controls="b-3" aria-selected="false" tabindex="-1">45 GiB · 32 GB Mac mini</button>
+              </div>
+              <div class="bench-panel" role="tabpanel" id="b-1" aria-labelledby="b-tab-1">
+                <p class="bench-title">Qwen3-Coder-Next Q4_K_M <span>Radeon RX 9070 XT 16 GiB · 64 GiB DDR5 · decode</span></p>
+                <ul class="bench-rows">
+                  <li class="is-best"><span class="bench-label">Experts of 36 layers in RAM</span><progress max="9" value="8.44" aria-hidden="true"></progress><span class="bench-value">8.44</span></li>
+                  <li><span class="bench-label">All experts in RAM</span><progress max="9" value="8.04" aria-hidden="true"></progress><span class="bench-value">8.04</span></li>
+                  <li class="is-naive"><span class="bench-label">Naive layer offload</span><progress max="9" value="6.29" aria-hidden="true"></progress><span class="bench-value">6.29</span></li>
+                  <li><span class="bench-label">All experts in RAM, 4 GiB cache</span><progress max="9" value="1.59" aria-hidden="true"></progress><span class="bench-value">1.59</span></li>
+                </ul>
+              </div>
+              <div class="bench-panel" role="tabpanel" id="b-2" aria-labelledby="b-tab-2">
+                <p class="bench-title">Qwen4-35B-A3B UD-IQ1_S <span>19.8 GiB on the same desktop · decode</span></p>
+                <ul class="bench-rows">
+                  <li class="is-best"><span class="bench-label">14 layers in RAM, 1 GiB cache</span><progress max="70" value="65.16" aria-hidden="true"></progress><span class="bench-value">65.2</span></li>
+                  <li><span class="bench-label">Experts of 16 layers in RAM</span><progress max="70" value="62.01" aria-hidden="true"></progress><span class="bench-value">62.0</span></li>
+                  <li class="is-naive"><span class="bench-label">Naive layer offload</span><progress max="70" value="41.53" aria-hidden="true"></progress><span class="bench-value">41.5</span></li>
+                  <li><span class="bench-label">All experts in RAM</span><progress max="70" value="37.2" aria-hidden="true"></progress><span class="bench-value">37.2</span></li>
+                </ul>
+              </div>
+              <div class="bench-panel" role="tabpanel" id="b-3" aria-labelledby="b-tab-3">
+                <p class="bench-title">Qwen3-Coder-Next Q4_K_M <span>Apple M6, 32 GB unified memory · decode, second turn</span></p>
+                <ul class="bench-rows">
+                  <li class="is-best"><span class="bench-label">Hot-expert pinning, 8 GiB</span><progress max="20" value="18.85" aria-hidden="true"></progress><span class="bench-value">18.9</span></li>
+                  <li><span class="bench-label">Expert cache, 8 GiB</span><progress max="20" value="16.53" aria-hidden="true"></progress><span class="bench-value">16.5</span></li>
+                  <li><span class="bench-label">All experts in RAM</span><progress max="20" value="9.07" aria-hidden="true"></progress><span class="bench-value">9.07</span></li>
+                  <li class="is-naive"><span class="bench-label">Experts of 34 layers in RAM</span><progress max="20" value="6.29" aria-hidden="true"></progress><span class="bench-value">6.29</span></li>
+                </ul>
+              </div>
+            </div>
+            <ul class="tiles">
+              <li><b>19.6×</b><span>faster first token on follow-up turns</span></li>
+              <li><b>+50%</b><span>decode with multi-token prediction</span></li>
+              <li><b>−72%</b><span>KV cache memory with q4_0</span></li>
+            </ul>
+            <p class="hud-note">Tokens per second, single stream, llama.cpp. <a href="https://github.com/rennerdo30/enif#benchmarks">All runs and settings</a></p>
+          </div>
         </div>
-        <a href="https://github.com/rennerdo30/enif#benchmarks">Test settings and full results →</a>
       </div>
     </section>
 
-    <section id="download" class="wrap section">
-      <span class="eyebrow">Free and open source · MIT</span>
-      <h2>Download Enif <span data-version>v0.1.0-beta.8</span></h2>
-      <div class="columns">
-        <article>
-          <h3>Windows</h3>
-          <p>64-bit desktop app and CLI</p>
-          <a data-release="setup" href="https://github.com/rennerdo30/enif/releases">Installer (.exe) ↓</a>
-          <a data-release="win-zip" href="https://github.com/rennerdo30/enif/releases">Portable (.zip) ↓</a>
-        </article>
-        <article>
-          <h3>macOS &amp; Linux</h3>
-          <p>Desktop app and CLI archives</p>
-          <a data-release="macos" href="https://github.com/rennerdo30/enif/releases">macOS · Apple Silicon ↓</a>
-          <a data-release="linux" href="https://github.com/rennerdo30/enif/releases">Linux · x86_64 ↓</a>
-        </article>
-        <article>
-          <h3>Headless Linux</h3>
-          <p>Server, web UI and CLI</p>
-          <a data-release="server" href="https://github.com/rennerdo30/enif/releases">Linux · x86_64 server ↓</a>
-          <a data-release="arm" href="https://github.com/rennerdo30/enif/releases">Linux · ARM64 server ↓</a>
-        </article>
+    <!-- 04 Cluster -->
+    <section class="chapter" id="cluster" data-chapter="cluster" aria-labelledby="cluster-title">
+      <div class="stage">
+        <div class="wrap stage-grid">
+          <header class="copy">
+            <p class="kicker"><b>04</b>Cluster and routing</p>
+            <h2 id="cluster-title">Every GPU server. One address.</h2>
+            <ul class="rules">
+              <li><svg class="i" aria-hidden="true"><use href="#i-server"/></svg><span><b>Loaded models first.</b> Requests go where the model is already loaded.</span></li>
+              <li><svg class="i" aria-hidden="true"><use href="#i-pulse"/></svg><span><b>Warm conversations.</b> Follow-ups return to the server with the cache.</span></li>
+              <li><svg class="i" aria-hidden="true"><use href="#i-verified"/></svg><span><b>Verified copies.</b> Selected models travel to trusted workers, SHA-256 checked.</span></li>
+            </ul>
+          </header>
+          <div class="hud">
+            <figure class="route-demo" data-route-demo>
+              <div class="route-request">
+                <span class="route-method">POST</span><code>/v1/messages</code>
+                <span class="route-model">model <b>coder</b></span>
+                <span class="route-size" data-route-size>2,140 tokens</span>
+              </div>
+              <div class="route-card">
+                <div class="route-preset"><span class="route-kicker">Routing preset</span><b>coder</b><span class="route-alias">alias <code>claude-*</code></span></div>
+                <div class="route-rule" data-route-step="rule">
+                  <span class="route-when">When the prompt has 60,000 tokens or more</span>
+                  <ol>
+                    <li data-route-step="rule-1"><span class="route-target">qwen3-coder-30b-a3b-128k</span><span class="route-kind">local</span></li>
+                    <li data-route-step="rule-2"><span class="route-target">cloud/qwen3-coder</span><span class="route-kind">provider</span></li>
+                  </ol>
+                </div>
+                <div class="route-rule is-active" data-route-step="default">
+                  <span class="route-when">Otherwise</span>
+                  <ol>
+                    <li class="is-hit" data-code="200" data-route-step="default-1"><span class="route-target">qwen3-coder-30b-a3b</span><span class="route-kind">local</span></li>
+                    <li data-route-step="default-2"><span class="route-target">cloud/qwen3-coder</span><span class="route-kind">provider</span></li>
+                  </ol>
+                </div>
+              </div>
+              <figcaption class="route-status" data-route-status>A short prompt matches no rule, so the local model answers.</figcaption>
+            </figure>
+            <p class="hud-note">Local first, then OpenAI-compatible, Anthropic or Gemini providers, with streams and tools translated. <a href="https://github.com/rennerdo30/enif/blob/main/docs/cluster.md">Cluster</a> · <a href="https://github.com/rennerdo30/enif/blob/main/docs/providers-and-routing.md">Routing</a></p>
+          </div>
+        </div>
       </div>
-      <p><a href="https://github.com/rennerdo30/enif/blob/main/docs/installation.md">Installation guide</a> · <a href="https://github.com/rennerdo30/enif/blob/main/docs/installation.md#docker">Docker</a> · <a href="https://github.com/rennerdo30/enif#build-and-run">Build from source</a> · <a data-release="sums" href="https://github.com/rennerdo30/enif/releases">SHA256SUMS.txt</a> · <a href="https://github.com/rennerdo30/enif/releases">All releases</a></p>
-      <small>Windows binaries are unsigned. Verify the checksum before installing.</small>
+    </section>
+
+    <!-- 05 Apps -->
+    <section class="chapter" id="apps" data-chapter="screens" aria-labelledby="apps-title">
+      <div class="stage">
+        <div class="wrap stage-grid">
+          <header class="copy">
+            <p class="kicker"><b>05</b>Desktop · Web · CLI</p>
+            <h2 id="apps-title">Three ways in. One server.</h2>
+            <ul class="rules">
+              <li><svg class="i" aria-hidden="true"><use href="#i-laptop"/></svg><span><b>Desktop app.</b> For your own PC on Windows, macOS and Linux.</span></li>
+              <li><svg class="i" aria-hidden="true"><use href="#i-globe"/></svg><span><b>Web UI.</b> Full management on the API port: cluster, routing, users.</span></li>
+              <li><svg class="i" aria-hidden="true"><use href="#i-terminal"/></svg><span><b>CLI.</b> Serve, pull, load, tune and script it from any terminal.</span></li>
+            </ul>
+          </header>
+          <div class="hud">
+            <pre class="terminal" aria-label="Example CLI session"><code><span class="t-prompt">$</span> enif pull bartowski/Qwen_Qwen3-8B-GGUF --quant Q4_K_M
+<span class="t-prompt">$</span> enif load qwen3-30b-a3b --ctx 32768
+<span class="t-prompt">$</span> enif ps
+<span class="t-dim">MODEL ID              BACKEND  VRAM EST   REQS</span>
+qwen3-30b-a3b-Q4_K_M  cuda     19.84 GiB  42
+<span class="t-prompt">$</span> enif tune qwen3-30b-a3b --apply best</code></pre>
+            <nav class="shots" aria-label="Screenshots">
+              <a href="assets/shots/web.webp" data-zoom data-alt="Web dashboard with two GPUs, a language model and a pinned Whisper model">Dashboard</a>
+              <a href="assets/shots/settings.webp" data-zoom data-alt="Web settings for engine recovery, predictive loading and idle checks">Scheduling</a>
+              <a href="assets/shots/cluster.webp" data-zoom data-alt="Web cluster page with worker health and model copies">Cluster</a>
+              <a href="assets/shots/server.webp" data-zoom data-alt="Desktop server with GPU memory, loaded models and live requests">Desktop</a>
+              <a href="assets/shots/models.webp" data-zoom data-alt="Desktop model library with GPU fit estimates">Models</a>
+              <a href="assets/shots/discover.webp" data-zoom data-alt="Desktop discovery comparing quantizations against GPU memory">Discover</a>
+              <a href="assets/shots/presets.webp" data-zoom data-alt="Desktop load preset studio with a live VRAM budget">Presets</a>
+              <a href="assets/shots/hardware.webp" data-zoom data-alt="Desktop hardware page with GPU and CPU telemetry and runtime installs">Hardware</a>
+              <a href="assets/shots/playground.webp" data-zoom data-alt="Desktop playground with first-token latency and speed">Playground</a>
+            </nav>
+            <p class="hud-note">Screenshots use example data. Select one to enlarge it.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 06 Teams -->
+    <section class="chapter" id="teams" data-chapter="team" aria-labelledby="teams-title">
+      <div class="stage">
+        <div class="wrap stage-grid">
+          <header class="copy">
+            <p class="kicker"><b>06</b>For shared servers</p>
+            <h2 id="teams-title">Ready for your team.</h2>
+            <p class="lead">Run Enif headless on Linux or in Docker and manage it from the browser. Access, usage and hardware in one place.</p>
+          </header>
+          <div class="hud">
+            <ul class="team-grid">
+              <li><svg class="i" aria-hidden="true"><use href="#i-users"/></svg><b>Accounts and roles</b><span>Viewer, operator and admin</span></li>
+              <li><svg class="i" aria-hidden="true"><use href="#i-shield"/></svg><b>Single sign-on</b><span>OpenID Connect or proxy headers</span></li>
+              <li><svg class="i" aria-hidden="true"><use href="#i-key"/></svg><b>Scoped API keys</b><span>Inference-only keys for apps</span></li>
+              <li><svg class="i" aria-hidden="true"><use href="#i-chart"/></svg><b>Usage statistics</b><span>Tokens, cache hits, cost, 90 days</span></li>
+              <li><svg class="i" aria-hidden="true"><use href="#i-pulse"/></svg><b>GPU history</b><span>Load, memory, temperature, power</span></li>
+              <li><svg class="i" aria-hidden="true"><use href="#i-server"/></svg><b>Runs as a service</b><span>systemd, launchd and Docker</span></li>
+              <li><svg class="i" aria-hidden="true"><use href="#i-chip"/></svg><b>Matching runtimes</b><span>CUDA, ROCm, Vulkan, Metal, CPU</span></li>
+              <li><svg class="i" aria-hidden="true"><use href="#i-verified"/></svg><b>Verified updates</b><span>SHA-256 checked downloads</span></li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 07 Download -->
+    <section class="chapter chapter-download" id="download" data-chapter="download" aria-labelledby="download-title">
+      <div class="stage">
+        <div class="wrap stage-center">
+          <p class="kicker"><b>07</b>Free and open source · MIT</p>
+          <h2 id="download-title">Bring your GPUs.<br><span class="accent">Enif does the rest.</span></h2>
+          <div class="dl hud" data-tabs data-download>
+            <div class="dl-tabs" role="tablist" aria-label="Platforms">
+              <button type="button" role="tab" id="dl-tab-windows" aria-controls="dl-windows" aria-selected="true" data-os="windows"><svg class="i" aria-hidden="true"><use href="#i-laptop"/></svg>Windows</button>
+              <button type="button" role="tab" id="dl-tab-macos" aria-controls="dl-macos" aria-selected="false" tabindex="-1" data-os="macos"><svg class="i" aria-hidden="true"><use href="#i-laptop"/></svg>macOS</button>
+              <button type="button" role="tab" id="dl-tab-linux" aria-controls="dl-linux" aria-selected="false" tabindex="-1" data-os="linux"><svg class="i" aria-hidden="true"><use href="#i-laptop"/></svg>Linux</button>
+              <button type="button" role="tab" id="dl-tab-server" aria-controls="dl-server" aria-selected="false" tabindex="-1" data-os="server"><svg class="i" aria-hidden="true"><use href="#i-server"/></svg>Server</button>
+              <button type="button" role="tab" id="dl-tab-docker" aria-controls="dl-docker" aria-selected="false" tabindex="-1" data-os="docker"><svg class="i" aria-hidden="true"><use href="#i-box"/></svg>Docker</button>
+            </div>
+            <div class="dl-panel" role="tabpanel" id="dl-windows" aria-labelledby="dl-tab-windows">
+              <p class="dl-title">Windows <span>Desktop app and CLI · 64-bit Windows 10 and 11 · <span data-version>v0.1.0-beta.8</span></span></p>
+              <div class="dl-buttons">
+                <a class="btn btn-primary" data-release="setup" href="https://github.com/rennerdo30/enif/releases"><svg class="i" aria-hidden="true"><use href="#i-download"/></svg>Installer <small>.exe</small></a>
+                <a class="btn btn-ghost" data-release="win-zip" href="https://github.com/rennerdo30/enif/releases"><svg class="i" aria-hidden="true"><use href="#i-download"/></svg>Portable <small>.zip</small></a>
+              </div>
+              <p class="dl-note">No admin rights needed. Enif updates itself after checking each download against <code>SHA256SUMS.txt</code>. The binaries are unsigned, so SmartScreen may ask you to confirm.</p>
+            </div>
+            <div class="dl-panel" role="tabpanel" id="dl-macos" aria-labelledby="dl-tab-macos">
+              <p class="dl-title">macOS <span>Desktop app and CLI · Apple Silicon</span></p>
+              <div class="cmd"><pre id="cmd-macos"><code>curl -fsSL https://raw.githubusercontent.com/rennerdo30/enif/main/install.sh | sh</code></pre><button class="copy-btn" type="button" data-copy="#cmd-macos"><svg class="i" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></div>
+              <div class="dl-buttons"><a class="btn btn-ghost" data-release="macos" href="https://github.com/rennerdo30/enif/releases"><svg class="i" aria-hidden="true"><use href="#i-download"/></svg>Archive <small>.tar.gz</small></a></div>
+              <p class="dl-note">Installs to <code>~/.local</code> with the Metal build of llama.cpp. Not notarized; after a browser download run <code>xattr -d com.apple.quarantine enif enif-gui</code>.</p>
+            </div>
+            <div class="dl-panel" role="tabpanel" id="dl-linux" aria-labelledby="dl-tab-linux">
+              <p class="dl-title">Linux desktop <span>Desktop app and CLI · x86_64 · glibc 2.35 or newer</span></p>
+              <div class="cmd"><pre id="cmd-linux"><code>curl -fsSL https://raw.githubusercontent.com/rennerdo30/enif/main/install.sh | sh -s -- --gui</code></pre><button class="copy-btn" type="button" data-copy="#cmd-linux"><svg class="i" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></div>
+              <div class="dl-buttons"><a class="btn btn-ghost" data-release="linux" href="https://github.com/rennerdo30/enif/releases"><svg class="i" aria-hidden="true"><use href="#i-download"/></svg>Archive <small>.tar.gz</small></a></div>
+              <p class="dl-note">Ubuntu 22.04, Debian 12 and newer. The script also installs the llama.cpp build for your GPU.</p>
+            </div>
+            <div class="dl-panel" role="tabpanel" id="dl-server" aria-labelledby="dl-tab-server">
+              <p class="dl-title">Linux server <span>Server, web UI and CLI · x86_64 and ARM64</span></p>
+              <div class="cmd"><pre id="cmd-server"><code>curl -fsSL https://raw.githubusercontent.com/rennerdo30/enif/main/install.sh | sudo sh -s -- --system</code></pre><button class="copy-btn" type="button" data-copy="#cmd-server"><svg class="i" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></div>
+              <div class="dl-buttons">
+                <a class="btn btn-ghost" data-release="server" href="https://github.com/rennerdo30/enif/releases"><svg class="i" aria-hidden="true"><use href="#i-download"/></svg>x86_64 <small>.tar.gz</small></a>
+                <a class="btn btn-ghost" data-release="arm" href="https://github.com/rennerdo30/enif/releases"><svg class="i" aria-hidden="true"><use href="#i-download"/></svg>ARM64 <small>.tar.gz</small></a>
+              </div>
+              <p class="dl-note">Creates an <code>enif</code> user, installs to <code>/opt/enif</code> and starts a systemd service with the web UI on port 1234. Drop <code>sudo</code> and <code>--system</code> for a user install.</p>
+            </div>
+            <div class="dl-panel" role="tabpanel" id="dl-docker" aria-labelledby="dl-tab-docker">
+              <p class="dl-title">Docker <span>NVIDIA image for amd64 · CPU image for amd64 and arm64</span></p>
+              <div class="cmd"><pre id="cmd-docker"><code>docker run -d --name enif --restart unless-stopped \
+  --gpus all -p 1234:1234 -v enif-data:/var/lib/enif \
+  ghcr.io/rennerdo30/enif:<span data-docker-tag>0.1.0-beta.8</span>-cuda</code></pre><button class="copy-btn" type="button" data-copy="#cmd-docker"><svg class="i" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></div>
+              <p class="dl-note">Use the <code>-cpu</code> tag without a GPU. Pre-releases use version tags only; <code>cuda</code>, <code>cpu</code> and <code>latest</code> follow stable releases.</p>
+            </div>
+          </div>
+          <p class="dl-links">
+            <a href="https://github.com/rennerdo30/enif/blob/main/docs/installation.md">Installation guide</a>
+            <a data-release="sums" href="https://github.com/rennerdo30/enif/releases">SHA256SUMS.txt</a>
+            <a href="https://github.com/rennerdo30/enif/releases">All releases</a>
+            <a href="https://github.com/rennerdo30/enif/blob/main/CHANGELOG.md">Changelog</a>
+            <a href="https://github.com/rennerdo30/enif#build-and-run">Build from source</a>
+          </p>
+        </div>
+      </div>
     </section>
   </main>
-  <footer class="wrap">
-    <a class="brand" href="./"><img src="assets/logo.svg" alt="" width="30" height="30">Enif</a>
-    <a href="https://github.com/rennerdo30/enif">GitHub</a>
-    <a href="https://github.com/rennerdo30/enif/releases">Releases</a>
-    <a href="https://github.com/rennerdo30/enif/blob/main/CHANGELOG.md">Changelog</a>
-    <a href="https://github.com/rennerdo30/enif/issues">Report an issue</a>
-    <a href="privacy.html">Privacy</a>
+
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <a class="brand" href="#top"><img src="assets/logo.svg" alt="" width="26" height="26"><span>Enif</span></a>
+      <p>A self-hosted model server for your own GPUs. MIT licensed.</p>
+      <nav aria-label="Footer">
+        <a href="https://github.com/rennerdo30/enif/blob/main/docs/getting-started.md">Getting started</a>
+        <a href="https://github.com/rennerdo30/enif/blob/main/docs/api.md">HTTP API</a>
+        <a href="https://github.com/rennerdo30/enif">GitHub</a>
+        <a href="https://github.com/rennerdo30/enif/blob/main/CHANGELOG.md">Changelog</a>
+        <a href="https://github.com/rennerdo30/enif/issues">Report an issue</a>
+        <a href="privacy.html">Privacy</a>
+      </nav>
+    </div>
   </footer>
+
+  <dialog class="lightbox" data-lightbox aria-label="Screenshot">
+    <button class="icon-btn lightbox-close" type="button" data-lightbox-close aria-label="Close"><svg class="i" aria-hidden="true"><use href="#i-close"/></svg></button>
+    <img alt="" data-lightbox-img>
+    <p data-lightbox-caption></p>
+  </dialog>
 </body>
 </html>

@@ -1,24 +1,97 @@
-<p align="center"><img src="assets/logo.svg" width="96" height="96" alt="Enif logo"></p>
+<p align="center"><img src="assets/logo.svg" width="88" height="88" alt="Enif logo"></p>
 
-# Enif
+<h1 align="center">Enif</h1>
 
-**Host language models, embeddings, rerankers, speech recognition and image generation on your own hardware.** Enif gives your clients one OpenAI-compatible API. Run the desktop app on Windows, macOS or Linux, or manage a headless server from the web UI and CLI.
+<p align="center"><b>Your GPUs. Your models. One API.</b></p>
 
-[Website](https://enif.renner.dev/) · [Download](https://github.com/rennerdo30/enif/releases) · [Getting started](docs/getting-started.md) · [Documentation](docs/README.md) · [Changelog](CHANGELOG.md)
+<p align="center">A free, open-source model server for your own hardware. Enif hosts chat, embedding, reranking, speech and image models, keeps what you need in GPU memory, swaps the rest on demand and serves everything through one OpenAI-compatible endpoint.</p>
+
+<p align="center"><a href="https://enif.renner.dev/">Website</a> · <a href="https://github.com/rennerdo30/enif/releases">Download</a> · <a href="docs/getting-started.md">Getting started</a> · <a href="docs/README.md">Documentation</a> · <a href="CHANGELOG.md">Changelog</a></p>
+
+<p align="center"><a href="https://enif.renner.dev/"><img src="website/assets/og.jpg" width="900" alt="The Enif website: a holographic GPU under the Pegasus constellation with the headline Your GPUs. Your models. One API."></a></p>
+
+> **Public beta** · MIT license · No hosted account required · Windows, macOS (Apple Silicon), Linux, headless Linux (x86_64 and ARM64) and Docker
+
+## Why Enif
+
+- **One endpoint for every kind of model.** Chat, embeddings, reranking, speech-to-text and image generation run on llama.cpp, whisper.cpp and stable-diffusion.cpp behind OpenAI-compatible `/v1` routes. Coding agents and other Anthropic-style clients use `/v1/messages` on the same server.
+- **A scheduler that shares your GPUs.** Pin Whisper or an embedding model so it is always ready while larger models take turns. Requests wait instead of failing, the oldest request decides the next swap, and busy models finish their answers before they unload.
+- **Models larger than your VRAM.** Mixture-of-experts models keep attention on the GPU and park experts in system RAM. A 45 GiB coding model decodes at 8.44 tok/s on a 16 GiB GPU.
+- **Several servers, one address.** Cluster mode sends each request to the server that already has the model loaded and can copy selected models to trusted workers after checking every SHA-256 digest.
+- **Local first, cloud when needed.** Routing presets give apps a stable model name, try local models first and fall back to OpenAI-compatible, Anthropic or Gemini providers, with streams and tools translated.
+- **Desktop, browser or terminal.** A desktop app for your own PC, a full web UI for servers and teams, and a CLI for scripts, all driving the same server.
+
+## Install
+
+| Platform | How |
+|---|---|
+| **Windows** | `enif-<version>-setup.exe` (per-user, no admin rights, updates itself) or the portable `enif-<version>-windows-x64.zip` from [Releases](https://github.com/rennerdo30/enif/releases) |
+| **macOS** (Apple Silicon) | `curl -fsSL https://raw.githubusercontent.com/rennerdo30/enif/main/install.sh \| sh` or the `macos-aarch64` archive |
+| **Linux desktop** | `curl -fsSL https://raw.githubusercontent.com/rennerdo30/enif/main/install.sh \| sh -s -- --gui` or the `linux-x86_64` archive |
+| **Linux server** | `curl -fsSL https://raw.githubusercontent.com/rennerdo30/enif/main/install.sh \| sudo sh -s -- --system` installs a systemd service with the web UI on port 1234 and the llama.cpp build for your GPU. Drop `sudo` and `--system` for a user install. |
+| **Docker** | `docker run -d --gpus all -p 1234:1234 -v enif-data:/var/lib/enif ghcr.io/rennerdo30/enif:<version>-cuda` (or `-cpu`). The `cuda`, `cpu` and `latest` tags follow stable releases only. |
+
+Every release ships `SHA256SUMS.txt` for all archives. The Windows and macOS binaries are not signed or notarized; see [Installation](docs/installation.md) for details and the manual install.
+
+## Quick start
+
+```bash
+# 1. Start the server (or open the desktop app)
+enif serve
+
+# 2. Get a model from Hugging Face, or use Models → Discover in the app
+enif pull bartowski/Qwen_Qwen3-8B-GGUF --quant Q4_K_M
+
+# 3. Ask it something; the first request loads the model
+curl http://127.0.0.1:1234/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model": "Qwen3-8B-Q4_K_M", "messages": [{"role": "user", "content": "Hello"}]}'
+```
+
+Any OpenAI SDK works with the base URL `http://127.0.0.1:1234/v1`:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:1234/v1", api_key="<your inference key>")
+reply = client.chat.completions.create(
+    model="Qwen3-8B-Q4_K_M",
+    messages=[{"role": "user", "content": "Hello"}],
+)
+print(reply.choices[0].message.content)
+```
+
+Coding agents that speak the Anthropic API point at the server root and use a [routing preset](docs/providers-and-routing.md) as the model. Open WebUI, LangChain and other tools need only the base URL, a key and a model name. Without inference keys `/v1` is open to anyone who can reach the server; create an *Inference only* key to require one. See [Connecting clients](docs/clients.md) and [Security](docs/security.md).
+
+## One endpoint, every kind of model
+
+| Endpoint | Engine | |
+|---|---|---|
+| `/v1/chat/completions`, `/v1/completions` | llama.cpp | Chat with streaming, tools and images |
+| `/v1/embeddings` | llama.cpp | Embeddings |
+| `/v1/rerank` (also `/v1/reranking`) | llama.cpp | Document reranking |
+| `/v1/audio/transcriptions`, `/v1/audio/translations` | whisper.cpp | Speech-to-text |
+| `/v1/images/generations`, `/v1/images/edits` | stable-diffusion.cpp | Image generation |
+| `/v1/messages`, `/v1/messages/count_tokens` | every target | Anthropic Messages API for coding agents |
+| `/v1/responses` | every target | Minimal, non-streaming Responses API shim |
+
+`/v1/models` lists every library model, routing preset, cluster model and provider model that clients can use. The full reference is in [HTTP API](docs/api.md).
 
 ## Sharing a GPU
 
-For example, keep Whisper ready for low-latency transcription while larger language models take turns. Choose **Always ready** in [Presets](docs/presets.md) for Whisper, leave GPU layers on automatic for the other models, and request them by name. Enif protects the pinned model and waits for active requests to finish before freeing space.
+Keep Whisper ready for low-latency transcription while larger language models take turns: choose **Always ready** in [Presets](docs/presets.md), leave GPU layers on automatic for the other models and request them by name. Enif protects the pinned model and waits for active requests to finish before freeing space.
 
 ![Web dashboard with two GPUs, measured and planned memory, a language model and pinned Whisper](docs/images/web.webp)
 
 [Automatic scheduling](docs/scheduling.md#automatic-scheduling) learns memory use and performance by model, preset and GPU. Enif can preload a recurring workload in spare capacity, check inference while idle and restart a crashed engine. An interrupted request can still fail. Configure these features in **Settings** on the web or **Statistics** on desktop.
 
-![Desktop server showing GPU memory, loaded models, throughput, first-token latency and the queue](docs/images/server.webp)
+## Models larger than your GPU
+
+In a mixture-of-experts model each token uses only a few experts. Enif reads the GGUF metadata, keeps attention and shared weights on the GPU, moves expert weights to system RAM and plans the split for your hardware. On a 16 GiB Radeon RX 9070 XT, Qwen3-Coder-Next (45.2 GiB) decodes at **8.44 tok/s** with the experts of 36 layers in RAM, 34% faster than naive layer offload. Hot-expert pinning, an expert cache, NVMe direct I/O and `enif tune` cover the rest; see [Large MoE models](docs/moe.md) and the [benchmarks](#benchmarks).
 
 ## Sharing models between servers
 
-[Cluster routing](docs/cluster.md) sends requests to servers that offer the model. Libraries stay independent by default. For [automatic copies](docs/cluster.md#automatic-model-copies), allow imports on a trusted worker and choose the models to send from the master. Enif verifies shards and companion files before adding a model to the worker’s library. Clearing the selection leaves existing files in place.
+[Cluster routing](docs/cluster.md) sends requests to servers that offer the model. Libraries stay independent by default. For [automatic copies](docs/cluster.md#automatic-model-copies), allow imports on a trusted worker and choose the models to send from the master. Enif verifies shards and companion files before adding a model to the worker's library. Clearing the selection leaves existing files in place.
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/images/cluster-light.webp">
@@ -27,9 +100,7 @@ For example, keep Whisper ready for low-latency transcription while larger langu
 
 The web screenshots use example data. See [Benchmarks](#benchmarks) for measurements on real hardware.
 
-> **Public beta** · MIT license · No hosted account required. [Releases](https://github.com/rennerdo30/enif/releases) include Windows, macOS (Apple Silicon), Linux (x86_64), headless Linux (x86_64 and ARM64) and Docker builds.
-
-## What Enif does
+## The desktop app
 
 | | |
 |---|---|
@@ -37,16 +108,6 @@ The web screenshots use example data. See [Benchmarks](#benchmarks) for measurem
 | **Models Library** scans local GGUF, Whisper GGML `.bin`, and Stable Diffusion `.safetensors`/`.ckpt`/`.gguf` folders (auto-grouping shards, `mmproj` projectors, and VAE/CLIP/T5 companions), detects MoE layouts, and shows live GPU fit before you load. | **Load Preset Studio** tunes context, KV quant, embeddings/reranking, pinned residency & startup auto-load, MoE offloading, and Whisper/Stable Diffusion engine parameters with a live VRAM budget bar. |
 | ![Hardware & Runtime: GPU/CPU telemetry, llama.cpp channel selector and Companion Engines (whisper.cpp & stable-diffusion.cpp)](docs/images/hardware.webp) | ![Discover: Hugging Face Hub GGUF search with per-quantization GPU fit estimates](docs/images/discover.webp) |
 | **Hardware & Companion Engines** detects NVIDIA CUDA, AMD Vulkan/ROCm, Apple Metal and CPU/RAM telemetry, and installs `llama.cpp` (Official or Enif fork), `whisper.cpp` and `stable-diffusion.cpp` in one click. | **Hugging Face Hub** discovery compares quantizations against your GPU VRAM before downloading, with resumable transfers, SHA-256 verification, and a choice of light or dark theme. |
-
-Also: a **browser management UI** with the same views for headless servers; OpenAI-compatible `/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/rerank`, `/v1/audio/transcriptions`, `/v1/audio/translations`, `/v1/images/generations`, `/v1/images/edits`, plus `/v1/responses` and Anthropic `/v1/messages` compatibility shims; named, scoped API keys; CORS toggle; LAN (`0.0.0.0`) or localhost binding; curl / Python / TypeScript snippets ready to copy; and verified in-app updates against `SHA256SUMS.txt` on Windows.
-
-## Install
-
-- **Linux server (one line):** `curl -fsSL https://raw.githubusercontent.com/rennerdo30/enif/main/install.sh | sudo sh -s -- --system` installs the headless server as a systemd service with the web UI on port 1234 and downloads the right llama.cpp build for your GPU. Drop `sudo` and `--system` to install for your user only. See [Installation](docs/installation.md).
-- **Docker:** `docker run -d --gpus all -p 1234:1234 -v enif-data:/var/lib/enif ghcr.io/rennerdo30/enif:<version>-cuda` (or `-cpu`; the `cuda`, `cpu` and `latest` tags follow stable releases only); see [Docker](docs/installation.md#docker).
-- **Windows:** download `enif-<version>-setup.exe` (per-user install, no admin rights required, keeps itself up to date) or `enif-<version>-windows-x64.zip` (portable) from [Releases](https://github.com/rennerdo30/enif/releases).
-- **macOS (Apple Silicon) & Linux (x64):** download the matching `.tar.gz` archive from [Releases](https://github.com/rennerdo30/enif/releases) (contains both `enif-gui` and the `enif` CLI).
-- Every release ships with `SHA256SUMS.txt` covering every binary archive.
 
 ## Features
 
@@ -61,6 +122,7 @@ Also: a **browser management UI** with the same views for headless servers; Open
 - **Oversized MoE hosting & auto-tune:** Parses GGUF Mixture-of-Experts metadata (`expert_count`, `expert_used_count`, `expert_feed_forward_length`, `leading_dense_block_count`, `attention.{key,value}_length`) to automatically configure `-ncmoe` / `-cmoe`, `--moe-cache-mib`, `--moe-cache-cpu-share`, `--moe-pin-mib` / `--moe-expert-stats` hot-expert pinning, `--no-repack` on Apple Silicon/ARM64, and `LLAMA_MOE_CACHE_DIRECT_IO` NVMe streaming—plus `enif tune` to benchmark and apply the fastest settings per model.
 - **Zero lock-in GGUF library:** Link any existing folder of `.gguf` files, import individual files, or pull straight from Hugging Face Hub with pre-download VRAM fit estimates and SHA-256 verification.
 - **CLI:** Run headless servers, inspect hardware, search/pull models, manage loaded slots, accounts, API keys and the background service (systemd or launchd) from any terminal with `enif`.
+- **Safe updates:** Named, scoped API keys, a CORS toggle, LAN (`0.0.0.0`) or localhost binding, curl / Python / TypeScript snippets ready to copy, and verified in-app updates against `SHA256SUMS.txt` on Windows.
 
 ## Documentation
 
@@ -256,6 +318,7 @@ Measured on **AMD Radeon RX 9070 XT (16 GiB, `Vulkan0`) + AMD Ryzen 9 9950X3D2 +
 | [`crates/enif-cli`](crates/enif-cli) | Headless `enif` CLI (`serve`, `ls`, `ps`, `load`, `unload`, `search`, `pull`, `hw`, `runtime`, `user`, `apikey`, `service`, `health`). |
 | [`web`](web) | Browser management UI (React, Vite, TypeScript, Tailwind), built into the binaries. |
 | [`crates/enif-gui`](crates/enif-gui) | Native desktop UI (`eframe`/`egui`) with custom dark/light design system, telemetry widgets, and offscreen screenshot harness. |
+| [`website`](website) | The [enif.renner.dev](https://enif.renner.dev/) homepage: static pages over a three.js scene, deployed with GitHub Pages ([notes](website/README.md)). |
 
 ## Build and Run
 

@@ -3,8 +3,8 @@
   "short_name": "Enif",
   "start_url": "./",
   "display": "browser",
-  "background_color": "#ffffff",
-  "theme_color": "#f6faff",
+  "background_color": "#03050a",
+  "theme_color": "#03050a",
   "icons": [
     {
       "src": "assets/icon-180.png",

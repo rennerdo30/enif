@@ -4,6 +4,33 @@
 
 Keep assets relative to the page. The homepage reads public GitHub releases, including prereleases, to find the current packages. If the request fails, the platform links open the releases page. When updating the site, check the fallback version, social preview, screenshots, privacy page and each package name against the [release workflow](../.github/workflows/release.yml). Use example data for dashboard screenshots.
 
+## How the homepage works
+
+The page is a series of chapters (`[data-chapter]`) that scroll a camera through one WebGL scene. Each chapter pins a full-screen stage with a headline and a HUD panel while the camera dwells at its scene, then flies to the next.
+
+| File | Role |
+|---|---|
+| `theme.js` | Runs before first paint: applies the saved light or dark theme and adds the `world` class when motion is allowed and WebGL 2 exists. |
+| `world.js` | The three.js scene, camera path, bloom and labels. It removes `world` again if WebGL fails, leaving a normal document. |
+| `scheduler.js` | The scheduling simulation behind the HUD and the 3D memory lanes. It follows the rules in [Scheduling](../docs/scheduling.md) with example models. |
+| `site.js` | Theme toggle, tabs, copy buttons, releases and downloads, the routing demo, the chapter rail and the screenshot lightbox. |
+| `vendor/three-0.187.0.min.js` | A tree-shaken, minified three.js build including the bloom pass. Its licence is in `vendor/three.LICENSE.txt`. |
+
+The Content Security Policy allows only same-origin scripts, styles and images, so never add CDN links, inline scripts or inline styles. Check every change in the light theme (a blueprint of the same scenes), with reduced motion and without JavaScript. Both fallbacks show the static sky and the SVG constellation, and stacked panels without tabs.
+
+To update three.js, check the new version for advisories, then build in an empty folder outside the repository. `vendor/three-entry.mjs` lists every class `world.js` uses; add any new ones there first. Copy the result to `vendor/three-<version>.min.js` and update `VENDOR_URL` in `world.js`:
+
+```bash
+npm install --no-save three@<version> esbuild@<version>
+cp <repo>/website/vendor/three-entry.mjs .
+npx esbuild three-entry.mjs --bundle --format=esm --minify --target=es2022 \
+  --legal-comments=eof --outfile=three-<version>.min.js
+```
+
+The build must contain no `eval` or `new Function`, because the policy blocks them.
+
+The social preview `assets/og.jpg` is a 1200 × 630 capture of the dark hero with the chapter rail and scroll cue hidden and the download button showing its default label.
+
 ## Domain and HTTPS
 
 1. In [repository Pages settings](https://github.com/rennerdo30/enif/settings/pages), keep **GitHub Actions** as the source and set the custom domain to `enif.renner.dev`. GitHub ignores a repository `CNAME` file for this deployment method.
