@@ -146,6 +146,14 @@ impl Histogram {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Aggregate {
+    #[serde(default)]
+    images: u64,
+    #[serde(default)]
+    audio_seconds: f64,
+    #[serde(default)]
+    audio_elapsed_ms: u64,
+    #[serde(default)]
+    fallbacks: u64,
     requests: u64,
     errors: u64,
     prompt_tokens: u64,
@@ -180,6 +188,12 @@ struct Aggregate {
 impl Aggregate {
     fn add(&mut self, e: &RequestLogEntry) {
         self.requests += 1;
+        self.images += e.images;
+        self.fallbacks += e.previous_targets.len() as u64;
+        if let Some(seconds) = e.audio_seconds.filter(|s| *s > 0. && s.is_finite()) {
+            self.audio_seconds += seconds;
+            self.audio_elapsed_ms += e.duration_ms;
+        }
         if e.status >= 400 || e.error.is_some() {
             self.errors += 1;
         }
@@ -211,6 +225,10 @@ impl Aggregate {
 
     fn merge(&mut self, o: &Self) {
         self.requests += o.requests;
+        self.images += o.images;
+        self.fallbacks += o.fallbacks;
+        self.audio_seconds += o.audio_seconds;
+        self.audio_elapsed_ms += o.audio_elapsed_ms;
         self.errors += o.errors;
         self.prompt_tokens += o.prompt_tokens;
         self.completion_tokens += o.completion_tokens;
@@ -229,9 +247,31 @@ impl Aggregate {
     }
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub struct UsageFilter {
+    pub model: Option<String>,
+    pub client: Option<String>,
+    pub route: Option<String>,
+}
+impl UsageFilter {
+    fn matches(&self, model: &str, client: &str, route: &str) -> bool {
+        [
+            (&self.model, model),
+            (&self.client, client),
+            (&self.route, route),
+        ]
+        .into_iter()
+        .all(|(query, actual)| query.as_deref().is_none_or(|s| s.is_empty() || s == actual))
+    }
+}
+
 /// Summary numbers for a set of requests.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Totals {
+    pub images: u64,
+    pub audio_seconds: f64,
+    pub audio_rtf: Option<f64>,
+    pub fallbacks: u64,
     pub requests: u64,
     pub errors: u64,
     pub error_rate: f64,
@@ -256,6 +296,11 @@ pub struct Totals {
 impl From<&Aggregate> for Totals {
     fn from(a: &Aggregate) -> Self {
         Self {
+            images: a.images,
+            fallbacks: a.fallbacks,
+            audio_seconds: a.audio_seconds,
+            audio_rtf: (a.audio_seconds > 0.)
+                .then(|| a.audio_elapsed_ms as f64 / 1000. / a.audio_seconds),
             requests: a.requests,
             errors: a.errors,
             error_rate: if a.requests == 0 {
@@ -860,6 +905,16 @@ impl UsageStore {
     }
 
     fn report_at(&self, range: StatsRange, now: DateTime<Utc>) -> StatsReport {
+        self.filtered(range, now, &UsageFilter::default(), false)
+    }
+
+    pub fn filtered(
+        &self,
+        range: StatsRange,
+        now: DateTime<Utc>,
+        filter: &UsageFilter,
+        all_models: bool,
+    ) -> StatsReport {
         let step = range.step_hours();
         let now_hour = now.timestamp().div_euclid(SECONDS_PER_HOUR);
         // Align the window to whole steps so chart points cover equal time.
@@ -875,6 +930,9 @@ impl UsageStore {
         for (hour, map) in inner.hours.range(start_hour..end_hour) {
             let slot = ((hour - start_hour) / step) as usize;
             for (key, agg) in map {
+                if !filter.matches(&key.model, &key.client, &key.route) {
+                    continue;
+                }
                 total.merge(agg);
                 if let Some(point) = series.get_mut(slot) {
                     point.merge(agg);
@@ -943,7 +1001,7 @@ impl UsageStore {
             .failures
             .iter()
             .rev()
-            .filter(|f| f.timestamp >= from)
+            .filter(|f| f.timestamp >= from && filter.matches(&f.model, &f.client, &f.route))
             .take(FAILURES_IN_REPORT)
             .cloned()
             .collect();
@@ -988,7 +1046,17 @@ impl UsageStore {
             mut by_preset,
             by_endpoint,
             by_status,
-        ] = dims.map(breakdown);
+        ] = {
+            let mut index = 0;
+            dims.map(|map| {
+                let mut rows = breakdown(map);
+                if index > 0 || !all_models {
+                    rows.truncate(TOP_ENTRIES);
+                }
+                index += 1;
+                rows
+            })
+        };
         by_preset.retain(|b| !b.key.is_empty());
         StatsReport {
             range,
@@ -1036,7 +1104,6 @@ fn breakdown(map: HashMap<String, Aggregate>) -> Vec<Breakdown> {
             .cmp(&a.totals.requests)
             .then_with(|| a.key.cmp(&b.key))
     });
-    list.truncate(TOP_ENTRIES);
     list
 }
 
@@ -1137,6 +1204,7 @@ mod tests {
             cached_tokens: Some(40),
             cache_write_tokens: None,
             prefill_tps: Some(900.0),
+            ..Default::default()
         }
     }
 
@@ -1151,6 +1219,32 @@ mod tests {
         assert!((350..=750).contains(&p50), "p50 {p50}");
         assert!((750..=1000).contains(&p95), "p95 {p95}");
         assert_eq!(Histogram::default().percentile(50.0), None);
+    }
+
+    #[test]
+    fn filtered_metrics_and_failure_history_use_the_same_population() {
+        let store = UsageStore::in_memory();
+        let now = Utc::now();
+        let mut e = entry("speech", Some("studio"), 200, 2000, now);
+        e.audio_seconds = Some(8.);
+        e.previous_targets = vec!["first".into(), "second".into()];
+        store.record(&e);
+        let mut other = entry("picture", Some("studio"), 200, 200, now);
+        other.images = 3;
+        store.record(&other);
+        store.record(&entry("speech", None, 503, 20, now));
+        let filter = UsageFilter {
+            model: Some("speech".into()),
+            client: Some("studio".into()),
+            route: Some("local".into()),
+        };
+        let report = store.filtered(StatsRange::Day, now, &filter, false);
+        assert_eq!(report.totals.audio_rtf, Some(0.25));
+        assert_eq!(report.totals.fallbacks, 2);
+        assert_eq!(report.totals.requests, 1);
+        assert_eq!(report.totals.images, 0);
+        assert!(report.failures.is_empty());
+        assert_eq!(store.report_at(StatsRange::Day, now).totals.images, 3);
     }
 
     #[test]

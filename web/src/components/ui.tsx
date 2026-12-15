@@ -58,7 +58,7 @@ export function Button({
   disabled?: boolean
   busy?: boolean
   icon?: ReactNode
-  type?: 'button' | 'submit'
+  type?: 'button' | 'submit' | 'reset'
   title?: string
   className?: string
 }) {

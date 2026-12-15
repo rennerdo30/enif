@@ -65,6 +65,7 @@ pub fn routes(controller: Controller) -> Router {
         )
         .route("/api/tune/apply", post(apply_tune))
         .route("/api/logs", delete(clear_logs))
+        .route("/api/stats.csv", get(usage_csv))
         .route("/api/stats", get(usage_stats).delete(clear_usage_stats))
         .route("/api/hf/search", get(hf_search))
         .route("/api/hf/files", get(hf_files))
@@ -918,6 +919,8 @@ async fn clear_logs(State(c): State<Controller>, Authed(p): Authed) -> ApiResult
 
 #[derive(Deserialize)]
 struct StatsQuery {
+    #[serde(flatten)]
+    filter: crate::usage::UsageFilter,
     #[serde(default = "default_stats_range")]
     range: StatsRange,
 }
@@ -932,7 +935,60 @@ async fn usage_stats(
     Query(q): Query<StatsQuery>,
 ) -> ApiResult<Json<StatsReport>> {
     p.require(Role::Viewer)?;
-    Ok(Json(c.state().usage.report(q.range)))
+    Ok(Json(c.state().usage.filtered(
+        q.range,
+        Utc::now(),
+        &q.filter,
+        false,
+    )))
+}
+
+async fn usage_csv(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Query(q): Query<StatsQuery>,
+) -> ApiResult<Response> {
+    use std::fmt::Write;
+    p.require(Role::Viewer)?;
+    let report = c
+        .state()
+        .usage
+        .filtered(q.range, Utc::now(), &q.filter, true);
+    let mut csv = String::from(
+        "model,requests,errors,prompt_tokens,completion_tokens,cost_usd,images,audio_seconds,fallbacks\r\n",
+    );
+    for row in report.by_model {
+        let t = row.totals;
+        let mut name = row.key.replace('"', "\"\"");
+        if name.trim_start().starts_with(['=', '+', '-', '@'])
+            || name.starts_with(['\t', '\r', '\n'])
+        {
+            name.insert(0, '\'');
+        }
+        let _ = write!(
+            csv,
+            "\"{name}\",{},{},{},{},{},{},{},{}\r\n",
+            t.requests,
+            t.errors,
+            t.prompt_tokens,
+            t.completion_tokens,
+            t.cost_usd,
+            t.images,
+            t.audio_seconds,
+            t.fallbacks
+        );
+    }
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=enif-usage.csv",
+            ),
+        ],
+        csv,
+    )
+        .into_response())
 }
 
 async fn clear_usage_stats(

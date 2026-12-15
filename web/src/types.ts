@@ -280,6 +280,7 @@ export interface SchedulerSnapshot {
 }
 
 export interface RequestLog {
+  previous_targets?: string[]
   id: string
   timestamp: string
   method: string
@@ -579,6 +580,10 @@ export interface RoutePreset {
 export type StatsRange = '24h' | '7d' | '30d' | '90d'
 
 export interface StatsTotals {
+  images: number
+  audio_seconds: number
+  audio_rtf: number | null
+  fallbacks: number
   requests: number
   errors: number
   error_rate: number

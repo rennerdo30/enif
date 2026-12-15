@@ -41,6 +41,11 @@ const MAX_INFERENCE_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RequestLogEntry {
+    #[serde(default)]
+    pub previous_targets: Vec<String>,
+    #[serde(default)]
+    pub images: u64,
+    pub audio_seconds: Option<f64>,
     pub id: Uuid,
     pub timestamp: DateTime<Utc>,
     pub method: String,

@@ -806,6 +806,9 @@ pub async fn run(state: &ServerState, mut call: InferenceCall) -> Response {
     let mut sent: Option<Box<Sent>> = None;
     for (i, target) in targets.iter().enumerate() {
         let more = i + 1 < targets.len();
+        if i > 0 {
+            log.previous_targets.push(targets[i - 1].clone());
+        }
         let destination = find_provider(&cfg, target, local_exact(target));
         log.provider = destination
             .as_ref()
@@ -918,6 +921,12 @@ pub async fn run(state: &ServerState, mut call: InferenceCall) -> Response {
     let mut usage = UsageInfo::default();
     if let Some(c) = &canonical {
         usage.absorb(c);
+    }
+    if call.endpoint == Endpoint::ImagesGenerations {
+        log.images = canonical
+            .as_ref()
+            .and_then(|v| v["data"].as_array())
+            .map_or(0, |a| a.len() as u64);
     }
     let preview = canonical
         .as_ref()
@@ -1276,6 +1285,9 @@ pub async fn run_multipart(state: &ServerState, call: MultipartCall) -> Response
 
     for (i, target) in targets.iter().enumerate() {
         let more = i + 1 < targets.len();
+        if i > 0 {
+            log.previous_targets.push(targets[i - 1].clone());
+        }
         let destination = find_provider(&cfg, target, local_exact(target));
         log.provider = destination
             .as_ref()
@@ -1388,6 +1400,18 @@ pub async fn run_multipart(state: &ServerState, call: MultipartCall) -> Response
     };
     drop(guard);
 
+    if status.is_success()
+        && let Ok(result) = serde_json::from_slice::<Value>(&bytes)
+    {
+        if call.endpoint == Endpoint::ImagesEdits {
+            log.images = result["data"].as_array().map_or(0, |a| a.len() as u64);
+        } else if call.endpoint.task() == "audio" {
+            log.audio_seconds = result["duration"]
+                .as_f64()
+                .or_else(|| result.pointer("/usage/seconds").and_then(Value::as_f64))
+                .filter(|s| *s > 0. && s.is_finite());
+        }
+    }
     let preview = if content_type
         .to_str()
         .is_ok_and(|ct| ct.contains("json") || ct.starts_with("text/"))

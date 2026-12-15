@@ -526,6 +526,7 @@ function RequestDetail({ log }: { log: RequestLog }) {
           <dd className="tabular text-text">{log.queue_ms ? formatDuration(log.queue_ms) : '–'}</dd>
         </div>
       </dl>
+      {!!log.previous_targets?.length && <p className="mt-3 text-xs [overflow-wrap:anywhere]">{t('stats.targets')} · {[...log.previous_targets,log.model].join(' → ')}</p>}
       {log.error && <div className="mt-3 rounded bg-red-soft px-2 py-1.5 text-xs text-red">{log.error}</div>}
       <div className="mt-3 text-[0.6562rem] font-semibold tracking-wider text-text-3 uppercase">{t('requests.prompt')}</div>
       <p className="mt-1 max-h-24 overflow-auto text-xs break-words text-text-2">{log.request_preview || '–'}</p>

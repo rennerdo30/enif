@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { Trash2 } from 'lucide-react'
 import { api } from '../api'
 import { Legend, LineChart, StackedBars, type BarSeries, type LineSeries } from '../components/bars'
-import { Badge, Button, Card, EmptyState, ErrorNote, Segmented, Stat, StatusDot } from '../components/ui'
+import { Badge, Button, Card, inputClass, EmptyState, ErrorNote, Segmented, Stat, StatusDot } from '../components/ui'
 import {
   formatBucket,
   formatBytes,
@@ -44,10 +44,11 @@ const TOKEN_SERIES: BarSeries[] = [
 export function StatsView() {
   const [range, setRange] = useState<StatsRange>('24h')
   const isAdmin = useCan('admin')
-  const key = ['stats', range] as const
+  const [filters,setFilters]=useState('')
+  const key = ['stats', range, filters] as const
   const stats = useQuery({
     queryKey: key,
-    queryFn: () => api.get<StatsReport>(`/api/stats?range=${range}`),
+    queryFn: () => api.get<StatsReport>(`/api/stats?range=${range}${filters}`),
     refetchInterval: REFRESH_MS,
   })
   const clear = () =>
@@ -70,13 +71,30 @@ export function StatsView() {
           onChange={setRange}
           options={RANGES.map((r) => ({ value: r, label: t(`stats.range.${r}`) }))}
         />
-        {isAdmin && (
+        {isAdmin && !filters && (
           <Button size="sm" variant="ghost" icon={<Trash2 className="size-3.5" />} onClick={clear}>
             {t('stats.clear')}
           </Button>
         )}
       </div>
 
+      <form className="flex flex-wrap items-end gap-2" onReset={()=>setFilters('')} onSubmit={e=>{
+        e.preventDefault()
+        const params=new URLSearchParams()
+        for(const [k,v] of new FormData(e.currentTarget)) if(String(v).trim())params.set(k,String(v).trim())
+        setFilters(params.size?'&'+params.toString():'')
+      }}>
+        {([['model','stats.byModel',stats.data?.by_model],['client','stats.byClient',stats.data?.by_client],['route','stats.byRoute',stats.data?.by_route]] as const).map(([name,label,rows])=>
+          <label key={name} className="flex min-w-0 flex-[1_1_10rem] flex-col gap-1 text-xs text-text-2">
+            {t(label)}
+            <input name={name} list={'values-'+name} className={inputClass}/>
+            <datalist id={'values-'+name}>{rows?.map(r=><option key={r.key} value={r.key}/>)}</datalist>
+          </label>)}
+        <Button type="submit" size="sm">{t('stats.apply')}</Button>
+        <Button type="reset" size="sm" variant="ghost">{t('stats.reset')}</Button>
+        <a className="py-2 text-xs font-semibold text-accent" download href={'/api/stats.csv?range='+range+filters}>{t('stats.download')}</a>
+        <p className="basis-full text-xs text-text-3">{t('stats.filterHint')}</p>
+      </form>
       {stats.isError && <ErrorNote>{errorMessage(stats.error)}</ErrorNote>}
       {stats.data && <Report report={stats.data} />}
     </div>
@@ -102,6 +120,14 @@ function Report({ report }: { report: StatsReport }) {
   }))
   return (
     <>
+      {(tt.images>0 || tt.audio_seconds>0 || tt.fallbacks>0) && <Card>
+        <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+          <Stat label={t('stats.images')} value={formatNumber(tt.images,0)} />
+          <Stat label={t('stats.audio')} value={tt.audio_seconds>0?formatDuration(tt.audio_seconds*1000):'–'} />
+          <Stat label={t('stats.rtf')} value={tt.audio_rtf!=null?formatNumber(tt.audio_rtf,3):'–'} />
+          <Stat label={t('stats.fallbacks')} value={formatNumber(tt.fallbacks,0)} />
+        </div>
+      </Card>}
       <Card>
         <div className="grid grid-cols-2 gap-x-8 gap-y-4 sm:grid-cols-3 xl:grid-cols-6">
           <Stat
@@ -178,11 +204,10 @@ function Report({ report }: { report: StatsReport }) {
         <BreakdownCard title={t('stats.byModel')} rows={report.by_model} labelOf={shortModel} />
         <BreakdownCard title={t('stats.byClient')} rows={report.by_client} flagLowCache />
         <BreakdownCard title={t('stats.byRoute')} rows={report.by_route} labelOf={(k) => (k === 'local' ? t('stats.thisServer') : k)} />
-        {report.by_preset.length > 0 ? (
+        {report.by_preset.length > 0 && (
           <BreakdownCard title={t('stats.byPreset')} rows={report.by_preset} />
-        ) : (
-          <BreakdownCard title={t('stats.byEndpoint')} rows={report.by_endpoint} mono />
         )}
+        <BreakdownCard title={t('stats.byEndpoint')} rows={report.by_endpoint} mono />
       </div>
 
       <FailuresCard report={report} />
