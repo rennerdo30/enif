@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.0-beta.8
+
+- **Automatic GPU placement learns from use.** Enif remembers memory, load time and request performance by model, preset and GPU. The web server dashboard and desktop Statistics show placement decisions, memory measurements and planned allocations.
+- **Engine recovery.** Enif restarts crashed local engines and can retry a failed automatic load with CPU offload after a memory error. Recovery preserves saved settings and never replays an interrupted request.
+- **Predictive loading and health checks.** Recurring requests can warm a model when there is room. Idle checks exercise local inference without adding to user statistics. Background models stay out of default routing until explicitly requested. Recovery, predictions and checks are enabled by default and can be switched off individually.
+- **Optional cluster model copies.** Enable **Accept model copies** on a trusted worker, then select models on the master. Enif verifies complete shard sets, companion files and SHA-256 checksums before making the model available. Existing model IDs are skipped. Use HTTPS or a trusted private network.
+- **Small screens.** Server connection details and request statistics now stack on narrow displays.
+
 ## 0.1.0-beta.7
 
 - **Keep speech ready while language models swap.** Select a Whisper model in Presets, enable **Always ready** and save. Enif queues it immediately, loads it on startup and protects it from automatic eviction. Leave GPU layers on automatic for on-demand models.
