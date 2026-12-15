@@ -3,11 +3,13 @@
 mod api;
 pub use api::{preview_route, validate_routes};
 pub use providers::{valid_base_url, valid_name};
+mod audio;
 pub mod auth;
 mod checks;
 pub mod cluster;
 pub mod control;
 mod forward;
+mod realtime;
 mod replication;
 mod speech;
 pub use checks::silent_wav;
@@ -329,7 +331,12 @@ mod tests {
         anthropic_key: Option<String>,
         gemini_key: Option<String>,
         speech: Option<Value>,
+        /// Model and audio size of the last transcription request.
+        transcription: Option<(String, usize)>,
     }
+
+    /// What the mock speech-to-text provider hears.
+    const MOCK_TRANSCRIPT: &str = "Wie spät ist es?";
 
     /// Start of an MP3 frame, as a provider's speech response.
     const MOCK_MP3: [u8; 5] = [0xFF, 0xFB, 0x90, 0x64, 0x00];
@@ -395,8 +402,32 @@ mod tests {
                 "/v1/audio/speech",
                 post(
                     |State(seen): State<Arc<std::sync::Mutex<ProviderSeen>>>, axum::Json(b): axum::Json<Value>| async move {
+                        let wav = b["response_format"] == "wav";
                         seen.lock().expect("seen").speech = Some(b);
+                        if wav {
+                            // One second at 16 kHz.
+                            return ([("content-type", "audio/wav")], checks::silent_wav()).into_response();
+                        }
                         ([("content-type", "audio/mpeg")], MOCK_MP3.to_vec()).into_response()
+                    },
+                ),
+            )
+            .route(
+                "/v1/audio/transcriptions",
+                post(
+                    |State(seen): State<Arc<std::sync::Mutex<ProviderSeen>>>, mut form: axum::extract::Multipart| async move {
+                        let (mut model, mut size) = (String::new(), 0);
+                        while let Ok(Some(field)) = form.next_field().await {
+                            let name = field.name().unwrap_or_default().to_string();
+                            let bytes = field.bytes().await.unwrap_or_default();
+                            match name.as_str() {
+                                "model" => model = String::from_utf8_lossy(&bytes).into_owned(),
+                                "file" => size = bytes.len(),
+                                _ => {}
+                            }
+                        }
+                        seen.lock().expect("seen").transcription = Some((model, size));
+                        axum::Json(serde_json::json!({"text": MOCK_TRANSCRIPT}))
                     },
                 ),
             )
@@ -669,6 +700,191 @@ mod tests {
         .expect("empty speech");
         assert_eq!(empty.status(), reqwest::StatusCode::BAD_REQUEST);
 
+        controller.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A voice call as Open WebUI's server drives it: session setup, a spoken turn found by
+    /// server VAD and transcribed, the hand-off to the chat model through the client's tool, and
+    /// the answer spoken back as 24 kHz audio.
+    #[tokio::test]
+    async fn realtime_voice_call_follows_the_voice_client_bridge() {
+        use base64::Engine;
+        use enif_core::{ProviderConfig, ProviderKind};
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        const RATE: usize = 24_000;
+        const CHUNK: usize = RATE / 10;
+        let seen = Arc::new(std::sync::Mutex::new(ProviderSeen::default()));
+        let mock = spawn_mock_providers(Arc::clone(&seen)).await;
+        let mut cfg = AppConfig::default();
+        cfg.server.port = 0;
+        cfg.providers = vec![ProviderConfig {
+            name: "oai".into(),
+            kind: ProviderKind::OpenAi,
+            base_url: format!("{mock}/v1"),
+            api_key: Some("pk".into()),
+            ..ProviderConfig::default()
+        }];
+        let (auth, dir) = temp_auth();
+        let controller = Controller::new(
+            cfg,
+            auth,
+            ControllerOptions {
+                persist_config: false,
+            },
+        );
+        let endpoint = controller.start_gateway(None).await.expect("gateway");
+        let url = format!(
+            "{}/realtime?model=oai/tts-1",
+            endpoint.replace("http://", "ws://")
+        );
+        type Ws = tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >;
+        async fn send(ws: &mut Ws, v: Value) {
+            ws.send(Message::Text(v.to_string().into()))
+                .await
+                .expect("send");
+        }
+        /// Events up to and including the first of type `kind`; an error event fails the test.
+        async fn recv_until(ws: &mut Ws, kind: &str) -> Vec<Value> {
+            let mut events = Vec::new();
+            loop {
+                let msg = tokio::time::timeout(std::time::Duration::from_secs(10), ws.next())
+                    .await
+                    .expect("event in time")
+                    .expect("open")
+                    .expect("frame");
+                let Message::Text(t) = msg else { continue };
+                let v: Value = serde_json::from_str(&t).expect("json");
+                assert_ne!(v["type"], "error", "{v}");
+                let done = v["type"] == kind;
+                events.push(v);
+                if done {
+                    return events;
+                }
+            }
+        }
+        let (mut ws, _) = tokio_tungstenite::connect_async(url)
+            .await
+            .expect("connect");
+        assert_eq!(recv_until(&mut ws, "session.created").await.len(), 1);
+        send(&mut ws, serde_json::json!({"type": "session.update", "session": {
+            "type": "realtime", "output_modalities": ["audio"],
+            "audio": {"input": {"format": {"type": "audio/pcm", "rate": 24000},
+                                "transcription": {"model": "oai/whisper-1"},
+                                "turn_detection": {"type": "server_vad", "interrupt_response": false, "create_response": false}},
+                      "output": {"format": {"type": "audio/pcm", "rate": 24000}, "voice": "marin"}},
+            "tools": [{"type": "function", "name": "generate_chat_completion", "parameters": {}}],
+            "tool_choice": "auto"}})).await;
+        let updated = recv_until(&mut ws, "session.updated").await;
+        assert_eq!(updated[0]["session"]["audio"]["output"]["voice"], "marin");
+
+        // Quiet room, one second of speech, then a pause.
+        let tone = |amp: f64, ms: usize| -> Vec<i16> {
+            (0..RATE * ms / 1000)
+                .map(|i| ((i as f64 * 0.21).sin() * amp) as i16)
+                .collect()
+        };
+        let audio = [tone(30.0, 600), tone(9_000.0, 1_000), tone(30.0, 900)].concat();
+        for chunk in audio.chunks(CHUNK) {
+            let bytes: Vec<u8> = chunk.iter().flat_map(|s| s.to_le_bytes()).collect();
+            send(
+                &mut ws,
+                serde_json::json!({"type": "input_audio_buffer.append",
+                "audio": base64::engine::general_purpose::STANDARD.encode(bytes)}),
+            )
+            .await;
+        }
+        let turn = recv_until(
+            &mut ws,
+            "conversation.item.input_audio_transcription.completed",
+        )
+        .await;
+        let types: Vec<&str> = turn.iter().filter_map(|e| e["type"].as_str()).collect();
+        assert!(
+            types.starts_with(&[
+                "input_audio_buffer.speech_started",
+                "input_audio_buffer.speech_stopped",
+                "input_audio_buffer.committed"
+            ]),
+            "{types:?}"
+        );
+        let done = turn.last().expect("transcript");
+        assert_eq!(done["transcript"], MOCK_TRANSCRIPT);
+        let item_id = done["item_id"].as_str().expect("item").to_string();
+        {
+            let (model, size) = seen
+                .lock()
+                .expect("seen")
+                .transcription
+                .clone()
+                .expect("transcribed");
+            assert_eq!(model, "whisper-1");
+            // 16 kHz WAV of the turn: prefix, speech and the closing pause.
+            assert!(size > 16_000 * 2, "{size} bytes");
+        }
+
+        // The client asks for a reply: Enif hands the words to the client's chat model.
+        send(&mut ws, serde_json::json!({"type": "response.create", "response": {"metadata": {"input_item_id": item_id}}})).await;
+        let call = recv_until(&mut ws, "response.done").await;
+        let item = call
+            .iter()
+            .find(|e| e["type"] == "response.output_item.done")
+            .map(|e| e["item"].clone())
+            .expect("function call");
+        assert_eq!(item["name"], "generate_chat_completion");
+        let args: Value =
+            serde_json::from_str(item["arguments"].as_str().expect("args")).expect("json args");
+        assert_eq!(args, serde_json::json!({"request": MOCK_TRANSCRIPT}));
+        let call_id = item["call_id"].as_str().expect("call id").to_string();
+
+        // The chat model's answer comes back and is spoken.
+        send(&mut ws, serde_json::json!({"type": "conversation.item.create", "item": {"type": "function_call_output", "call_id": call_id,
+            "output": serde_json::json!({"status": "completed", "answer": "Es ist **zehn** Uhr."}).to_string()}})).await;
+        recv_until(&mut ws, "conversation.item.done").await;
+        send(&mut ws, serde_json::json!({"type": "response.create", "response": {"metadata": {"call_id": call_id}}})).await;
+        let spoken = recv_until(&mut ws, "response.done").await;
+        let samples: usize = spoken
+            .iter()
+            .filter(|e| e["type"] == "response.output_audio.delta")
+            .map(|e| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(e["delta"].as_str().expect("delta"))
+                    .expect("base64")
+                    .len()
+                    / 2
+            })
+            .sum();
+        assert_eq!(samples, RATE, "one second of speech, resampled to 24 kHz");
+        let transcript = spoken
+            .iter()
+            .find(|e| e["type"] == "response.output_audio_transcript.done")
+            .expect("transcript");
+        assert_eq!(transcript["transcript"], "Es ist zehn Uhr.");
+        assert_eq!(
+            spoken.last().expect("done")["response"]["status"],
+            "completed"
+        );
+        {
+            let s = seen.lock().expect("seen");
+            let speech = s.speech.as_ref().expect("speech requested");
+            assert_eq!(speech["model"], "tts-1");
+            assert_eq!(speech["voice"], "marin");
+            assert_eq!(speech["input"], "Es ist zehn Uhr.");
+        }
+
+        // A cancel with nothing running is the harmless error Open WebUI ignores.
+        send(&mut ws, serde_json::json!({"type": "response.cancel"})).await;
+        let msg = ws.next().await.expect("open").expect("frame");
+        let Message::Text(t) = msg else {
+            panic!("text event")
+        };
+        assert!(t.contains("response_cancel_not_active"), "{t}");
+
+        let _ = ws.close(None).await;
         controller.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);
     }

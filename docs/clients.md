@@ -23,6 +23,7 @@ Enif listens on port `1234` by default. Replace `<enif-host>` with the server's 
 | `POST /v1/audio/transcriptions` | OpenAI | Speech-to-text (`whisper.cpp` `whisper-server` or provider) |
 | `POST /v1/audio/translations` | OpenAI | Audio translation to English (`whisper-server` or provider) |
 | `POST /v1/audio/speech` | OpenAI | Text-to-speech (llama.cpp TTS model or provider), see [Voice in Open WebUI](#voice-speech-to-text-and-text-to-speech) |
+| `GET /v1/realtime` | OpenAI | Realtime voice calls over WebSocket, see [Realtime voice calls](#realtime-voice-calls) |
 | `POST /v1/images/generations` | OpenAI | Image generation (`stable-diffusion.cpp` `sd-server` or provider) |
 | `POST /v1/images/edits` | OpenAI | Image editing (`sd-server` or provider) |
 | `POST /v1/responses` | OpenAI | Basic compatibility only, see [Responses API](#responses-api) |
@@ -219,6 +220,27 @@ Open WebUI's voice input and read-aloud (and voice calls) can use Enif too. Unde
 | Response Splitting | **Punctuation**: one short request per sentence, so speech starts sooner |
 
 Open WebUI's server, not your browser, calls these URLs. If it runs in Docker, `<enif-host>` must resolve inside the container; a connection error with no request in Enif's request log means Open WebUI cannot reach Enif.
+
+### Realtime voice calls
+
+Open WebUI's **Realtime** call mode streams the call over [`/v1/realtime`](api.md#get-v1realtime-websocket). Enif detects when you speak and stop, transcribes each turn with a Whisper model, hands your words to the chat model of the conversation (with its tools and knowledge) and speaks the answer sentence by sentence with a text-to-speech model. Under **Admin Settings → Audio → Voice calls**:
+
+| Setting | Value |
+|---|---|
+| Call mode | **Realtime** |
+| Provider | **OpenAI / compatible** |
+| API Base URL / API Key | `http://<enif-host>:1234/v1` and an *Inference only* key |
+| Voice Model | the id of a [text-to-speech model](models.md#text-to-speech-models), for example `ZONOS3-Mini-Q8_0` |
+| Voice | one of the model's voices, for example `Liesel_de_F_1`, or `alloy` to let Enif pick the voice for each answer's language |
+| Input Transcription Model | the id of a Whisper model, for example `whisper-large-v3-turbo` |
+| Input Parameters | leave empty, or see below |
+| Prompt Template | not used: Enif has no voice language model, every turn goes to the chat model |
+
+Differences from OpenAI's own voice models:
+
+- **Every turn is answered by the chat model.** There is no separate small talk, so the reply time is the chat model's time to the first sentence plus about one second for transcription and speech.
+- **Interrupting:** speak while Enif talks, and it stops as soon as your words are transcribed.
+- **Pauses:** a turn ends after 500 ms of silence. For a longer pause, set **Input Parameters** to `{"turn_detection": {"type": "server_vad", "silence_duration_ms": 800}}`. To fix the language Whisper listens for, use `{"transcription": {"model": "whisper-large-v3-turbo", "language": "de"}}`. Open WebUI replaces these objects as a whole, so always include `type` and `model`.
 
 ## Coding agents that speak the Anthropic API
 

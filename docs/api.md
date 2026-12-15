@@ -165,6 +165,7 @@ Enif's canonical format is the OpenAI chat format. A request arrives as OpenAI o
 | `POST` | `/v1/audio/transcriptions` | OpenAI speech-to-text (`multipart/form-data`, routed to local `whisper-server` or OpenAI-compatible provider) |
 | `POST` | `/v1/audio/translations` | OpenAI audio translation to English (`multipart/form-data`, `whisper-server` or OpenAI-compatible provider) |
 | `POST` | `/v1/audio/speech` | OpenAI text-to-speech (JSON in, audio file out; llama.cpp TTS model or OpenAI-compatible provider) |
+| `GET` | `/v1/realtime` | OpenAI Realtime voice sessions (WebSocket), built from a Whisper model, the client's chat model and a text-to-speech model |
 | `POST` | `/v1/images/generations` | OpenAI image generation (JSON, routed to local `sd-server` or OpenAI-compatible provider) |
 | `POST` | `/v1/images/edits` | OpenAI image editing (`multipart/form-data`, `sd-server` or OpenAI-compatible provider) |
 | `POST` | `/v1/responses` | Minimal OpenAI Responses shim (non-streaming) |
@@ -331,6 +332,17 @@ curl -s -H "Authorization: Bearer $KEY" -H 'content-type: application/json' \
 ```
 
 An empty `input` returns `400 invalid_request_error`. A model that is not a text-to-speech model returns `400 incompatible_model`.
+
+### GET /v1/realtime (WebSocket)
+
+Voice sessions in the format of OpenAI's Realtime API, for voice clients such as [Open WebUI's Realtime call mode](clients.md#realtime-voice-calls). Connect with `GET /v1/realtime?model=<text-to-speech model>` and the usual `Authorization` header. Enif has no speech-to-speech model; it builds the voice model from models it serves:
+
+1. **Listening.** Audio arrives as `input_audio_buffer.append` (base64 PCM16 mono, 24 kHz). Server voice activity detection (an energy gate over the background noise) sends `input_audio_buffer.speech_started`, `speech_stopped` and `committed`. `audio.input.turn_detection` in `session.update` sets `silence_duration_ms` (default 500) and `prefix_padding_ms` (default 300); `null` turns detection off, then `input_audio_buffer.commit` ends a turn. Turns end after 30 s at the latest.
+2. **Transcription.** Each turn is resampled to 16 kHz and sent to `/v1/audio/transcriptions` with the session's `audio.input.transcription.model` (and `language`). Enif answers with `conversation.item.input_audio_transcription.completed` (or `.failed`). A turn with less than 250 ms of speech gets an empty transcript and is not transcribed.
+3. **Answering.** Enif does not reply on its own. On `response.create` whose `metadata.input_item_id` names a transcribed turn, it calls the client's `generate_chat_completion` tool with `{"request": "<transcript>"}`, so the client's chat model answers. When the session has no such tool, the response is empty.
+4. **Speaking.** On `response.create` whose `metadata.call_id` names a `function_call_output` with `{"status": "completed", "answer": "..."}`, Enif removes Markdown (code blocks, links, emphasis, tables), splits the answer into sentences and speaks them one by one through `/v1/audio/speech` with the URL's model and the session's `audio.output.voice`. Each sentence arrives as `response.output_audio_transcript.delta` and `response.output_audio.delta` events (PCM16, 24 kHz). `response.cancel` stops after the current sentence.
+
+Other responses (status updates, gestures, failed tool calls) complete without output. `conversation.item.create`, `.delete` and `.truncate` are acknowledged; `session.update` returns `session.updated`. Instructions are stored but not used. Transcription and speech requests appear in the request log and statistics like any other request, under the connecting client.
 
 ### POST /v1/messages (Anthropic Messages API)
 

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Realtime voice calls.** New `/v1/realtime` WebSocket in the format of OpenAI's Realtime API, so Open WebUI's **Realtime** call mode works with Enif. Enif detects when you speak and stop, transcribes each turn with a Whisper model, hands your words to the conversation's chat model and speaks the answer sentence by sentence with a text-to-speech model, all with models on your own server. See [Clients](docs/clients.md#realtime-voice-calls) for the Open WebUI settings.
+
 ## 0.1.0-beta.11
 
 - **Text-to-speech.** New OpenAI-compatible `/v1/audio/speech` endpoint for llama.cpp TTS models such as ZONOS3 Mini and Qwen3-TTS. Enif recognises them by their projector, labels them *Text-to-speech*, health-checks them and offers them in the Playground of both interfaces. OpenAI clients like Open WebUI work without extra settings: Enif picks the model's voice for the text's language, sets the language for models that need it and answers `mp3` requests with WAV. See [Models](docs/models.md#text-to-speech-models) for recommended models and [Clients](docs/clients.md#voice-speech-to-text-and-text-to-speech) for the Open WebUI setup.

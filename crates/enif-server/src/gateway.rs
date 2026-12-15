@@ -295,6 +295,7 @@ pub fn inference_routes(state: ServerState) -> Router {
         )
         .route("/v1/audio/translations", post(handle_audio_translations))
         .route("/v1/audio/speech", post(handle_audio_speech))
+        .route("/v1/realtime", get(crate::realtime::handle_realtime))
         .route("/v1/images/generations", post(handle_images_generations))
         .route("/v1/images/edits", post(handle_images_edits))
         .route("/v1/responses", post(handle_responses_shim))

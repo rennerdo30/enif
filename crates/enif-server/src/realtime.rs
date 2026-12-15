@@ -1,0 +1,1185 @@
+//! OpenAI Realtime API (`GET /v1/realtime?model=<speech model>`, WebSocket) for voice calls.
+//!
+//! Enif has no speech-to-speech model, so it builds the voice model from parts it serves:
+//! server-side voice activity detection, a speech-to-text model for each turn (the session's
+//! input transcription model), the `generate_chat_completion` tool that voice clients such as
+//! Open WebUI provide to hand every question to their chat model, and the text-to-speech model
+//! named in the URL to speak the answer. Transcription and speech run through the normal
+//! upload forwarder, so routing presets, providers, the request log and statistics apply.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use axum::Extension;
+use axum::body::Bytes;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Query, State};
+use axum::response::Response;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, mpsc};
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+use crate::audio::{self, Pcm};
+use crate::forward::{self, Endpoint, MultipartPart, UploadBody, UploadCall};
+use crate::gateway::{RequestClient, ServerState, truncate_preview};
+
+/// Sample rate of Realtime audio in both directions.
+const WIRE_RATE: u32 = 24_000;
+/// Speech-to-text models expect 16 kHz.
+const TRANSCRIPTION_RATE: u32 = 16_000;
+/// The tool voice clients offer for handing a question to their chat model.
+const CHAT_TOOL: &str = "generate_chat_completion";
+const FRAME_MS: u32 = 20;
+const MS_PER_SEC: u32 = 1_000;
+/// Frames above the speech level before a turn starts (filters clicks).
+const START_FRAMES: u32 = 3;
+/// Shortest voiced part of a turn worth transcribing; shorter turns are noise.
+const MIN_VOICED_MS: u32 = 250;
+/// Turns end at this length even without a pause.
+const MAX_TURN_MS: u32 = 30_000;
+const DEFAULT_SILENCE_MS: u32 = 500;
+const DEFAULT_PREFIX_MS: u32 = 300;
+/// Speech must be this loud (RMS of full scale, about -40 dBFS) ...
+const MIN_SPEECH_RMS: f32 = 0.01;
+/// ... and this many times louder than the background noise.
+const NOISE_RATIO: f32 = 3.0;
+const INITIAL_NOISE_RMS: f32 = 0.003;
+const NOISE_ADAPT: f32 = 0.05;
+/// Audio per `response.output_audio.delta` event.
+const DELTA_SAMPLES: usize = (WIRE_RATE / 2) as usize;
+/// Pieces of an answer shorter than this are spoken together with the next one.
+const MIN_SENTENCE_CHARS: usize = 24;
+/// Longer pieces are split at commas so the first audio arrives quickly.
+const MAX_SENTENCE_CHARS: usize = 280;
+const REQUEST_PREVIEW_CHARS: usize = 240;
+const MAX_INPUT_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct RealtimeQuery {
+    #[serde(default)]
+    model: String,
+}
+
+/// `GET /v1/realtime`: upgrades to a Realtime voice session.
+pub(crate) async fn handle_realtime(
+    State(state): State<ServerState>,
+    Extension(client): Extension<RequestClient>,
+    Query(query): Query<RealtimeQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    ws.max_message_size(MAX_INPUT_BYTES)
+        .on_upgrade(move |socket| run(socket, state, client.0, query.model))
+}
+
+/// Voice activity detection on 16-bit PCM: an energy gate over an adaptive noise floor.
+struct Vad {
+    rate: u32,
+    silence_ms: u32,
+    prefix_ms: u32,
+    partial: Vec<i16>,
+    noise: f32,
+    above: u32,
+    voiced_frames: u32,
+    silent_frames: u32,
+    speaking: bool,
+    prefix: VecDeque<i16>,
+    turn: Vec<i16>,
+    /// Samples received so far, for the audio clock of the events.
+    clock: u64,
+    turn_start: u64,
+}
+
+#[derive(Debug, PartialEq)]
+enum VadEvent {
+    Started {
+        start_ms: u64,
+    },
+    Stopped {
+        end_ms: u64,
+        audio: Vec<i16>,
+        voiced_ms: u32,
+    },
+}
+
+impl Vad {
+    fn new(rate: u32) -> Self {
+        Self {
+            rate,
+            silence_ms: DEFAULT_SILENCE_MS,
+            prefix_ms: DEFAULT_PREFIX_MS,
+            partial: Vec::new(),
+            noise: INITIAL_NOISE_RMS,
+            above: 0,
+            voiced_frames: 0,
+            silent_frames: 0,
+            speaking: false,
+            prefix: VecDeque::new(),
+            turn: Vec::new(),
+            clock: 0,
+            turn_start: 0,
+        }
+    }
+
+    fn frame_len(&self) -> usize {
+        (self.rate * FRAME_MS / MS_PER_SEC) as usize
+    }
+
+    fn ms(&self, samples: u64) -> u64 {
+        samples * u64::from(MS_PER_SEC) / u64::from(self.rate)
+    }
+
+    fn push(&mut self, samples: &[i16]) -> Vec<VadEvent> {
+        self.partial.extend_from_slice(samples);
+        let frame_len = self.frame_len();
+        let mut events = Vec::new();
+        while self.partial.len() >= frame_len {
+            let frame: Vec<i16> = self.partial.drain(..frame_len).collect();
+            if let Some(e) = self.frame(&frame) {
+                events.push(e);
+            }
+        }
+        events
+    }
+
+    fn frame(&mut self, frame: &[i16]) -> Option<VadEvent> {
+        let rms = (frame
+            .iter()
+            .map(|&s| (f32::from(s) / 32_768.0).powi(2))
+            .sum::<f32>()
+            / frame.len() as f32)
+            .sqrt();
+        let loud = rms > MIN_SPEECH_RMS.max(self.noise * NOISE_RATIO);
+        let frame_start = self.clock;
+        self.clock += frame.len() as u64;
+        if !self.speaking {
+            if !loud {
+                self.noise += (rms - self.noise) * NOISE_ADAPT;
+            }
+            self.above = if loud { self.above + 1 } else { 0 };
+            self.prefix.extend(frame.iter().copied());
+            let keep =
+                (self.rate * (self.prefix_ms + START_FRAMES * FRAME_MS) / MS_PER_SEC) as usize;
+            while self.prefix.len() > keep {
+                self.prefix.pop_front();
+            }
+            if self.above >= START_FRAMES {
+                self.speaking = true;
+                self.voiced_frames = self.above;
+                self.silent_frames = 0;
+                self.turn = self.prefix.drain(..).collect();
+                let speech_start =
+                    frame_start + frame.len() as u64 - u64::from(self.above) * frame.len() as u64;
+                self.turn_start =
+                    speech_start.saturating_sub(u64::from(self.rate * self.prefix_ms / MS_PER_SEC));
+                return Some(VadEvent::Started {
+                    start_ms: self.ms(self.turn_start),
+                });
+            }
+            return None;
+        }
+        self.turn.extend_from_slice(frame);
+        if loud {
+            self.voiced_frames += 1;
+            self.silent_frames = 0;
+        } else {
+            self.silent_frames += 1;
+        }
+        let long = self.ms(self.turn.len() as u64) >= u64::from(MAX_TURN_MS);
+        if self.silent_frames * FRAME_MS >= self.silence_ms || long {
+            self.speaking = false;
+            self.above = 0;
+            return Some(VadEvent::Stopped {
+                end_ms: self.ms(self.clock),
+                audio: std::mem::take(&mut self.turn),
+                voiced_ms: self.voiced_frames * FRAME_MS,
+            });
+        }
+        None
+    }
+
+    /// Audio of the current turn (or the recent prefix), for a manual commit.
+    fn take(&mut self) -> Vec<i16> {
+        self.speaking = false;
+        self.above = 0;
+        self.partial.clear();
+        if self.turn.is_empty() {
+            self.prefix.drain(..).collect()
+        } else {
+            std::mem::take(&mut self.turn)
+        }
+    }
+
+    fn clear(&mut self) {
+        self.take();
+    }
+}
+
+/// Removes Markdown that would be read aloud and makes code, links and lists speakable.
+fn speakable(markdown: &str) -> String {
+    let mut out = String::new();
+    let mut in_code = false;
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code || trimmed.starts_with('|') && trimmed.chars().all(|c| "|-: ".contains(c)) {
+            continue;
+        }
+        let mut text = trimmed
+            .trim_start_matches('#')
+            .trim_start_matches(['-', '*', '+', '>'])
+            .trim()
+            .replace('|', ", ");
+        // Links and images: keep the visible text.
+        while let (Some(open), Some(mid)) = (text.find('['), text.find("](")) {
+            let Some(close) = text[mid..].find(')').map(|c| mid + c) else {
+                break;
+            };
+            if open > mid {
+                break;
+            }
+            let label = text[open + 1..mid].to_string();
+            let start = if open > 0 && text.as_bytes()[open - 1] == b'!' {
+                open - 1
+            } else {
+                open
+            };
+            text.replace_range(start..=close, &label);
+        }
+        let text: String = text.chars().filter(|c| !"*`~#".contains(*c)).collect();
+        if !text.is_empty() {
+            if !out.is_empty() {
+                out.push(if out.ends_with(['.', '!', '?', '。', '！', '？', ':']) {
+                    ' '
+                } else {
+                    '\n'
+                });
+            }
+            out.push_str(&text);
+        }
+    }
+    out
+}
+
+/// Splits text into short pieces at sentence ends (and at commas in long sentences), so speech
+/// can start after the first piece.
+fn sentences(text: &str) -> Vec<String> {
+    let mut pieces: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = text.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        current.push(c);
+        let next_space = chars.get(i + 1).is_none_or(|n| n.is_whitespace());
+        let end = matches!(c, '。' | '！' | '？' | '\n')
+            || (matches!(c, '.' | '!' | '?' | ';') && next_space)
+            || (matches!(c, ',' | '、' | '，')
+                && current.chars().count() >= MAX_SENTENCE_CHARS / 2);
+        if end || current.chars().count() >= MAX_SENTENCE_CHARS {
+            let piece = current.trim().to_string();
+            if !piece.is_empty() {
+                pieces.push(piece);
+            }
+            current.clear();
+        }
+    }
+    if !current.trim().is_empty() {
+        pieces.push(current.trim().to_string());
+    }
+    let mut merged: Vec<String> = Vec::new();
+    for piece in pieces {
+        match merged.last_mut() {
+            Some(last) if last.chars().count() < MIN_SENTENCE_CHARS => join(last, &piece),
+            _ => merged.push(piece),
+        }
+    }
+    // A short last piece ("Yes.") is spoken with the one before it.
+    if merged.len() > 1
+        && merged
+            .last()
+            .is_some_and(|l| l.chars().count() < MIN_SENTENCE_CHARS)
+        && let Some(last) = merged.pop()
+        && let Some(previous) = merged.last_mut()
+    {
+        join(previous, &last);
+    }
+    merged
+}
+
+/// Appends `next` to `text`, with a space except after Chinese or Japanese punctuation.
+fn join(text: &mut String, next: &str) {
+    if !text.ends_with(['。', '！', '？', '、', '，']) {
+        text.push(' ');
+    }
+    text.push_str(next);
+}
+
+enum Item {
+    /// A user turn and its transcript once known.
+    User(Option<String>),
+    /// The result of a tool call, by call id.
+    ToolResult {
+        call_id: String,
+        output: String,
+    },
+    Other,
+}
+
+struct Session {
+    speech_model: String,
+    transcription_model: String,
+    language: Option<String>,
+    voice: Option<String>,
+    turn_detection: bool,
+    tools: Vec<Value>,
+    tool_choice: Value,
+    instructions: String,
+    vad: Vad,
+    items: HashMap<String, Item>,
+    last_item: Option<String>,
+    /// The response being generated, and its cancel flag.
+    active: Option<(String, Arc<AtomicBool>)>,
+    response_task: Option<JoinHandle<()>>,
+}
+
+impl Session {
+    fn has_chat_tool(&self) -> bool {
+        self.tool_choice != json!("none")
+            && self
+                .tools
+                .iter()
+                .any(|t| t["name"].as_str() == Some(CHAT_TOOL))
+    }
+
+    fn describe(&self, id: &str) -> Value {
+        json!({
+            "type": "realtime",
+            "object": "realtime.session",
+            "id": id,
+            "model": self.speech_model,
+            "output_modalities": ["audio"],
+            "instructions": self.instructions,
+            "audio": {
+                "input": {
+                    "format": {"type": "audio/pcm", "rate": WIRE_RATE},
+                    "transcription": {"model": self.transcription_model, "language": self.language},
+                    "turn_detection": if self.turn_detection {
+                        json!({
+                            "type": "server_vad",
+                            "silence_duration_ms": self.vad.silence_ms,
+                            "prefix_padding_ms": self.vad.prefix_ms,
+                            "create_response": false,
+                            "interrupt_response": false,
+                        })
+                    } else {
+                        Value::Null
+                    },
+                },
+                "output": {
+                    "format": {"type": "audio/pcm", "rate": WIRE_RATE},
+                    "voice": self.voice,
+                },
+            },
+            "tools": self.tools,
+            "tool_choice": self.tool_choice,
+        })
+    }
+
+    /// Applies a `session.update`.
+    fn update(&mut self, s: &Value) {
+        if let Some(i) = s["instructions"].as_str() {
+            self.instructions = i.to_string();
+        }
+        let input = &s["audio"]["input"];
+        if let Some(m) = input["transcription"]["model"].as_str() {
+            self.transcription_model = m.to_string();
+        }
+        if let Some(l) = input["transcription"]["language"].as_str() {
+            self.language = Some(l.to_string()).filter(|l| !l.is_empty());
+        }
+        if let Some(td) = input.get("turn_detection") {
+            self.turn_detection = !td.is_null();
+            if let Some(ms) = td["silence_duration_ms"].as_u64() {
+                self.vad.silence_ms = u32::try_from(ms).unwrap_or(DEFAULT_SILENCE_MS);
+            }
+            if let Some(ms) = td["prefix_padding_ms"].as_u64() {
+                self.vad.prefix_ms = u32::try_from(ms).unwrap_or(DEFAULT_PREFIX_MS);
+            }
+        }
+        if let Some(v) = s["audio"]["output"]["voice"].as_str() {
+            self.voice = Some(v.to_string()).filter(|v| !v.is_empty());
+        }
+        if let Some(t) = s["tools"].as_array() {
+            self.tools = t.clone();
+        }
+        if !s["tool_choice"].is_null() {
+            self.tool_choice = s["tool_choice"].clone();
+        }
+    }
+}
+
+type Shared = Arc<Mutex<Session>>;
+type Out = mpsc::UnboundedSender<Value>;
+
+fn new_id(prefix: &str) -> String {
+    format!("{prefix}_{}", Uuid::new_v4().simple())
+}
+
+fn emit(out: &Out, mut event: Value) {
+    if let Some(obj) = event.as_object_mut() {
+        obj.insert("event_id".into(), Value::String(new_id("event")));
+    }
+    let _ = out.send(event);
+}
+
+fn error_event(out: &Out, code: &str, message: &str) {
+    emit(
+        out,
+        json!({"type": "error", "error": {"type": "invalid_request_error", "code": code, "message": message}}),
+    );
+}
+
+async fn run(socket: WebSocket, state: ServerState, client: Option<String>, model: String) {
+    let (mut sink, mut stream) = socket.split();
+    let (out, mut rx) = mpsc::unbounded_channel::<Value>();
+    let writer = tokio::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            if sink
+                .send(Message::Text(event.to_string().into()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let session_id = new_id("sess");
+    let session: Shared = Arc::new(Mutex::new(Session {
+        speech_model: model,
+        transcription_model: String::new(),
+        language: None,
+        voice: None,
+        turn_detection: true,
+        tools: Vec::new(),
+        tool_choice: json!("auto"),
+        instructions: String::new(),
+        vad: Vad::new(WIRE_RATE),
+        items: HashMap::new(),
+        last_item: None,
+        active: None,
+        response_task: None,
+    }));
+    tracing::info!(
+        client = client.as_deref().unwrap_or("-"),
+        "realtime voice session opened"
+    );
+    emit(
+        &out,
+        json!({"type": "session.created", "session": session.lock().await.describe(&session_id)}),
+    );
+    while let Some(Ok(message)) = stream.next().await {
+        let text = match message {
+            Message::Text(t) => t.to_string(),
+            Message::Binary(b) => String::from_utf8_lossy(&b).into_owned(),
+            Message::Close(_) => break,
+            _ => continue,
+        };
+        let Ok(event) = serde_json::from_str::<Value>(&text) else {
+            error_event(&out, "invalid_json", "Events must be JSON objects.");
+            continue;
+        };
+        handle(&state, &client, &session, &session_id, &out, event).await;
+    }
+    let mut s = session.lock().await;
+    if let Some((_, cancel)) = &s.active {
+        cancel.store(true, Ordering::Relaxed);
+    }
+    if let Some(task) = s.response_task.take() {
+        task.abort();
+    }
+    drop(s);
+    drop(out);
+    let _ = writer.await;
+    tracing::info!("realtime voice session closed");
+}
+
+async fn handle(
+    state: &ServerState,
+    client: &Option<String>,
+    session: &Shared,
+    session_id: &str,
+    out: &Out,
+    event: Value,
+) {
+    let kind = event["type"].as_str().unwrap_or_default();
+    match kind {
+        "session.update" => {
+            let mut s = session.lock().await;
+            s.update(&event["session"]);
+            emit(
+                out,
+                json!({"type": "session.updated", "session": s.describe(session_id)}),
+            );
+        }
+        "input_audio_buffer.append" => {
+            let Some(pcm) = event["audio"]
+                .as_str()
+                .and_then(|a| B64.decode(a).ok())
+                .filter(|b| b.len() % 2 == 0)
+            else {
+                error_event(out, "invalid_audio", "Audio must be base64 PCM16.");
+                return;
+            };
+            let samples: Vec<i16> = pcm
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| i16::from_le_bytes(*b))
+                .collect();
+            let mut s = session.lock().await;
+            if !s.turn_detection {
+                s.vad.turn.extend_from_slice(&samples);
+                return;
+            }
+            for e in s.vad.push(&samples) {
+                match e {
+                    VadEvent::Started { start_ms } => {
+                        let item_id = new_id("item");
+                        s.items.insert(item_id.clone(), Item::User(None));
+                        emit(
+                            out,
+                            json!({"type": "input_audio_buffer.speech_started", "audio_start_ms": start_ms, "item_id": item_id}),
+                        );
+                        s.last_item = Some(item_id);
+                    }
+                    VadEvent::Stopped {
+                        end_ms,
+                        audio,
+                        voiced_ms,
+                    } => {
+                        let item_id = s.last_item.clone().unwrap_or_else(|| new_id("item"));
+                        emit(
+                            out,
+                            json!({"type": "input_audio_buffer.speech_stopped", "audio_end_ms": end_ms, "item_id": item_id}),
+                        );
+                        let noise = voiced_ms < MIN_VOICED_MS;
+                        commit(state, client, session, &s, out, &item_id, audio, noise);
+                    }
+                }
+            }
+        }
+        "input_audio_buffer.commit" => {
+            let mut s = session.lock().await;
+            let audio = s.vad.take();
+            if audio.is_empty() {
+                error_event(
+                    out,
+                    "input_audio_buffer_commit_empty",
+                    "The audio buffer is empty.",
+                );
+                return;
+            }
+            let item_id = new_id("item");
+            s.items.insert(item_id.clone(), Item::User(None));
+            s.last_item = Some(item_id.clone());
+            commit(state, client, session, &s, out, &item_id, audio, false);
+        }
+        "input_audio_buffer.clear" => {
+            session.lock().await.vad.clear();
+            emit(out, json!({"type": "input_audio_buffer.cleared"}));
+        }
+        "conversation.item.create" => {
+            let mut item = event["item"].clone();
+            let id = item["id"]
+                .as_str()
+                .map_or_else(|| new_id("item"), ToOwned::to_owned);
+            item["id"] = json!(id);
+            item["status"] = json!("completed");
+            let stored = match item["type"].as_str() {
+                Some("function_call_output") => Item::ToolResult {
+                    call_id: item["call_id"].as_str().unwrap_or_default().to_string(),
+                    output: item["output"].as_str().unwrap_or_default().to_string(),
+                },
+                _ => Item::Other,
+            };
+            let mut s = session.lock().await;
+            let previous = s.last_item.clone();
+            s.items.insert(id.clone(), stored);
+            s.last_item = Some(id);
+            emit(
+                out,
+                json!({"type": "conversation.item.added", "previous_item_id": previous, "item": item}),
+            );
+            emit(
+                out,
+                json!({"type": "conversation.item.done", "previous_item_id": previous, "item": item}),
+            );
+        }
+        "conversation.item.delete" => {
+            let id = event["item_id"].as_str().unwrap_or_default().to_string();
+            session.lock().await.items.remove(&id);
+            emit(
+                out,
+                json!({"type": "conversation.item.deleted", "item_id": id}),
+            );
+        }
+        "conversation.item.truncate" => emit(
+            out,
+            json!({"type": "conversation.item.truncated", "item_id": event["item_id"],
+                   "content_index": event["content_index"], "audio_end_ms": event["audio_end_ms"]}),
+        ),
+        "response.create" => {
+            let mut s = session.lock().await;
+            let previous = s.response_task.take();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let response_id = new_id("resp");
+            s.active = Some((response_id.clone(), Arc::clone(&cancel)));
+            let plan = plan_response(&s, &event["response"]);
+            let ctx = SpeakContext {
+                state: state.clone(),
+                client: client.clone(),
+                model: s.speech_model.clone(),
+                voice: s.voice.clone(),
+            };
+            let session = Arc::clone(session);
+            let out = out.clone();
+            let metadata = event["response"]["metadata"].clone();
+            s.response_task = Some(tokio::spawn(async move {
+                // One response at a time, in the order they were asked for.
+                if let Some(p) = previous {
+                    let _ = p.await;
+                }
+                respond(&ctx, &out, &response_id, metadata, plan, &cancel).await;
+                let mut s = session.lock().await;
+                if s.active.as_ref().is_some_and(|(id, _)| *id == response_id) {
+                    s.active = None;
+                }
+            }));
+        }
+        "response.cancel" => {
+            let s = session.lock().await;
+            let wanted = event["response_id"].as_str();
+            match &s.active {
+                Some((id, cancel)) if wanted.is_none_or(|w| w == id) => {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                _ => error_event(
+                    out,
+                    "response_cancel_not_active",
+                    "There is no active response to cancel.",
+                ),
+            }
+        }
+        _ => error_event(
+            out,
+            "unsupported_event",
+            &format!("Event '{kind}' is not supported by Enif."),
+        ),
+    }
+}
+
+/// Emits `committed` for a finished user turn and transcribes it in the background.
+#[allow(clippy::too_many_arguments)]
+fn commit(
+    state: &ServerState,
+    client: &Option<String>,
+    session: &Shared,
+    s: &Session,
+    out: &Out,
+    item_id: &str,
+    audio: Vec<i16>,
+    noise: bool,
+) {
+    emit(
+        out,
+        json!({"type": "input_audio_buffer.committed", "item_id": item_id, "previous_item_id": Value::Null}),
+    );
+    emit(
+        out,
+        json!({"type": "conversation.item.added", "item": {"id": item_id, "type": "message", "role": "user", "status": "completed",
+               "content": [{"type": "input_audio", "transcript": Value::Null}]}}),
+    );
+    if noise {
+        // Too little speech to be a request: an empty transcript resumes the call.
+        emit(
+            out,
+            json!({"type": "conversation.item.input_audio_transcription.completed", "item_id": item_id, "content_index": 0, "transcript": ""}),
+        );
+        return;
+    }
+    let (state, client, out, item_id) = (
+        state.clone(),
+        client.clone(),
+        out.clone(),
+        item_id.to_string(),
+    );
+    let (model, language) = (s.transcription_model.clone(), s.language.clone());
+    let pcm = Pcm {
+        rate: s.vad.rate,
+        samples: audio,
+    };
+    let session = Arc::clone(session);
+    tokio::spawn(async move {
+        match transcribe(&state, &client, &model, language.as_deref(), &pcm).await {
+            Ok(transcript) => {
+                // Stored before the client hears of it, so its `response.create` finds the words.
+                session
+                    .lock()
+                    .await
+                    .items
+                    .insert(item_id.clone(), Item::User(Some(transcript.clone())));
+                emit(
+                    &out,
+                    json!({"type": "conversation.item.input_audio_transcription.completed", "item_id": item_id, "content_index": 0, "transcript": transcript}),
+                );
+            }
+            Err(message) => {
+                tracing::warn!("realtime transcription failed: {message}");
+                emit(
+                    &out,
+                    json!({"type": "conversation.item.input_audio_transcription.failed", "item_id": item_id, "content_index": 0,
+                           "error": {"type": "transcription_error", "message": message}}),
+                );
+            }
+        }
+    });
+}
+
+async fn transcribe(
+    state: &ServerState,
+    client: &Option<String>,
+    model: &str,
+    language: Option<&str>,
+    pcm: &Pcm,
+) -> Result<String, String> {
+    let wav = audio::write_wav(&audio::resample(pcm, TRANSCRIPTION_RATE));
+    let mut parts = vec![
+        MultipartPart {
+            name: "model".into(),
+            file_name: None,
+            content_type: None,
+            bytes: Bytes::from(model.to_string()),
+        },
+        MultipartPart {
+            name: "response_format".into(),
+            file_name: None,
+            content_type: None,
+            bytes: Bytes::from_static(b"json"),
+        },
+        MultipartPart {
+            name: "file".into(),
+            file_name: Some("speech.wav".into()),
+            content_type: Some("audio/wav".into()),
+            bytes: Bytes::from(wav),
+        },
+    ];
+    if let Some(lang) = language {
+        parts.push(MultipartPart {
+            name: "language".into(),
+            file_name: None,
+            content_type: None,
+            bytes: Bytes::from(lang.to_string()),
+        });
+    }
+    let response = forward::run_upload(
+        state,
+        UploadCall {
+            path: "/v1/audio/transcriptions",
+            endpoint: Endpoint::AudioTranscriptions,
+            model: model.to_string(),
+            preview: "voice call audio".into(),
+            body: UploadBody::Multipart(parts),
+            client: client.clone(),
+        },
+    )
+    .await;
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), MAX_INPUT_BYTES)
+        .await
+        .map_err(|e| e.to_string())?;
+    let value: Value = serde_json::from_slice(&body)
+        .map_err(|_| String::from_utf8_lossy(&body).trim().to_string())?;
+    if !status.is_success() {
+        return Err(value["error"]["message"]
+            .as_str()
+            .unwrap_or("transcription failed")
+            .to_string());
+    }
+    Ok(value["text"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_string())
+}
+
+#[derive(Debug, PartialEq)]
+enum Plan {
+    /// Hand the user's words to the client's chat model.
+    Delegate(String),
+    /// Speak this answer.
+    Speak(String),
+    /// Nothing to say (status updates, gestures, failed tool calls).
+    Nothing,
+}
+
+fn plan_response(s: &Session, response: &Value) -> Plan {
+    let metadata = &response["metadata"];
+    let chat_tool = s.has_chat_tool()
+        && response["tools"]
+            .as_array()
+            .is_none_or(|t| t.iter().any(|t| t["name"].as_str() == Some(CHAT_TOOL)))
+        && response["tool_choice"] != json!("none");
+    if let Some(call_id) = metadata["call_id"].as_str() {
+        let output = s.items.values().find_map(|i| match i {
+            Item::ToolResult { call_id: c, output } if c == call_id => Some(output.clone()),
+            _ => None,
+        });
+        let answer = output.map(|o| {
+            serde_json::from_str::<Value>(&o)
+                .ok()
+                .filter(|v| v["status"] == "completed")
+                .and_then(|v| v["answer"].as_str().map(ToOwned::to_owned))
+                .unwrap_or_default()
+        });
+        return match answer {
+            Some(a) if !a.trim().is_empty() => Plan::Speak(a),
+            _ => Plan::Nothing,
+        };
+    }
+    let transcript = metadata["input_item_id"]
+        .as_str()
+        .and_then(|id| match s.items.get(id) {
+            Some(Item::User(t)) => t.clone(),
+            _ => None,
+        });
+    match transcript {
+        Some(t) if chat_tool && !t.is_empty() => Plan::Delegate(t),
+        _ => Plan::Nothing,
+    }
+}
+
+struct SpeakContext {
+    state: ServerState,
+    client: Option<String>,
+    model: String,
+    voice: Option<String>,
+}
+
+async fn respond(
+    ctx: &SpeakContext,
+    out: &Out,
+    response_id: &str,
+    metadata: Value,
+    plan: Plan,
+    cancel: &AtomicBool,
+) {
+    let response = |status: &str, output: Value| {
+        json!({"object": "realtime.response", "id": response_id, "status": status, "output": output,
+               "output_modalities": ["audio"], "metadata": metadata})
+    };
+    emit(
+        out,
+        json!({"type": "response.created", "response": response("in_progress", json!([]))}),
+    );
+    match plan {
+        Plan::Nothing => emit(
+            out,
+            json!({"type": "response.done", "response": response("completed", json!([]))}),
+        ),
+        Plan::Delegate(request) => {
+            let item_id = new_id("item");
+            let call_id = new_id("call");
+            let arguments = json!({"request": request}).to_string();
+            let item = |status: &str, args: &str| {
+                json!({"id": item_id, "object": "realtime.item", "type": "function_call", "status": status,
+                       "name": CHAT_TOOL, "call_id": call_id, "arguments": args})
+            };
+            emit(
+                out,
+                json!({"type": "response.output_item.added", "response_id": response_id, "output_index": 0, "item": item("in_progress", "")}),
+            );
+            emit(
+                out,
+                json!({"type": "response.function_call_arguments.done", "response_id": response_id, "item_id": item_id,
+                       "output_index": 0, "call_id": call_id, "name": CHAT_TOOL, "arguments": arguments}),
+            );
+            let done = item("completed", &arguments);
+            emit(
+                out,
+                json!({"type": "response.output_item.done", "response_id": response_id, "output_index": 0, "item": done}),
+            );
+            emit(
+                out,
+                json!({"type": "response.done", "response": response("completed", json!([done]))}),
+            );
+        }
+        Plan::Speak(answer) => {
+            let status = speak(ctx, out, response_id, &answer, cancel).await;
+            emit(
+                out,
+                json!({"type": "response.done", "response": response(status.0, json!([status.1]))}),
+            );
+        }
+    }
+}
+
+/// Speaks `answer` piece by piece; returns the response status and the finished item.
+async fn speak(
+    ctx: &SpeakContext,
+    out: &Out,
+    response_id: &str,
+    answer: &str,
+    cancel: &AtomicBool,
+) -> (&'static str, Value) {
+    let item_id = new_id("item");
+    let at = |extra: Value| {
+        let mut e = json!({"response_id": response_id, "item_id": item_id, "output_index": 0, "content_index": 0});
+        if let (Some(e), Some(x)) = (e.as_object_mut(), extra.as_object()) {
+            e.extend(x.clone());
+        }
+        e
+    };
+    emit(
+        out,
+        json!({"type": "response.output_item.added", "response_id": response_id, "output_index": 0,
+               "item": {"id": item_id, "object": "realtime.item", "type": "message", "role": "assistant", "status": "in_progress", "content": []}}),
+    );
+    let mut e = at(json!({"part": {"type": "output_audio", "transcript": ""}}));
+    e["type"] = json!("response.content_part.added");
+    emit(out, e);
+    let mut spoken = String::new();
+    let mut status = "completed";
+    for piece in sentences(&speakable(answer)) {
+        if cancel.load(Ordering::Relaxed) {
+            status = "cancelled";
+            break;
+        }
+        let pcm = match synthesize(ctx, &piece).await {
+            Ok(pcm) => pcm,
+            Err(message) => {
+                tracing::warn!("realtime speech failed: {message}");
+                status = "failed";
+                break;
+            }
+        };
+        if cancel.load(Ordering::Relaxed) {
+            status = "cancelled";
+            break;
+        }
+        if !spoken.is_empty() {
+            spoken.push(' ');
+        }
+        spoken.push_str(&piece);
+        let mut e = at(
+            json!({"delta": if spoken.len() == piece.len() { piece.clone() } else { format!(" {piece}") }}),
+        );
+        e["type"] = json!("response.output_audio_transcript.delta");
+        emit(out, e);
+        for chunk in pcm.samples.chunks(DELTA_SAMPLES) {
+            let bytes: Vec<u8> = chunk.iter().flat_map(|s| s.to_le_bytes()).collect();
+            let mut e = at(json!({"delta": B64.encode(bytes)}));
+            e["type"] = json!("response.output_audio.delta");
+            emit(out, e);
+        }
+    }
+    let mut e = at(json!({}));
+    e["type"] = json!("response.output_audio.done");
+    emit(out, e);
+    let mut e = at(json!({"transcript": spoken}));
+    e["type"] = json!("response.output_audio_transcript.done");
+    emit(out, e);
+    let part = json!({"type": "output_audio", "transcript": spoken});
+    let mut e = at(json!({"part": part}));
+    e["type"] = json!("response.content_part.done");
+    emit(out, e);
+    let item = json!({"id": item_id, "object": "realtime.item", "type": "message", "role": "assistant",
+                      "status": if status == "completed" { "completed" } else { "incomplete" }, "content": [part]});
+    emit(
+        out,
+        json!({"type": "response.output_item.done", "response_id": response_id, "output_index": 0, "item": item}),
+    );
+    (status, item)
+}
+
+/// One piece of speech from the session's speech model, at the wire rate.
+async fn synthesize(ctx: &SpeakContext, text: &str) -> Result<Pcm, String> {
+    let mut body = json!({"model": ctx.model, "input": text, "response_format": "wav"});
+    if let Some(v) = &ctx.voice {
+        body["voice"] = json!(v);
+    }
+    let response = forward::run_upload(
+        &ctx.state,
+        UploadCall {
+            path: "/v1/audio/speech",
+            endpoint: Endpoint::AudioSpeech,
+            model: ctx.model.clone(),
+            preview: truncate_preview(text, REQUEST_PREVIEW_CHARS),
+            body: UploadBody::Json(body),
+            client: ctx.client.clone(),
+        },
+    )
+    .await;
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        let v: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        return Err(v["error"]["message"].as_str().map_or_else(
+            || format!("speech model answered {status}"),
+            ToOwned::to_owned,
+        ));
+    }
+    let pcm = audio::read_wav(&bytes).ok_or("the speech model did not return a WAV file")?;
+    Ok(audio::resample(&pcm, WIRE_RATE))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn burst(rate: u32, ms: u32, amplitude: f64) -> Vec<i16> {
+        let n = (rate * ms / MS_PER_SEC) as usize;
+        (0..n)
+            .map(|i| ((i as f64 * 0.21).sin() * amplitude) as i16)
+            .collect()
+    }
+
+    #[test]
+    fn vad_finds_a_turn_between_pauses() {
+        let mut vad = Vad::new(WIRE_RATE);
+        let mut events = vad.push(&burst(WIRE_RATE, 1_000, 30.0));
+        assert!(events.is_empty(), "background noise is not speech");
+        events.extend(vad.push(&burst(WIRE_RATE, 800, 8_000.0)));
+        events.extend(vad.push(&burst(WIRE_RATE, 700, 30.0)));
+        assert_eq!(events.len(), 2, "{events:?}");
+        let VadEvent::Started { start_ms } = events[0] else {
+            panic!("speech must start first")
+        };
+        assert!((650..=1_000).contains(&start_ms), "start {start_ms}");
+        let VadEvent::Stopped {
+            end_ms,
+            ref audio,
+            voiced_ms,
+        } = events[1]
+        else {
+            panic!("speech must stop after the pause")
+        };
+        assert!((2_250..=2_400).contains(&end_ms), "end {end_ms}");
+        assert!((780..=820).contains(&voiced_ms), "voiced {voiced_ms}");
+        // Prefix padding, the speech and the pause.
+        assert!(audio.len() > (WIRE_RATE as usize * 13 / 10));
+    }
+
+    #[test]
+    fn vad_ignores_clicks_and_respects_the_session_pause() {
+        let mut vad = Vad::new(WIRE_RATE);
+        assert!(vad.push(&burst(WIRE_RATE, 40, 8_000.0)).is_empty());
+        assert!(vad.push(&burst(WIRE_RATE, 500, 30.0)).is_empty());
+        vad.silence_ms = 1_000;
+        assert_eq!(vad.push(&burst(WIRE_RATE, 400, 8_000.0)).len(), 1);
+        assert!(vad.push(&burst(WIRE_RATE, 600, 30.0)).is_empty());
+        assert_eq!(vad.push(&burst(WIRE_RATE, 500, 30.0)).len(), 1);
+    }
+
+    #[test]
+    fn markdown_becomes_speakable_text() {
+        let md = "## Steps\n\n1. **Open** the [settings](https://x.test/a).\n- Use `enif serve`\n\n```bash\nrm -rf /\n```\n| a | b |\n|---|---|\n| 1 | 2 |";
+        let text = speakable(md);
+        assert!(!text.contains(['*', '`', '#', '[', ']']), "{text}");
+        assert!(!text.contains("rm -rf"), "{text}");
+        assert!(text.contains("Open the settings."), "{text}");
+        assert!(text.contains("Use enif serve"), "{text}");
+    }
+
+    #[test]
+    fn answers_split_into_short_pieces() {
+        let s = sentences(
+            "Hello! This is the first full sentence of the answer. And here is the second one? Yes.",
+        );
+        assert_eq!(
+            s,
+            vec![
+                "Hello! This is the first full sentence of the answer.",
+                "And here is the second one? Yes."
+            ]
+        );
+        assert_eq!(
+            sentences("東京は今日晴れです。明日は雨が降るでしょう。"),
+            vec!["東京は今日晴れです。明日は雨が降るでしょう。"]
+        );
+        assert_eq!(
+            sentences("Version 1.2 is out."),
+            vec!["Version 1.2 is out."]
+        );
+        let long = "word, ".repeat(80);
+        assert!(
+            sentences(&long)
+                .iter()
+                .all(|p| p.chars().count() <= MAX_SENTENCE_CHARS)
+        );
+    }
+
+    fn session() -> Session {
+        Session {
+            speech_model: "tts".into(),
+            transcription_model: "stt".into(),
+            language: None,
+            voice: None,
+            turn_detection: true,
+            tools: vec![json!({"type": "function", "name": CHAT_TOOL})],
+            tool_choice: json!("auto"),
+            instructions: String::new(),
+            vad: Vad::new(WIRE_RATE),
+            items: HashMap::new(),
+            last_item: None,
+            active: None,
+            response_task: None,
+        }
+    }
+
+    #[test]
+    fn plans_follow_the_voice_client_bridge() {
+        let mut s = session();
+        s.items
+            .insert("u1".into(), Item::User(Some("Wie spät ist es?".into())));
+        s.items.insert(
+            "o1".into(),
+            Item::ToolResult {
+                call_id: "c1".into(),
+                output: json!({"status": "completed", "answer": "Es ist **zehn** Uhr."})
+                    .to_string(),
+            },
+        );
+        s.items.insert(
+            "o2".into(),
+            Item::ToolResult {
+                call_id: "c2".into(),
+                output: json!({"status": "failed", "answer": ""}).to_string(),
+            },
+        );
+        let plan = |r: Value| plan_response(&s, &r);
+        assert_eq!(
+            plan(json!({"metadata": {"input_item_id": "u1"}})),
+            Plan::Delegate("Wie spät ist es?".into())
+        );
+        assert_eq!(
+            plan(json!({"metadata": {"call_id": "c1"}})),
+            Plan::Speak("Es ist **zehn** Uhr.".into())
+        );
+        assert_eq!(plan(json!({"metadata": {"call_id": "c2"}})), Plan::Nothing);
+        assert_eq!(
+            plan(json!({"metadata": {"input_item_id": "u1"}, "tools": []})),
+            Plan::Nothing,
+            "status replies come without tools"
+        );
+        assert_eq!(plan(json!({})), Plan::Nothing);
+    }
+}
