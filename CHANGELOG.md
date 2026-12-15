@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.0-beta.10
+
+- **Fixed: garbled characters in streamed responses.** When a multi-byte character (umlauts, emoji, CJK text) was split across two network chunks, streamed `/v1/chat/completions`, `/v1/completions` and `/v1/messages` responses showed `��` in its place. Streams now keep every character intact.
+
 ## 0.1.0-beta.9
 
 - **Companion engine CUDA downloads and verification.** Fixed `whisper.cpp` and `stable-diffusion.cpp` runtime installation on CUDA systems: Windows ARM64 now selects upstream CUDA Whisper builds instead of CPU, Linux matchers check for CUDA builds before falling back, companion `cudart` archives match OS, architecture and CUDA major version (and report errors instead of failing silently), large CUDA archive downloads no longer time out at 600 s, and startup verification now rejects binaries that fail with missing shared libraries or glibc errors.
