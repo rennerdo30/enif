@@ -764,23 +764,24 @@ pub fn import_local_gguf(
     })
 }
 
-fn parse_shard_stem(stem: &str) -> (String, Option<u32>) {
-    // Matches suffixes like `-00001-of-00003`.
-    if let Some(of_pos) = stem.rfind("-of-") {
-        let total_part = &stem[of_pos + 4..];
-        if total_part.len() == 5 && total_part.bytes().all(|b| b.is_ascii_digit()) {
-            let prefix = &stem[..of_pos];
-            if let Some(dash_pos) = prefix.rfind('-') {
-                let idx_part = &prefix[dash_pos + 1..];
-                if idx_part.len() == 5
-                    && let Ok(idx) = idx_part.parse::<u32>()
-                {
-                    return (prefix[..dash_pos].to_string(), Some(idx));
-                }
-            }
-        }
+/// Returns the base name, one-based index and declared part count of a split GGUF.
+pub fn gguf_shard(stem: &str) -> Option<(&str, u32, u32)> {
+    let (prefix, total) = stem.rsplit_once("-of-")?;
+    let (base, index) = prefix.rsplit_once('-')?;
+    if [index, total]
+        .iter()
+        .any(|s| s.len() != 5 || !s.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
     }
-    (stem.to_string(), None)
+    Some((base, index.parse().ok()?, total.parse().ok()?))
+}
+
+fn parse_shard_stem(stem: &str) -> (String, Option<u32>) {
+    match gguf_shard(stem) {
+        Some((base, idx, _)) => (base.to_string(), Some(idx)),
+        None => (stem.to_string(), None),
+    }
 }
 
 fn infer_repo_from_relpath(root: &Path, file: &Path) -> Option<String> {

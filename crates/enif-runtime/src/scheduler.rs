@@ -614,7 +614,13 @@ impl Scheduler {
         let id = st
             .models
             .iter()
-            .filter(|(_, e)| e.phase == ModelPhase::Ready && !e.oom && e.task == task)
+            // Only an explicit user load or request can change the default.
+            .filter(|(_, e)| {
+                e.purpose == Purpose::User
+                    && e.phase == ModelPhase::Ready
+                    && !e.oom
+                    && e.task == task
+            })
             .max_by_key(|(_, e)| e.last_used)
             .map(|(id, _)| id.clone())?;
         self.inner.admit(&mut st, &id)
@@ -1619,6 +1625,28 @@ mod tests {
         llm.vram_bytes = 7 * GIB;
         llm.adapt(&st).unwrap();
         assert_eq!(llm.preset.cuda_device.as_deref(), Some("GPU-0"));
+    }
+
+    #[test]
+    fn release_guard_implicit_requests_ignore_background_loads() {
+        for purpose in [Purpose::Check, Purpose::Predict] {
+            let mut current = entry(ModelPhase::Ready, 0, 0);
+            current.last_used = Instant::now() - Duration::from_secs(90);
+            let mut spare = entry(ModelPhase::Ready, 0, 0);
+            spare.purpose = purpose;
+            let s = Scheduler {
+                inner: scheduler_with(
+                    vec![("active", current), ("spare", spare)],
+                    vec![],
+                    limits(2, None),
+                ),
+            };
+            assert_eq!(s.acquire_default("chat").unwrap().model_id(), "active");
+            s.inner.lock().models.remove("active");
+            assert!(s.acquire_default("chat").is_none());
+            assert!(s.try_acquire_loaded("spare").is_some());
+            assert_eq!(s.acquire_default("chat").unwrap().model_id(), "spare");
+        }
     }
 
     #[test]

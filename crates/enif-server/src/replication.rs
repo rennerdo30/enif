@@ -74,6 +74,9 @@ impl Manifest {
         }
         let mut total = 0u64;
         let mut seen = std::collections::HashSet::new();
+        // A rescan can run between individual shard downloads. Never publish a
+        // partial group under the final ID, which would suppress future copies.
+        let mut groups = std::collections::HashMap::new();
         for (name, len) in &self.files {
             if !safe(name)
                 || *len == 0
@@ -85,7 +88,22 @@ impl Manifest {
             {
                 return Err("Unsupported or duplicate model file");
             }
+            if let Some(stem) = name.to_ascii_lowercase().strip_suffix(".gguf")
+                && let Some((base, index, count)) = enif_core::models::gguf_shard(stem)
+            {
+                let (expected, parts) = groups
+                    .entry(base.to_owned())
+                    .or_insert_with(|| (count, std::collections::HashSet::new()));
+                if *expected != count || index == 0 || index > count || !parts.insert(index) {
+                    return Err("Invalid shard numbering");
+                }
+            }
             total = total.checked_add(*len).ok_or("Invalid size")?;
+        }
+        if groups.iter().any(|(base, (count, parts))| {
+            parts.len() != *count as usize || seen.contains(&format!("{base}.gguf"))
+        }) {
+            return Err("Incomplete or ambiguous model shards");
         }
         Ok(total)
     }
@@ -464,6 +482,32 @@ mod tests {
             assert!(!safe(name))
         }
         assert!(safe("weights-Q4_K_M.gguf"));
+    }
+
+    #[test]
+    fn release_guard_rejects_incomplete_shard_sets() {
+        let check = |names: &[&str]| {
+            Manifest {
+                id: "weights".into(),
+                repo: None,
+                files: names
+                    .iter()
+                    .map(|name| (format!("{name}.gguf"), 1))
+                    .collect(),
+            }
+            .validate()
+        };
+        let a = "weights-00001-of-00002";
+        let b = "weights-00002-of-00002";
+        assert!(check(&[a]).is_err());
+        assert!(check(&[b]).is_err());
+        assert!(check(&[a, a]).is_err());
+        assert!(check(&[a, "weights-00002-of-00003"]).is_err());
+        assert!(check(&[a, "weights-00000-of-00002"]).is_err());
+        assert!(check(&[a, "weights-00003-of-00002"]).is_err());
+        assert!(check(&[a, b, "weights"]).is_err());
+        assert!(check(&[b, a, "mmproj-F16"]).is_ok());
+        assert!(check(&["weights"]).is_ok());
     }
 
     #[tokio::test]
