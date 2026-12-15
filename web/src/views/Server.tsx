@@ -9,7 +9,6 @@ import {
   Card,
   CopyButton,
   EmptyState,
-  Meter,
   Select,
   Segmented,
   Stat,
@@ -33,7 +32,6 @@ const LAUNCH_NOTES: Record<LaunchNote, { label: MessageKey; hint: MessageKey }> 
 
 const MAX_TABLE_ROWS = 60
 const RECENT_FOR_STATS = 20
-const VRAM_WARN_SHARE = 0.9
 
 /** GPU memory a model takes: measured by the driver when available, otherwise Enif's plan. */
 function slotBytes(slot: Slot): number {
@@ -75,21 +73,21 @@ export function ServerView() {
   return (
     <div className="mx-auto flex max-w-[93.75rem] flex-col gap-[0.875rem]">
       <div className="flex flex-wrap items-end gap-x-8 gap-y-4">
-        <div className="min-w-0 flex-1">
+        <div className="min-w-0 flex-[1_1_26rem]">
           <div className="text-[0.6562rem] font-semibold tracking-wider text-text-3 uppercase">{t('server.overline')}</div>
           <div className="mt-1 flex flex-wrap items-center gap-3">
             <StatusDot tone={gw.running ? 'green' : 'red'} />
             <h1 className="text-2xl font-semibold">{gw.running ? t('server.serving') : t('server.stopped')}</h1>
             {gw.endpoint && (
               <>
-                <code className="rounded-md border border-line bg-input px-2.5 py-1 font-mono text-[0.8125rem]">{gw.endpoint}</code>
+                <code className="min-w-0 [overflow-wrap:anywhere] rounded-md border border-line bg-input px-2.5 py-1 font-mono text-[0.8125rem]">{gw.endpoint}</code>
                 <CopyButton value={gw.endpoint} />
               </>
             )}
           </div>
           {gw.error && <p className="mt-1 text-xs text-red">{gw.error}</p>}
         </div>
-        <div className="grid grid-cols-2 gap-x-8 gap-y-3 sm:grid-cols-4">
+        <div className="grid w-full grid-cols-2 gap-x-5 gap-y-3 sm:grid-cols-4 lg:w-auto lg:gap-x-8">
           <Stat label={t('server.statLoaded')} value={`${ready} / ${snapshot.scheduler.max_loaded_models}`} />
           <Stat label={t('server.statThroughput')} value={avgTps != null ? formatNumber(avgTps, 1) : '–'} unit={avgTps != null ? t('units.tps') : undefined} />
           <Stat label={t('server.statTtft')} value={ttft != null ? formatNumber(ttft, 0) : '–'} unit={ttft != null ? t('units.ms') : undefined} />
@@ -149,7 +147,6 @@ function SlotsCard() {
   const shown = gpus.length ? gpus : hw.gpus
   const total = shown.reduce((a, g) => a + g.vram_total_bytes, 0)
   const memory = gpuMemory(snapshot.slots, shown.reduce((a, g) => a + g.vram_used_bytes, 0), total)
-  const sameGpuModel = gpus.every((g) => g.name === gpus[0]?.name)
   const phases = new Map(snapshot.scheduler.models.map((m) => [m.model_id, m]))
   const loadedIds = new Set(snapshot.slots.map((s) => s.model_id))
   const candidates = snapshot.models.filter((m) => !loadedIds.has(m.id))
@@ -191,9 +188,9 @@ function SlotsCard() {
           />
           <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-text-3">
             {snapshot.slots.map((s, i) => (
-              <span key={s.slot_id} className="inline-flex items-center gap-1.5">
+              <span key={s.slot_id} className="inline-flex max-w-full flex-wrap items-center gap-1.5">
                 <span className="slot-swatch size-2 rounded-sm" style={{ background: slotColor(i) }} />
-                <span className="max-w-[13.75rem] truncate text-text-2">{s.display_name}</span>
+                <span className="[overflow-wrap:anywhere] text-text-2">{s.display_name}</span>
                 <span className="tabular">{formatBytes(slotBytes(s), 1)}</span>
               </span>
             ))}
@@ -208,29 +205,38 @@ function SlotsCard() {
               {t('server.memorySummary', { used: formatBytes(memory.used, 1), total: formatBytes(total, 1), free: formatBytes(memory.free, 1) })}
             </span>
           </div>
-          {gpus.length > 1 && (
-            <div className="mt-3 grid gap-x-6 gap-y-2 sm:grid-cols-2 lg:grid-cols-3">
-              {gpus.map((g) => (
-                <div key={g.index} className="min-w-0">
-                  <div className="flex justify-between gap-2 text-xs">
-                    <span className="truncate text-text-2" title={g.name}>
-                      {t('server.gpuN', { n: g.index })}
-                      {/* Identical cards need no name per row; mixed setups show which is which. */}
-                      {!sameGpuModel && <span className="text-text-3"> {g.name}</span>}
-                    </span>
-                    <span className="tabular shrink-0 text-text-3">
-                      {formatBytes(g.vram_used_bytes, 1)} / {formatBytes(g.vram_total_bytes, 0)}
-                    </span>
+          {shown.length > 0 && (
+            <div className="mt-4 grid gap-4 sm:grid-cols-2">
+              {shown.map((g) => {
+                const id = g.details?.cuda_uuid
+                const allocations = snapshot.slots.flatMap((slot, i) => {
+                  const placement = phases.get(slot.model_id)?.placement
+                  if (!id || !placement) return []
+                  const actual = placement.measured[id]
+                  const planned = placement.device === id && Object.keys(placement.measured).length === 0
+                  if (!actual && !planned) return []
+                  return [{ key: slot.slot_id, label: slot.display_name, color: slotColor(i),
+                    bytes: actual ?? phases.get(slot.model_id)!.vram_bytes, measured: !!actual }]
+                })
+                const other = Math.max(0, g.vram_used_bytes - allocations.reduce((n, a) => n + a.bytes, 0))
+                return (
+                  <div key={g.index} className="min-w-0 space-y-2 text-xs">
+                    <div className="flex flex-wrap justify-between gap-1">
+                      <strong>{t('server.gpuN', { n: g.index })} · {g.name}</strong>
+                      <span className="tabular text-text-3">{formatBytes(g.vram_used_bytes, 1)} / {formatBytes(g.vram_total_bytes, 0)}</span>
+                    </div>
+                    <VramBar total={g.vram_total_bytes} segments={[...allocations,
+                      { key: 'other', label: t('server.unmapped'), bytes: other, color: 'var(--text-4)' }]} />
+                    {allocations.map((a) => (
+                      <div key={a.key} className="flex flex-wrap items-center gap-x-2 gap-y-1 text-text-2">
+                        <span className="slot-swatch size-2 shrink-0 rounded-sm" style={{ background: a.color }} />
+                        <span className="min-w-0 [overflow-wrap:anywhere]">{a.label}</span>
+                        <span className="text-text-3">{t(a.measured ? 'server.observed' : 'server.plan')} · {formatBytes(a.bytes, 1)}</span>
+                      </div>
+                    ))}
                   </div>
-                  <Meter
-                    className="mt-1"
-                    value={g.vram_used_bytes}
-                    max={g.vram_total_bytes}
-                    tone={g.vram_used_bytes / Math.max(1, g.vram_total_bytes) > VRAM_WARN_SHARE ? 'amber' : 'accent'}
-                    label={g.name}
-                  />
-                </div>
-              ))}
+                )
+              })}
             </div>
           )}
         </div>
@@ -245,12 +251,14 @@ function SlotsCard() {
         <ul className="flex flex-col divide-y divide-line-soft">
           {snapshot.slots.map((slot, i) => {
             const phase = slotPhase(slot, phases)
+            const placement = phases.get(slot.model_id)?.placement
+            const profile = placement?.profile
             return (
               <li key={slot.slot_id} className="flex items-center gap-3 py-2.5">
                 <span className="slot-swatch h-8 w-1 shrink-0 rounded-full" style={{ background: SLOT_COLORS[i % SLOT_COLORS.length] }} />
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="truncate font-semibold" title={slot.model_id}>
+                    <span className="min-w-0 font-semibold [overflow-wrap:anywhere]" title={slot.model_id}>
                       {slot.display_name}
                     </span>
                     <Badge tone={phase.tone}>{phase.label}</Badge>
@@ -278,6 +286,13 @@ function SlotsCard() {
                         {t(LAUNCH_NOTES[note].label)}
                       </span>
                     ))}
+                    {placement?.reason && <span className="text-text-2">{placement.reason}</span>}
+                    {placement && !placement.device && !Object.keys(placement.measured).length && slot.backend !== 'cpu' && <span>{t('server.unmapped')}</span>}
+                    {!!profile?.load_ms && <span>{t('server.loadCost', {duration: formatDuration(profile.load_ms)})}</span>}
+                    {!!profile?.tokens_per_sec && <span>{formatNumber(profile.tokens_per_sec, 1)} {t('server.learnedSpeed')}</span>}
+                    {!!profile?.latency_ms && !profile.tokens_per_sec && <span>{t('server.latency', {duration: formatDuration(profile.latency_ms)})}</span>}
+                    {!!placement?.recoveries && <span>{t('server.restarts', {count: placement.recoveries})}</span>}
+                    {placement?.health && <span>{t('server.probe', {status: placement.health})}</span>}
                     <span>{t('slot.served', { count: slot.requests_served })}</span>
                   </div>
                   {slot.vram_breakdown && (

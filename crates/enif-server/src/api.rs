@@ -1320,7 +1320,7 @@ async fn receive_replica(
     )
     .await
     .map_err(|_| ApiError::new(StatusCode::REQUEST_TIMEOUT, "Transfer expired"))?
-    .map_err(|reason| ApiError::bad_request(reason))?;
+    .map_err(ApiError::bad_request)?;
     Ok(ok())
 }
 

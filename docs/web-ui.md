@@ -109,6 +109,8 @@ API keys have scopes that map onto the same roles, plus an **Inference only** sc
 
 ## Local Server
 
+The memory panel breaks down usage by GPU. Driver measurements take precedence over planned CUDA placement. When the driver cannot identify a device, Enif leaves the allocation unattributed. Each resident model shows its placement reason, available performance measurements and the latest check. Configure [automatic scheduling](scheduling.md#automatic-scheduling) in Settings.
+
 The landing page (`/`). It answers "is the server up, what is loaded, how fast is it, and what is happening right now".
 
 ### Header and key numbers
@@ -225,6 +227,8 @@ Columns: **Requests**, **Tokens**, **Cache** (prompt cache hit rate, shown when 
 The latest failed requests with **Time**, **Status**, **Model**, **Client** and the **Error** message. Badges in the header count failures per status code in the range (for example `503 × 4`). The failure list itself is kept in memory, so it starts empty after a restart while the counts survive.
 
 ## Cluster
+
+Admins can enable **Accept model copies** on the destination and choose which models the master should send under **Automatic model copies**. See [setup and transfer behavior](cluster.md#automatic-model-copies).
 
 `/cluster` lets one Enif server spread `/v1` requests over several Enif servers. Everyone can see it; only admins can change it. The full guide is [Cluster](cluster.md).
 

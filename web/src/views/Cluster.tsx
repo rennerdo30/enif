@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from 'react'
 import { Network, Pause, Play, Plus, Trash2 } from 'lucide-react'
 import { api } from '../api'
-import { Badge, Button, Card, EmptyState, ErrorNote, Field, InfoNote, Meter, Modal, StatusDot, TextInput, Toggle } from '../components/ui'
+import { Badge, Button, Card, EmptyState, ErrorNote, Field, InfoNote, Meter, Modal, Select, StatusDot, TextInput, Toggle } from '../components/ui'
 import { formatBytes, formatNumber, t } from '../i18n'
 import { errorMessage, run, toast, useAppData, useCan } from '../state'
 import type { ClusterNode, Hardware, NodeHealth, SchedulerSnapshot } from '../types'
@@ -36,7 +36,7 @@ export function ClusterView() {
   const cluster = snapshot.cluster
   const [adding, setAdding] = useState(false)
 
-  const setSettings = (patch: Partial<{ enabled: boolean; serve_locally: boolean }>) =>
+  const setSettings = (patch: Partial<{ enabled: boolean; serve_locally: boolean; accept_replicas: boolean }>) =>
     run(() => api.put('/api/cluster', { enabled: cluster.enabled, serve_locally: cluster.serve_locally, ...patch }))
 
   const rows: Row[] = [
@@ -75,7 +75,7 @@ export function ClusterView() {
       </div>
 
       <Card>
-        <div className="grid gap-4 md:grid-cols-2">
+        <div className="grid gap-4 md:grid-cols-3">
           <Toggle
             checked={cluster.enabled}
             disabled={!isAdmin}
@@ -90,6 +90,9 @@ export function ClusterView() {
             label={t('cluster.serveLocally')}
             description={t('cluster.serveLocallyDesc')}
           />
+          <Toggle checked={cluster.accept_replicas} disabled={!isAdmin}
+            onChange={(accept_replicas) => setSettings({ accept_replicas })}
+            label={t('cluster.receive')} description={t('cluster.receiveDesc')} />
         </div>
       </Card>
 
@@ -142,6 +145,7 @@ export function ClusterView() {
         )}
       </Card>
 
+      {isAdmin && cluster.nodes.length > 0 && <Replicas />}
       <InfoNote>
         <span className="font-semibold text-text">{t('cluster.howTitle')}. </span>
         {t('cluster.how')}
@@ -149,6 +153,45 @@ export function ClusterView() {
 
       {adding && <AddNodeModal onClose={() => setAdding(false)} />}
     </div>
+  )
+}
+
+function Replicas() {
+  const { snapshot } = useAppData()
+  const { nodes, replicate, transfers } = snapshot.cluster
+  const [selected, setSelected] = useState('')
+  const [draft, setDraft] = useState<string[] | null>(null)
+  const [saving, setSaving] = useState(false)
+  const worker = selected ? nodes.find(n => n.name === selected) : nodes[0]
+  if (!worker) return <Button onClick={() => {setSelected(''); setDraft(null)}}>{t('cluster.worker')}</Button>
+  const saved = replicate?.[worker.name] ?? []
+  const ids = draft ?? saved
+  const options = [...new Set([...snapshot.models.filter(m => !m.variant_of).map(m => m.id), ...saved])]
+  const save = async () => {
+    setSaving(true)
+    if (await run(() => api.patch(`/api/cluster/nodes/${encodeURIComponent(worker.name)}`, { replicate: ids }))) setDraft(null)
+    setSaving(false)
+  }
+  return (
+    <Card title={t('cluster.copy')} subtitle={t('cluster.copyDesc')}>
+      <div className="flex flex-wrap items-center gap-3">
+        <Select className="max-w-full sm:w-64" value={worker.name} disabled={saving}
+          ariaLabel={t('cluster.worker')} options={nodes.map(n => ({ value: n.name, label: n.name }))}
+          onChange={name => { setSelected(name); setDraft(null) }} />
+        <Button disabled={!draft || saving} onClick={save}>{t('cluster.saveCopies')}</Button>
+      </div>
+      <p className="mt-3 text-xs text-text-3 [overflow-wrap:anywhere]">{transfers?.[worker.name] || t('cluster.allow')}</p>
+      <div className="mt-2 max-h-64 divide-y divide-line-soft overflow-y-auto">
+        {options.map(id => (
+          <label key={id} className="flex cursor-pointer flex-wrap items-center gap-2 py-2 text-sm">
+            <input type="checkbox" checked={ids.includes(id)} disabled={saving}
+              onChange={e => { setSelected(worker.name); setDraft(e.target.checked ? [...ids, id] : ids.filter(x => x !== id)) }} />
+            <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{id}</span>
+            <span className="text-xs text-text-3">{worker.models.some(m => m.id === id) ? t('cluster.present') : ids.includes(id) ? t('cluster.pending') : ''}</span>
+          </label>
+        ))}
+      </div>
+    </Card>
   )
 }
 

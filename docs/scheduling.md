@@ -16,6 +16,16 @@ Admitted requests hold a *lease* on their model until the response, including a 
 
 Manual loads (the **Load** button, `enif load`, `POST /api/models/load`) go through the same queue, so they also wait for room instead of overcommitting the GPU.
 
+## Automatic scheduling
+
+Enif remembers peak GPU memory, load time, request latency and generation speed in `scheduling.json` in its data directory. Profiles separate the model ID, file size, preset, backend and GPU identity. A measured peak gets a 5% margin. Automatic CUDA placement starts with the smallest available card that fits. After at least two successful requests on **each** fitting card, it compares average load time plus the time to serve 64 tokens, or average request latency for other tasks. It never runs a benchmark to fill in missing data.
+
+- **Recovery** checks the owned engine process during telemetry. Enif allows two automatic restarts per model in five minutes. A startup memory error can retry once with CPU offload. An inference memory error waits for active requests to finish before recovery. Explicit GPU layers, splits and custom arguments constrain offload. Saved presets stay unchanged. An interrupted request can fail and the scheduler never replays it.
+- **Predictive loading** uses successful local requests. Three recent uses with a typical interval between 10 seconds and 30 minutes can trigger a preload up to 30 seconds early. Only one unused prediction may stay resident. An explicit unload clears that model's prediction history and pauses background loads for an hour.
+- **Idle checks** start after a minute and repeat about every 30 minutes. They exercise completion, embedding, reranking, transcription or image generation directly on the local process. The scheduler can temporarily load the smallest model of an otherwise absent installed engine. It releases that load after the check unless a real request took it over. Checks bypass providers, request statistics and prediction history. A failed check can reflect an unsupported test input. It does not by itself mark the engine dead.
+
+Background loads require `jit_load`, an idle queue, spare memory and an available slot. They cannot evict another model. Checks yield to user traffic. Already-started engine initialization may take time to finish. Use **Settings** on the web or **Statistics** on desktop to disable these features individually.
+
 ## Just-in-time loading
 
 With **Load models on request** on (Settings → Model scheduling, `jit_load`, default on), a request that names a library model that is not loaded queues and loads it. The first request for a large model therefore takes as long as the model needs to start; later requests are fast.

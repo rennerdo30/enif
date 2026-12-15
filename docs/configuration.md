@@ -109,6 +109,9 @@ The HTTP server: address, access and scheduling.
 | `port` | integer | `1234` | Port for `/v1`, `/api`, the web UI and `/health`. |
 | `cors_enabled` | bool | `true` | Send permissive CORS headers on `/v1` so browser apps served from another origin can call the API. Does not affect `/api` or the web UI. |
 | `api_key` | string, **secret** | none | One shared API key. When set, `/v1` requires a key, and this key is accepted for `/v1` and for control commands with operator rights. Prefer named keys. |
+| `auto_recovery` | bool | `true` | Restart crashed local engines and attempt safe memory recovery. |
+| `predictive_loading` | bool | `true` | Preload recurring models when idle with spare capacity. Requires `jit_load`. |
+| `automatic_health_checks` | bool | `true` | Run periodic local inference checks. See [Automatic scheduling](scheduling.md#automatic-scheduling). |
 | `jit_load` | bool | `true` | Load a library model automatically when a request names it, and list all library models in `/v1/models`. With `false`, only loaded models are served and listed. |
 | `idle_ttl_secs` | integer | `1800` | Unload a model after this many seconds without running or queued requests. `0` keeps models loaded. |
 | `max_loaded_models` | integer | `4` | Most models loaded at the same time, even when GPU memory is free. Values below 1 count as 1. |
@@ -357,11 +360,12 @@ rules = [
 
 ## [cluster]
 
-Master mode: this server load-balances `/v1` requests across itself and other Enif servers (workers). Workers need no cluster settings. Full guide: [Cluster](cluster.md).
+Master mode: this server load-balances `/v1` requests across itself and other Enif servers (workers). Workers need no configuration for routing alone. Full guide: [Cluster](cluster.md).
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `enabled` | bool | `false` | Route requests across the nodes below. |
+| `accept_replicas` | bool | `false` | Allow Operator and Admin API keys to import model bundles. |
 | `serve_locally` | bool | `true` | Also run models on this server's own GPUs. With `false` the master only routes. |
 | `nodes` | list of tables | `[]` | Worker servers (see below). |
 
@@ -372,6 +376,7 @@ Each `[[cluster.nodes]]` entry:
 | `name` | string | `""` | Unique display name. The web UI allows letters, digits, `-`, `_` and `.`, up to 48 characters. |
 | `url` | string | `""` | Base URL of the worker, for example `"http://gpu-server-2:1234"`. |
 | `api_key` | string, **secret** | none | API key created on the worker with the `operator` scope (`enif apikey create cluster-master --scope operator`). |
+| `replicate` | list of strings | `[]` | Base model IDs to copy when missing from this worker. |
 | `enabled` | bool | `true` | With `false` the node is kept but not used. |
 
 Use HTTPS or a private network between master and workers; the worker keys travel with every request.

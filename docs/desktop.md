@@ -101,6 +101,8 @@ Some advanced LLM preset settings exist only in the web UI's preset studio: spec
 
 ### Statistics, Routing, Providers and Cluster
 
+**Statistics** shows GPU allocation, measured and planned memory, placement reasons and the last inference check. Toggle recovery, predictions and idle checks here. **Cluster** includes worker import permission and per-worker [automatic model copies](cluster.md#automatic-model-copies).
+
 - **Statistics** shows request totals, latency, costs, model and client breakdowns and the scheduler history. Pick a time period or refresh manually.
 - **Routing** lets you edit aliases, ordered targets, overrides and conditions. **Test route** previews the draft using a model name and optional JSON body. The simulator makes no inference request. Save to activate the rules.
 - **Providers** manages external endpoints, protocol, credentials, model IDs and prices.

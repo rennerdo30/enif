@@ -272,8 +272,17 @@ export interface Slot {
 
 export type ModelPhase = 'loading' | 'ready' | 'draining' | 'unloading'
 
+export interface Placement {
+  reason: string
+  device: string | null
+  measured: Record<string, number>
+  profile: { peak_bytes: number; load_ms: number; latency_ms: number; tokens_per_sec: number | null; requests: number }
+  recoveries: number
+  health: string | null
+}
+
 export interface SchedulerSnapshot {
-  models: { model_id: string; phase: ModelPhase; in_flight: number; vram_bytes: number; pinned?: boolean }[]
+  models: { model_id: string; phase: ModelPhase; in_flight: number; vram_bytes: number; pinned?: boolean; placement?: Placement }[]
   queue: { model_id: string; waiting_ms: number }[]
   vram_budget_bytes: number | null
   max_loaded_models: number
@@ -387,6 +396,9 @@ export interface ClusterNode {
 }
 
 export interface ClusterView {
+  accept_replicas: boolean
+  replicate: Record<string, string[]>
+  transfers: Record<string, string>
   enabled: boolean
   serve_locally: boolean
   nodes: ClusterNode[]
@@ -464,6 +476,9 @@ export interface AppConfig {
     port: number
     cors_enabled: boolean
     jit_load: boolean
+    auto_recovery: boolean
+    predictive_loading: boolean
+    automatic_health_checks: boolean
     idle_ttl_secs: number
     max_loaded_models: number
     auto_start_server: boolean

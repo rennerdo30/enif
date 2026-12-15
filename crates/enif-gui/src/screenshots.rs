@@ -803,7 +803,11 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
         scheduler: if runtime_installed {
             enif_runtime::SchedulerSnapshot {
                 models: vec![
-                    enif_runtime::ScheduledModel {placement:Default::default(),
+                    enif_runtime::ScheduledModel {placement:enif_runtime::scheduler::Placement{
+reason:"Runtime placement".into(),
+health:Some("Passed in 92 ms".into()),
+profile:enif_runtime::scheduler::Profile{load_ms:3100,tokens_per_sec:Some(43.2),..Default::default()},
+..Default::default()},
                         model_id: "bartowski/Qwen2.5-Coder-14B-Instruct-Q4_K_M".into(),
                         phase: enif_runtime::ModelPhase::Draining,
                         in_flight: 2,

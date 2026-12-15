@@ -14,13 +14,23 @@ Each worker keeps scheduling its own GPUs (loading, queueing, swapping, draining
 
 Routing presets and external providers are resolved on the master first; cluster routing then applies to each local model target. See [Providers and routing](providers-and-routing.md).
 
+## Automatic model copies
+
+1. On the worker, enable **Cluster → Accept model copies**. Its management API must be reachable. Use a dedicated Operator key on the master. Every Operator or Admin API key on that worker can import models while this is enabled.
+2. On the master, enable cluster routing, add the worker and select base models under **Cluster → Automatic model copies**. Save the selection. Only select files you have permission to redistribute. Use HTTPS or a trusted private network. If using a reverse proxy, allow streaming uploads large enough for a full model.
+3. Enif checks online workers about every ten seconds and sends one missing bundle at a time. The worker checks available space with 2 GiB left over, verifies each SHA-256 digest, validates the model ID and publishes the complete folder before rescanning. The next poll makes the model routable. Monitor the latest transfer on **Cluster**.
+
+Copies include regular model files, shards and recognized companion files such as a vision projector. Configure presets, variants and runtimes on each machine. No credentials or runtime arguments travel with the bundle. A matching model ID is considered present. Replacing a file under the same ID does not update the worker. Removing a selection never deletes a worker's files. Failed transfers start from the beginning on a later attempt, normally after five minutes. A process crash can leave a hidden `.enif-incoming-*` directory that the model scanner ignores.
+
+For headless operation, set `accept_replicas = true` under `[cluster]` on the worker and `replicate = ["org/repo/model-Q4_K_M"]` under the corresponding `[[cluster.nodes]]` on the master. Both settings are optional. Existing deployments continue routing across independent libraries.
+
 ## Setting up a cluster
 
 The example uses a master `gpu-server-1` and a worker `gpu-server-2`. Repeat the worker steps for every additional worker.
 
 ### 1. Install Enif on every server
 
-Install Enif on each machine as described in [Installation](installation.md) and download the models each server should offer. The servers do not need the same models or GPUs; the master only routes a request to servers that have the model.
+Install Enif on each machine as described in [Installation](installation.md) and either download the models each server should offer or configure automatic copies from the master. The servers do not need the same models or GPUs; the master only routes a request to servers that have the model.
 
 Each worker must be reachable from the master. The Linux system install listens on all interfaces (`0.0.0.0`) by default. For a manual start, pass the address explicitly:
 

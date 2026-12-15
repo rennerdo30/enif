@@ -1014,7 +1014,11 @@ How load balancing works is described in [Cluster](cluster.md).
 
 `health` is `online`, `offline`, `unauthorized` (the worker rejected the key), `disabled` or `pending` (not polled yet). `forwarding` counts requests the master is currently sending to the node. Node keys are never returned.
 
+The response also includes `accept_replicas`, `replicate` (worker name to selected IDs) and `transfers` (latest transfer status by worker). Each scheduled model has a `placement` object with the selected device, reason, measured bytes by GPU UUID, learned profile, recovery count and latest inference check.
+
 #### PUT /api/cluster
+
+Include the optional boolean `accept_replicas` to change this host's import setting.
 
 Body: `{"enabled": true, "serve_locally": false}` (both required). `serve_locally: false` makes this server only route requests. Returns `{"ok": true}`.
 
@@ -1025,6 +1029,12 @@ Body: `{"enabled": true, "serve_locally": false}` (both required). `serve_locall
 - `DELETE /api/cluster/nodes/{name}` removes the node.
 
 All return `{"ok": true}`; `404` for unknown names. Names in the path are matched ignoring case.
+
+Set `replicate` in a node PATCH to replace its list of base model IDs (up to 512). An empty list disables future copies. A URL change clears the previous selection.
+
+#### POST /api/cluster/replicas
+
+Worker-to-master connections are unnecessary. The master streams a bundle to this worker endpoint with an Operator or Admin management API key. Requires `cluster.accept_replicas`. Enif handles the binary transfer automatically. See [Automatic model copies](cluster.md#automatic-model-copies).
 
 #### POST /api/cluster/test
 

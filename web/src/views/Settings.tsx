@@ -126,6 +126,9 @@ export function SettingsView() {
       </Section>
 
       <Section title={t('settings.scheduling')} description={t('settings.schedulingDesc')}>
+        <Toggle checked={srv.auto_recovery} onChange={(v) => update((c) => void (c.server.auto_recovery = v))} label={t('settings.recovery')} description={t('settings.recoveryDesc')} />
+        <Toggle checked={srv.predictive_loading} disabled={!srv.jit_load} onChange={(v) => update((c) => void (c.server.predictive_loading = v))} label={t('settings.predict')} description={t('settings.predictDesc')} />
+        <Toggle checked={srv.automatic_health_checks} onChange={(v) => update((c) => void (c.server.automatic_health_checks = v))} label={t('settings.checks')} description={t('settings.checksDesc')} />
         <Toggle checked={srv.jit_load} onChange={(v) => update((c) => void (c.server.jit_load = v))} label={t('settings.jit')} description={t('settings.jitDesc')} />
         <Toggle
           checked={srv.vram_aware_scheduling}

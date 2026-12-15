@@ -284,6 +284,7 @@ fn draw_section(app: &mut EnifApp, ui: &mut Ui) {
                 ui.horizontal_wrapped(|ui| {
                     toggle(ui, &mut d.edit.enabled, "Enable cluster routing");
                     toggle(ui, &mut d.edit.serve_locally, "Serve locally");
+toggle(ui,&mut d.edit.accept_replicas,"Accept model copies").on_hover_text("Allow Operator and Admin API keys to import files. Enable only on a trusted network.");
                 });
             });
             if d.edit.nodes.is_empty() {
@@ -317,8 +318,29 @@ fn draw_section(app: &mut EnifApp, ui: &mut Ui) {
                     }
                     toggle(ui, &mut node.enabled, "Enabled");
                     field(ui, "Worker name", &mut node.name);
+                    let previous = node.url.clone();
                     field(ui, "Server URL", &mut node.url);
+                    if node.url != previous {
+                        node.replicate.clear();
+                    }
                     secret(ui, &mut node.api_key);
+                    if let Some(status) =
+                        m.cluster.as_ref().and_then(|c| c.transfers.get(&node.name))
+                    {
+                        ui.label(status);
+                    }
+                    ui.collapsing(format!("Automatic model copies ({})",node.replicate.len()),|ui|{
+                        ui.label("Choose missing models to copy. Enable imports on the worker and use HTTPS or a private network. Clearing a selection preserves files.");
+                        let mut ids:Vec<_>=app.local_models.iter().filter(|m|m.variant_of.is_none()).map(|m|m.id.clone()).chain(node.replicate.iter().cloned()).collect();
+                        ids.sort();
+                        ids.dedup();
+                        for id in ids{
+                            let mut checked=node.replicate.contains(&id);
+                            if ui.checkbox(&mut checked,&id).changed(){
+                                if checked{node.replicate.push(id)}else{node.replicate.retain(|x|x!=&id)}
+                            }
+                        }
+                    });
                 },
             );
         }
@@ -507,7 +529,124 @@ fn route(ui: &mut Ui, r: &mut RoutePreset) {
     }
 }
 
+fn allocation(ui: &mut Ui, app: &mut EnifApp) {
+    use enif_core::format_bytes;
+    card(ui, |ui| {
+        ui.label(overline("GPU allocation"));
+        let colors = [p().accent, p().green, p().violet, p().amber, p().gold];
+        let models = &app.scheduler.models;
+        let mut mapped = std::collections::HashSet::new();
+        for gpu in app
+            .hardware
+            .gpus
+            .iter()
+            .filter(|g| !g.is_integrated || g.is_unified_memory)
+        {
+            let id = gpu.details.cuda_uuid.as_ref();
+            ui.label(semibold(
+                format!(
+                    "GPU {}  ·  {}    {} / {}",
+                    gpu.index,
+                    gpu.name,
+                    format_bytes(gpu.vram_used_bytes),
+                    format_bytes(gpu.vram_total_bytes)
+                ),
+                14.,
+                p().text,
+            ));
+            let (bar, _) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.), egui::Sense::hover());
+            let scale = bar.width() / gpu.vram_total_bytes.max(1) as f32;
+            ui.painter().rect_filled(bar, 3., p().raised);
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(
+                    bar.min,
+                    egui::vec2((gpu.vram_used_bytes as f32 * scale).min(bar.width()), 8.),
+                ),
+                3.,
+                p().text_4,
+            );
+            let mut x = bar.left();
+            for (i, m) in models.iter().enumerate() {
+                let Some(id) = id else { continue };
+                let actual = m.placement.measured.get(id);
+                if actual.is_none()
+                    && (m.placement.device.as_ref() != Some(id) || !m.placement.measured.is_empty())
+                {
+                    continue;
+                }
+                mapped.insert(&m.model_id);
+                let bytes = actual.copied().unwrap_or(m.vram_bytes);
+                let width = (bytes as f32 * scale).min(bar.right() - x);
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(x, bar.top()), egui::vec2(width, 8.)),
+                    2.,
+                    colors[i % colors.len()],
+                );
+                x += width;
+                ui.colored_label(
+                    colors[i % colors.len()],
+                    format!(
+                        "{}   ·   {} {}",
+                        m.model_id,
+                        format_bytes(bytes),
+                        if actual.is_some() {
+                            "measured"
+                        } else {
+                            "planned"
+                        }
+                    ),
+                );
+            }
+        }
+        for m in models {
+            let allocation = &m.placement;
+            let profile = &allocation.profile;
+            let mut parts = vec![m.model_id.clone()];
+            if !mapped.contains(&m.model_id) && m.vram_bytes > 0 {
+                parts.push(format!(
+                    "{} planned · GPU unconfirmed",
+                    format_bytes(m.vram_bytes)
+                ));
+            }
+            if !allocation.reason.is_empty() {
+                parts.push(allocation.reason.clone())
+            }
+            if m.pinned {
+                parts.push("Pinned".into())
+            }
+            if profile.load_ms > 0 {
+                parts.push(format!("Load {:.1} s", profile.load_ms as f64 / 1000.))
+            }
+            if let Some(speed) = profile.tokens_per_sec {
+                parts.push(format!("{speed:.1} tok/s"))
+            } else if profile.latency_ms > 0 {
+                parts.push(format!("{} ms average", profile.latency_ms))
+            }
+            if allocation.recoveries > 0 {
+                parts.push(format!("{} recoveries", allocation.recoveries))
+            }
+            if let Some(result) = &allocation.health {
+                parts.push(format!("Check · {result}"))
+            }
+            ui.label(parts.join("  ·  "));
+        }
+        let s = &mut app.config.server;
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui|{
+            changed|=toggle(ui,&mut s.auto_recovery,"Restart failed engines").on_hover_text("Retry automatic loads with CPU offload after memory errors").changed();
+            changed|=ui.add_enabled_ui(s.jit_load,|ui|toggle(ui,&mut s.predictive_loading,"Predictive loading").on_hover_text("Preload frequently requested models using spare capacity").changed()).inner;
+            changed|=toggle(ui,&mut s.automatic_health_checks,"Idle inference checks").on_hover_text("Check local engines every 30 minutes. May temporarily load a model when loading on request is enabled.").changed();
+        });
+        if changed {
+            app.save_config();
+        }
+    });
+    ui.add_space(10.);
+}
+
 fn stats(ui: &mut Ui, app: &mut EnifApp) {
+    allocation(ui, app);
     use StatsRange::*;
     let m = &mut app.management;
     let range = m.range.get_or_insert(Day);
