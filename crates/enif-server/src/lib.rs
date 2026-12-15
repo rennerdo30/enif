@@ -355,6 +355,14 @@ mod tests {
                             s.openai_model = b["model"].as_str().map(str::to_string);
                             s.openai_auth = header(&h, "authorization");
                         }
+                        if b.pointer("/tools/0/function/name").and_then(Value::as_str)==Some("lookup"){
+                            return axum::Json(serde_json::json!({"choices":[{"message":{"role":"assistant","content":null,
+                                "tool_calls":[{"type":"function","id":"call_1","function":{"name":"lookup","arguments":"{}"}}]}}]})).into_response();
+                        }
+                        if b.pointer("/messages/0/content").and_then(Value::as_str)==Some("test tool replay"){
+                            assert_eq!(b["messages"][1]["tool_calls"][0]["id"],"call_1");
+                            assert_eq!(b["messages"][2],serde_json::json!({"role":"tool","tool_call_id":"call_1","content":"found"}));
+                        }
                         if b["stream"] == true {
                             let chunk = |d: Value| serde_json::json!({ "id": "c", "object": "chat.completion.chunk", "choices": [{ "index": 0, "delta": d, "finish_reason": null }] });
                             let mut lines = vec![chunk(serde_json::json!({ "content": "Hel" })), chunk(serde_json::json!({ "content": "lo" }))];
@@ -589,6 +597,17 @@ mod tests {
                 .iter()
                 .any(|b| b.key == "coder" && b.totals.requests == 2)
         );
+
+        let r:Value=post("/v1/responses",serde_json::json!({"model":"oai/model-a","input":"search","tools":[{"type":"function","name":"lookup"}]})).await.unwrap().json().await.unwrap();
+        let call = &r["output"][0];
+        assert_eq!(call["type"], "function_call");
+        assert_eq!(call["call_id"], "call_1");
+        assert_eq!(call["name"], "lookup");
+        assert_eq!(call["arguments"], "{}");
+        let reply:Value=post("/v1/responses",serde_json::json!({"model":"oai/model-a","input":[
+            {"role":"user","content":"test tool replay"},call,{"type":"function_call_output","call_id":"call_1","output":"found"}
+        ]})).await.unwrap().json().await.unwrap();
+        assert_eq!(reply["output_text"], "Hello");
 
         controller.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);

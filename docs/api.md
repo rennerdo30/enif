@@ -365,7 +365,7 @@ A minimal mapping of the OpenAI Responses API onto chat completions, for clients
 | `temperature` | `temperature` |
 | `max_output_tokens` | `max_tokens` |
 
-Limitations: it never streams (`stream` is ignored), it ignores tools, `previous_response_id`, stored state and every other field, and it returns only the text of the first choice. Errors use the chat-completions error format.
+The shim forwards reasoning effort and function definitions. It returns text and function calls from the first choice. For a tool round trip, send the original input, the returned `function_call` items and each `function_call_output` with its matching `call_id`. The shim is stateless and non-streaming. It ignores `previous_response_id` and `stream`. Errors use the chat-completions error format.
 
 ```bash
 curl -s -H "Authorization: Bearer $KEY" -H 'content-type: application/json' \

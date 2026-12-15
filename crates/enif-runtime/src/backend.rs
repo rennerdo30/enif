@@ -811,6 +811,25 @@ mod tests {
     }
 
     #[test]
+    fn fresh_gpu_probe_cannot_expand_an_admitted_moe_plan() {
+        use crate::manager::launch_vram;
+        let backend = LlamaServerBackend::new(BackendPreference::Vulkan);
+        let plan = |vram| {
+            backend
+                .build_launch_spec(&moe_model(), &LoadPreset::default(), 49152, vram, 48 * GIB)
+                .moe_plan
+                .unwrap()
+        };
+        assert!(!plan(launch_vram(80 * GIB, None)).action.is_offloading());
+        assert!(
+            plan(launch_vram(80 * GIB, Some(16 * GIB)))
+                .action
+                .is_offloading()
+        );
+        assert_eq!(launch_vram(12 * GIB, Some(16 * GIB)), 12 * GIB);
+    }
+
+    #[test]
     fn auto_wires_moe_offload_and_cache_for_oversized_moe() {
         use enif_core::{MoeDirectIoMode, MoeOffloadMode};
 

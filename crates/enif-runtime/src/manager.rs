@@ -41,6 +41,10 @@ struct LearnedVram {
     path: Option<PathBuf>,
 }
 
+pub(crate) fn launch_vram(free: u64, limit: Option<u64>) -> u64 {
+    limit.map_or(free, |limit| free.min(limit))
+}
+
 /// Stable key for a model loaded with a preset on a backend.
 fn learned_key(model_id: &str, backend: BackendPreference, preset: &LoadPreset) -> String {
     let json = serde_json::to_string(preset).unwrap_or_default();
@@ -311,6 +315,18 @@ impl RuntimeManager {
         config: &AppConfig,
         hw: &HardwareSnapshot,
     ) -> Result<LoadedSlotInfo, RuntimeError> {
+        self.load_model_with_limit(model, preset, config, hw, None)
+            .await
+    }
+
+    pub(crate) async fn load_model_with_limit(
+        &self,
+        model: &LocalModel,
+        preset: LoadPreset,
+        config: &AppConfig,
+        hw: &HardwareSnapshot,
+        limit: Option<u64>,
+    ) -> Result<LoadedSlotInfo, RuntimeError> {
         if let Some(existing) = self.get_slot(&model.id).await
             && existing.status == SlotStatus::Ready
         {
@@ -336,6 +352,7 @@ impl RuntimeManager {
             }
         }
         let hw = &visible;
+        let available_vram = launch_vram(hw.available_vram_bytes(), limit);
         let gpu_free: Vec<u64> = hw
             .gpus
             .iter()
@@ -349,29 +366,11 @@ impl RuntimeManager {
                 .with_gpus(gpu_free)
                 .with_capabilities(runtime.capabilities)
                 .with_expert_stats_dir(stats_dir.clone())
-                .build_launch_spec(
-                    model,
-                    &preset,
-                    port,
-                    hw.available_vram_bytes(),
-                    hw.ram_available_bytes,
-                ),
+                .build_launch_spec(model, &preset, port, available_vram, hw.ram_available_bytes),
             ModelEngine::WhisperCpp => WhisperServerBackend::new(runtime.backend)
-                .build_launch_spec(
-                    model,
-                    &preset,
-                    port,
-                    hw.available_vram_bytes(),
-                    hw.ram_available_bytes,
-                ),
+                .build_launch_spec(model, &preset, port, available_vram, hw.ram_available_bytes),
             ModelEngine::StableDiffusionCpp => SdServerBackend::new(runtime.backend)
-                .build_launch_spec(
-                    model,
-                    &preset,
-                    port,
-                    hw.available_vram_bytes(),
-                    hw.ram_available_bytes,
-                ),
+                .build_launch_spec(model, &preset, port, available_vram, hw.ram_available_bytes),
         };
         if spec.args.iter().any(|a| a == "--moe-expert-stats") {
             let _ = std::fs::create_dir_all(&stats_dir);
@@ -441,7 +440,7 @@ impl RuntimeManager {
             model,
             &preset,
             &spec,
-            hw.available_vram_bytes(),
+            available_vram,
             hw.ram_available_bytes,
         );
         let estimated_vram_bytes = self

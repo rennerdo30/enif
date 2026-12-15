@@ -799,6 +799,25 @@ async fn handle_responses_shim(
         Some(Value::String(s)) => messages.push(json!({ "role": "user", "content": s })),
         Some(Value::Array(items)) => {
             for item in items {
+                if item["type"] == "function_call" {
+                    let tool = json!({"type":"function","id":item["call_id"],
+                        "function":{"name":item["name"],"arguments":item["arguments"]}});
+                    if let Some(calls) = messages
+                        .last_mut()
+                        .and_then(|m| m.get_mut("tool_calls"))
+                        .and_then(Value::as_array_mut)
+                    {
+                        calls.push(tool);
+                    } else {
+                        messages
+                            .push(json!({"role":"assistant","content":null,"tool_calls":[tool]}));
+                    }
+                    continue;
+                }
+                if item["type"] == "function_call_output" {
+                    messages.push(json!({"role":"tool","tool_call_id":item["call_id"],"content":item["output"]}));
+                    continue;
+                }
                 if let Some(role) = item.get("role").and_then(Value::as_str)
                     && let Some(content) = item.get("content")
                 {
@@ -861,17 +880,26 @@ async fn handle_responses_shim(
         .pointer("/usage/completion_tokens")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let mut items = Vec::new();
+    if let Some(calls) = body
+        .pointer("/choices/0/message/tool_calls")
+        .and_then(Value::as_array)
+    {
+        for call in calls {
+            items.push(json!({"type":"function_call","status":"completed","id":format!("fc_{}",Uuid::new_v4().simple()),
+                "call_id":call["id"],"name":call["function"]["name"],"arguments":call["function"]["arguments"]}));
+        }
+    }
+    if !text.is_empty() || items.is_empty() {
+        items.insert(0,json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}));
+    }
     let out = json!({
         "id": format!("resp_{}", Uuid::new_v4().simple()),
         "object": "response",
         "created_at": Utc::now().timestamp(),
         "status": "completed",
         "model": body.get("model").cloned().unwrap_or_else(|| json!(model)),
-        "output": [{
-            "type": "message",
-            "role": "assistant",
-            "content": [{ "type": "output_text", "text": text }]
-        }],
+        "output": items,
         "output_text": text,
         "usage": { "input_tokens": input, "output_tokens": output, "total_tokens": input + output }
     });

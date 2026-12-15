@@ -152,6 +152,7 @@ struct ModelEntry {
 
 #[derive(Clone)]
 struct LoadRequest {
+    launch_limit: Option<u64>,
     backend: enif_core::BackendPreference,
     model: LocalModel,
     preset: LoadPreset,
@@ -456,6 +457,7 @@ impl Scheduler {
                 )
             });
         let request = LoadRequest {
+            launch_limit: None,
             backend,
             model: model.clone(),
             preset,
@@ -846,6 +848,11 @@ impl Inner {
                     && cap.is_none_or(|limit| placed.saturating_add(request.vram_bytes) <= limit)
             };
             if fits(active, used, on_device) {
+                // Carry the actual room admitted here through the final hardware probe.
+                request.launch_limit = limits.vram_budget.map(|budget| {
+                    let remaining = budget.saturating_sub(used);
+                    cap.map_or(remaining, |n| remaining.min(n.saturating_sub(on_device)))
+                });
                 let generation = st.next_id;
                 st.next_id += 1;
                 st.models.insert(
@@ -974,7 +981,13 @@ impl Inner {
         };
         let result = self
             .runtime
-            .load_model(&request.model, request.preset, &request.config, &hw)
+            .load_model_with_limit(
+                &request.model,
+                request.preset,
+                &request.config,
+                &hw,
+                request.launch_limit,
+            )
             .await;
         let mut unload_again = false;
         {
@@ -1120,6 +1133,7 @@ mod tests {
             model_id: model_id.to_string(),
             enqueued: Instant::now(),
             request: LoadRequest {
+                launch_limit: None,
                 backend: enif_core::BackendPreference::Auto,
                 model,
                 preset: LoadPreset::default(),
@@ -1346,6 +1360,7 @@ mod tests {
         };
         assert!(matches!(request.preset.gpu_layers, Some(1..=39)));
         assert!(request.vram_bytes <= 20 * GIB);
+        assert_eq!(request.launch_limit, Some(20 * GIB));
         assert_eq!(st.models["whisper"].phase, ModelPhase::Ready);
         assert_eq!(st.queue[0].request.preset.gpu_layers, None);
         assert!(st.history[0].2.contains("GPU layers"));
