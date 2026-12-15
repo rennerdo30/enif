@@ -565,6 +565,8 @@ The web UI is built entirely on these routes, so anything the UI can do is scrip
 | `DELETE` | `/api/tune` | operator |
 | `POST` | `/api/tune/apply` | operator (admin if it changes `extra_args`) |
 | `DELETE` | `/api/logs` | operator |
+| `GET` | `/api/scheduler/history` | viewer |
+| `GET` | `/api/stats.csv` | viewer |
 | `GET` | `/api/stats` | viewer |
 | `DELETE` | `/api/stats` | admin |
 | `GET` | `/api/hf/search` | operator |
@@ -593,6 +595,7 @@ The web UI is built entirely on these routes, so anything the UI can do is scrip
 | `POST` | `/api/providers/discover` | admin |
 | `PATCH` | `/api/providers/{name}` | admin |
 | `DELETE` | `/api/providers/{name}` | admin |
+| `POST` | `/api/routing/simulate` | viewer |
 | `GET` | `/api/routing/presets` | viewer |
 | `PUT` | `/api/routing/presets` | admin |
 | `POST` | `/api/variants` | admin |
@@ -867,7 +870,21 @@ Saves one trial's preset as the model's preset. Body: `{"index": 3}` (zero-based
 
 Clears the in-memory request log. Statistics are not affected. Returns `{"ok": true}`. (The log itself is read through `/api/state`, the `logs` event or [`GET /enif/logs`](#get-eniflogs).)
 
+#### POST /api/routing/simulate
+
+Send an OpenAI-style chat request body. The response includes the preset, one-based rule number (null for no rule), ordered targets and effective settings. The preview uses saved rules and makes no model request.
+
+#### GET /api/scheduler/history
+
+Returns the latest 100 scheduling events in reverse order as arrays of Unix seconds, model ID and a description. History is held in memory.
+
+#### GET /api/stats.csv
+
+Returns a CSV attachment containing every matching model with request and error counts, input and output tokens, estimated USD cost, image count, reported audio seconds and fallback attempts. Accepts the same filters as the JSON report.
+
 #### GET /api/stats
+
+The optional `model`, `client` and `route` parameters match exact breakdown keys. Filters apply together to requests and failures. GPU data always covers the host. Totals include `images`, `fallbacks`, `audio_seconds` and `audio_rtf`. The last field is wall time divided by audio time for requests reporting duration, or null when unavailable.
 
 Usage statistics from hourly aggregates kept on disk for 90 days. Query parameter `range`: `24h` (default), `7d`, `30d` or `90d`.
 

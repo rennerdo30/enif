@@ -12,7 +12,7 @@ The desktop app is meant for local use on one machine. It covers the everyday ta
 - watch GPU memory, throughput and live requests,
 - send a quick test prompt.
 
-Server management features live in the [web UI](web-ui.md) only: usage statistics, cluster mode, external providers, routing presets, the full settings page, and users and API keys. The desktop app runs the same server, so you can open those pages in a browser while the app is running (see [Using the web UI next to the app](#using-the-web-ui-next-to-the-app)).
+Statistics, routing presets, providers and clusters are available directly in the desktop app. The [web UI](web-ui.md) also offers filtered CSV exports, full server settings, users and API keys.
 
 For a machine that should serve models around the clock, or a headless GPU server, use `enif serve` instead; see [Installation](installation.md) and [Operations](operations.md).
 
@@ -38,7 +38,7 @@ If no llama.cpp runtime is installed yet, a banner at the top of every page exce
 
 **Title bar.** The Enif emblem, a status capsule with **Serving**, **Stopped** or **Error**, the configured `host:port`, and a **Start server** / **Stop** button. On the right: live **VRAM** and **RAM** meters and the theme toggle. On Windows the app draws its own Windows 11 style title bar with the usual minimize, maximize (including Snap Layouts) and close buttons; on macOS and Linux it uses the system's window decorations.
 
-**Navigation rail.** **Hosting**: Local Server, Models, Presets, Hardware & Runtime. **Utility**: Playground. Small badges show the number of ready models, active downloads (or the library size), custom per-model presets, and a **!** on Hardware & Runtime while no runtime is installed. Below 1180 px window width the rail collapses to icons.
+**Navigation rail.** **Hosting**: Local Server, Models, Presets, Hardware & Runtime, Statistics, Routing, Providers and Cluster. **Utility**: Playground. Small badges show the number of ready models, active downloads (or the library size), custom per-model presets, and a **!** on Hardware & Runtime while no runtime is installed. Below 1180 px window width the rail collapses to icons.
 
 The rail footer shows the runtime (backend and build, or *not installed*), your main GPU, the app version and a **Check updates** link.
 
@@ -99,7 +99,18 @@ Some advanced LLM preset settings exist only in the web UI's preset studio: spec
 - **Inference runtime**: the **Accelerator backend** (**Auto**, **CUDA**, **Vulkan**, **ROCm**, **Metal**, **CPU**), **Release channel** (**Official** or **Enif fork**), the active binary, **Install** or **Update *BACKEND* runtime**, and **Use custom binary…** to point Enif at your own `llama-server`. Installs honour a pinned build (`runtime_build` in `config.toml`, set with `enif runtime install --build` or in the web UI). Runtime build pinning and rollback are in the web UI and the CLI.
 - **Companion engines**: one-click **Install** / **Update** and **Custom binary…** controls for **Speech-to-text (`whisper.cpp`)** and **Image generation (`stable-diffusion.cpp`)**, sharing the same GPU scheduler and backend preference.
 
+### Statistics, Routing, Providers and Cluster
+
+- **Statistics** shows request totals, latency, costs, model and client breakdowns and the scheduler history. Pick a time period or refresh manually.
+- **Routing** lets you edit aliases, ordered targets, overrides and conditions. **Test route** previews the draft using a model name and optional JSON body. The simulator makes no inference request. Save to activate the rules.
+- **Providers** manages external endpoints, protocol, credentials, model IDs and prices.
+- **Cluster** manages workers, local serving and live health. Save changes to apply them. Reload discards edits in the current section.
+
+In **Presets**, enable **Always ready** on a speech model and save. Enif queues it immediately and pins it across automatic swaps. Leave the language models unpinned for on-demand use.
+
 ### Playground
+
+Choose **Run sample** to send one real request to the selected model. It can load a model or trigger a swap. The sample uses a second of silence for speech. You can also transcribe a file, generate and save a PNG, inspect embeddings or rank a list of documents.
 
 A quick check that a model answers: choose the **Target model**, set **Temperature**, **Max tokens** and an optional **System prompt**, type a prompt and press Enter. The reply streams in, and **Last run** shows first-token latency and tokens per second. Requests go through the same `/v1/chat/completions` endpoint your clients use, so the server must be running.
 
@@ -107,7 +118,7 @@ The Playground sends the shared API key from Server settings when one is set. If
 
 ## Using the web UI next to the app
 
-The desktop app runs the full Enif server, including the web UI (unless `web.enabled = false`). While the app is running, open `http://127.0.0.1:1234/` (or your configured port) in a browser to use Statistics, Cluster, Providers, Routing, Settings and Users & API keys.
+The desktop app runs the full Enif server, including the web UI (unless `web.enabled = false`). While the app is running, open `http://127.0.0.1:1234/` (or your configured port) in a browser to access additional management tools such as settings, accounts, API keys and usage exports.
 
 Until the first account exists, a browser on the same PC has full admin access without signing in. If you switch the server to **Network**, other machines can reach the web UI too, but they cannot manage anything until you create an admin account. See [Web UI](web-ui.md#signing-in-and-first-run-setup).
 

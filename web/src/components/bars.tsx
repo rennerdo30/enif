@@ -65,7 +65,7 @@ export function StackedBars({
 
   return (
     <div ref={wrap} className="relative">
-      <svg width={width} height={HEIGHT} role="img" aria-label={ariaLabel} className="block">
+      <svg width={width} height={HEIGHT} role="img" aria-label={ariaLabel} className="block max-w-full">
         {Array.from({ length: Y_TICKS + 1 }, (_, i) => {
           const v = (max / Y_TICKS) * i
           return (
@@ -245,7 +245,7 @@ export function LineChart({
 
   return (
     <div ref={wrap} className="relative">
-      <svg width={width} height={LINE_HEIGHT} role="img" aria-label={ariaLabel} className="block">
+      <svg width={width} height={LINE_HEIGHT} role="img" aria-label={ariaLabel} className="block max-w-full">
         {Array.from({ length: yTicks + 1 }, (_, i) => {
           const v = (max / yTicks) * i
           return (

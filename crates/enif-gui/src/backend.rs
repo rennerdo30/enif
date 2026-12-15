@@ -50,6 +50,11 @@ pub enum BackendEvent {
         result: Result<Vec<HfGgufOption>, String>,
     },
     DownloadsUpdated(Vec<DownloadTaskInfo>),
+    Statistics(
+        Box<enif_server::usage::StatsReport>,
+        Vec<(u64, String, String)>,
+    ),
+    Cluster(enif_server::cluster::ClusterView),
     PlaygroundImage(Vec<u8>),
     PlaygroundDelta(String),
     PlaygroundFinished {
@@ -73,6 +78,7 @@ pub enum BackendCommand {
     StartServer(AppConfig),
     StopServer,
     UpdateConfig(AppConfig),
+    Statistics(enif_server::usage::StatsRange),
     RescanModels(AppConfig),
     ImportModel {
         source: PathBuf,
@@ -187,7 +193,8 @@ impl EventMapper {
             ControlEvent::Toast { message, is_error } => BackendEvent::Toast { message, is_error },
             // Runtime-install failures already surface through RuntimeInstalled(Err).
             ControlEvent::Scheduler(snapshot) => BackendEvent::SchedulerUpdated(snapshot),
-            ControlEvent::ConfigChanged | ControlEvent::Cluster(_) => return,
+            ControlEvent::Cluster(view) => BackendEvent::Cluster(view),
+            ControlEvent::ConfigChanged => return,
         };
         let _ = self.event_tx.send(mapped);
     }
@@ -214,6 +221,7 @@ impl BackendBridge {
                     controller.spawn_background_tasks();
 
                     let snapshot = controller.snapshot().await;
+                    let _ = event_tx.send(BackendEvent::Cluster(snapshot.cluster));
                     let _ =
                         event_tx.send(BackendEvent::HardwareUpdated(Box::new(snapshot.hardware)));
                     let _ = event_tx.send(BackendEvent::LocalModelsUpdated(snapshot.models));
@@ -300,6 +308,13 @@ async fn handle_command(
             let _ = controller.start_gateway(Some(cfg)).await;
         }
         BackendCommand::StopServer => controller.stop_gateway().await,
+        BackendCommand::Statistics(range) => {
+            let report = controller.state().usage.report(range);
+            let _ = event_tx.send(BackendEvent::Statistics(
+                Box::new(report),
+                controller.state().scheduler.history(),
+            ));
+        }
         BackendCommand::UpdateConfig(cfg) => {
             if let Err(err) = controller.update_config(cfg).await {
                 controller.toast(format!("Saving settings failed: {err}"), true);

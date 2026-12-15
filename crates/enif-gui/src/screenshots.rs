@@ -784,6 +784,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
 
     EnifApp {
         bridge: None,
+        management:Default::default(),
         custom_chrome: true,
         dark: true,
         config,
@@ -992,6 +993,42 @@ fn render_all_screenshots() {
             None,
         ),
         (
+            "07a_routing.png",
+            NavTab::Routing,
+            ModelsSubTab::Local,
+            true,
+            FULL,
+            true,
+            None,
+        ),
+        (
+            "07b_providers.png",
+            NavTab::Providers,
+            ModelsSubTab::Local,
+            true,
+            COMPACT,
+            true,
+            None,
+        ),
+        (
+            "07c_cluster.png",
+            NavTab::Cluster,
+            ModelsSubTab::Local,
+            true,
+            COMPACT,
+            true,
+            None,
+        ),
+        (
+            "07d_statistics.png",
+            NavTab::Statistics,
+            ModelsSubTab::Local,
+            true,
+            FULL,
+            true,
+            None,
+        ),
+        (
             "08_server_compact.png",
             NavTab::Server,
             ModelsSubTab::Local,
@@ -1023,6 +1060,46 @@ fn render_all_screenshots() {
                 install_theme(&cc.egui_ctx);
                 apply_palette(&cc.egui_ctx, dark);
                 let mut app = fixture_app(nav, subtab, runtime_installed);
+                if nav == NavTab::Statistics {
+                    let store = enif_server::usage::UsageStore::in_memory();
+                    for row in &app.request_logs {
+                        store.record(row);
+                    }
+                    app.management.stats =
+                        Some(Box::new(store.report(enif_server::usage::StatsRange::Day)));
+                    app.management.history = vec![(
+                        chrono::Utc::now().timestamp() as u64,
+                        "ggml-large-v3-turbo".into(),
+                        "Ready".into(),
+                    )];
+                }
+                if nav == NavTab::Routing {
+                    app.config.presets.push(enif_core::RoutePreset {
+                        name: "coding".into(),
+                        aliases: vec!["code-*".into()],
+                        targets: vec!["coder".into(), "cloud/backup".into()],
+                        ..Default::default()
+                    });
+                }
+                if nav == NavTab::Providers {
+                    app.config.providers.push(enif_core::ProviderConfig {
+                        name: "cloud".into(),
+                        base_url: "https://api.example.org/v1".into(),
+                        models: vec![enif_core::ProviderModel {
+                            id: "backup".into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    });
+                }
+                if nav == NavTab::Cluster {
+                    app.config.cluster.enabled = true;
+                    app.config.cluster.nodes.push(enif_core::ClusterNode {
+                        name: "worker".into(),
+                        url: "http://worker.example.org:1234".into(),
+                        ..Default::default()
+                    });
+                }
                 if let Some(target) = preset_target {
                     app.selected_preset_target = Some(target.to_string());
                 }

@@ -179,10 +179,12 @@ impl ServerState {
             .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let scheduler = Scheduler::new(runtime.clone());
+        scheduler.configure(&config, &hardware);
         Self {
             config: Arc::new(RwLock::new(config)),
             models: Arc::new(RwLock::new(models)),
-            scheduler: Scheduler::new(runtime.clone()),
+            scheduler,
             runtime,
             hardware: Arc::new(RwLock::new(hardware)),
             http,

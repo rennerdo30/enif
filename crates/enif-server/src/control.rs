@@ -141,6 +141,37 @@ pub struct Controller {
     inner: Arc<Inner>,
 }
 
+fn newly_resident(previous: &AppConfig, cfg: &AppConfig) -> Vec<String> {
+    cfg.model_presets
+        .iter()
+        .filter_map(|(id, preset)| {
+            let old = previous.preset_for(id);
+            (preset.keep_loaded
+                && preset.load_on_startup
+                && !(old.keep_loaded && old.load_on_startup))
+                .then(|| id.clone())
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn residency_loads_only_a_newly_pinned_startup_override() {
+    let original = AppConfig::default();
+    let mut cfg = original.clone();
+    let mut speech = LoadPreset {
+        keep_loaded: true,
+        ..Default::default()
+    };
+    cfg.model_presets.insert("speech".into(), speech.clone());
+    assert!(newly_resident(&original, &cfg).is_empty());
+    speech.load_on_startup = true;
+    cfg.model_presets.insert("speech".into(), speech);
+    assert_eq!(newly_resident(&original, &cfg), vec!["speech"]);
+    assert!(newly_resident(&cfg, &cfg).is_empty());
+    assert!(newly_resident(&cfg, &original).is_empty());
+}
+
 impl Controller {
     /// Scans models and hardware. Call [`Controller::spawn_background_tasks`] inside a Tokio runtime next.
     pub fn new(config: AppConfig, auth: Arc<AuthService>, options: ControllerOptions) -> Self {
@@ -504,19 +535,39 @@ impl Controller {
             }
             on_disk.save().map_err(|e| e.to_string())?;
         }
-        let dirs_changed = self.config().await.all_model_dirs() != cfg.all_model_dirs();
+        let previous = self.config().await;
+        let dirs_changed = previous.all_model_dirs() != cfg.all_model_dirs();
         self.apply_config(cfg.clone()).await;
         let hw = self.state().hardware.read().await.clone();
         self.emit(ControlEvent::Runtime(discover_runtime(&cfg, &hw)));
         self.emit(ControlEvent::Runtimes(discover_all_runtimes(&cfg, &hw)));
         self.emit(ControlEvent::ConfigChanged);
-        // Keep pinned flags of currently running slots in sync with updated presets.
-        for slot in self.state().runtime.list_slots().await {
-            let keep = cfg.preset_for(&slot.model_id).keep_loaded;
-            self.state().scheduler.set_pinned(&slot.model_id, keep);
+        self.state().scheduler.configure(&cfg, &hw);
+        // Include queued and starting models so a late startup cannot lose a pin.
+        let snapshot = self.state().scheduler.snapshot();
+        let ids = snapshot
+            .models
+            .iter()
+            .map(|s| s.model_id.as_str())
+            .chain(snapshot.queue.iter().map(|q| q.model_id.as_str()));
+        for id in ids {
+            let keep = cfg.preset_for(id).keep_loaded;
+            if previous.preset_for(id).keep_loaded != keep {
+                self.state().scheduler.set_pinned(id, keep);
+            }
         }
         if dirs_changed {
             self.rescan_models().await;
+        }
+        for id in newly_resident(&previous, &cfg) {
+            if !snapshot
+                .models
+                .iter()
+                .any(|m| m.model_id == id && m.phase != enif_runtime::ModelPhase::Unloading)
+                && !snapshot.queue.iter().any(|q| q.model_id == id)
+            {
+                self.load_model_in_background(id, None);
+            }
         }
         Ok(())
     }

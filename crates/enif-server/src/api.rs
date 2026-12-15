@@ -1764,10 +1764,14 @@ async fn simulate_route(
     Authed(p): Authed,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    use crate::forward::{self, Endpoint, InferenceCall};
     p.require(Role::Viewer)?;
+    Ok(Json(preview_route(&c.config().await, body)))
+}
+
+pub fn preview_route(config: &AppConfig, body: Value) -> Value {
+    use crate::forward::{self, Endpoint, InferenceCall};
     let mut call = InferenceCall::openai("/v1/chat/completions", Endpoint::Chat, body, None);
-    let route = forward::plan(&c.config().await, &call.model, &call.openai_body);
+    let route = forward::plan(config, &call.model, &call.openai_body);
     forward::apply_route_settings(
         &mut call,
         &route.base_settings,
@@ -1785,9 +1789,7 @@ async fn simulate_route(
             settings[key] = value.clone();
         }
     }
-    Ok(Json(
-        json!({"preset":route.preset,"rule":route.rule,"targets":route.targets,"settings":settings}),
-    ))
+    json!({"preset":route.preset,"rule":route.rule,"targets":route.targets,"settings":settings})
 }
 
 async fn list_presets(
@@ -1804,6 +1806,23 @@ async fn save_presets(
     Json(presets): Json<Vec<enif_core::RoutePreset>>,
 ) -> ApiResult<Json<Value>> {
     p.require(Role::Admin)?;
+    let cleaned = clean_routes(presets)?;
+    let mut cfg = c.config().await;
+    cfg.presets = cleaned;
+    c.update_config(cfg)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    tracing::info!("'{}' saved routing presets", p.username);
+    Ok(ok())
+}
+
+pub fn validate_routes(
+    routes: Vec<enif_core::RoutePreset>,
+) -> Result<Vec<enif_core::RoutePreset>, String> {
+    clean_routes(routes).map_err(|e| e.message)
+}
+
+fn clean_routes(presets: Vec<enif_core::RoutePreset>) -> ApiResult<Vec<enif_core::RoutePreset>> {
     let mut seen = std::collections::HashSet::new();
     let mut cleaned = Vec::with_capacity(presets.len());
     for mut preset in presets {
@@ -1868,13 +1887,7 @@ async fn save_presets(
         }
         cleaned.push(preset);
     }
-    let mut cfg = c.config().await;
-    cfg.presets = cleaned;
-    c.update_config(cfg)
-        .await
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    tracing::info!("'{}' saved routing presets", p.username);
-    Ok(ok())
+    Ok(cleaned)
 }
 
 // ---------------------------------------------------------------------------

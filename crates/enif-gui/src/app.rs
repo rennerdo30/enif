@@ -44,6 +44,10 @@ pub enum NavTab {
     Presets,
     Hardware,
     Playground,
+    Statistics,
+    Providers,
+    Routing,
+    Cluster,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +82,7 @@ pub struct EnifApp {
     pub custom_chrome: bool,
     pub dark: bool,
     pub config: AppConfig,
+    pub management: views::management::Management,
     pub nav: NavTab,
     pub models_subtab: ModelsSubTab,
 
@@ -160,6 +165,7 @@ impl EnifApp {
 
         Self {
             bridge: Some(bridge),
+            management: Default::default(),
             custom_chrome,
             dark,
             config,
@@ -454,6 +460,11 @@ impl EnifApp {
                 BackendEvent::SchedulerUpdated(snapshot) => {
                     self.scheduler = snapshot;
                 }
+                BackendEvent::Statistics(report, history) => {
+                    self.management.stats = Some(report);
+                    self.management.history = history;
+                }
+                BackendEvent::Cluster(view) => self.management.cluster = Some(view),
                 BackendEvent::ConfigUpdated(cfg) => {
                     // Settings changed elsewhere (web UI, auto-tune, API): adopt them so the
                     // next save from this window does not write an old copy back.
@@ -637,6 +648,7 @@ impl EnifApp {
                                     NavTab::Presets => views::hardware::draw_presets(self, ui),
                                     NavTab::Hardware => views::hardware::draw(self, ui),
                                     NavTab::Playground => views::playground::draw(self, ui),
+                                    _ => views::management::draw(self, ui),
                                 }
                             });
                     });
@@ -1248,7 +1260,7 @@ impl EnifApp {
         };
 
         section(ui, &mut y, "Hosting");
-        let items: [(NavTab, IconKind, &str, Pill); 4] = [
+        let items: [(NavTab, IconKind, &str, Pill); 8] = [
             (
                 NavTab::Server,
                 IconKind::Server,
@@ -1281,6 +1293,10 @@ impl EnifApp {
                     .is_none()
                     .then(|| ("!".to_string(), pal.amber)),
             ),
+            (NavTab::Statistics, IconKind::Activity, "Statistics", None),
+            (NavTab::Routing, IconKind::Send, "Routing", None),
+            (NavTab::Providers, IconKind::Key, "Providers", None),
+            (NavTab::Cluster, IconKind::Refresh, "Cluster", None),
         ];
         for (tab, icon, label, pill) in items {
             if nav_item(

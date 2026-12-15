@@ -24,8 +24,11 @@ const ROLE_OPTIONS: Role[] = ['viewer', 'operator', 'admin']
 
 type Secrets = { hf_token?: string; api_key?: string; oidc_client_secret?: string }
 
-function listToText(list: string[]) {
-  return list.join(', ')
+function ListInput({value,onChange}:{value:string[];onChange:(items:string[])=>void}) {
+  const [editing,setEditing]=useState<string>()
+  return <TextInput className="font-mono" value={editing ?? value.join(', ')}
+    onBlur={()=>setEditing(undefined)}
+    onChange={e=>{setEditing(e.target.value);onChange(textToList(e.target.value))}}/>
 }
 
 function textToList(text: string) {
@@ -177,7 +180,7 @@ export function SettingsView() {
             <TextInput className="font-mono" value={draft.models_dir} onChange={(e) => update((c) => void (c.models_dir = e.target.value))} />
           </Field>
           <Field label={t('settings.extraDirs')} hint={t('settings.listHint')}>
-            <TextInput className="font-mono" value={listToText(draft.extra_model_dirs)} onChange={(e) => update((c) => void (c.extra_model_dirs = textToList(e.target.value)))} />
+            <ListInput value={draft.extra_model_dirs} onChange={items => update(c => void (c.extra_model_dirs = items))} />
           </Field>
           <Field label={t('settings.runtimeDir')}>
             <TextInput className="font-mono" value={draft.runtime_dir} onChange={(e) => update((c) => void (c.runtime_dir = e.target.value))} />
@@ -213,7 +216,7 @@ export function SettingsView() {
             <NumberInput value={draft.web.session_ttl_hours} min={1} max={8760} onChange={(v) => update((c) => void (c.web.session_ttl_hours = v))} />
           </Field>
           <Field label={t('settings.trustedProxies')} hint={t('settings.listHint')}>
-            <TextInput className="font-mono" value={listToText(draft.web.trusted_proxies)} onChange={(e) => update((c) => void (c.web.trusted_proxies = textToList(e.target.value)))} />
+            <ListInput value={draft.web.trusted_proxies} onChange={items => update(c => void (c.web.trusted_proxies = items))} />
           </Field>
         </div>
         <Toggle
@@ -247,19 +250,19 @@ export function SettingsView() {
               onChange={(v) => setSecrets((s) => ({ ...s, oidc_client_secret: v }))}
             />
             <Field label={t('settings.oidcScopes')} hint={t('settings.listHint')}>
-              <TextInput className="font-mono" value={listToText(oidc.scopes)} onChange={(e) => update((c) => void (c.auth.oidc.scopes = textToList(e.target.value)))} />
+              <ListInput value={oidc.scopes} onChange={items => update(c => void (c.auth.oidc.scopes = items))} />
             </Field>
             <Field label={t('settings.oidcGroupsClaim')}>
               <TextInput className="font-mono" value={oidc.groups_claim} onChange={(e) => update((c) => void (c.auth.oidc.groups_claim = e.target.value.trim()))} />
             </Field>
             <Field label={t('settings.allowedGroups')} hint={t('settings.allowedGroupsHint')}>
-              <TextInput className="font-mono" value={listToText(oidc.allowed_groups)} onChange={(e) => update((c) => void (c.auth.oidc.allowed_groups = textToList(e.target.value)))} />
+              <ListInput value={oidc.allowed_groups} onChange={items => update(c => void (c.auth.oidc.allowed_groups = items))} />
             </Field>
             <Field label={t('settings.adminGroups')}>
-              <TextInput className="font-mono" value={listToText(oidc.admin_groups)} onChange={(e) => update((c) => void (c.auth.oidc.admin_groups = textToList(e.target.value)))} />
+              <ListInput value={oidc.admin_groups} onChange={items => update(c => void (c.auth.oidc.admin_groups = items))} />
             </Field>
             <Field label={t('settings.operatorGroups')}>
-              <TextInput className="font-mono" value={listToText(oidc.operator_groups)} onChange={(e) => update((c) => void (c.auth.oidc.operator_groups = textToList(e.target.value)))} />
+              <ListInput value={oidc.operator_groups} onChange={items => update(c => void (c.auth.oidc.operator_groups = items))} />
             </Field>
             <Field label={t('settings.defaultRole')}>
               <Select
@@ -296,10 +299,10 @@ export function SettingsView() {
               <TextInput className="font-mono" value={proxy.groups_header} onChange={(e) => update((c) => void (c.auth.proxy.groups_header = e.target.value.trim()))} />
             </Field>
             <Field label={t('settings.adminGroups')}>
-              <TextInput className="font-mono" value={listToText(proxy.admin_groups)} onChange={(e) => update((c) => void (c.auth.proxy.admin_groups = textToList(e.target.value)))} />
+              <ListInput value={proxy.admin_groups} onChange={items => update(c => void (c.auth.proxy.admin_groups = items))} />
             </Field>
             <Field label={t('settings.operatorGroups')}>
-              <TextInput className="font-mono" value={listToText(proxy.operator_groups)} onChange={(e) => update((c) => void (c.auth.proxy.operator_groups = textToList(e.target.value)))} />
+              <ListInput value={proxy.operator_groups} onChange={items => update(c => void (c.auth.proxy.operator_groups = items))} />
             </Field>
             <Field label={t('settings.defaultRole')}>
               <Select

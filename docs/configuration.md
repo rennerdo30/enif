@@ -211,7 +211,7 @@ moe_cpu_layers = 8
 
 ### Keep speech available while switching language models
 
-Choose the speech model in Presets, enable **Always ready** and save. This sets both startup loading and pinning. Load it once for the current session or let Enif load it at the next start. Keep language models unpinned, leave GPU layers on automatic and request them by name. Enif loads pinned startup models first and protects them from swapping and idle expiry. An explicit unload still works.
+Choose the speech model in Presets, enable **Always ready** and save. This sets both startup loading and pinning. Enif queues a load immediately when you enable both options for this model. It loads the model again on subsequent starts. Keep language models unpinned, leave GPU layers on automatic and request them by name. Enif loads pinned startup models first and protects them from swapping and idle expiry. An explicit unload still works. Enif always allows at least one on-demand slot alongside pins, subject to the memory budget. Both dashboards show the effective slot limit.
 
 With VRAM scheduling enabled, Enif accounts for pinned allocations and can reduce automatic GPU layers for a dense model when enough system RAM is available. On CUDA hosts that expose GPU UUIDs without a device mask, it prefers the smallest available card that fits. Larger language models can still use the runtime's multi-GPU placement. Manual splits and custom arguments opt out of automatic card selection. These are estimates. Other processes and runtime buffers can affect the actual fit. The web server page shows the last 100 scheduling events since startup.
 

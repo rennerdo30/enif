@@ -139,7 +139,7 @@ fn draw_tiles(app: &EnifApp, ui: &mut Ui, rect: Rect) {
     } else {
         pal.accent
     };
-    let max = app.config.server.max_loaded_models.max(1);
+    let max = app.scheduler.max_loaded_models.max(1);
     let ready = app.ready_slot_count();
     let loading = app
         .slots
@@ -313,7 +313,7 @@ fn sparkline(painter: &eframe::egui::Painter, rect: Rect, values: &[f64], color:
 
 fn draw_models_panel(app: &mut EnifApp, ui: &mut Ui) {
     let pal = p();
-    let max_slots = app.config.server.max_loaded_models;
+    let max_slots = app.scheduler.max_loaded_models.max(1);
     let has_slots = !app.slots.is_empty();
     panel_header(
         ui,

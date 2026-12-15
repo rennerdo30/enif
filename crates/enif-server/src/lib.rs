@@ -1,6 +1,8 @@
 //! Enif HTTP server: OpenAI-compatible gateway, management API, web UI and authentication.
 
 mod api;
+pub use api::{preview_route, validate_routes};
+pub use providers::{valid_base_url, valid_name};
 pub mod auth;
 pub mod cluster;
 pub mod control;

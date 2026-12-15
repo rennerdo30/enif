@@ -356,7 +356,7 @@ const en = {
   'server.noEvents': 'No scheduling events since startup.',
   'preset.ready': 'Always ready',
   'preset.readyToggle': 'Start and pin this model',
-  'preset.readyHint': 'Sets both residency options. Other models can use the remaining memory on demand.',
+  'preset.readyHint': 'Save to load now and on startup. Other models can use the remaining memory on demand.',
   'server.throughput': 'Throughput',
   'server.throughputSub': 'generation speed per request',
   'server.throughputLabel': 'Generation speed of recent requests',

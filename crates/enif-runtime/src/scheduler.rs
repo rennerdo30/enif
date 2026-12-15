@@ -116,10 +116,14 @@ impl Limits {
         }
     }
 
+    fn slot_limit(&self, pinned: usize) -> usize {
+        self.max_loaded.max(pinned.saturating_add(1))
+    }
+
     fn fits(&self, active: usize, pinned: usize, used_vram: u64, needed_vram: u64) -> bool {
         // Pinned utility models (e.g. Whisper STT, embeddings) never starve on-demand slots on
         // count alone, while their VRAM still counts toward the shared GPU budget.
-        let max_slots = self.max_loaded.max(pinned.saturating_add(1));
+        let max_slots = self.slot_limit(pinned);
         if active + 1 > max_slots {
             return false;
         }
@@ -407,6 +411,10 @@ impl Scheduler {
         }
     }
 
+    pub fn configure(&self, config: &AppConfig, hw: &HardwareSnapshot) {
+        self.inner.lock().limits = Limits::from_config(config, hw);
+    }
+
     pub fn history(&self) -> Vec<SchedulingEvent> {
         self.inner.lock().history.iter().cloned().collect()
     }
@@ -613,6 +621,9 @@ impl Scheduler {
     pub fn set_pinned(&self, model_id: &str, pinned: bool) {
         let changed = {
             let mut st = self.inner.lock();
+            for ticket in st.queue.iter_mut().filter(|t| t.model_id == model_id) {
+                ticket.request.preset.keep_loaded = pinned;
+            }
             if let Some(entry) = st.models.get_mut(model_id)
                 && entry.pinned != pinned
             {
@@ -654,7 +665,9 @@ impl Scheduler {
                 })
                 .collect(),
             vram_budget_bytes: st.limits.vram_budget,
-            max_loaded_models: st.limits.max_loaded,
+            max_loaded_models: st
+                .limits
+                .slot_limit(st.models.values().filter(|e| e.pinned).count()),
         }
     }
 
@@ -1378,6 +1391,19 @@ mod tests {
         llm.vram_bytes = 7 * GIB;
         llm.adapt(&st).unwrap();
         assert_eq!(llm.preset.cuda_device.as_deref(), Some("GPU-0"));
+    }
+
+    #[test]
+    fn pinning_a_queued_request_survives_startup() {
+        let scheduler = Scheduler {
+            inner: scheduler_with(vec![], vec![ticket(1, "speech", GIB)], limits(1, None)),
+        };
+        scheduler.set_pinned("speech", true);
+        let mut st = scheduler.inner.lock();
+        scheduler.inner.plan_locked(&mut st, &mut Vec::new());
+        assert!(st.models["speech"].pinned);
+        drop(st);
+        assert_eq!(scheduler.snapshot().max_loaded_models, 2);
     }
 
     #[test]

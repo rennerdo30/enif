@@ -163,7 +163,7 @@ function SlotsCard() {
   return (
     <Card
       title={t('server.inMemory')}
-      subtitle={t('server.slotsOf', { used: snapshot.slots.length, max: config.config.server.max_loaded_models })}
+      subtitle={t('server.slotsOf', { used: snapshot.slots.length, max: snapshot.scheduler.max_loaded_models })}
       actions={
         canOperate && snapshot.slots.length > 0 ? (
           <Button size="sm" variant="ghost" icon={<Eject className="size-3.5" />} onClick={unloadAll}>

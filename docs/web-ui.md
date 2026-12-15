@@ -174,7 +174,11 @@ The most recent `/v1` requests with timing and token counts. The server keeps th
 
 Type in **Filter by model or endpoint** to narrow the list (it also matches node names). Click a row to see its details on the right: method, path, an **SSE** badge for streaming requests, status, **Duration**, **Queued**, the error message if any, and short previews of the **Prompt** and **Response**. Operators can **Clear** the list. For long-term numbers, use [Statistics](#statistics).
 
+**Scheduling history** on Local Server lists up to 100 recent queue, startup and eviction events. It resets when Enif restarts.
+
 ## Statistics
+
+Filter by exact model, client or server name and click **Apply filters**. **Export CSV** downloads all matching models and their estimated costs. GPU readings always describe the whole host. Audio time and the ratio of request time to audio time count only responses reporting a duration. Image counts use the returned images. **Fallback attempts** counts additional targets tried within a request. Open a live request to inspect its target sequence.
 
 `/stats` shows every `/v1` request over time, kept across restarts in hourly totals for 90 days. Use it to see who uses the server, which models are slow or failing, and whether prompt caching works. The page refreshes every 15 seconds.
 
@@ -258,6 +262,8 @@ Admins can **Pause** or **Resume** a node (a paused node gets no requests) and r
 **Test connection** checks the address and key and reports the worker's GPUs, GPU memory and number of models. **Add node** saves it. The info box at the bottom of the page, *How routing works*, summarises the node selection rules.
 
 ## Routing
+
+Add conditions to a rule to require all of them together. The simulator tests the saved configuration with a sample JSON request and returns the matching rule number, targets and effective settings. It does not run inference.
 
 `/routing` manages routing presets: model names that clients can use, for which Enif picks the actual target. Everyone can read them; only admins can edit. Background and examples are in [Providers and routing](providers-and-routing.md).
 
@@ -398,7 +404,7 @@ While it runs, the panel below the preset fields shows *"Measuring: 4 of about 9
 
 ## Playground
 
-`/playground` sends quick test messages through this server's `/v1/chat/completions` API, the same path your clients use. It is meant for checks, not as a chat app. Operators and admins only.
+**Run sample** sends one real request and can queue a model load. The sample uses one second of silence for speech. Choose a model to transcribe audio, generate an image, inspect an embedding or rank documents. For chat models, `/playground` sends quick test messages through this server's `/v1/chat/completions` API, the same path your clients use. It is meant for checks, not as a chat app. Operators and admins only.
 
 - **Model**: loaded models are listed first. The hint says *"Loaded and ready."* or *"Not loaded; the first message loads it."*
 - **System prompt**, **Temperature** (0 to 2) and **Max tokens** under **Parameters**.
