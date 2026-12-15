@@ -43,6 +43,7 @@ const LABEL_PANEL_MARGIN_PX = 10;
 const LABEL_GAP_PX = 4;
 const LABEL_HYSTERESIS_PX = 6;
 const LABEL_COVER_EASE = 12;
+const LABEL_HIDE_EASE = 40; // a label sliding under a panel goes before it can be read through the glass
 const BLOCK_LABEL_PRIORITY = 1;
 const ACTIVE_LABEL_PRIORITY = 2;
 
@@ -1025,19 +1026,19 @@ async function start() {
     }
     return false;
   }
-  // Every layout read of a frame, done at its start before anything is written, so it never forces a
-  // reflow. Panels count once they are visible, judged by the previous frame; one frame late is invisible.
+  // Every layout read of a frame, done before anything is written, so it never forces a reflow.
+  // Panels count while visible; their boxes still carry last frame's slide-in offset, which is invisible.
   function addPanelRects(panels) {
     for (const panel of panels) {
       const rect = panel.getBoundingClientRect();
       if (rect.width > 0 && rect.height > 0) panelRects.push(rect);
     }
   }
-  function readLayout(lastShow, lastHud) {
+  function readLayout(show, showHud) {
     panelRects.length = 0;
     chapterNames.forEach((name, i) => {
-      if ((lastShow[name] ?? 0) >= MIN_LABEL_OPACITY) addPanelRects(panelEls[i].copy);
-      if ((lastHud[name] ?? 0) >= MIN_LABEL_OPACITY) addPanelRects(panelEls[i].hud);
+      if ((show[name] ?? 0) >= MIN_LABEL_OPACITY) addPanelRects(panelEls[i].copy);
+      if ((showHud[name] ?? 0) >= MIN_LABEL_OPACITY) addPanelRects(panelEls[i].hud);
     });
     // The chapter rail's current entry is a glass pill at the right edge (hidden on narrow screens).
     const railRect = rail?.querySelector('a[aria-current]')?.getBoundingClientRect();
@@ -1052,6 +1053,7 @@ async function start() {
   function updateLabels(show, dt) {
     placed.length = 0;
     const coverStep = 1 - Math.exp(-dt * LABEL_COVER_EASE);
+    const hideStep = 1 - Math.exp(-dt * LABEL_HIDE_EASE);
     for (const entry of labels) {
       const opacity = show[entry.chapter] ?? 0;
       if (opacity < MIN_LABEL_OPACITY || entry.hidden) {
@@ -1079,7 +1081,7 @@ async function start() {
       const extra = entry.cover > 0.5 ? LABEL_HYSTERESIS_PX : 0;
       const covered = coversPanel(left, top, right, y, extra) || hitsPlaced(left, top, right, y, extra) ? 1 : 0;
       if (!covered) placed.push(left, top, right, y);
-      entry.cover = entry.cover === undefined ? covered : lerp(entry.cover, covered, coverStep);
+      entry.cover = entry.cover === undefined ? covered : lerp(entry.cover, covered, covered > entry.cover ? hideStep : coverStep);
       entry.el.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px) translate(-50%, -100%)`;
       entry.el.style.opacity = String(opacity * (1 - entry.cover));
       entry.visible = true;
@@ -1163,14 +1165,11 @@ async function start() {
   let current = 0;
   let last = performance.now();
   let lastStep = -1;
-  let lastShow = {};
-  let lastHud = {};
   const apiTabs = [...document.querySelectorAll('#api [role="tab"]')];
 
   function frame(now) {
     if (stopped) return;
     requestAnimationFrame(frame);
-    readLayout(lastShow, lastHud); // before the first write of the frame
     // The first callback can carry a timestamp from before the direct first call; a negative step
     // would push the camera below the first chapter.
     const dt = Math.min(MAX_FRAME_S, Math.max(0, (now - last) / 1000));
@@ -1183,7 +1182,8 @@ async function start() {
     pointer.cx += (pointer.x - pointer.cx) * (1 - Math.exp(-dt * PARALLAX_EASE));
     pointer.cy += (pointer.y - pointer.cy) * (1 - Math.exp(-dt * PARALLAX_EASE));
 
-    // Overlay visibility per chapter, straight from the scroll position.
+    // Overlay visibility per chapter, straight from the scroll position. Worked out first, so the
+    // layout reads below use this frame's visibility and still come before every write.
     const show = {};
     const showHud = {};
     chapterEls.forEach((el, i) => {
@@ -1197,17 +1197,17 @@ async function start() {
         : scrollY >= tops[i] - vh * 0.5 && scrollY < tops[i] + heights[i];
       const fadeIn = i === 0 || tall ? 1 : smoothstep(COPY_IN[0], COPY_IN[1], p);
       const fadeOut = isLast || tall ? 1 : 1 - smoothstep(OUT[0], OUT[1], p);
-      const copy = inside ? fadeIn * fadeOut : 0;
-      const hud = inside ? (i === 0 || tall ? 1 : smoothstep(HUD_IN[0], HUD_IN[1], p)) * fadeOut : 0;
-      el.style.setProperty('--p', p.toFixed(4));
-      el.style.setProperty('--copy', copy.toFixed(3));
-      el.style.setProperty('--hud', hud.toFixed(3));
-      el.classList.toggle('is-live', copy > 0.5);
-      show[name] = copy;
-      showHud[name] = hud;
+      show[name] = inside ? fadeIn * fadeOut : 0;
+      showHud[name] = inside ? (i === 0 || tall ? 1 : smoothstep(HUD_IN[0], HUD_IN[1], p)) * fadeOut : 0;
     });
-    lastShow = show;
-    lastHud = showHud;
+    readLayout(show, showHud);
+    chapterEls.forEach((el, i) => {
+      const name = chapterNames[i];
+      el.style.setProperty('--p', progress[i].toFixed(4));
+      el.style.setProperty('--copy', show[name].toFixed(3));
+      el.style.setProperty('--hud', showHud[name].toFixed(3));
+      el.classList.toggle('is-live', show[name] > 0.5);
+    });
 
     // Scroll steps through the endpoints while the API chapter is on screen.
     const apiIndex = chapterIndex('api');
