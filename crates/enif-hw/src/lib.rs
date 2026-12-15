@@ -64,6 +64,8 @@ pub struct GpuInfo {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GpuDetails {
+    #[serde(default)]
+    pub cuda_uuid: Option<String>,
     /// Share of time the GPU was busy, percent.
     pub utilization_percent: Option<f32>,
     pub temperature_c: Option<f32>,
@@ -662,7 +664,7 @@ fn detect_gpus(_ram_total: u64, _ram_available: u64) -> Vec<GpuInfo> {
 const NVIDIA_QUERY: &str = "name,memory.total,memory.used,memory.free,utilization.gpu,\
 temperature.gpu,power.draw,power.limit,fan.speed,clocks.gr,clocks.max.gr,clocks.mem,\
 clocks.max.mem,pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,\
-pcie.link.width.max,driver_version,vbios_version,compute_cap,pci.bus_id,pstate";
+pcie.link.width.max,driver_version,vbios_version,compute_cap,pci.bus_id,pstate,uuid";
 
 /// A reading, or `None` for the placeholders `nvidia-smi` prints when a value is not available.
 fn smi_value(raw: &str) -> Option<&str> {
@@ -715,6 +717,7 @@ fn parse_nvidia_line(line: &str, index: usize) -> Option<GpuInfo> {
             compute_capability: text(19),
             pci_bus_id: text(20),
             performance_state: text(21),
+            cuda_uuid: text(22),
             cores: None,
         },
     })
@@ -852,6 +855,7 @@ fn sysfs_details(device: &std::path::Path) -> GpuDetails {
             .ok()
             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string())),
         performance_state: read("power_dpm_force_performance_level"),
+        cuda_uuid: None,
         cores: None,
     }
 }

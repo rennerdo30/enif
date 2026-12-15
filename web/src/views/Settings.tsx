@@ -130,6 +130,7 @@ export function SettingsView() {
           label={t('settings.vramAware')}
           description={t('settings.vramAwareDesc')}
         />
+        <Field label={t('settings.reserve')} hint={t('settings.reserveHint')}><NumberInput value={srv.reserve_mib_per_gpu ?? 0} min={0} max={1048576} onChange={v => update(c => void (c.server.reserve_mib_per_gpu=v))}/></Field>
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4">
           <Field label={t('settings.maxModels')} hint={t('settings.maxModelsHint')}>
             <NumberInput value={srv.max_loaded_models} min={1} max={64} onChange={(v) => update((c) => void (c.server.max_loaded_models = v))} />

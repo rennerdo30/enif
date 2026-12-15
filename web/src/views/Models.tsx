@@ -132,7 +132,7 @@ function Library() {
         </EmptyState>
       ) : (
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-[0.8125rem]">
+          <table className="model-library w-full text-left text-[0.8125rem]">
             <thead className="text-[0.6562rem] tracking-wider text-text-3 uppercase">
               <tr className="border-b border-line-soft">
                 <th className="px-[1.125rem] py-2 font-semibold">{t('models.colModel')}</th>

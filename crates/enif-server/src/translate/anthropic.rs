@@ -16,11 +16,11 @@ pub const API_VERSION: &str = "2023-06-01";
 pub const KEY_HEADER: &str = "x-api-key";
 
 /// Thinking budgets for OpenAI `reasoning_effort` levels.
-const BUDGET_LOW: u64 = 1_024;
-const BUDGET_MEDIUM: u64 = 4_096;
-const BUDGET_HIGH: u64 = 16_384;
+pub(crate) const BUDGET_LOW: u64 = 1_024;
+pub(crate) const BUDGET_MEDIUM: u64 = 4_096;
+pub(crate) const BUDGET_HIGH: u64 = 16_384;
 /// Output tokens left for the answer when a thinking budget is added.
-const ANSWER_HEADROOM: u64 = 1_024;
+pub(crate) const ANSWER_HEADROOM: u64 = 1_024;
 
 // ---------------------------------------------------------------------------
 // Requests

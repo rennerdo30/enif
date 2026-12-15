@@ -822,6 +822,19 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
         None => &mut app.config.default_preset,
     };
 
+    if target_engine == ModelEngine::WhisperCpp {
+        let mut ready = preset.keep_loaded && preset.load_on_startup;
+        if toggle(
+            ui,
+            &mut ready,
+            "Always ready · start and pin this speech model",
+        )
+        .changed()
+        {
+            preset.keep_loaded = ready;
+            preset.load_on_startup = ready;
+        }
+    }
     type RowFn<'a> = Box<dyn FnOnce(&mut Ui, &mut LoadPreset) + 'a>;
     type Rows<'a> = Vec<(&'static str, RowFn<'a>)>;
     let (left_rows, right_rows): (Rows, Rows) = match target_engine {

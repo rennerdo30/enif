@@ -1,6 +1,6 @@
-import { useState, type ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import {
-  ChartColumn,
+  Menu, X, ChartColumn,
   Cloud,
   Route as RouteIcon,
   Cpu,
@@ -47,6 +47,12 @@ interface NavItem {
 
 export function Shell() {
   const path = usePath()
+  const [drawer, open] = useState(false)
+  useEffect(() => {
+    const close = (e: KeyboardEvent) => { if (e.key === 'Escape') open(false) }
+    window.addEventListener('keydown', close)
+    return () => window.removeEventListener('keydown', close)
+  }, [])
   const route = routeOf(path)
   const { snapshot, me } = useAppData()
   const isAdmin = useCan('admin')
@@ -110,8 +116,11 @@ export function Shell() {
 
   return (
     <div className="flex h-full min-h-0">
-      <aside className="flex w-[13.25rem] shrink-0 flex-col border-r border-line bg-chrome">
+      {drawer && <button aria-label={t('common.close')} onClick={() => open(false)} className="fixed inset-0 z-30 bg-black/50 xl:hidden" />}
+      <aside onClick={e => { if ((e.target as HTMLElement).closest('a')) open(false) }}
+        className={cx('w-[13.25rem] shrink-0 flex-col border-r border-line bg-chrome xl:static xl:flex', drawer ? 'fixed inset-y-0 left-0 z-40 flex' : 'hidden')}>
         <div className="flex h-12 items-center gap-2.5 px-4">
+          <button className="p-1 xl:hidden" aria-label={t('common.close')} onClick={() => open(false)}><X size={18} /></button>
           <img src="/favicon.svg" alt="" className="size-6" />
           <span className="text-[0.9375rem] font-semibold tracking-tight">Enif</span>
         </div>
@@ -124,7 +133,7 @@ export function Shell() {
         <UserFooter username={me.user?.display_name || me.username} role={me.role} local={me.source === 'local_trust'} />
       </aside>
       <div className="flex min-w-0 flex-1 flex-col">
-        <TopBar />
+        <TopBar menu={() => open(true)} />
         {me.source === 'local_trust' && (
           <div className="flex shrink-0 flex-wrap items-center gap-3 border-b border-line bg-amber-soft px-5 py-2 text-xs text-amber">
             <span className="min-w-0 flex-1">{t('auth.secureBanner')}</span>
@@ -133,7 +142,7 @@ export function Shell() {
             </Button>
           </div>
         )}
-        <main className="min-h-0 flex-1 overflow-y-auto p-5">{view}</main>
+        <main key={route} className="min-h-0 flex-1 overflow-y-auto p-3 sm:p-5">{view}</main>
       </div>
     </div>
   )
@@ -227,7 +236,7 @@ function UserFooter({ username, role, local }: { username: string; role: string 
   )
 }
 
-function TopBar() {
+function TopBar({menu}: {menu: () => void}) {
   const { snapshot } = useAppData()
   const themeChoice = useThemeChoice()
   const textSize = useTextSize()
@@ -239,7 +248,8 @@ function TopBar() {
   const gw = snapshot.gateway
   const queued = snapshot.scheduler.queue.length
   return (
-    <header className="flex h-12 shrink-0 items-center gap-4 border-b border-line bg-chrome px-5">
+    <header className="flex h-12 shrink-0 items-center gap-2 border-b border-line bg-chrome px-3 sm:gap-4 sm:px-5">
+      <button className="p-1 xl:hidden" onClick={menu} aria-label={t('nav.label')}><Menu size={19} /></button>
       <div className="flex h-[1.875rem] items-center gap-2 rounded-full border border-line bg-surface pr-3 pl-2.5">
         <StatusDot tone={gw.running ? 'green' : gw.error ? 'red' : 'neutral'} />
         <span className="text-xs font-semibold">

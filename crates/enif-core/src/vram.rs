@@ -645,7 +645,11 @@ pub fn estimate_model_vram(
         ModelEngine::WhisperCpp => {
             let cpu_only = preset.gpu_layers == Some(0);
             let weights = if cpu_only { 0 } else { model.total_bytes };
-            let compute = if cpu_only { 0 } else { 256 * MIB };
+            let compute = if cpu_only {
+                0
+            } else {
+                (model.total_bytes * 35 / 100).max(256 * MIB)
+            };
             let total = weights.saturating_add(compute);
             let fit = if cpu_only || (available_vram_bytes > 0 && total <= available_vram_bytes) {
                 VramFitLevel::FullGpu
@@ -670,14 +674,14 @@ pub fn estimate_model_vram(
         ModelEngine::StableDiffusionCpp => {
             let companion_bytes = model.sd_components.as_ref().map_or(0, |c| c.total_bytes);
             let weights = if preset.sd_offload_to_cpu {
-                model.total_bytes
+                model.total_bytes.saturating_add(companion_bytes / 3)
             } else {
                 model.total_bytes.saturating_add(companion_bytes)
             };
             let compute = if preset.sd_vae_tiling {
-                512 * MIB
-            } else {
                 1024 * MIB
+            } else {
+                1536 * MIB
             };
             let total = weights.saturating_add(compute);
             let fit = if available_vram_bytes > 0 && total <= available_vram_bytes {

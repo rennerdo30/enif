@@ -91,13 +91,26 @@ struct Limits {
     queue_timeout: Duration,
 }
 
+fn reserve(total: u64, cfg: &AppConfig) -> u64 {
+    (total / 20).max(u64::from(cfg.server.reserve_mib_per_gpu) * 1_048_576)
+}
+
 impl Limits {
     fn from_config(config: &AppConfig, hw: &HardwareSnapshot) -> Self {
         let total_vram = hw.total_vram_bytes();
         Self {
             max_loaded: config.server.max_loaded_models.max(1),
-            vram_budget: (config.server.vram_aware_scheduling && total_vram > 0)
-                .then(|| total_vram / PERCENT * VRAM_BUDGET_PERCENT),
+            vram_budget: (config.server.vram_aware_scheduling && total_vram > 0).then(|| {
+                total_vram
+                    .saturating_sub(
+                        hw.gpus
+                            .iter()
+                            .filter(|g| !g.is_integrated)
+                            .map(|g| reserve(g.vram_total_bytes, config))
+                            .sum::<u64>(),
+                    )
+                    .min(total_vram / PERCENT * VRAM_BUDGET_PERCENT)
+            }),
             max_queue: config.server.max_queue_length.max(1),
             queue_timeout: Duration::from_secs(config.server.queue_timeout_secs.max(1)),
         }
@@ -110,17 +123,17 @@ impl Limits {
         if active + 1 > max_slots {
             return false;
         }
-        let evictable = active.saturating_sub(pinned);
         match self.vram_budget {
-            // Once no evictable models remain, allow the load to proceed (so CPU/MoE offload or
-            // partial GPU placement can run alongside pinned slots instead of deadlocking).
-            Some(budget) => evictable == 0 || used_vram.saturating_add(needed_vram) <= budget,
+            // Only a truly empty GPU may use the legacy oversized-model exception.
+            Some(budget) => active == 0 || used_vram.saturating_add(needed_vram) <= budget,
             None => true,
         }
     }
 }
 
 struct ModelEntry {
+    device: Option<String>,
+    task: &'static str,
     phase: ModelPhase,
     generation: u64,
     in_flight: usize,
@@ -135,11 +148,128 @@ struct ModelEntry {
 
 #[derive(Clone)]
 struct LoadRequest {
+    backend: enif_core::BackendPreference,
     model: LocalModel,
     preset: LoadPreset,
     config: AppConfig,
     hw: HardwareSnapshot,
     vram_bytes: u64,
+}
+
+impl LoadRequest {
+    // Recompute against non-evictable memory. Never mutate the saved preset.
+    fn adapt(&mut self, st: &State) -> Result<(), String> {
+        let Some(budget) = st.limits.vram_budget else {
+            return Ok(());
+        };
+        let pinned: u64 = st
+            .models
+            .values()
+            .filter(|m| m.pinned)
+            .map(|m| m.vram_bytes)
+            .sum();
+        let mut room = budget.saturating_sub(pinned);
+        let manual = self.preset.cuda_device.as_ref();
+        let cuda = self.backend == enif_core::BackendPreference::Cuda
+            && std::env::var_os("CUDA_VISIBLE_DEVICES").is_none();
+        if manual.is_some() && !cuda {
+            return Err("Selected CUDA device is unavailable or restricted by the host".into());
+        }
+        if cuda
+            && (manual.is_some()
+                || (self.preset.tensor_split.is_none()
+                    && self.preset.extra_args.is_empty()
+                    && self.vram_bytes > 0))
+        {
+            let devices: Vec<_> = self
+                .hw
+                .gpus
+                .iter()
+                .filter_map(|g| {
+                    let id = g.details.cuda_uuid.as_ref()?;
+                    if manual.is_some_and(|m| m != id) {
+                        return None;
+                    }
+                    let cap = g
+                        .vram_total_bytes
+                        .saturating_sub(reserve(g.vram_total_bytes, &self.config));
+                    let mut fixed = 0;
+                    let mut held = 0;
+                    for m in st.models.values().filter(|m| m.device.as_ref() == Some(id)) {
+                        held += m.vram_bytes;
+                        if m.pinned {
+                            fixed += m.vram_bytes;
+                        }
+                    }
+                    Some((
+                        id,
+                        cap.saturating_sub(fixed),
+                        cap.saturating_sub(held).min(g.vram_free_bytes),
+                    ))
+                })
+                .collect();
+            if manual.is_some() && devices.is_empty() {
+                return Err("Selected GPU is no longer present".into());
+            }
+            let single = self.model.engine != enif_core::ModelEngine::LlamaCpp || manual.is_some();
+            if let Some((id, cap, _)) = devices
+                .iter()
+                .filter(|(_, _, free)| *free >= self.vram_bytes)
+                .min_by_key(|(_, _, free)| *free)
+                .or_else(|| {
+                    single
+                        .then(|| devices.iter().max_by_key(|(_, cap, _)| *cap))
+                        .flatten()
+                })
+            {
+                room = room.min(*cap);
+                self.preset.cuda_device = Some((*id).clone());
+            }
+        }
+        if self.vram_bytes <= room {
+            return Ok(());
+        }
+        if self.model.engine == enif_core::ModelEngine::LlamaCpp
+            && self.preset.gpu_layers.is_none()
+            && self.preset.extra_args.is_empty()
+        {
+            let fit = enif_core::estimate_model_vram(
+                &self.model,
+                &self.preset,
+                room,
+                self.hw.ram_available_bytes,
+            );
+            if self.model.block_count().is_some()
+                && fit.moe_plan.is_none()
+                && fit.fit == enif_core::VramFitLevel::PartialOffload
+            {
+                self.preset.gpu_layers = fit.recommended_gpu_layers;
+            }
+            if self.model.metadata.is_some() {
+                self.vram_bytes = estimate_slot_vram_bytes(
+                    &self.model,
+                    &self.preset,
+                    self.backend,
+                    room,
+                    self.hw.ram_available_bytes,
+                );
+            }
+        }
+        if self.vram_bytes > room
+            && (pinned > 0
+                || self.preset.cuda_device.is_some()
+                || self.config.server.reserve_mib_per_gpu > 0)
+        {
+            return Err(format!(
+                "{} requires {} MiB, {} MiB available after reservations ({} MiB pinned). Reduce context or GPU layers, or unpin a model.",
+                self.model.id,
+                self.vram_bytes >> 20,
+                room >> 20,
+                pinned >> 20
+            ));
+        }
+        Ok(())
+    }
 }
 
 struct Ticket {
@@ -150,7 +280,20 @@ struct Ticket {
     failure: Option<String>,
 }
 
+type SchedulingEvent = (u64, String, String);
+impl State {
+    fn record(&mut self, id: &str, detail: impl Into<String>) {
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.history
+            .push_front((time, id.to_owned(), detail.into()));
+        self.history.truncate(100);
+    }
+}
 struct State {
+    history: VecDeque<SchedulingEvent>,
     models: HashMap<String, ModelEntry>,
     queue: VecDeque<Ticket>,
     next_id: u64,
@@ -203,6 +346,7 @@ impl Drop for TicketGuard {
 /// Admission of one request to a loaded model. The slot counts as busy until the lease drops;
 /// keep it alive for the whole request, including streamed responses.
 pub struct Lease {
+    task: &'static str,
     inner: Arc<Inner>,
     model_id: String,
     generation: u64,
@@ -210,6 +354,9 @@ pub struct Lease {
 }
 
 impl Lease {
+    pub fn task(&self) -> &str {
+        self.task
+    }
     pub fn model_id(&self) -> &str {
         &self.model_id
     }
@@ -243,6 +390,7 @@ impl Scheduler {
             inner: Arc::new(Inner {
                 runtime,
                 state: Mutex::new(State {
+                    history: VecDeque::new(),
                     models: HashMap::new(),
                     queue: VecDeque::new(),
                     next_id: 1,
@@ -257,6 +405,10 @@ impl Scheduler {
                 hardware_probe: Mutex::new(None),
             }),
         }
+    }
+
+    pub fn history(&self) -> Vec<SchedulingEvent> {
+        self.inner.lock().history.iter().cloned().collect()
     }
 
     pub fn runtime(&self) -> &RuntimeManager {
@@ -296,6 +448,7 @@ impl Scheduler {
                 )
             });
         let request = LoadRequest {
+            backend,
             model: model.clone(),
             preset,
             config: config.clone(),
@@ -332,6 +485,7 @@ impl Scheduler {
                         }
                         let id = st.next_id;
                         st.next_id += 1;
+                        st.record(&model_id, "Waiting for capacity or startup");
                         st.queue.push_back(Ticket {
                             id,
                             model_id: model_id.clone(),
@@ -364,6 +518,7 @@ impl Scheduler {
 
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() || tokio::time::timeout(remaining, notified).await.is_err() {
+                self.inner.lock().record(&model_id, "Queue timeout");
                 return Err(ScheduleError::QueueTimeout {
                     secs: limits.queue_timeout.as_secs(),
                     model_id,
@@ -378,14 +533,16 @@ impl Scheduler {
         self.inner.admit(&mut st, model_id)
     }
 
-    /// Model id of any admitting slot (for requests that name no model).
-    pub fn any_ready_model(&self) -> Option<String> {
-        let st = self.inner.lock();
-        st.models
+    /// Pick and lease the most recent compatible model under a single lock.
+    pub fn acquire_default(&self, task: &str) -> Option<Lease> {
+        let mut st = self.inner.lock();
+        let id = st
+            .models
             .iter()
-            .filter(|(_, e)| e.phase == ModelPhase::Ready)
+            .filter(|(_, e)| e.phase == ModelPhase::Ready && e.task == task)
             .max_by_key(|(_, e)| e.last_used)
-            .map(|(id, _)| id.clone())
+            .map(|(id, _)| id.clone())?;
+        self.inner.admit(&mut st, &id)
     }
 
     /// Loads `model` through the queue (evicting or draining others if needed) without keeping a lease.
@@ -431,6 +588,7 @@ impl Scheduler {
                     .is_some_and(|e| e.generation == generation)
             {
                 st.models.remove(model_id);
+                st.record(model_id, "Removed from scheduler");
             }
         }
         self.inner.plan_and_notify();
@@ -539,6 +697,11 @@ impl Scheduler {
                         .collect()
                 };
                 for action in actions {
+                    if let Action::Unload { model_id, .. } = &action {
+                        inner
+                            .lock()
+                            .record(model_id, "Unloading after idle timeout");
+                    }
                     Arc::clone(&inner).spawn_action(action);
                 }
             }
@@ -562,6 +725,7 @@ impl Inner {
         entry.in_flight += 1;
         entry.last_used = Instant::now();
         Some(Lease {
+            task: entry.task,
             inner: Arc::clone(self),
             model_id: model_id.to_string(),
             generation: entry.generation,
@@ -625,7 +789,7 @@ impl Inner {
         // Models wanted by requests older than the one being planned; they are never victims, so
         // a freshly loaded model serves its whole waiting batch before it can be swapped out.
         let mut wanted_earlier: HashSet<String> = HashSet::new();
-        for (model_id, request) in pending {
+        for (model_id, mut request) in pending {
             if !wanted_earlier.insert(model_id.clone()) {
                 continue;
             }
@@ -633,10 +797,42 @@ impl Inner {
                 // Loading, ready (waiter is about to be admitted) or unloading: nothing to plan yet.
                 continue;
             }
+            if let Err(reason) = request.adapt(st) {
+                st.record(&model_id, &reason);
+                for t in st.queue.iter_mut().filter(|t| t.model_id == model_id) {
+                    t.failure = Some(reason.clone());
+                }
+                self.notify.notify_waiters();
+                continue;
+            }
             let active = st.models.len();
             let pinned_count = st.models.values().filter(|e| e.pinned).count();
             let used: u64 = st.models.values().map(|e| e.vram_bytes).sum();
-            if limits.fits(active, pinned_count, used, request.vram_bytes) {
+            let device = request.preset.cuda_device.as_ref();
+            let mut on_device: u64 = st
+                .models
+                .values()
+                .filter(|m| m.device.as_ref() == device)
+                .map(|m| m.vram_bytes)
+                .sum();
+            let cap = device
+                .filter(|_| limits.vram_budget.is_some())
+                .and_then(|id| {
+                    request
+                        .hw
+                        .gpus
+                        .iter()
+                        .find(|g| g.details.cuda_uuid.as_ref() == Some(id))
+                })
+                .map(|g| {
+                    g.vram_total_bytes
+                        .saturating_sub(reserve(g.vram_total_bytes, &request.config))
+                });
+            let fits = |count, bytes, placed: u64| {
+                limits.fits(count, pinned_count, bytes, request.vram_bytes)
+                    && cap.is_none_or(|limit| placed.saturating_add(request.vram_bytes) <= limit)
+            };
+            if fits(active, used, on_device) {
                 let generation = st.next_id;
                 st.next_id += 1;
                 st.models.insert(
@@ -647,10 +843,35 @@ impl Inner {
                         in_flight: 0,
                         vram_bytes: request.vram_bytes,
                         pinned: request.preset.keep_loaded,
+                        device: request.preset.cuda_device.clone(),
+                        task: request.model.task(&request.preset),
                         upstream: None,
                         last_used: Instant::now(),
                         batch: HashSet::new(),
                     },
+                );
+                let placement = device
+                    .and_then(|id| {
+                        request
+                            .hw
+                            .gpus
+                            .iter()
+                            .find(|g| g.details.cuda_uuid.as_ref() == Some(id))
+                    })
+                    .map_or_else(
+                        || "runtime placement".to_owned(),
+                        |g| format!("GPU {}", g.index),
+                    );
+                let layers = request
+                    .preset
+                    .gpu_layers
+                    .map_or_else(String::new, |n| format!(", {n} GPU layers"));
+                st.record(
+                    &model_id,
+                    format!(
+                        "Loading on {placement}, {} MiB planned{layers}",
+                        request.vram_bytes >> 20
+                    ),
                 );
                 tracing::info!("Scheduling load of '{model_id}'");
                 actions.push(Action::Load {
@@ -673,6 +894,7 @@ impl Inner {
                 .collect();
             candidates.sort_by_key(|(id, e)| {
                 (
+                    cap.is_some() && e.device.as_ref() != device,
                     e.in_flight > 0,
                     waiting_per_model.get(*id).copied().unwrap_or(0),
                     e.last_used,
@@ -681,23 +903,27 @@ impl Inner {
             let mut victims = Vec::new();
             let (mut active_after, mut used_after) = (active, used);
             for (id, entry) in candidates {
-                if limits.fits(active_after, pinned_count, used_after, request.vram_bytes) {
+                if fits(active_after, used_after, on_device) {
                     break;
                 }
                 victims.push(id.clone());
                 active_after -= 1;
                 used_after = used_after.saturating_sub(entry.vram_bytes);
+                if entry.device.as_ref() == device {
+                    on_device = on_device.saturating_sub(entry.vram_bytes);
+                }
             }
-            if limits.fits(active_after, pinned_count, used_after, request.vram_bytes) {
+            if fits(active_after, used_after, on_device) {
                 for id in victims {
                     if let Some(entry) = st.models.get_mut(&id) {
                         if entry.in_flight == 0 {
                             tracing::info!("Unloading '{id}' to make room for '{model_id}'");
                             entry.phase = ModelPhase::Unloading;
                             actions.push(Action::Unload {
-                                model_id: id,
+                                model_id: id.clone(),
                                 generation: entry.generation,
                             });
+                            st.record(&id, format!("Unloading to make room for {model_id}"));
                         } else {
                             entry.phase = ModelPhase::Draining;
                         }
@@ -760,10 +986,13 @@ impl Inner {
                             entry.phase = ModelPhase::Ready;
                             entry.batch = batch;
                             entry.upstream = Some(slot.upstream_base_url());
-                            if slot.estimated_vram_bytes > 0 {
+                            if slot.estimated_vram_bytes > 0
+                                && slot.backend != enif_core::BackendPreference::Cpu
+                            {
                                 entry.vram_bytes = slot.estimated_vram_bytes;
                             }
                             entry.last_used = Instant::now();
+                            st.record(&model_id, "Ready");
                         }
                     }
                 }
@@ -776,6 +1005,7 @@ impl Inner {
                     {
                         st.models.remove(&model_id);
                     }
+                    st.record(&model_id, "Startup failed, see runtime log");
                     let msg = err.to_string();
                     for ticket in st.queue.iter_mut().filter(|t| t.model_id == model_id) {
                         ticket.failure = Some(msg.clone());
@@ -831,6 +1061,7 @@ mod tests {
         assert!(l.fits(1, 0, 10 * GIB, 12 * GIB));
         assert!(!l.fits(1, 0, 10 * GIB, 16 * GIB), "over the VRAM budget");
         assert!(!l.fits(2, 0, 0, GIB), "over the slot count");
+        assert!(!l.fits(1, 1, 4 * GIB, 22 * GIB), "pinned VRAM is reserved");
         assert!(
             l.fits(2, 2, 2 * GIB, 16 * GIB),
             "pinned utility slots do not block an on-demand slot that fits in VRAM"
@@ -848,6 +1079,8 @@ mod tests {
             in_flight,
             vram_bytes: vram,
             pinned: false,
+            task: "chat",
+            device: None,
             upstream: Some("http://127.0.0.1:1".into()),
             last_used: Instant::now(),
             batch: HashSet::new(),
@@ -874,6 +1107,7 @@ mod tests {
             model_id: model_id.to_string(),
             enqueued: Instant::now(),
             request: LoadRequest {
+                backend: enif_core::BackendPreference::Auto,
                 model,
                 preset: LoadPreset::default(),
                 config: AppConfig::default(),
@@ -1051,6 +1285,116 @@ mod tests {
             })
             .collect();
         assert_eq!(loads, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn defaults_lease_only_the_requested_task() {
+        let mut speech = entry(ModelPhase::Ready, 0, GIB);
+        speech.task = "audio";
+        let scheduler = Scheduler {
+            inner: scheduler_with(
+                vec![
+                    ("llm", entry(ModelPhase::Ready, 0, GIB)),
+                    ("whisper", speech),
+                ],
+                vec![],
+                limits(2, None),
+            ),
+        };
+        assert_eq!(
+            scheduler.acquire_default("audio").unwrap().model_id(),
+            "whisper"
+        );
+        assert_eq!(scheduler.acquire_default("chat").unwrap().model_id(), "llm");
+        assert!(scheduler.acquire_default("images").is_none());
+    }
+
+    #[test]
+    fn automatic_llm_shares_a_gpu_with_pinned_whisper_without_changing_the_preset() {
+        let mut t = ticket(1, "llm", 22 * GIB);
+        t.request.hw.ram_available_bytes = 64 * GIB;
+        t.request.model.metadata = Some(
+            serde_json::from_value(serde_json::json!({
+                "version":3,"kv_count":0,"tensor_count":0,"block_count":40,
+                "is_embedding_model":false,"supports_vision":false,"has_chat_template":true
+            }))
+            .unwrap(),
+        );
+        let inner = scheduler_with(
+            vec![("whisper", pinned_entry(ModelPhase::Ready, 1, 4 * GIB))],
+            vec![t],
+            limits(1, Some(24 * GIB)),
+        );
+        let mut st = inner.lock();
+        let mut actions = vec![];
+        inner.plan_locked(&mut st, &mut actions);
+        let [Action::Load { request, .. }] = actions.as_slice() else {
+            panic!("expected a single load")
+        };
+        assert!(matches!(request.preset.gpu_layers, Some(1..=39)));
+        assert!(request.vram_bytes <= 20 * GIB);
+        assert_eq!(st.models["whisper"].phase, ModelPhase::Ready);
+        assert_eq!(st.queue[0].request.preset.gpu_layers, None);
+        assert!(st.history[0].2.contains("GPU layers"));
+    }
+
+    #[test]
+    fn automatic_cuda_preserves_the_large_card_for_an_llm() {
+        if std::env::var_os("CUDA_VISIBLE_DEVICES").is_some() {
+            return;
+        }
+        let mut t = ticket(1, "whisper", 2 * GIB);
+        t.request.backend = enif_core::BackendPreference::Cuda;
+        t.request.model.engine = enif_core::ModelEngine::WhisperCpp;
+        t.request.hw.gpus = [24, 8]
+            .into_iter()
+            .enumerate()
+            .map(|(index, gib)| enif_hw::GpuInfo {
+                index,
+                name: format!("Card {index}"),
+                vendor: enif_hw::GpuVendor::Nvidia,
+                vram_total_bytes: gib * GIB,
+                vram_free_bytes: gib * GIB,
+                vram_used_bytes: 0,
+                vram_budget_bytes: gib * GIB,
+                is_integrated: false,
+                is_unified_memory: false,
+                supported_backends: vec![t.request.backend],
+                details: enif_hw::GpuDetails {
+                    cuda_uuid: Some(format!("GPU-{index}")),
+                    ..Default::default()
+                },
+            })
+            .collect();
+        let inner = scheduler_with(vec![], vec![], limits(1, Some(30 * GIB)));
+        let mut st = inner.lock();
+        let mut llm = t.request.clone();
+        t.request.adapt(&st).unwrap();
+        assert_eq!(t.request.preset.cuda_device.as_deref(), Some("GPU-1"));
+        let mut speech = pinned_entry(ModelPhase::Ready, 1, 2 * GIB);
+        speech.device = t.request.preset.cuda_device;
+        st.models.insert("whisper".into(), speech);
+        llm.model.engine = enif_core::ModelEngine::LlamaCpp;
+        llm.vram_bytes = 7 * GIB;
+        llm.adapt(&st).unwrap();
+        assert_eq!(llm.preset.cuda_device.as_deref(), Some("GPU-0"));
+    }
+
+    #[test]
+    fn oversized_request_fails_without_evicting_anything() {
+        let inner = scheduler_with(
+            vec![
+                ("speech", pinned_entry(ModelPhase::Ready, 0, 3 * GIB)),
+                ("idle", entry(ModelPhase::Ready, 0, GIB)),
+            ],
+            vec![ticket(1, "large", 23 * GIB)],
+            limits(3, Some(24 * GIB)),
+        );
+        let mut st = inner.lock();
+        let mut actions = Vec::new();
+        inner.plan_locked(&mut st, &mut actions);
+        assert!(actions.is_empty());
+        assert!(st.queue[0].failure.as_ref().unwrap().contains("pinned"));
     }
 
     #[test]

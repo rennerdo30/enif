@@ -39,8 +39,6 @@ const RESPONSE_PREVIEW_CHARS: usize = 360;
 const ERROR_PREVIEW_CHARS: usize = 240;
 /// Rough characters per token for routing decisions (long-context rules).
 const CHARS_PER_TOKEN: usize = 4;
-/// `reasoning_effort` value that turns reasoning off (the reasoning routing rule ignores it).
-const REASONING_OFF: &str = "none";
 const TOKENS_PER_MILLION: f64 = 1_000_000.0;
 const MS_PER_SEC: f64 = 1000.0;
 
@@ -74,6 +72,16 @@ impl Endpoint {
             Self::ImagesEdits => "/images/edits",
             Self::AudioTranscriptions => "/audio/transcriptions",
             Self::AudioTranslations => "/audio/translations",
+        }
+    }
+
+    pub(crate) fn task(self) -> &'static str {
+        match self {
+            Self::ImagesGenerations | Self::ImagesEdits => "images",
+            Self::AudioTranscriptions | Self::AudioTranslations => "audio",
+            Self::Embeddings => "embeddings",
+            Self::Rerank => "rerank",
+            _ => "chat",
         }
     }
 
@@ -245,9 +253,11 @@ fn condition_matches(cond: &RouteCondition, body: &Value) -> bool {
             .filter_map(|m| m.get("content").and_then(Value::as_array))
             .flatten()
             .any(|p| p.get("type").and_then(Value::as_str) == Some("image_url")),
-        RouteCondition::Reasoning { effort: None } => body
-            .get("reasoning_effort")
-            .is_some_and(|e| !e.is_null() && e.as_str() != Some(REASONING_OFF)),
+        RouteCondition::Reasoning { effort: None } => {
+            body.get("reasoning_effort").is_some_and(|e| {
+                !e.is_null() && request_reasoning_effort(body) != Some(ReasoningEffort::None)
+            })
+        }
         RouteCondition::Reasoning {
             effort: Some(ReasoningEffort::None),
         } => match body.get("reasoning_effort") {
@@ -264,6 +274,7 @@ fn condition_matches(cond: &RouteCondition, body: &Value) -> bool {
 /// Result of matching a request against routing presets.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RoutePlan {
+    pub rule: Option<usize>,
     pub preset: Option<String>,
     pub targets: Vec<String>,
     pub base_settings: RouteRequestSettings,
@@ -287,15 +298,20 @@ pub fn plan(cfg: &AppConfig, model: &str, openai_body: &Value) -> RoutePlan {
         });
     match preset {
         Some(p) => {
-            let matched = p.rules.iter().find(|r| {
+            let index = p.rules.iter().position(|r| {
                 (!r.targets.is_empty() || !r.settings.is_empty())
                     && condition_matches(&r.when, openai_body)
+                    && r.and
+                        .iter()
+                        .all(|extra| condition_matches(extra, openai_body))
             });
+            let matched = index.map(|i| &p.rules[i]);
             let targets = match matched {
                 Some(r) if !r.targets.is_empty() => r.targets.clone(),
                 _ => p.targets.clone(),
             };
             RoutePlan {
+                rule: index.map(|i| i + 1),
                 preset: Some(p.name.clone()),
                 targets,
                 base_settings: p.settings.clone(),
@@ -305,6 +321,7 @@ pub fn plan(cfg: &AppConfig, model: &str, openai_body: &Value) -> RoutePlan {
             }
         }
         None => RoutePlan {
+            rule: None,
             preset: None,
             targets: vec![requested.to_string()],
             base_settings: RouteRequestSettings::default(),
@@ -397,13 +414,13 @@ pub fn apply_route_settings(
                     }
                 }
                 ReasoningEffort::Minimal | ReasoningEffort::Low => {
-                    apply_anthropic_thinking(obj, 1024);
+                    apply_anthropic_thinking(obj, anthropic::BUDGET_LOW);
                 }
                 ReasoningEffort::Medium => {
-                    apply_anthropic_thinking(obj, 8192);
+                    apply_anthropic_thinking(obj, anthropic::BUDGET_MEDIUM);
                 }
                 ReasoningEffort::High => {
-                    apply_anthropic_thinking(obj, 24_576);
+                    apply_anthropic_thinking(obj, anthropic::BUDGET_HIGH);
                 }
             }
         }
@@ -431,7 +448,7 @@ pub fn apply_route_settings(
                 .get("thinking")
                 .and_then(|v| v.get("budget_tokens"))
                 .and_then(Value::as_u64)
-                .map(|b| b + 2048)
+                .map(|b| b.saturating_add(anthropic::ANSWER_HEADROOM))
                 .unwrap_or(0);
             obj.insert("max_tokens".into(), json!(u64::from(mt).max(min_budget)));
         }
@@ -449,8 +466,11 @@ fn apply_anthropic_thinking(obj: &mut serde_json::Map<String, Value>, budget: u6
         .get("max_tokens")
         .and_then(Value::as_u64)
         .unwrap_or(4096);
-    if current < budget + 2048 {
-        obj.insert("max_tokens".into(), json!(budget + 2048));
+    if current < budget + anthropic::ANSWER_HEADROOM {
+        obj.insert(
+            "max_tokens".into(),
+            json!(budget + anthropic::ANSWER_HEADROOM),
+        );
     }
 }
 
@@ -627,19 +647,20 @@ async fn try_enif(state: &ServerState, call: &InferenceCall, target: &str) -> At
     let mut failed: Vec<String> = Vec::new();
     let conversation = cluster::conversation_key(target, &call.openai_body);
     loop {
-        let upstream = match resolve_upstream(state, target, &failed, conversation).await {
-            Ok(u) => u,
-            Err(resp) => {
-                let status = resp.status();
-                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-                    .await
-                    .unwrap_or_default();
-                return Attempt::Next {
-                    status,
-                    message: error_message(&bytes),
-                };
-            }
-        };
+        let upstream =
+            match resolve_upstream(state, call.endpoint, target, &failed, conversation).await {
+                Ok(u) => u,
+                Err(resp) => {
+                    let status = resp.status();
+                    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                        .await
+                        .unwrap_or_default();
+                    return Attempt::Next {
+                        status,
+                        message: error_message(&bytes),
+                    };
+                }
+            };
         let body = openai_body_for(call, &upstream.model_id);
         let url = format!("{}/v1{}", upstream.base, call.endpoint.openai_suffix());
         let mut req = state.http.post(url).json(&body);
@@ -709,6 +730,9 @@ fn error_kind(status: StatusCode) -> &'static str {
 
 fn cost(price: Option<&ProviderModel>, usage: &UsageInfo) -> Option<f64> {
     let price = price?;
+    if usage.prompt_tokens.is_none() && usage.completion_tokens.is_none() {
+        return None;
+    }
     let input = price.input_price_per_mtok?;
     let output = price.output_price_per_mtok.unwrap_or(input);
     let cached = usage.cached_tokens.unwrap_or(0);
@@ -766,8 +790,14 @@ pub async fn run(state: &ServerState, mut call: InferenceCall) -> Response {
     }
 
     let local_exact = {
-        let models = state.models.read().await;
-        move |id: &str| models.iter().any(|m| m.id == id)
+        let models: std::collections::HashSet<_> = state
+            .models
+            .read()
+            .await
+            .iter()
+            .map(|m| m.id.clone())
+            .collect();
+        move |id: &str| models.contains(id)
     };
     let mut last = (
         StatusCode::NOT_FOUND,
@@ -776,7 +806,12 @@ pub async fn run(state: &ServerState, mut call: InferenceCall) -> Response {
     let mut sent: Option<Box<Sent>> = None;
     for (i, target) in targets.iter().enumerate() {
         let more = i + 1 < targets.len();
-        let attempt = match find_provider(&cfg, target, local_exact(target)) {
+        let destination = find_provider(&cfg, target, local_exact(target));
+        log.provider = destination
+            .as_ref()
+            .map(|(provider, _)| provider.name.clone());
+        log.model = target.clone();
+        let attempt = match destination {
             Some((provider, model)) => try_provider(state, &call, provider, model).await,
             None => try_enif(state, &call, target).await,
         };
@@ -974,13 +1009,16 @@ fn finish_error(
 struct StreamStats {
     ttft_ms: Option<u64>,
     preview: String,
-    chunks: u64,
+    error: Option<String>,
     usage: UsageInfo,
 }
 
 impl StreamStats {
     fn observe(&mut self, event: &SseEvent, started: Instant) {
         let Some(v) = event.parse_json() else { return };
+        if v.get("error").is_some_and(|e| !e.is_null()) || event.event.as_deref() == Some("error") {
+            self.error = Some(error_message(event.data.as_bytes()));
+        }
         self.usage.absorb(&v);
         let delta = v.pointer("/choices/0/delta");
         let text = delta
@@ -998,7 +1036,6 @@ impl StreamStats {
             if self.ttft_ms.is_none() {
                 self.ttft_ms = Some(elapsed_ms(started));
             }
-            self.chunks += 1;
             if self.preview.len() < RESPONSE_PREVIEW_CHARS {
                 self.preview.push_str(text);
             }
@@ -1103,10 +1140,7 @@ fn stream_response(
         }
 
         let duration = elapsed_ms(started);
-        let completion = stats
-            .usage
-            .completion_tokens
-            .or_else(|| (stats.chunks > 0).then_some(stats.chunks));
+        let completion = stats.usage.completion_tokens;
         let gen_ms = duration.saturating_sub(stats.ttft_ms.unwrap_or(0)).max(1);
         log.ttft_ms = stats.ttft_ms;
         log.prompt_tokens = stats.usage.prompt_tokens;
@@ -1122,7 +1156,14 @@ fn stream_response(
         usage.completion_tokens = completion;
         log.cost_usd = cost(price.as_ref(), &usage);
         let preview = truncate_preview(&stats.preview, RESPONSE_PREVIEW_CHARS);
-        log_finish(&state, log, started, status, stream_err, preview);
+        log_finish(
+            &state,
+            log,
+            started,
+            status,
+            stream_err.or(stats.error),
+            preview,
+        );
     });
 
     let mut headers = HeaderMap::new();
@@ -1218,8 +1259,14 @@ pub async fn run_multipart(state: &ServerState, call: MultipartCall) -> Response
     }
 
     let local_exact = {
-        let models = state.models.read().await;
-        move |id: &str| models.iter().any(|m| m.id == id)
+        let models: std::collections::HashSet<_> = state
+            .models
+            .read()
+            .await
+            .iter()
+            .map(|m| m.id.clone())
+            .collect();
+        move |id: &str| models.contains(id)
     };
     let mut last = (
         StatusCode::NOT_FOUND,
@@ -1229,7 +1276,12 @@ pub async fn run_multipart(state: &ServerState, call: MultipartCall) -> Response
 
     for (i, target) in targets.iter().enumerate() {
         let more = i + 1 < targets.len();
-        let attempt = match find_provider(&cfg, target, local_exact(target)) {
+        let destination = find_provider(&cfg, target, local_exact(target));
+        log.provider = destination
+            .as_ref()
+            .map(|(provider, _)| provider.name.clone());
+        log.model = target.clone();
+        let attempt = match destination {
             Some((provider, model)) => {
                 if provider.kind != ProviderKind::OpenAi {
                     Attempt::Next {
@@ -1355,7 +1407,7 @@ pub async fn run_multipart(state: &ServerState, call: MultipartCall) -> Response
 async fn try_enif_multipart(state: &ServerState, call: &MultipartCall, target: &str) -> Attempt {
     let mut failed: Vec<String> = Vec::new();
     loop {
-        let upstream = match resolve_upstream(state, target, &failed, None).await {
+        let upstream = match resolve_upstream(state, call.endpoint, target, &failed, None).await {
             Ok(u) => u,
             Err(resp) => {
                 let status = resp.status();
@@ -1426,6 +1478,16 @@ mod tests {
     use enif_core::{RoutePreset, RouteRule};
 
     #[test]
+    fn disabled_effort_does_not_match_any_reasoning() {
+        for value in ["none", "NONE", " off "] {
+            assert!(!condition_matches(
+                &RouteCondition::Reasoning { effort: None },
+                &json!({"reasoning_effort":value})
+            ));
+        }
+    }
+
+    #[test]
     fn glob_matches_wildcards_case_insensitively() {
         assert!(glob_match("claude-*-haiku-*", "Claude-3-5-Haiku-20241022"));
         assert!(glob_match("*sonnet*", "claude-sonnet-4-5"));
@@ -1443,11 +1505,13 @@ mod tests {
             targets: vec!["local/qwen".into(), "openrouter/x".into()],
             rules: vec![
                 RouteRule {
+                    and: vec![],
                     when: RouteCondition::Images,
                     targets: vec!["vision".into()],
                     settings: RouteRequestSettings::default(),
                 },
                 RouteRule {
+                    and: vec![],
                     when: RouteCondition::LongContext { min_tokens: 100 },
                     targets: vec!["big".into()],
                     settings: RouteRequestSettings::default(),
@@ -1470,6 +1534,13 @@ mod tests {
             plan(&cfg, "coder", &image).targets,
             vec!["vision".to_string()]
         );
+        cfg.presets[0].rules[0].and.push(RouteCondition::Tools);
+        assert_eq!(plan(&cfg, "coder", &image).rule, None);
+        let mut both = image;
+        both["tools"] = json!([{"type":"function"}]);
+        let matched = plan(&cfg, "coder", &both);
+        assert_eq!(matched.rule, Some(1));
+        assert_eq!(matched.targets, vec!["vision"]);
         let other = plan(&cfg, "other", &plain);
         assert_eq!(other.preset, None);
         assert_eq!(other.targets, vec!["other".to_string()]);
@@ -1491,6 +1562,7 @@ mod tests {
             targets: vec!["default-model".into()],
             rules: vec![
                 RouteRule {
+                    and: vec![],
                     when: RouteCondition::Reasoning {
                         effort: Some(ReasoningEffort::High),
                     },
@@ -1498,6 +1570,7 @@ mod tests {
                     settings: RouteRequestSettings::default(),
                 },
                 RouteRule {
+                    and: vec![],
                     when: RouteCondition::Reasoning {
                         effort: Some(ReasoningEffort::Low),
                     },
@@ -1505,6 +1578,7 @@ mod tests {
                     settings: RouteRequestSettings::default(),
                 },
                 RouteRule {
+                    and: vec![],
                     when: RouteCondition::Reasoning {
                         effort: Some(ReasoningEffort::None),
                     },
@@ -1551,6 +1625,7 @@ mod tests {
                 max_tokens: Some(4096),
             },
             rules: vec![RouteRule {
+                and: vec![],
                 when: RouteCondition::Tools,
                 // Empty targets inherits preset targets while overriding request settings.
                 targets: vec![],
@@ -1619,9 +1694,9 @@ mod tests {
         };
         apply_route_settings(&mut anth, &force_high, None);
         assert_eq!(anth.client_body["thinking"]["type"], "enabled");
-        assert_eq!(anth.client_body["thinking"]["budget_tokens"], 24_576);
+        assert_eq!(anth.client_body["thinking"]["budget_tokens"], 16_384);
         assert!(anth.client_body.get("temperature").is_none());
-        assert!(anth.client_body["max_tokens"].as_u64().unwrap() >= 24_576 + 2048);
+        assert!(anth.client_body["max_tokens"].as_u64().unwrap() >= 16_384 + 1024);
     }
 
     #[test]

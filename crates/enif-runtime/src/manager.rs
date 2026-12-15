@@ -62,6 +62,8 @@ pub enum RuntimeError {
         "No llama-server binary found. Install a runtime backend in Hardware & Runtime or run `enif runtime install`."
     )]
     RuntimeNotInstalled,
+    #[error("Selected CUDA device is unavailable, incompatible or restricted by the host")]
+    InvalidDevice,
     #[error("Failed to allocate loopback port: {0}")]
     PortAllocation(std::io::Error),
     #[error("Failed to spawn runtime server: {0}")]
@@ -321,6 +323,19 @@ impl RuntimeManager {
             ModelEngine::LlamaCpp => RuntimeError::RuntimeNotInstalled,
             _ => RuntimeError::EngineNotInstalled(engine.binary_name(), engine.short_name()),
         })?;
+        let mut visible = hw.clone();
+        if let Some(uuid) = &preset.cuda_device {
+            visible
+                .gpus
+                .retain(|g| g.details.cuda_uuid.as_ref() == Some(uuid));
+            if visible.gpus.len() != 1
+                || runtime.backend != BackendPreference::Cuda
+                || std::env::var_os("CUDA_VISIBLE_DEVICES").is_some()
+            {
+                return Err(RuntimeError::InvalidDevice);
+            }
+        }
+        let hw = &visible;
         let gpu_free: Vec<u64> = hw
             .gpus
             .iter()
@@ -378,6 +393,9 @@ impl RuntimeManager {
         }
 
         let mut cmd = Command::new(&runtime.path);
+        if let Some(uuid) = &preset.cuda_device {
+            cmd.env("CUDA_VISIBLE_DEVICES", uuid);
+        }
         cmd.args(&spec.args)
             .env("NO_COLOR", "1")
             .stdin(Stdio::null())
@@ -552,6 +570,9 @@ pub fn estimate_slot_vram_bytes(
     available_vram_bytes: u64,
     available_ram_bytes: u64,
 ) -> u64 {
+    if backend == BackendPreference::Cpu {
+        return 0;
+    }
     let spec = LlamaServerBackend::new(backend).build_launch_spec(
         model,
         preset,
@@ -586,54 +607,21 @@ fn slot_vram_plan(
     available_vram_bytes: u64,
     available_ram_bytes: u64,
 ) -> (u64, VramBreakdown) {
-    match model.engine {
-        ModelEngine::WhisperCpp => {
-            if preset.gpu_layers == Some(0) {
-                return (
-                    0,
-                    VramBreakdown {
-                        weights_bytes: 0,
-                        kv_cache_bytes: 0,
-                        compute_bytes: 0,
-                    },
-                );
-            }
-            let weights = model.total_bytes;
-            let compute = (model.total_bytes * 35 / 100).max(256 * 1024 * 1024);
-            let total = weights.saturating_add(compute);
-            return (
-                total,
-                VramBreakdown {
-                    weights_bytes: weights,
-                    kv_cache_bytes: 0,
-                    compute_bytes: compute,
-                },
-            );
-        }
-        ModelEngine::StableDiffusionCpp => {
-            let companion = model.sd_components.as_ref().map_or(0, |c| c.total_bytes);
-            let companion_vram = if preset.sd_offload_to_cpu {
-                companion / 3
-            } else {
-                companion
-            };
-            let weights = model.total_bytes.saturating_add(companion_vram);
-            let compute = if preset.sd_vae_tiling {
-                1024 * 1024 * 1024
-            } else {
-                1536 * 1024 * 1024
-            };
-            let total = weights.saturating_add(compute);
-            return (
-                total,
-                VramBreakdown {
-                    weights_bytes: weights,
-                    kv_cache_bytes: 0,
-                    compute_bytes: compute,
-                },
-            );
-        }
-        ModelEngine::LlamaCpp => {}
+    if model.engine != ModelEngine::LlamaCpp {
+        let plan = enif_core::estimate_model_vram(
+            model,
+            preset,
+            available_vram_bytes,
+            available_ram_bytes,
+        );
+        return (
+            plan.total_required_bytes,
+            VramBreakdown {
+                weights_bytes: plan.weights_bytes,
+                kv_cache_bytes: 0,
+                compute_bytes: plan.compute_overhead_bytes,
+            },
+        );
     }
     let estimate = estimate_vram_fit(
         model.total_bytes,
@@ -642,7 +630,7 @@ fn slot_vram_plan(
         available_vram_bytes,
         available_ram_bytes,
     );
-    let total = spec
+    let mut total = spec
         .moe_plan
         .as_ref()
         .filter(|p| p.action.is_offloading())
@@ -652,6 +640,15 @@ fn slot_vram_plan(
     let fixed = estimate
         .kv_cache_bytes
         .saturating_add(estimate.compute_overhead_bytes);
+    if let (Some(n), Some(layers)) = (preset.gpu_layers, model.block_count())
+        && n < layers
+    {
+        total = if n == 0 {
+            0
+        } else {
+            fixed.saturating_add(total.saturating_sub(fixed) * u64::from(n) / u64::from(layers))
+        };
+    }
     let breakdown = VramBreakdown {
         weights_bytes: total.saturating_sub(fixed),
         kv_cache_bytes: estimate.kv_cache_bytes.min(total),

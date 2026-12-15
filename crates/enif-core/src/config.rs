@@ -234,6 +234,9 @@ pub const AUTO_PARALLEL_SLOTS: u32 = 4;
 pub struct LoadPreset {
     /// `None` = auto/offload all layers (`-ngl 999`). `Some(0)` = CPU only.
     pub gpu_layers: Option<u32>,
+    /// Optional CUDA device UUID. None lets the scheduler choose.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cuda_device: Option<String>,
     /// Context length (`-c`).
     pub context_length: u32,
     /// Enable Flash Attention (`-fa on`).
@@ -343,6 +346,7 @@ impl Default for LoadPreset {
     fn default() -> Self {
         Self {
             gpu_layers: None,
+            cuda_device: None,
             context_length: 8192,
             flash_attention: true,
             kv_cache_k: KvCacheQuant::F16,
@@ -455,6 +459,7 @@ pub struct ServerConfig {
     /// Only load a model next to others when its estimated VRAM fits the GPU budget;
     /// otherwise queue the request and swap models once in-flight requests drain.
     pub vram_aware_scheduling: bool,
+    pub reserve_mib_per_gpu: u32,
     /// How long a request may wait in the model-swap queue before failing with 503.
     pub queue_timeout_secs: u64,
     /// Maximum number of requests waiting for a model swap; further requests get 429.
@@ -473,6 +478,7 @@ impl Default for ServerConfig {
             max_loaded_models: 4,
             auto_start_server: true,
             vram_aware_scheduling: true,
+            reserve_mib_per_gpu: 0,
             queue_timeout_secs: 300,
             max_queue_length: 128,
         }
@@ -925,6 +931,8 @@ pub enum RouteCondition {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RouteRule {
     pub when: RouteCondition,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub and: Vec<RouteCondition>,
     /// Ordered fallback list of model ids for matching requests (empty inherits preset targets).
     #[serde(default)]
     pub targets: Vec<String>,

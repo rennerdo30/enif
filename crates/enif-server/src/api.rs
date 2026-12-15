@@ -88,6 +88,8 @@ pub fn routes(controller: Controller) -> Router {
             "/api/providers/{name}",
             patch(update_provider).delete(remove_provider),
         )
+        .route("/api/scheduler/history", get(scheduler_history))
+        .route("/api/routing/simulate", post(simulate_route))
         .route("/api/routing/presets", get(list_presets).put(save_presets))
         .route("/api/variants", post(add_variant))
         .route("/api/variants/{*id}", delete(remove_variant))
@@ -1692,6 +1694,45 @@ async fn discover_provider_models(
 // ---------------------------------------------------------------------------
 // Routing presets
 // ---------------------------------------------------------------------------
+
+async fn scheduler_history(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+) -> ApiResult<Json<Value>> {
+    p.require(Role::Viewer)?;
+    Ok(Json(json!(c.state().scheduler.history())))
+}
+
+async fn simulate_route(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    use crate::forward::{self, Endpoint, InferenceCall};
+    p.require(Role::Viewer)?;
+    let mut call = InferenceCall::openai("/v1/chat/completions", Endpoint::Chat, body, None);
+    let route = forward::plan(&c.config().await, &call.model, &call.openai_body);
+    forward::apply_route_settings(
+        &mut call,
+        &route.base_settings,
+        route.rule_settings.as_ref(),
+    );
+    let mut settings = json!({});
+    for key in [
+        "reasoning_effort",
+        "temperature",
+        "top_p",
+        "max_tokens",
+        "max_completion_tokens",
+    ] {
+        if let Some(value) = call.openai_body.get(key) {
+            settings[key] = value.clone();
+        }
+    }
+    Ok(Json(
+        json!({"preset":route.preset,"rule":route.rule,"targets":route.targets,"settings":settings}),
+    ))
+}
 
 async fn list_presets(
     State(c): State<Controller>,

@@ -112,6 +112,16 @@ impl LocalModel {
         self.metadata.as_ref().and_then(|m| m.parameter_count)
     }
 
+    pub fn task(&self, preset: &crate::LoadPreset) -> &'static str {
+        match self.engine {
+            ModelEngine::WhisperCpp => "audio",
+            ModelEngine::StableDiffusionCpp => "images",
+            _ if self.is_rerank() || preset.reranking => "rerank",
+            _ if self.is_embedding() || preset.embeddings => "embeddings",
+            _ => "chat",
+        }
+    }
+
     pub fn is_embedding(&self) -> bool {
         self.metadata.as_ref().is_some_and(|m| m.is_embedding_model)
     }

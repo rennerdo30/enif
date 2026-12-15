@@ -1097,37 +1097,55 @@ pub fn build_client_snippet(app: &EnifApp) -> String {
     let endpoint = app.active_endpoint_v1();
     let model = app
         .slots
-        .first()
-        .map(|s| s.model_id.as_str())
-        .or_else(|| app.local_models.first().map(|m| m.id.as_str()))
-        .unwrap_or("local-model");
-    let key = app
-        .config
-        .server
-        .api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|k| !k.is_empty());
+        .iter()
+        .filter_map(|s| {
+            app.local_models
+                .iter()
+                .find(|m| m.id == s.model_id && m.task(&s.preset) == "chat")
+        })
+        .chain(
+            app.local_models
+                .iter()
+                .filter(|m| m.task(&app.config.preset_for(&m.id)) == "chat"),
+        )
+        .map(|m| m.id.as_str())
+        .next()
+        .unwrap_or("CHAT_MODEL_ID");
+    let keyed = app.config.auth.require_api_key
+        || app
+            .config
+            .server
+            .api_key
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
 
     match app.snippet_lang {
         SnippetLang::Curl => {
-            let auth = key
-                .map(|k| format!("  -H \"Authorization: Bearer {k}\" \\\n"))
-                .unwrap_or_default();
+            let auth = if keyed {
+                "  -H \"Authorization: Bearer $ENIF_API_KEY\" \\\n"
+            } else {
+                ""
+            };
             format!(
                 "curl {endpoint}/chat/completions \\\n  -H \"Content-Type: application/json\" \\\n{auth}  -d '{{\n  \"model\": \"{model}\",\n  \"messages\": [\n    {{\"role\": \"user\", \"content\": \"Hello\"}}\n  ]\n}}'"
             )
         }
         SnippetLang::Python => {
-            let api_key = key.unwrap_or("enif-local");
+            let api_key = if keyed {
+                "os.environ[\"ENIF_API_KEY\"]"
+            } else {
+                "\"enif-local\""
+            };
             format!(
-                "from openai import OpenAI\n\nclient = OpenAI(\n    base_url=\"{endpoint}\",\n    api_key=\"{api_key}\",\n)\nresp = client.chat.completions.create(\n    model=\"{model}\",\n    messages=[{{\"role\": \"user\", \"content\": \"Hello\"}}],\n)\nprint(resp.choices[0].message.content)"
+                "import os\nfrom openai import OpenAI\n\nclient = OpenAI(\n    base_url=\"{endpoint}\",\n    api_key={api_key},\n)\nresp = client.chat.completions.create(\n    model=\"{model}\",\n    messages=[{{\"role\": \"user\", \"content\": \"Hello\"}}],\n)\nprint(resp.choices[0].message.content)"
             )
         }
         SnippetLang::JavaScript => {
-            let auth_hdr = key
-                .map(|k| format!("\n    \"Authorization\": \"Bearer {k}\","))
-                .unwrap_or_default();
+            let auth_hdr = if keyed {
+                "\n    \"Authorization\": \"Bearer \" + process.env.ENIF_API_KEY,"
+            } else {
+                ""
+            };
             format!(
                 "const res = await fetch(\n  \"{endpoint}/chat/completions\",\n  {{\n    method: \"POST\",\n    headers: {{\n      \"Content-Type\": \"application/json\",{auth_hdr}\n    }},\n    body: JSON.stringify({{\n      model: \"{model}\",\n      messages: [{{ role: \"user\", content: \"Hello\" }}],\n    }}),\n  }},\n);\nconst data = await res.json();"
             )
@@ -1326,6 +1344,7 @@ fn draw_inspector(app: &mut EnifApp, ui: &mut Ui) {
                     let is_sel = selected.as_ref().is_some_and(|s| s.id == entry.id);
                     let (r, resp) =
                         ui.allocate_exact_size(vec2(table.width(), metrics::ROW_H), Sense::click());
+                    let resp = resp.on_hover_text(format!("{}  ·  {}", entry.path, entry.model));
                     if resp.clicked() {
                         clicked = Some(entry.id);
                     }
@@ -1395,7 +1414,9 @@ fn draw_row(app: &EnifApp, ui: &Ui, r: Rect, xs: &[(f32, f32)], e: &RequestLogEn
         font.clone(),
         pal.text_3,
     );
-    let status_col = if e.status < 300 {
+    let status_col = if e.error.is_some() {
+        pal.red
+    } else if e.status < 300 {
         pal.green
     } else if e.status < 500 {
         pal.amber
@@ -1414,7 +1435,7 @@ fn draw_row(app: &EnifApp, ui: &Ui, r: Rect, xs: &[(f32, f32)], e: &RequestLogEn
         painter,
         left(2),
         Align2::LEFT_CENTER,
-        &e.path,
+        e.path.strip_prefix("/v1/").unwrap_or(&e.path),
         font.clone(),
         pal.text,
         xs[2].1 - CELL_PAD * 2.0,

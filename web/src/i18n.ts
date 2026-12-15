@@ -5,6 +5,15 @@ type Plural = { one: string; other: string }
 type Message = string | Plural
 
 const en = {
+  'routing.preview': 'Test saved routes',
+  'routing.previewHelp': 'Enter a sample chat request. No model will run.',
+  'routing.simulate': 'Simulate',
+  'routing.and': 'Add condition (AND)',
+  'routing.andLabel': 'and',
+  'preset.device': 'CUDA device',
+  'preset.autoDevice': 'Automatic placement',
+  'settings.reserve': 'Minimum reserve per GPU (MiB)',
+  'settings.reserveHint': 'Automatic scheduling keeps at least 5% free. Leave at zero unless other applications need more room.',
   'common.actions': 'Actions',
   'common.cancel': 'Cancel',
   'common.close': 'Close',
@@ -334,6 +343,11 @@ const en = {
   'server.noSlotsManual': 'Load a model below or from the Models page.',
   'server.vramBarLabel': 'GPU memory used by loaded models',
   'server.budgetMarker': 'Scheduler VRAM budget',
+  'server.schedulerHistory': 'Scheduling history',
+  'server.noEvents': 'No scheduling events since startup.',
+  'preset.ready': 'Always ready',
+  'preset.readyToggle': 'Start and pin this model',
+  'preset.readyHint': 'Sets both residency options. Other models can use the remaining memory on demand.',
   'server.throughput': 'Throughput',
   'server.throughputSub': 'generation speed per request',
   'server.throughputLabel': 'Generation speed of recent requests',

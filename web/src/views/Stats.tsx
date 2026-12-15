@@ -103,7 +103,7 @@ function Report({ report }: { report: StatsReport }) {
   return (
     <>
       <Card>
-        <div className="grid grid-cols-2 gap-x-8 gap-y-4 sm:grid-cols-3 lg:grid-cols-6">
+        <div className="grid grid-cols-2 gap-x-8 gap-y-4 sm:grid-cols-3 xl:grid-cols-6">
           <Stat
             label={t('stats.requests')}
             value={formatCompact(tt.requests)}
@@ -231,6 +231,16 @@ function gpuMetricFormatter(metric: GpuMetric): (v: number) => string {
   }
 }
 
+function recentSummary(g: GpuStats) {
+  const points = (g.recent ?? []).filter(p => p.samples)
+  function mean(key: 'avg_utilization_percent' | 'avg_vram_used_bytes' | 'avg_temperature_c' | 'avg_power_watts') {
+    const valid = points.filter(p => p[key] != null)
+    return valid.length ? valid.reduce((s,p) => s + (p[key] ?? 0) * p.samples, 0) / valid.reduce((s,p) => s+p.samples,0) : null
+  }
+  return {...g, avg_utilization_percent: mean('avg_utilization_percent'), peak_utilization_percent: Math.max(0,...points.map(p => p.peak_utilization_percent ?? 0)),
+    avg_vram_used_bytes: mean('avg_vram_used_bytes') ?? 0, avg_temperature_c: mean('avg_temperature_c'), avg_power_watts: mean('avg_power_watts')}
+}
+
 function GpuHistoryCard({ report, gpus }: { report: StatsReport; gpus: GpuStats[] }) {
   const hasLoad = gpus.some(
     (g) =>
@@ -331,7 +341,8 @@ function GpuHistoryCard({ report, gpus }: { report: StatsReport; gpus: GpuStats[
               : 'sm:grid-cols-2 lg:grid-cols-3'
         }`}
       >
-        {gpus.map((g) => {
+        {gpus.map((gpu) => {
+          const g = useRecent ? recentSummary(gpu) : gpu
           const color = GPU_COLORS[g.index % GPU_COLORS.length]
           const isFocused = focusedGpu === g.index
           const isDimmed = focusedGpu != null && !isFocused

@@ -452,7 +452,7 @@ async fn run_playground_stream(
     let mut stream = resp.bytes_stream();
     let mut line_buf = String::new();
     let mut ttft_ms: Option<u64> = None;
-    let mut token_chunks = 0u64;
+    let mut tokens = None;
 
     while let Some(item) = stream.next().await {
         match item {
@@ -465,16 +465,33 @@ async fn run_playground_stream(
                         if let Some(data) = line.strip_prefix("data: ")
                             && data != "[DONE]"
                             && let Ok(val) = serde_json::from_str::<serde_json::Value>(data)
-                            && let Some(delta) = val
+                        {
+                            if let Some(error) =
+                                val.pointer("/error/message").and_then(|v| v.as_str())
+                            {
+                                let _ = event_tx.send(BackendEvent::PlaygroundFinished {
+                                    ttft_ms,
+                                    tokens_per_sec: None,
+                                    error: Some(error.into()),
+                                });
+                                return;
+                            }
+                            tokens = val
+                                .pointer("/usage/completion_tokens")
+                                .or_else(|| val.pointer("/timings/predicted_n"))
+                                .and_then(|v| v.as_u64())
+                                .or(tokens);
+                            if let Some(delta) = val
                                 .pointer("/choices/0/delta/content")
                                 .and_then(serde_json::Value::as_str)
-                            && !delta.is_empty()
-                        {
-                            if ttft_ms.is_none() {
-                                ttft_ms = Some(started.elapsed().as_millis() as u64);
+                                && !delta.is_empty()
+                            {
+                                if ttft_ms.is_none() {
+                                    ttft_ms = Some(started.elapsed().as_millis() as u64);
+                                }
+                                let _ =
+                                    event_tx.send(BackendEvent::PlaygroundDelta(delta.to_string()));
                             }
-                            token_chunks += 1;
-                            let _ = event_tx.send(BackendEvent::PlaygroundDelta(delta.to_string()));
                         }
                     }
                 }
@@ -492,7 +509,7 @@ async fn run_playground_stream(
 
     let total_ms = started.elapsed().as_millis() as u64;
     let gen_ms = total_ms.saturating_sub(ttft_ms.unwrap_or(0)).max(1);
-    let tps = (token_chunks > 0).then(|| (token_chunks as f64) / (gen_ms as f64 / 1000.0));
+    let tps = tokens.map(|n| (n as f64) / (gen_ms as f64 / 1000.0));
 
     let _ = event_tx.send(BackendEvent::PlaygroundFinished {
         ttft_ms,

@@ -43,7 +43,7 @@ export function PlaygroundView() {
     abort.current = controller
     const started = performance.now()
     let firstToken: number | null = null
-    let chunks = 0
+    let tokens: number | undefined
     try {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' }
       const csrf = getCsrfToken()
@@ -86,10 +86,12 @@ export function PlaygroundView() {
           const data = line.slice(5).trim()
           if (data === '[DONE]') continue
           try {
-            const delta = (JSON.parse(data) as { choices?: { delta?: { content?: string } }[] }).choices?.[0]?.delta?.content
+            const frame = JSON.parse(data)
+            if (frame.error) throw new Error(frame.error.message ?? String(frame.error))
+            tokens = frame.usage?.completion_tokens ?? frame.timings?.predicted_n ?? tokens
+            const delta = frame.choices?.[0]?.delta?.content
             if (delta) {
               firstToken ??= performance.now()
-              chunks += 1
               setMessages((m) => {
                 const copy = [...m]
                 const last = copy[copy.length - 1]
@@ -97,15 +99,15 @@ export function PlaygroundView() {
                 return copy
               })
             }
-          } catch {
-            /* keep-alive or partial frame */
+          } catch (err) {
+            if (!(err instanceof SyntaxError)) throw err
           }
         }
       }
       const end = performance.now()
       setStats({
         ttft: firstToken != null ? firstToken - started : null,
-        tps: firstToken != null && chunks > 0 ? chunks / Math.max(0.001, (end - firstToken) / 1000) : null,
+        tps: firstToken != null && tokens ? tokens / Math.max(0.001, (end - firstToken) / 1000) : null,
       })
     } catch (err) {
       if (!(err instanceof DOMException && err.name === 'AbortError')) setError(err instanceof Error ? err.message : String(err))

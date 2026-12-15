@@ -67,7 +67,7 @@ export function PresetsView() {
 function Row({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
   return (
     <div className="flex min-h-[2.125rem] flex-wrap items-center gap-x-4 gap-y-1.5 py-1">
-      <div className="w-44 shrink-0">
+      <div className="w-full shrink-0 sm:w-44">
         <div className="text-[0.8125rem] text-text">{label}</div>
         {hint && <div className="text-[0.6875rem] text-text-3">{hint}</div>}
       </div>
@@ -132,7 +132,7 @@ function PresetStudio() {
         <>
           <span className="text-xs whitespace-nowrap text-text-3">{t('preset.appliesTo')}</span>
           <Select
-            className="w-72"
+            className="w-full max-w-72"
             ariaLabel={t('preset.appliesTo')}
             value={target}
             onChange={setTarget}
@@ -157,6 +157,13 @@ function PresetStudio() {
     >
       {target !== DEFAULT_TARGET && !hasOwn && <p className="mb-3 text-xs text-text-3">{t('preset.inherits')}</p>}
       <fieldset disabled={!canOperate} className="grid grid-cols-1 gap-x-10 xl:grid-cols-2">
+        {model && <div className="col-span-full"><Row label={t('preset.ready')} hint={t('preset.readyHint')}>
+          <Toggle checked={!!(preset.keep_loaded && preset.load_on_startup)} onChange={v=>setPreset(p=>({...p,keep_loaded:v,load_on_startup:v}))} label={t('preset.readyToggle')}/>
+        </Row></div>}
+        {snapshot.hardware.gpus.some(g => g.details?.cuda_uuid) && <div className="col-span-full">
+          <Row label={t('preset.device')}><Select ariaLabel={t('preset.device')} value={preset.cuda_device ?? ''} onChange={v => set('cuda_device',v || null)}
+            options={[{value:'',label:t('preset.autoDevice')},...snapshot.hardware.gpus.flatMap(g => g.details?.cuda_uuid ? [{value:g.details.cuda_uuid,label:g.index+' · '+g.name}]:[])]} /></Row>
+        </div>}
         {engine === 'whisper_cpp' ? (
           <>
             <div>

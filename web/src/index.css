@@ -122,6 +122,22 @@ html {
   font-size: calc(var(--ui-scale) * clamp(16px, 12.5px + 0.3vw, 19px));
 }
 
+@media (max-width: 70rem) {
+  .model-library, .model-library tbody { display: block; }
+  .model-library thead { display: none; }
+  .model-library tr { display:flex; flex-wrap:wrap; align-items:center; padding: .75rem; gap:.5rem; }
+  .model-library td { padding:0; min-width:0; max-width:100%; }
+  .model-library td:first-child { width:100%; }
+  .model-library td:first-child > div { flex-wrap:wrap; }
+  .model-library td:last-child { margin-left:auto; }
+}
+@media (max-width: 48rem) {
+  main :where(fieldset, section, input, select, textarea, pre) { min-width:0; max-width:100%; }
+  main section > header, main section > div { padding-inline:.75rem; }
+  main [role="radiogroup"] { flex-wrap:wrap; }
+  main [role="radio"] { height:2rem; }
+}
+
 body {
   margin: 0;
   background: var(--canvas);

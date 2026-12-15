@@ -802,6 +802,30 @@ async fn handle_responses_shim(
         _ => {}
     }
     let mut chat_body = json!({ "model": model, "messages": messages, "stream": false });
+    if let Some(effort) = payload
+        .pointer("/reasoning/effort")
+        .or_else(|| payload.get("reasoning_effort"))
+    {
+        chat_body["reasoning_effort"] = effort.clone();
+    }
+    if let Some(tools) = payload["tools"].as_array() {
+        chat_body["tools"] = Value::Array(
+            tools
+                .iter()
+                .map(|tool| {
+                    if tool["type"] == "function" && tool.get("function").is_none() {
+                        let mut function = tool.clone();
+                        if let Some(obj) = function.as_object_mut() {
+                            obj.remove("type");
+                        }
+                        json!({"type":"function","function":function})
+                    } else {
+                        tool.clone()
+                    }
+                })
+                .collect(),
+        );
+    }
     if let Some(t) = payload.get("temperature") {
         chat_body["temperature"] = t.clone();
     }
@@ -865,6 +889,7 @@ pub(crate) struct Upstream {
 /// so its prompt cache is reused.
 pub(crate) async fn resolve_upstream(
     state: &ServerState,
+    endpoint: Endpoint,
     requested_model: &str,
     exclude: &[String],
     conversation: Option<u64>,
@@ -911,7 +936,7 @@ pub(crate) async fn resolve_upstream(
             None => {}
         }
     }
-    let (lease, queue_ms) = resolve_or_jit_load(state, requested_model).await?;
+    let (lease, queue_ms) = resolve_or_jit_load(state, requested_model, endpoint.task()).await?;
     state.runtime.touch_slot(lease.model_id()).await;
     Ok(Upstream {
         base: lease.upstream_base_url().to_string(),
@@ -967,25 +992,35 @@ async fn local_candidate(state: &ServerState, cfg: &AppConfig, model: &str) -> O
 async fn resolve_or_jit_load(
     state: &ServerState,
     requested_model: &str,
+    task: &str,
 ) -> Result<(Lease, Option<u64>), Response> {
     let trimmed = requested_model.trim();
 
     if trimmed.is_empty() || trimmed == "default" {
         return state
             .scheduler
-            .any_ready_model()
-            .and_then(|id| state.scheduler.try_acquire_loaded(&id))
+            .acquire_default(task)
             .map(|lease| (lease, None))
             .ok_or_else(|| {
                 openai_error(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    "No models are currently loaded in Enif. Load a model first.",
+                    &format!("No ready model for {task}. Load a compatible model first."),
                     "model_not_loaded",
                 )
             });
     }
 
+    let incompatible = || {
+        openai_error(
+            StatusCode::BAD_REQUEST,
+            &format!("Model '{trimmed}' does not serve {task}."),
+            "incompatible_model",
+        )
+    };
     if let Some(lease) = state.scheduler.try_acquire_loaded(trimmed) {
+        if lease.task() != task {
+            return Err(incompatible());
+        }
         return Ok((lease, None));
     }
     let slots = state.runtime.list_slots().await;
@@ -993,6 +1028,9 @@ async fn resolve_or_jit_load(
         s.model_id.eq_ignore_ascii_case(trimmed) || s.display_name.eq_ignore_ascii_case(trimmed)
     }) && let Some(lease) = state.scheduler.try_acquire_loaded(&slot.model_id)
     {
+        if lease.task() != task {
+            return Err(incompatible());
+        }
         return Ok((lease, None));
     }
 
@@ -1022,6 +1060,9 @@ async fn resolve_or_jit_load(
     }
     let hw = state.hardware.read().await.clone();
     let preset = cfg.preset_for(&model.id);
+    if model.task(&preset) != task {
+        return Err(incompatible());
+    }
     let started = Instant::now();
     match state.scheduler.acquire(&model, preset, &cfg, &hw).await {
         Ok(lease) => Ok((lease, Some(elapsed_ms(started)))),

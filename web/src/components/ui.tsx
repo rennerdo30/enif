@@ -24,12 +24,12 @@ export function Card({
   return (
     <section className={cx('flex min-w-0 flex-col rounded-[0.625rem] border border-line bg-surface', className)}>
       {(title || actions) && (
-        <header className="flex min-h-12 items-center gap-3 border-b border-line-soft px-[1.125rem] py-2.5">
-          <div className="flex min-w-0 flex-1 items-baseline gap-2">
-            {title && <h2 className="truncate text-[0.9375rem] font-semibold text-text">{title}</h2>}
-            {subtitle && <span className="truncate text-xs text-text-3">{subtitle}</span>}
+        <header className="flex min-h-12 flex-wrap items-center gap-3 border-b border-line-soft px-[1.125rem] py-2.5">
+          <div className="flex min-w-0 flex-auto flex-wrap items-baseline gap-2">
+            {title && <h2 className="break-words text-[0.9375rem] font-semibold text-text">{title}</h2>}
+            {subtitle && <span className="text-xs text-text-3">{subtitle}</span>}
           </div>
-          {actions && <div className="flex shrink-0 items-center gap-2">{actions}</div>}
+          {actions && <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">{actions}</div>}
         </header>
       )}
       <div className={cx('min-w-0 flex-1 p-[1.125rem]', bodyClassName)}>{children}</div>
@@ -181,7 +181,7 @@ export function Segmented<T extends string | number>({
   ariaLabel?: string
 }) {
   return (
-    <div role="radiogroup" aria-label={ariaLabel} className="inline-flex shrink-0 rounded-md border border-line bg-input p-0.5">
+    <div role="radiogroup" aria-label={ariaLabel} className="inline-flex max-w-full flex-wrap rounded-md border border-line bg-input p-0.5">
       {options.map((o) => (
         <button
           key={String(o.value)}

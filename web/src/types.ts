@@ -25,6 +25,7 @@ export interface GpuInfo {
 
 /** Driver readings and hardware facts; every field may be missing. */
 export interface GpuDetails {
+  cuda_uuid?: string | null
   utilization_percent?: number | null
   temperature_c?: number | null
   power_draw_watts?: number | null
@@ -149,6 +150,7 @@ export interface LocalModel {
 }
 
 export interface LoadPreset {
+  cuda_device?: string | null
   gpu_layers: number | null
   context_length: number
   flash_attention: boolean
@@ -465,6 +467,7 @@ export interface AppConfig {
     max_loaded_models: number
     auto_start_server: boolean
     vram_aware_scheduling: boolean
+    reserve_mib_per_gpu?: number
     queue_timeout_secs: number
     max_queue_length: number
   }
@@ -558,6 +561,7 @@ export type RouteCondition =
 
 export interface RouteRule {
   when: RouteCondition
+  and?: RouteCondition[]
   targets: string[]
   settings?: RouteRequestSettings
 }

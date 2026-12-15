@@ -101,7 +101,7 @@ export function RoutingView() {
 
   return (
     <div className="mx-auto flex max-w-[75rem] flex-col gap-[0.875rem]">
-      <div className="flex items-start gap-3">
+      <div className="flex flex-wrap items-start gap-3">
         <div className="mr-auto">
           <h1 className="text-2xl font-semibold">{t('routing.title')}</h1>
           <p className="text-[0.8125rem] text-text-3">{t('routing.subtitle')}</p>
@@ -117,6 +117,7 @@ export function RoutingView() {
           </>
         )}
       </div>
+      <RoutePreview />
       {error && <ErrorNote>{error}</ErrorNote>}
       {saved.isError && <ErrorNote>{errorMessage(saved.error)}</ErrorNote>}
 
@@ -147,6 +148,24 @@ export function RoutingView() {
   )
 }
 
+function RoutePreview() {
+  const [body, setBody] = useState('{"model":"coder","reasoning_effort":"high","messages":[]}')
+  const [result, setResult] = useState('')
+  const test = async () => {
+    try {
+      const prediction = await api.post('/api/routing/simulate', JSON.parse(body))
+      setResult(JSON.stringify(prediction, null, 2))
+    } catch (err) { setResult(errorMessage(err)) }
+  }
+  return <details className="rounded-lg border border-line bg-surface p-3">
+    <summary className="cursor-pointer font-medium">{t('routing.preview')}</summary>
+    <p className="my-2 text-xs text-text-2">{t('routing.previewHelp')}</p>
+    <textarea className="w-full rounded border border-line bg-input p-2 font-mono" aria-label={t('routing.preview')} value={body} onChange={e => {setBody(e.target.value); setResult('')}} />
+    <Button size="sm" onClick={test}>{t('routing.simulate')}</Button>
+    {result && <pre className="mt-2 whitespace-pre-wrap break-all">{result}</pre>}
+  </details>
+}
+
 function PresetCard({
   preset: p,
   readOnly,
@@ -158,6 +177,11 @@ function PresetCard({
   onChange: (p: RoutePreset) => void
   onRemove: () => void
 }) {
+  const moveRule = (index: number, by: number) => {
+    const rules = [...p.rules]
+    rules.splice(index + by, 0, ...rules.splice(index, 1))
+    onChange({ ...p, rules })
+  }
   const setRule = (i: number, rule: RouteRule) =>
     onChange({ ...p, rules: p.rules.map((r, j) => (j === i ? rule : r)) })
   return (
@@ -190,9 +214,9 @@ function PresetCard({
           <Field label={t('routing.aliases')} hint={t('routing.aliasesHint')}>
             <TextInput
               className="font-mono"
-              value={p.aliases.join(', ')}
+              value={p.aliases.join(',')}
               placeholder="claude-*-haiku-*"
-              onChange={(e) => onChange({ ...p, aliases: e.target.value.split(',').map((a) => a.trim()).filter(Boolean) })}
+              onChange={(e) => onChange({ ...p, aliases: e.target.value.split(',') })}
             />
           </Field>
         </div>
@@ -227,7 +251,10 @@ function PresetCard({
               {p.rules.map((rule, i) => (
                 <div key={i} className="flex flex-col gap-2.5 rounded-md border border-line-soft p-3">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-xs text-text-3">{t('routing.when')}</span>
+                    {!readOnly && ([-1, 1] as const).map(by => <Button key={by} size="sm" variant="ghost" disabled={!p.rules[i + by]} onClick={() => moveRule(i, by)}>
+                      {by < 0 ? <ArrowUp size={14}/> : <ArrowDown size={14}/>}<span className="sr-only">{t(by < 0 ? 'routing.up' : 'routing.down')}</span>
+                    </Button>)}
+                    <span className="text-xs text-text-3">{i+1}. {t('routing.when')}</span>
                     <Select
                       className="w-52"
                       ariaLabel={t('routing.condition')}
@@ -287,6 +314,19 @@ function PresetCard({
                       </Button>
                     )}
                   </div>
+                  {(rule.and ?? []).map((cond,j) => {
+                    const change = (next:RouteCondition) => setRule(i,{...rule,and:rule.and?.map((c,k) => j===k ? next:c)})
+                    return <div key={j} className="flex flex-wrap items-center gap-2">
+                      {t('routing.andLabel')}
+                      <Select ariaLabel={t('routing.condition')} value={cond.type} onChange={(type:ConditionType)=>change(type==='long_context'?{type,min_tokens:DEFAULT_LONG_CONTEXT}:{type})}
+                        options={CONDITIONS.map(c=>({value:c,label:t(`routing.cond.${c}`)}))}/>
+                      {cond.type==='long_context' && <NumberInput value={cond.min_tokens} min={1} max={MAX_LONG_CONTEXT} onChange={min_tokens=>change({...cond,min_tokens})}/>}
+                      {cond.type==='reasoning' && <Select ariaLabel={t('routing.effort')} value={cond.effort??''} onChange={v=>change({...cond,effort:v as ReasoningEffort || undefined})}
+                        options={[{value:'',label:t('routing.effortAny')},...EFFORTS.map(e=>({value:e,label:t(`routing.effort.${e}`)}))]}/>}
+                      <Button size="sm" variant="ghost" title={t('common.delete')} onClick={()=>setRule(i,{...rule,and:rule.and?.filter((_,k)=>k!==j)})}><X size={14}/></Button>
+                    </div>
+                  })}
+                  {!readOnly && <Button className="self-start" size="sm" variant="ghost" onClick={()=>setRule(i,{...rule,and:[...(rule.and??[]),{type:rule.when.type==='tools'?'reasoning':'tools'}]})}>{t('routing.and')}</Button>}
                   <TargetList
                     targets={rule.targets.length > 0 ? rule.targets : ['']}
                     placeholder={t('routing.ruleTargetPlaceholder')}

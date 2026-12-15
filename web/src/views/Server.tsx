@@ -1,3 +1,4 @@
+import { useQuery } from '@tanstack/react-query'
 import { useMemo, useState } from 'react'
 import { CircleStop, Eject, Hourglass, Play, Search, Trash2 } from 'lucide-react'
 import { api } from '../api'
@@ -59,6 +60,8 @@ function median(values: number[]): number | null {
 }
 
 export function ServerView() {
+  const [showHistory,setShowHistory] = useState(false)
+  const history=useQuery({queryKey:['schedulerHistory'],queryFn:()=>api.get<[number,string,string][]>('/api/scheduler/history'),enabled:showHistory,refetchInterval:showHistory?5000:false})
   const { snapshot } = useAppData()
   const ready = snapshot.slots.filter((s) => s.status === 'ready').length
   const recent = snapshot.logs.slice(0, RECENT_FOR_STATS)
@@ -106,6 +109,17 @@ export function ServerView() {
       <Card title={t('server.throughput')} subtitle={t('server.throughputSub')}>
         <ThroughputChart logs={snapshot.logs} />
       </Card>
+
+      <details className="rounded-xl border border-line p-4 text-sm" onToggle={e=>setShowHistory(e.currentTarget.open)}>
+        <summary className="cursor-pointer font-semibold">{t('server.schedulerHistory')}</summary>
+        {history.error && <p role="alert">{history.error.message}</p>}
+        <ol className="mt-2 max-h-72 overflow-auto">
+          {history.data?.map(([time,id,detail],i)=><li className="flex flex-wrap gap-x-3 border-t border-line py-2 [overflow-wrap:anywhere]" key={i}>
+            <time className="text-text-3">{formatTime(new Date(time*1000).toISOString())}</time><strong>{id}</strong><span>{detail}</span>
+          </li>)}
+          {history.data?.length===0 && <li>{t('server.noEvents')}</li>}
+        </ol>
+      </details>
 
       <RequestsCard logs={snapshot.logs} />
     </div>
@@ -242,7 +256,7 @@ function SlotsCard() {
                     <Badge tone={phase.tone}>{phase.label}</Badge>
                     {slot.engine === 'whisper_cpp' && <Badge tone="accent">{t('models.stt')}</Badge>}
                     {slot.engine === 'stable_diffusion_cpp' && <Badge tone="violet">{t('models.image')}</Badge>}
-                    {(slot.preset.keep_loaded || snapshot.scheduler.models.find((m) => m.model_id === slot.model_id)?.pinned) && (
+                    {(snapshot.scheduler.models.find((m) => m.model_id === slot.model_id)?.pinned ?? slot.preset.keep_loaded) && (
                       <Badge tone="green">{t('models.pinned')}</Badge>
                     )}
                   </div>
@@ -257,6 +271,7 @@ function SlotsCard() {
                         </span>
                       </>
                     )}
+                    {slot.preset.cuda_device && <span>{t('stats.gpuLabel',{index:snapshot.hardware.gpus.find(g => g.details?.cuda_uuid === slot.preset.cuda_device)?.index ?? '–'})}</span>}
                     {slot.moe_plan?.is_moe && slot.moe_plan.action !== 'none' && <span>{t('slot.moeOffload')}</span>}
                     {slot.launch_notes?.filter((note) => note in LAUNCH_NOTES).map((note) => (
                       <span key={note} title={t(LAUNCH_NOTES[note].hint)} className="cursor-help underline decoration-dotted underline-offset-2">
@@ -363,7 +378,11 @@ function ConnectCard() {
   const { snapshot, config } = useAppData()
   const [lang, setLang] = useState<SnippetLang>('curl')
   const base = (snapshot.gateway.endpoint ?? `${window.location.origin}/v1`).replace('127.0.0.1', window.location.hostname)
-  const model = snapshot.slots[0]?.model_id ?? snapshot.models[0]?.id ?? 'MODEL_ID'
+  const chat = snapshot.models.filter(m => {
+    const preset = snapshot.slots.find(s => s.model_id === m.id)?.preset ?? config.config.model_presets[m.id] ?? config.config.default_preset
+    return (!m.engine || m.engine === 'llama_cpp') && !m.metadata?.is_embedding_model && !m.metadata?.is_rerank_model && !preset.embeddings && !preset.reranking && !/rerank/i.test(m.id)
+  })
+  const model = snapshot.slots.find(s => chat.some(m => m.id === s.model_id))?.model_id ?? chat[0]?.id ?? 'CHAT_MODEL_ID'
   const keyed = config.inference_auth_required
   const auth = keyed ? ' \\\n  -H "Authorization: Bearer $ENIF_API_KEY"' : ''
   const snippets: Record<SnippetLang, string> = {
@@ -459,7 +478,7 @@ function RequestsCard({ logs }: { logs: RequestLog[] }) {
                     <td className="tabular px-[1.125rem] py-2 font-mono text-text-2">{formatTime(r.timestamp)}</td>
                     <td className="px-2 py-2">
                       <span className="inline-flex items-center gap-1.5">
-                        <StatusDot tone={r.status < 400 ? 'green' : r.status === 429 || r.status === 503 ? 'amber' : 'red'} />
+                        <StatusDot tone={!r.error && r.status < 400 ? 'green' : r.status === 429 || r.status === 503 ? 'amber' : 'red'} />
                         <span className="tabular font-mono">{r.status}</span>
                       </span>
                     </td>
@@ -495,7 +514,7 @@ function RequestDetail({ log }: { log: RequestLog }) {
         <Badge tone="accent">{log.method}</Badge>
         <span className="min-w-0 flex-1 truncate font-mono text-xs">{log.path}</span>
         {log.streaming && <Badge tone="violet">SSE</Badge>}
-        <Badge tone={log.status < 400 ? 'green' : 'red'}>{log.status}</Badge>
+        <Badge tone={!log.error && log.status < 400 ? 'green' : 'red'}>{log.status}</Badge>
       </div>
       <dl className="mt-3 grid grid-cols-2 gap-2 text-xs">
         <div>

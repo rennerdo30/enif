@@ -113,6 +113,7 @@ The HTTP server: address, access and scheduling.
 | `idle_ttl_secs` | integer | `1800` | Unload a model after this many seconds without running or queued requests. `0` keeps models loaded. |
 | `max_loaded_models` | integer | `4` | Most models loaded at the same time, even when GPU memory is free. Values below 1 count as 1. |
 | `auto_start_server` | bool | `true` | Desktop app: start the API server when the app opens. `enif serve` always starts it. |
+| `reserve_mib_per_gpu` | integer | `0` | Minimum headroom per discrete GPU in MiB. Enif reserves at least 5% for the driver when VRAM scheduling is on. |
 | `vram_aware_scheduling` | bool | `true` | Load a model next to others only when its estimated GPU memory fits; otherwise queue the request and swap models when running requests finish. With `false`, only `max_loaded_models` limits loading. |
 | `queue_timeout_secs` | integer | `300` | How long a request may wait for a model swap before it fails with `503` and `Retry-After: 5`. Minimum 1. |
 | `max_queue_length` | integer | `128` | Most requests waiting for a model swap; more get `429`. Minimum 1. |
@@ -208,6 +209,12 @@ moe_offload = "first_n_layers"
 moe_cpu_layers = 8
 ```
 
+### Keep speech available while switching language models
+
+Choose the speech model in Presets, enable **Always ready** and save. This sets both startup loading and pinning. Load it once for the current session or let Enif load it at the next start. Keep language models unpinned, leave GPU layers on automatic and request them by name. Enif loads pinned startup models first and protects them from swapping and idle expiry. An explicit unload still works.
+
+With VRAM scheduling enabled, Enif accounts for pinned allocations and can reduce automatic GPU layers for a dense model when enough system RAM is available. On CUDA hosts that expose GPU UUIDs without a device mask, it prefers the smallest available card that fits. Larger language models can still use the runtime's multi-GPU placement. Manual splits and custom arguments opt out of automatic card selection. These are estimates. Other processes and runtime buffers can affect the actual fit. The web server page shows the last 100 scheduling events since startup.
+
 Two rules to know:
 
 - **A model uses its own preset or the default, never a mix.** Enif looks up `model_presets` by the exact model id; if there is no entry, it uses `[default_preset]` as a whole.
@@ -234,6 +241,7 @@ The full explanation of each field, with advice on when to change it, is in [Loa
 | `tensor_split` | string | none | `--tensor-split` | Share per GPU, for example `"1,1"` or `"60,40"`. |
 | `embeddings` | bool | `false` | `--embeddings` | Enable the embeddings endpoint for this model. |
 | `reranking` | bool | `false` | `--reranking` | Enable `/v1/rerank` and `/v1/reranking` for this model (auto-enabled for reranker GGUFs). |
+| `cuda_device` | string | automatic | scheduler | Optional GPU UUID. Leave unset for automatic placement. An inherited CUDA device restriction takes precedence. |
 | `keep_loaded` | bool | `false` | scheduler | Pin this model in VRAM so LRU eviction and idle TTL never unload it. |
 | `load_on_startup` | bool | `false` | startup | Automatically load this model when Enif starts. |
 | `whisper_language` | string | none (`auto`) | `-l` | Default ISO language code for `whisper-server` (`en`, `de`, `ja`, etc.). |
@@ -323,7 +331,7 @@ Despite the similar name, these are not load presets. A **routing preset** is a 
 | `aliases` | list of strings | `[]` | Other model names that land on this preset. `*` matches any text, case-insensitively: `"claude-*-haiku-*"`. Checked after exact preset names. |
 | `targets` | list of strings | `[]` | Ordered fallback list: local model ids, cluster models, or `<provider>/<model>`. The first target that answers serves the request. The web UI requires at least one. |
 | `settings` | table | `{}` | Optional request-time settings applied to routed calls: `reasoning_effort` (`"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`), `temperature` (`0..=2`), `top_p` (`0..=1`), `max_tokens` (`>= 1`), and `override_client` (`false` = default if unset, `true` = overwrite client values). |
-| `rules` | list of tables | `[]` | Checked in order; the first matching rule uses its `targets` (or inherits the preset's `targets` when empty) and layers its `settings` on top of the preset's `settings`. |
+| `rules` | list of tables | `[]` | Each rule requires `when` and every optional condition in `and` to match. Checked in order; the first matching rule uses its `targets` (or inherits the preset's `targets` when empty) and layers its `settings` on top of the preset's `settings`. |
 | `enabled` | bool | `true` | With `false` the name and aliases are not resolved. |
 
 Each rule has `when` (the condition) and `targets` (its own fallback list). The condition is a table with a `type` key:
