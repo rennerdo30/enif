@@ -108,6 +108,10 @@ Some advanced LLM preset settings exist only in the web UI's preset studio: spec
 
 In **Presets**, enable **Always ready** on a speech model and save. Enif queues it immediately and pins it across automatic swaps. Leave the language models unpinned for on-demand use.
 
+![Desktop routing with a draft simulator and ordered targets](images/desktop-routing.webp)
+
+![Desktop statistics with model, client, route and endpoint breakdowns](images/desktop-statistics.webp)
+
 ### Playground
 
 Choose **Run sample** to send one real request to the selected model. It can load a model or trigger a swap. The sample uses a second of silence for speech. You can also transcribe a file, generate and save a PNG, inspect embeddings or rank a list of documents.

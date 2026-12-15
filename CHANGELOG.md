@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.0-beta.7
+
+- **Keep speech ready while language models swap.** Select a Whisper model in Presets, enable **Always ready** and save. Enif queues it immediately, loads it on startup and protects it from automatic eviction. Leave GPU layers on automatic for on-demand models.
+- **Automatic GPU placement.** On CUDA hosts with visible GPU UUIDs, Enif prefers the smallest available card that fits. It accounts for pinned memory and configurable headroom, can reduce automatic GPU layers, and carries the memory budget through MoE launch planning. Scheduling history shows queueing, placement, evictions and failures.
+- **Desktop administration.** Manage routing, providers and cluster workers and inspect usage in the new Statistics, Routing, Providers and Cluster views. Web navigation and tables now adapt to small screens.
+- **Routing.** Combine conditions, reorder rules and simulate a request without running inference. Fixed effort matching and reasoning budgets. The non-streaming Responses endpoint supports function calls and their results.
+- **Usage reporting.** Filter by model, client and server, export costs as CSV, and inspect fallback attempts, image counts and reported audio duration. Fixed streamed error handling, token counting, provider attribution and recent GPU summaries.
+- **Playground.** Run a sample request or test chat, transcription, image generation, embeddings and reranking through the matching endpoint in both interfaces.
+
 ## 0.1.0-beta.6
 
 - **New: unified multi-engine GPU scheduling (`llama.cpp` + `whisper.cpp` + `stable-diffusion.cpp`).** Enif now hosts speech-to-text and image-generation models alongside LLMs, embeddings, and rerankers on the same VRAM-aware scheduler—automatically swapping heavy models in and out when needed while keeping pinned utility models resident:
