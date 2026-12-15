@@ -33,7 +33,7 @@ const ENGLISH_MARKERS: &[&str] = &[
 const WAV_HEADER_MIN: usize = 12;
 const CHUNK_HEADER: usize = 8;
 const FMT_MIN: usize = 16;
-const BITS_PER_BYTE: u32 = 8;
+const BITS_PER_BYTE: u64 = 8;
 const STREAMED_SIZE: u32 = u32::MAX;
 
 /// Adapts a speech request for this server's llama-server (see the module docs).
@@ -46,46 +46,57 @@ pub(crate) async fn adapt_for_local(state: &ServerState, upstream: &Upstream, bo
         .iter()
         .find(|m| m.id == upstream.model_id)
         .map(|m| m.architecture().to_ascii_lowercase());
-    prepare_local(body, &voices, architecture.as_deref());
+    prepare_local(body, voices.as_deref(), architecture.as_deref());
     tracing::debug!(
         model = %upstream.model_id,
         voice = body["voice"].as_str().unwrap_or("(model default)"),
         lang = body["lang"].as_str().unwrap_or("(not used)"),
-        known_voices = voices.len(),
+        known_voices = voices.as_ref().map_or(0, Vec::len),
         "speech request adapted for llama-server"
     );
 }
 
-/// The predefined voices llama-server lists in `GET /props` (empty for voice-cloning models).
-async fn model_voices(state: &ServerState, base: &str) -> Vec<String> {
-    let response = state
+/// The predefined voices llama-server lists in `GET /props` (empty for voice-cloning models),
+/// or `None` when they could not be read.
+async fn model_voices(state: &ServerState, base: &str) -> Option<Vec<String>> {
+    let props = match state
         .http
         .get(format!("{base}/props"))
         .timeout(PROPS_TIMEOUT)
         .send()
-        .await;
-    let Ok(props) = (match response {
+        .await
+    {
         Ok(r) => r.json::<Value>().await,
-        Err(err) => {
-            tracing::debug!("speech: reading voices from {base}/props failed: {err}");
-            return Vec::new();
-        }
-    }) else {
-        return Vec::new();
+        Err(err) => Err(err),
     };
-    props["voices"]
-        .as_array()
-        .map(|v| {
-            v.iter()
-                .filter_map(|x| x.as_str().or_else(|| x["id"].as_str()))
-                .map(ToOwned::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
+    let props = match props {
+        Ok(p) => p,
+        Err(err) => {
+            tracing::warn!("speech: reading voices from {base}/props failed: {err}");
+            return None;
+        }
+    };
+    Some(
+        props["voices"]
+            .as_array()
+            .map(|v| {
+                v.iter()
+                    .filter_map(|x| x.as_str().or_else(|| x["id"].as_str()))
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+    )
 }
 
 /// Rewrites `voice`, `lang`, `response_format` and `stream_format` for llama-server.
-pub(crate) fn prepare_local(body: &mut Value, voices: &[String], architecture: Option<&str>) {
+/// `voices` is `None` when the model's voice list could not be read; the voice is then left
+/// as the client sent it.
+pub(crate) fn prepare_local(
+    body: &mut Value,
+    voices: Option<&[String]>,
+    architecture: Option<&str>,
+) {
     let Some(obj) = body.as_object_mut() else {
         return;
     };
@@ -109,11 +120,23 @@ pub(crate) fn prepare_local(body: &mut Value, voices: &[String], architecture: O
         .get("voice")
         .and_then(|v| v.as_str().or_else(|| v["id"].as_str()))
         .map(ToOwned::to_owned);
+    let Some(voices) = voices else {
+        if let Some(voice) = requested {
+            obj.insert("voice".into(), Value::String(voice));
+        }
+        return finish_format(obj);
+    };
+    // Voice names carry the primary language subtag (`de`, `en-American`), not regions.
+    let primary = lang
+        .split(['-', '_'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     match requested.filter(|v| voices.iter().any(|known| known == v)) {
         Some(voice) => {
             obj.insert("voice".into(), Value::String(voice));
         }
-        None => match voice_for_language(voices, &lang) {
+        None => match voice_for_language(voices, &primary) {
             Some(voice) => {
                 obj.insert("voice".into(), Value::String(voice));
             }
@@ -123,7 +146,11 @@ pub(crate) fn prepare_local(body: &mut Value, voices: &[String], architecture: O
             }
         },
     }
+    finish_format(obj);
+}
 
+/// Keeps only the formats llama-server writes and asks for a complete file.
+fn finish_format(obj: &mut serde_json::Map<String, Value>) {
     let format_ok = obj
         .get("response_format")
         .and_then(Value::as_str)
@@ -208,15 +235,16 @@ pub fn wav_seconds(bytes: &[u8]) -> Option<f64> {
             .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     };
     let mut pos = WAV_HEADER_MIN;
-    let mut byte_rate: Option<u32> = None;
+    let mut byte_rate: Option<u64> = None;
     while pos + CHUNK_HEADER <= bytes.len() {
         let id = &bytes[pos..pos + 4];
         let size = u32_at(pos + 4)?;
         let body = pos + CHUNK_HEADER;
         if id == b"fmt " && size as usize >= FMT_MIN {
-            let channels = u32::from(u16_at(body + 2)?);
-            let rate = u32_at(body + 4)?;
-            let bits = u32::from(u16_at(body + 14)?);
+            // u64: the header comes from the upstream and must not overflow.
+            let channels = u64::from(u16_at(body + 2)?);
+            let rate = u64::from(u32_at(body + 4)?);
+            let bits = u64::from(u16_at(body + 14)?);
             byte_rate = Some(rate * channels * bits / BITS_PER_BYTE);
         } else if id == b"data" {
             let available = bytes.len() - body;
@@ -225,9 +253,7 @@ pub fn wav_seconds(bytes: &[u8]) -> Option<f64> {
             } else {
                 (size as usize).min(available)
             };
-            return byte_rate
-                .filter(|r| *r > 0)
-                .map(|r| len as f64 / f64::from(r));
+            return byte_rate.filter(|r| *r > 0).map(|r| len as f64 / r as f64);
         }
         pos = body + size as usize + (size as usize & 1);
     }
@@ -297,7 +323,7 @@ mod tests {
     #[test]
     fn maps_an_openai_request_onto_a_zonos_model() {
         let mut body = json!({"model":"m","input":"Guten Morgen! Wie geht es dir?","voice":"alloy","response_format":"mp3","stream_format":"audio"});
-        prepare_local(&mut body, &zonos_voices(), Some("zonos3"));
+        prepare_local(&mut body, Some(&zonos_voices()), Some("zonos3"));
         assert_eq!(body["voice"], "Liesel_de_F_1");
         assert_eq!(body["lang"], "de");
         assert!(body.get("response_format").is_none());
@@ -307,23 +333,44 @@ mod tests {
     #[test]
     fn keeps_explicit_choices() {
         let mut body = json!({"input":"Hello there.","voice":{"id":"Wyatt_en-American_M_1"},"lang":"en","response_format":"pcm"});
-        prepare_local(&mut body, &zonos_voices(), Some("zonos3"));
+        prepare_local(&mut body, Some(&zonos_voices()), Some("zonos3"));
         assert_eq!(body["voice"], "Wyatt_en-American_M_1");
         assert_eq!(body["lang"], "en");
         assert_eq!(body["response_format"], "pcm");
     }
 
     #[test]
+    fn regional_language_tags_still_find_a_voice() {
+        let mut body = json!({"input":"Guten Morgen!","voice":"alloy","lang":"de-DE"});
+        prepare_local(&mut body, Some(&zonos_voices()), Some("zonos3"));
+        assert_eq!(body["voice"], "Liesel_de_F_1");
+        assert_eq!(
+            body["lang"], "de-DE",
+            "an explicit language is the client's choice"
+        );
+    }
+
+    #[test]
+    fn unreadable_voice_list_keeps_the_requested_voice() {
+        let mut body =
+            json!({"input":"Guten Morgen!","voice":"Wolfgang_de_M_1","response_format":"mp3"});
+        prepare_local(&mut body, None, Some("zonos3"));
+        assert_eq!(body["voice"], "Wolfgang_de_M_1");
+        assert_eq!(body["lang"], "de");
+        assert!(body.get("response_format").is_none());
+    }
+
+    #[test]
     fn cloning_models_drop_unknown_voices_and_others_get_no_language() {
         let mut qwen = json!({"input":"東京は今日およそ十二度です。","voice":"alloy"});
-        prepare_local(&mut qwen, &[], Some("qwen3tts"));
+        prepare_local(&mut qwen, Some(&[]), Some("qwen3tts"));
         assert!(qwen.get("voice").is_none());
         assert_eq!(qwen["lang"], "ja");
 
         let mut kokoro = json!({"input":"Hello","voice":"af_heart"});
         prepare_local(
             &mut kokoro,
-            &["af_heart".into(), "am_michael".into()],
+            Some(&["af_heart".into(), "am_michael".into()]),
             Some("kokoro"),
         );
         assert_eq!(kokoro["voice"], "af_heart");
@@ -336,8 +383,13 @@ mod tests {
         b.extend_from_slice(&1u16.to_le_bytes());
         b.extend_from_slice(&channels.to_le_bytes());
         b.extend_from_slice(&rate.to_le_bytes());
-        b.extend_from_slice(&(rate * u32::from(channels) * u32::from(bits) / 8).to_le_bytes());
-        b.extend_from_slice(&(channels * bits / 8).to_le_bytes());
+        // Header fields only; wrapping keeps hostile values constructible.
+        let byte_rate = rate
+            .wrapping_mul(u32::from(channels))
+            .wrapping_mul(u32::from(bits))
+            / 8;
+        b.extend_from_slice(&byte_rate.to_le_bytes());
+        b.extend_from_slice(&(channels.wrapping_mul(bits) / 8).to_le_bytes());
         b.extend_from_slice(&bits.to_le_bytes());
         b.extend_from_slice(b"data");
         let size = if streamed { u32::MAX } else { data as u32 };
@@ -351,5 +403,8 @@ mod tests {
         assert_eq!(wav_seconds(&wav(24_000, 1, 16, 48_000, false)), Some(1.0));
         assert_eq!(wav_seconds(&wav(44_100, 1, 16, 88_200, true)), Some(1.0));
         assert_eq!(wav_seconds(b"{\"error\":1}"), None);
+        // A hostile header must not overflow the byte-rate arithmetic.
+        let huge = wav(u32::MAX, u16::MAX, u16::MAX, 16, false);
+        assert!(wav_seconds(&huge).is_some_and(|s| s.is_finite()));
     }
 }
