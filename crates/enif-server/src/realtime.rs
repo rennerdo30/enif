@@ -15,7 +15,8 @@ use axum::Extension;
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
-use axum::response::Response;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use futures_util::{SinkExt, StreamExt};
@@ -45,6 +46,9 @@ const MIN_VOICED_MS: u32 = 250;
 const MAX_TURN_MS: u32 = 30_000;
 const DEFAULT_SILENCE_MS: u32 = 500;
 const DEFAULT_PREFIX_MS: u32 = 300;
+/// Limits for the client's `silence_duration_ms` and `prefix_padding_ms`.
+const MAX_SILENCE_MS: u32 = 10_000;
+const MAX_PREFIX_MS: u32 = 2_000;
 /// Speech must be this loud (RMS of full scale, about -40 dBFS) ...
 const MIN_SPEECH_RMS: f32 = 0.01;
 /// ... and this many times louder than the background noise.
@@ -71,10 +75,35 @@ pub(crate) async fn handle_realtime(
     State(state): State<ServerState>,
     Extension(client): Extension<RequestClient>,
     Query(query): Query<RealtimeQuery>,
+    headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
+    // Browsers send cookies with cross-site WebSocket handshakes and do not apply CORS to them,
+    // so a page from another site could ride a signed-in web UI session. Servers (Open WebUI)
+    // send no Origin; a browser page must come from Enif's own address.
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|o| o.to_str().ok())
+        && !same_origin(
+            origin,
+            headers.get(header::HOST).and_then(|h| h.to_str().ok()),
+        )
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            "Realtime connections from other web pages are not allowed.",
+        )
+            .into_response();
+    }
     ws.max_message_size(MAX_INPUT_BYTES)
         .on_upgrade(move |socket| run(socket, state, client.0, query.model))
+}
+
+/// Whether a browser `Origin` names the host the request was sent to.
+fn same_origin(origin: &str, host: Option<&str>) -> bool {
+    let authority = origin
+        .split_once("://")
+        .map_or(origin, |(_, rest)| rest)
+        .trim_end_matches('/');
+    host.is_some_and(|h| h.eq_ignore_ascii_case(authority))
 }
 
 /// Voice activity detection on 16-bit PCM: an energy gate over an adaptive noise floor.
@@ -90,6 +119,8 @@ struct Vad {
     speaking: bool,
     prefix: VecDeque<i16>,
     turn: Vec<i16>,
+    /// Level of each frame of the current turn.
+    loudness: Vec<f32>,
     /// Samples received so far, for the audio clock of the events.
     clock: u64,
     turn_start: u64,
@@ -121,6 +152,7 @@ impl Vad {
             speaking: false,
             prefix: VecDeque::new(),
             turn: Vec::new(),
+            loudness: Vec::new(),
             clock: 0,
             turn_start: 0,
         }
@@ -132,6 +164,21 @@ impl Vad {
 
     fn ms(&self, samples: u64) -> u64 {
         samples * u64::from(MS_PER_SEC) / u64::from(self.rate)
+    }
+
+    fn samples(&self, ms: u32) -> u64 {
+        u64::from(self.rate) * u64::from(ms) / u64::from(MS_PER_SEC)
+    }
+
+    /// Sets the pause that ends a turn and the audio kept before it, within sane limits.
+    fn configure(&mut self, silence_ms: Option<u64>, prefix_ms: Option<u64>) {
+        let clamp = |v: u64, max: u32| u32::try_from(v).unwrap_or(max).min(max);
+        if let Some(ms) = silence_ms {
+            self.silence_ms = clamp(ms, MAX_SILENCE_MS).max(FRAME_MS);
+        }
+        if let Some(ms) = prefix_ms {
+            self.prefix_ms = clamp(ms, MAX_PREFIX_MS);
+        }
     }
 
     fn push(&mut self, samples: &[i16]) -> Vec<VadEvent> {
@@ -163,8 +210,7 @@ impl Vad {
             }
             self.above = if loud { self.above + 1 } else { 0 };
             self.prefix.extend(frame.iter().copied());
-            let keep =
-                (self.rate * (self.prefix_ms + START_FRAMES * FRAME_MS) / MS_PER_SEC) as usize;
+            let keep = self.samples(self.prefix_ms + START_FRAMES * FRAME_MS) as usize;
             while self.prefix.len() > keep {
                 self.prefix.pop_front();
             }
@@ -172,11 +218,11 @@ impl Vad {
                 self.speaking = true;
                 self.voiced_frames = self.above;
                 self.silent_frames = 0;
+                self.loudness.clear();
                 self.turn = self.prefix.drain(..).collect();
                 let speech_start =
                     frame_start + frame.len() as u64 - u64::from(self.above) * frame.len() as u64;
-                self.turn_start =
-                    speech_start.saturating_sub(u64::from(self.rate * self.prefix_ms / MS_PER_SEC));
+                self.turn_start = speech_start.saturating_sub(self.samples(self.prefix_ms));
                 return Some(VadEvent::Started {
                     start_ms: self.ms(self.turn_start),
                 });
@@ -184,6 +230,7 @@ impl Vad {
             return None;
         }
         self.turn.extend_from_slice(frame);
+        self.loudness.push(rms);
         if loud {
             self.voiced_frames += 1;
             self.silent_frames = 0;
@@ -194,13 +241,30 @@ impl Vad {
         if self.silent_frames * FRAME_MS >= self.silence_ms || long {
             self.speaking = false;
             self.above = 0;
+            let mut voiced_ms = self.voiced_frames * FRAME_MS;
+            if long && self.silent_frames == 0 {
+                // No pause in the longest turn: a louder background (a fan, a radio), not a
+                // speaker. Its median level becomes the new noise floor and nothing is sent.
+                self.loudness.sort_by(f32::total_cmp);
+                if let Some(&median) = self.loudness.get(self.loudness.len() / 2) {
+                    self.noise = median;
+                }
+                voiced_ms = 0;
+            }
             return Some(VadEvent::Stopped {
                 end_ms: self.ms(self.clock),
                 audio: std::mem::take(&mut self.turn),
-                voiced_ms: self.voiced_frames * FRAME_MS,
+                voiced_ms,
             });
         }
         None
+    }
+
+    /// Audio for a manual commit (turn detection off), kept to the longest turn.
+    fn append_manual(&mut self, samples: &[i16]) {
+        let room = (self.samples(MAX_TURN_MS) as usize).saturating_sub(self.turn.len());
+        self.turn
+            .extend_from_slice(&samples[..samples.len().min(room)]);
     }
 
     /// Audio of the current turn (or the recent prefix), for a manual commit.
@@ -343,9 +407,13 @@ struct Session {
     instructions: String,
     vad: Vad,
     items: HashMap<String, Item>,
+    /// The newest conversation item, for `previous_item_id`.
     last_item: Option<String>,
-    /// The response being generated, and its cancel flag.
-    active: Option<(String, Arc<AtomicBool>)>,
+    /// The user turn the voice detection is in, from `speech_started` to its commit.
+    turn_item: Option<String>,
+    /// Cancel flags of the responses that are queued or being generated.
+    responses: HashMap<String, Arc<AtomicBool>>,
+    /// The newest response task; each one waits for the one before it.
     response_task: Option<JoinHandle<()>>,
 }
 
@@ -406,12 +474,10 @@ impl Session {
         }
         if let Some(td) = input.get("turn_detection") {
             self.turn_detection = !td.is_null();
-            if let Some(ms) = td["silence_duration_ms"].as_u64() {
-                self.vad.silence_ms = u32::try_from(ms).unwrap_or(DEFAULT_SILENCE_MS);
-            }
-            if let Some(ms) = td["prefix_padding_ms"].as_u64() {
-                self.vad.prefix_ms = u32::try_from(ms).unwrap_or(DEFAULT_PREFIX_MS);
-            }
+            self.vad.configure(
+                td["silence_duration_ms"].as_u64(),
+                td["prefix_padding_ms"].as_u64(),
+            );
         }
         if let Some(v) = s["audio"]["output"]["voice"].as_str() {
             self.voice = Some(v.to_string()).filter(|v| !v.is_empty());
@@ -473,7 +539,8 @@ async fn run(socket: WebSocket, state: ServerState, client: Option<String>, mode
         vad: Vad::new(WIRE_RATE),
         items: HashMap::new(),
         last_item: None,
-        active: None,
+        turn_item: None,
+        responses: HashMap::new(),
         response_task: None,
     }));
     tracing::info!(
@@ -497,8 +564,9 @@ async fn run(socket: WebSocket, state: ServerState, client: Option<String>, mode
         };
         handle(&state, &client, &session, &session_id, &out, event).await;
     }
+    // Hung up: stop every queued or running response, not only the newest.
     let mut s = session.lock().await;
-    if let Some((_, cancel)) = &s.active {
+    for cancel in s.responses.values() {
         cancel.store(true, Ordering::Relaxed);
     }
     if let Some(task) = s.response_task.take() {
@@ -545,7 +613,7 @@ async fn handle(
                 .collect();
             let mut s = session.lock().await;
             if !s.turn_detection {
-                s.vad.turn.extend_from_slice(&samples);
+                s.vad.append_manual(&samples);
                 return;
             }
             for e in s.vad.push(&samples) {
@@ -557,14 +625,15 @@ async fn handle(
                             out,
                             json!({"type": "input_audio_buffer.speech_started", "audio_start_ms": start_ms, "item_id": item_id}),
                         );
-                        s.last_item = Some(item_id);
+                        s.turn_item = Some(item_id);
                     }
                     VadEvent::Stopped {
                         end_ms,
                         audio,
                         voiced_ms,
                     } => {
-                        let item_id = s.last_item.clone().unwrap_or_else(|| new_id("item"));
+                        let item_id = s.turn_item.take().unwrap_or_else(|| new_id("item"));
+                        s.last_item = Some(item_id.clone());
                         emit(
                             out,
                             json!({"type": "input_audio_buffer.speech_stopped", "audio_end_ms": end_ms, "item_id": item_id}),
@@ -586,13 +655,16 @@ async fn handle(
                 );
                 return;
             }
-            let item_id = new_id("item");
+            // A turn the voice detection already announced keeps its id.
+            let item_id = s.turn_item.take().unwrap_or_else(|| new_id("item"));
             s.items.insert(item_id.clone(), Item::User(None));
             s.last_item = Some(item_id.clone());
             commit(state, client, session, &s, out, &item_id, audio, false);
         }
         "input_audio_buffer.clear" => {
-            session.lock().await.vad.clear();
+            let mut s = session.lock().await;
+            s.vad.clear();
+            s.turn_item = None;
             emit(out, json!({"type": "input_audio_buffer.cleared"}));
         }
         "conversation.item.create" => {
@@ -640,7 +712,7 @@ async fn handle(
             let previous = s.response_task.take();
             let cancel = Arc::new(AtomicBool::new(false));
             let response_id = new_id("resp");
-            s.active = Some((response_id.clone(), Arc::clone(&cancel)));
+            s.responses.insert(response_id.clone(), Arc::clone(&cancel));
             let plan = plan_response(&s, &event["response"]);
             let ctx = SpeakContext {
                 state: state.clone(),
@@ -657,24 +729,25 @@ async fn handle(
                     let _ = p.await;
                 }
                 respond(&ctx, &out, &response_id, metadata, plan, &cancel).await;
-                let mut s = session.lock().await;
-                if s.active.as_ref().is_some_and(|(id, _)| *id == response_id) {
-                    s.active = None;
-                }
+                session.lock().await.responses.remove(&response_id);
             }));
         }
         "response.cancel" => {
             let s = session.lock().await;
-            let wanted = event["response_id"].as_str();
-            match &s.active {
-                Some((id, cancel)) if wanted.is_none_or(|w| w == id) => {
-                    cancel.store(true, Ordering::Relaxed);
-                }
-                _ => error_event(
+            // A named response, or without a name every response that has not finished.
+            let targets: Vec<&Arc<AtomicBool>> = match event["response_id"].as_str() {
+                Some(id) => s.responses.get(id).into_iter().collect(),
+                None => s.responses.values().collect(),
+            };
+            if targets.is_empty() {
+                error_event(
                     out,
                     "response_cancel_not_active",
                     "There is no active response to cancel.",
-                ),
+                );
+            }
+            for cancel in targets {
+                cancel.store(true, Ordering::Relaxed);
             }
         }
         _ => error_event(
@@ -759,7 +832,13 @@ async fn transcribe(
     language: Option<&str>,
     pcm: &Pcm,
 ) -> Result<String, String> {
-    let wav = audio::write_wav(&audio::resample(pcm, TRANSCRIPTION_RATE));
+    // Resampling a long turn is real CPU work; keep it off the async workers.
+    let pcm = pcm.clone();
+    let wav = tokio::task::spawn_blocking(move || {
+        audio::write_wav(&audio::resample(&pcm, TRANSCRIPTION_RATE))
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     let mut parts = vec![
         MultipartPart {
             name: "model".into(),
@@ -892,6 +971,10 @@ async fn respond(
         Plan::Nothing => emit(
             out,
             json!({"type": "response.done", "response": response("completed", json!([]))}),
+        ),
+        Plan::Delegate(_) if cancel.load(Ordering::Relaxed) => emit(
+            out,
+            json!({"type": "response.done", "response": response("cancelled", json!([]))}),
         ),
         Plan::Delegate(request) => {
             let item_id = new_id("item");
@@ -1038,7 +1121,9 @@ async fn synthesize(ctx: &SpeakContext, text: &str) -> Result<Pcm, String> {
         ));
     }
     let pcm = audio::read_wav(&bytes).ok_or("the speech model did not return a WAV file")?;
-    Ok(audio::resample(&pcm, WIRE_RATE))
+    tokio::task::spawn_blocking(move || audio::resample(&pcm, WIRE_RATE))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -1087,6 +1172,48 @@ mod tests {
         assert_eq!(vad.push(&burst(WIRE_RATE, 400, 8_000.0)).len(), 1);
         assert!(vad.push(&burst(WIRE_RATE, 600, 30.0)).is_empty());
         assert_eq!(vad.push(&burst(WIRE_RATE, 500, 30.0)).len(), 1);
+    }
+
+    #[test]
+    fn a_louder_background_becomes_the_new_noise_floor() {
+        let mut vad = Vad::new(WIRE_RATE);
+        // A fan switches on: loud, without a single pause, for longer than any turn.
+        let fan = vad.push(&burst(WIRE_RATE, MAX_TURN_MS + 1_000, 2_000.0));
+        assert_eq!(fan.len(), 2, "{fan:?}");
+        assert!(
+            matches!(fan[1], VadEvent::Stopped { voiced_ms: 0, .. }),
+            "a turn without a pause is noise, not speech"
+        );
+        // Afterwards the fan alone is quiet, and speech over it is still found.
+        assert!(vad.push(&burst(WIRE_RATE, 2_000, 2_000.0)).is_empty());
+        let speech = vad.push(&burst(WIRE_RATE, 600, 12_000.0));
+        assert!(
+            matches!(speech[..], [VadEvent::Started { .. }]),
+            "{speech:?}"
+        );
+    }
+
+    #[test]
+    fn client_limits_are_clamped() {
+        let mut vad = Vad::new(WIRE_RATE);
+        vad.configure(Some(u64::MAX), Some(u64::from(u32::MAX)));
+        assert_eq!(
+            (vad.silence_ms, vad.prefix_ms),
+            (MAX_SILENCE_MS, MAX_PREFIX_MS)
+        );
+        vad.configure(Some(0), None);
+        assert_eq!(vad.silence_ms, FRAME_MS);
+        // A huge manual turn is cut at the longest turn.
+        vad.append_manual(&vec![0; WIRE_RATE as usize * 40]);
+        assert_eq!(vad.take().len(), WIRE_RATE as usize * 30);
+    }
+
+    #[test]
+    fn only_same_origin_browsers_may_connect() {
+        assert!(same_origin("http://gpu-box:1234", Some("gpu-box:1234")));
+        assert!(same_origin("https://Enif.example/", Some("enif.example")));
+        assert!(!same_origin("https://evil.example", Some("gpu-box:1234")));
+        assert!(!same_origin("http://gpu-box:1234", None));
     }
 
     #[test]
@@ -1140,7 +1267,8 @@ mod tests {
             vad: Vad::new(WIRE_RATE),
             items: HashMap::new(),
             last_item: None,
-            active: None,
+            turn_item: None,
+            responses: HashMap::new(),
             response_task: None,
         }
     }

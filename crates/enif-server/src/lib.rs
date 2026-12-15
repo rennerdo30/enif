@@ -789,31 +789,47 @@ mod tests {
                 .collect()
         };
         let audio = [tone(30.0, 600), tone(9_000.0, 1_000), tone(30.0, 900)].concat();
-        for chunk in audio.chunks(CHUNK) {
+        let append = |chunk: &[i16]| {
             let bytes: Vec<u8> = chunk.iter().flat_map(|s| s.to_le_bytes()).collect();
-            send(
-                &mut ws,
-                serde_json::json!({"type": "input_audio_buffer.append",
-                "audio": base64::engine::general_purpose::STANDARD.encode(bytes)}),
-            )
-            .await;
+            serde_json::json!({"type": "input_audio_buffer.append",
+                "audio": base64::engine::general_purpose::STANDARD.encode(bytes)})
+        };
+        // The first second holds the start of the speech.
+        let (first, rest) = audio.split_at(RATE);
+        for chunk in first.chunks(CHUNK) {
+            send(&mut ws, append(chunk)).await;
+        }
+        let started = recv_until(&mut ws, "input_audio_buffer.speech_started").await;
+        let turn_id = started.last().expect("started")["item_id"].clone();
+        // The client adds a context item while the user is still talking; the turn keeps its id.
+        send(&mut ws, serde_json::json!({"type": "conversation.item.create", "item": {"type": "message", "role": "system",
+            "content": [{"type": "input_text", "text": "context"}]}})).await;
+        for chunk in rest.chunks(CHUNK) {
+            send(&mut ws, append(chunk)).await;
         }
         let turn = recv_until(
             &mut ws,
             "conversation.item.input_audio_transcription.completed",
         )
         .await;
-        let types: Vec<&str> = turn.iter().filter_map(|e| e["type"].as_str()).collect();
-        assert!(
-            types.starts_with(&[
-                "input_audio_buffer.speech_started",
+        let types: Vec<&str> = turn
+            .iter()
+            .filter_map(|e| e["type"].as_str())
+            .filter(|t| t.starts_with("input_audio_buffer."))
+            .collect();
+        assert_eq!(
+            types,
+            [
                 "input_audio_buffer.speech_stopped",
                 "input_audio_buffer.committed"
-            ]),
-            "{types:?}"
+            ]
         );
         let done = turn.last().expect("transcript");
         assert_eq!(done["transcript"], MOCK_TRANSCRIPT);
+        assert_eq!(
+            done["item_id"], turn_id,
+            "the transcript belongs to the started turn"
+        );
         let item_id = done["item_id"].as_str().expect("item").to_string();
         {
             let (model, size) = seen
