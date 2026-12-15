@@ -61,21 +61,24 @@ impl SseEvent {
 }
 
 /// Incremental SSE parser (handles events split across network chunks and CRLF line endings).
+///
+/// Buffers raw bytes and decodes only complete lines, so a multi-byte UTF-8 character split
+/// across two network chunks is not turned into replacement characters.
 #[derive(Default)]
 pub struct SseParser {
-    buf: String,
+    buf: Vec<u8>,
     event: Option<String>,
     data: Vec<String>,
 }
 
 impl SseParser {
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<SseEvent> {
-        self.buf.push_str(&String::from_utf8_lossy(chunk));
+        self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
-        while let Some(pos) = self.buf.find('\n') {
-            let line = self.buf[..pos].trim_end_matches('\r').to_string();
-            self.buf.drain(..=pos);
-            self.line(&line, &mut out);
+        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.buf.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&line[..pos]);
+            self.line(line.trim_end_matches('\r'), &mut out);
         }
         out
     }
@@ -84,7 +87,8 @@ impl SseParser {
     pub fn finish(&mut self) -> Vec<SseEvent> {
         let mut out = Vec::new();
         if !self.buf.is_empty() {
-            let line = std::mem::take(&mut self.buf);
+            let bytes = std::mem::take(&mut self.buf);
+            let line = String::from_utf8_lossy(&bytes);
             self.line(line.trim_end_matches('\r'), &mut out);
         }
         self.dispatch(&mut out);
@@ -285,6 +289,20 @@ mod tests {
             String::from_utf8(SseEvent::named("ping", &json!({})).to_bytes()).unwrap(),
             "event: ping\ndata: {}\n\n"
         );
+    }
+
+    #[test]
+    fn sse_parser_keeps_utf8_split_across_chunks() {
+        let text = "Grüße 🚀";
+        let frame = format!("data: {}\n\n", json!({ "content": text }));
+        let bytes = frame.as_bytes();
+        // Split inside the four-byte emoji.
+        let cut = frame.find('🚀').unwrap() + 2;
+        let mut p = SseParser::default();
+        let mut events = p.feed(&bytes[..cut]);
+        events.extend(p.feed(&bytes[cut..]));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].parse_json().unwrap()["content"], text);
     }
 
     #[test]
