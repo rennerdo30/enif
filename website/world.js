@@ -44,6 +44,7 @@ const LABEL_GAP_PX = 4;
 const LABEL_HYSTERESIS_PX = 6;
 const LABEL_COVER_EASE = 12;
 const BLOCK_LABEL_PRIORITY = 1;
+const ACTIVE_LABEL_PRIORITY = 2;
 
 const PALETTE = {
   dark: {
@@ -118,10 +119,14 @@ const SCREEN_RADIUS = 15;
 const SCREEN_HEIGHT = 5.4;
 const SCREEN_OPACITY = 0.96;
 const SCREEN_FADE_EASE = 3;
+const SCREEN_DIM_EASE = 10; // dimming is quicker, so a screenshot never flashes up under the copy
 // A screenshot behind the chapter's copy or panel dims to a faint backdrop so the text stays readable.
 // Blending is linear and the output is sRGB, so a small opacity still reads brighter than it sounds.
 const SCREEN_BEHIND_FACTOR = 0.02;
-const SCREEN_OVERLAP_FULL = 0.2; // share of a screenshot under a panel that dims it all the way
+// Share of a screenshot's visible part under a panel where dimming starts and where it is complete;
+// the focused screenshot touching a panel edge stays bright.
+const SCREEN_OVERLAP_START = 0.25;
+const SCREEN_OVERLAP_FULL = 0.5;
 const SCREEN_SAMPLES_X = 8;
 const SCREEN_SAMPLES_Y = 5;
 
@@ -434,10 +439,15 @@ async function start() {
       el.append(sub);
     }
     labelLayer.append(el);
-    const entry = { chapter, pos: pos.clone ? pos.clone() : v3(pos), el, active: false, priority };
+    // `size` is measured at the start of the next frame; `stale` asks for a new measurement while the
+    // old size stays in use, so a restyled label never drops out for a frame.
+    const entry = { chapter, pos: pos.clone ? pos.clone() : v3(pos), el, active: false, priority, size: null, stale: true };
     labels.push(entry);
-    labels.sort((a, b) => b.priority - a.priority); // stable: equal priority keeps creation order
+    labels.sort(byPriority);
     return entry;
+  }
+  function byPriority(a, b) {
+    return b.priority - a.priority; // Array#sort is stable, so equal priority keeps creation order
   }
 
   const groups = {};
@@ -818,7 +828,7 @@ async function start() {
       wide = camera.aspect > WIDE_ASPECT;
       for (const m of shaderMaterials) if (m.uniforms.uScale) m.uniforms.uScale.value = vh * POINT_SCALE * ratio;
       // Breakpoints can restyle labels; measure them again on the next frame.
-      for (const entry of labels) entry.size = null;
+      for (const entry of labels) entry.stale = true;
     }
     // A chapter whose content cannot fit one screen stops pinning and flows normally, so nothing is
     // clipped. The content height does not depend on pinning, so this cannot oscillate.
@@ -909,8 +919,12 @@ async function start() {
     vramMat.color.copy(wall);
     capTop.material.color.copy(wall);
     capBottom.material.color.copy(wall);
-    moeVram.el.classList.toggle('is-fit', fit > 0.5);
-    document.getElementById('moe')?.classList.toggle('is-fit', fit > 0.5);
+    const fits = fit > 0.5;
+    if (moeVram.el.classList.contains('is-fit') !== fits) {
+      moeVram.el.classList.toggle('is-fit', fits);
+      moeVram.stale = true; // " · fits" is shorter than " · does not fit"
+    }
+    document.getElementById('moe')?.classList.toggle('is-fit', fits);
   }
 
   // Scheduler lanes from the simulation snapshot ----------------------------------------------------
@@ -986,14 +1000,17 @@ async function start() {
       const status = block.model ? block.model.status : '';
       if (block.tag.el.dataset.status !== status) {
         block.tag.el.dataset.status = status; // adds or removes the " · loading" suffix
-        block.tag.size = null;
+        block.tag.stale = true;
       }
     }
   }
 
   // Labels -------------------------------------------------------------------------------------------
   const projected = new THREE.Vector3();
-  const panelEls = chapterEls.map(el => [...el.querySelectorAll('.stage > .wrap > .copy, .stage > .wrap > .hud')]);
+  const panelEls = chapterEls.map(el => ({
+    copy: [...el.querySelectorAll('.stage > .wrap > .copy')],
+    hud: [...el.querySelectorAll('.stage > .wrap > .hud')],
+  }));
   const rail = document.querySelector('[data-rail]');
   const panelRects = [];
   const placed = []; // left, top, right, bottom of every label already shown this frame
@@ -1008,28 +1025,32 @@ async function start() {
     }
     return false;
   }
-  // Screen rectangles of the copy and panels of every visible chapter, read once per frame.
-  function collectPanels(show) {
+  // Every layout read of a frame, done at its start before anything is written, so it never forces a
+  // reflow. Panels count once they are visible, judged by the previous frame; one frame late is invisible.
+  function addPanelRects(panels) {
+    for (const panel of panels) {
+      const rect = panel.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) panelRects.push(rect);
+    }
+  }
+  function readLayout(lastShow, lastHud) {
     panelRects.length = 0;
-    chapterEls.forEach((el, i) => {
-      if ((show[chapterNames[i]] ?? 0) < MIN_LABEL_OPACITY) return;
-      for (const panel of panelEls[i]) {
-        const rect = panel.getBoundingClientRect();
-        if (rect.width > 0 && rect.height > 0) panelRects.push(rect);
-      }
+    chapterNames.forEach((name, i) => {
+      if ((lastShow[name] ?? 0) >= MIN_LABEL_OPACITY) addPanelRects(panelEls[i].copy);
+      if ((lastHud[name] ?? 0) >= MIN_LABEL_OPACITY) addPanelRects(panelEls[i].hud);
     });
     // The chapter rail's current entry is a glass pill at the right edge (hidden on narrow screens).
     const railRect = rail?.querySelector('a[aria-current]')?.getBoundingClientRect();
     if (railRect && railRect.width > 0 && railRect.height > 0) panelRects.push(railRect);
-  }
-  function updateLabels(show, dt) {
-    // Sizes are read before the first write, so the loop below never forces a reflow.
-    placed.length = 0;
     for (const entry of labels) {
-      if (!entry.size && !entry.hidden && (show[entry.chapter] ?? 0) >= MIN_LABEL_OPACITY) {
+      if (entry.stale) {
         entry.size = { w: entry.el.offsetWidth, h: entry.el.offsetHeight };
+        entry.stale = false;
       }
     }
+  }
+  function updateLabels(show, dt) {
+    placed.length = 0;
     const coverStep = 1 - Math.exp(-dt * LABEL_COVER_EASE);
     for (const entry of labels) {
       const opacity = show[entry.chapter] ?? 0;
@@ -1042,7 +1063,8 @@ async function start() {
         continue;
       }
       projected.copy(entry.pos).project(camera);
-      if (projected.z > 1 || projected.z < -1) {
+      // Behind the camera, or created this frame and not measured yet (it shows from the next frame).
+      if (projected.z > 1 || projected.z < -1 || !entry.size) {
         entry.el.style.opacity = '0';
         entry.visible = false;
         continue;
@@ -1064,9 +1086,9 @@ async function start() {
     }
   }
 
-  // How much of a ring screenshot sits behind a panel: 0 clear, 1 enough to dim it fully. A grid of
-  // points across the plane is projected; points off screen or behind the camera do not count, so a
-  // screenshot that is only partly in view is judged by the part you can see.
+  // How much of a ring screenshot sits behind a panel: 0 clear, 1 enough to dim it fully, null when
+  // none of it is on screen. A grid of points across the plane is projected; points off screen or
+  // behind the camera do not count, so a screenshot partly in view is judged by the part you can see.
   const sample = new THREE.Vector3();
   function screenCover(s) {
     const { width, height } = s.plane.geometry.parameters;
@@ -1084,7 +1106,7 @@ async function start() {
         if (panelRects.some(r => x >= r.left && x <= r.right && y >= r.top && y <= r.bottom)) under += 1;
       }
     }
-    return onScreen ? clamp01(under / onScreen / SCREEN_OVERLAP_FULL) : 0;
+    return onScreen ? smoothstep(SCREEN_OVERLAP_START, SCREEN_OVERLAP_FULL, under / onScreen) : null;
   }
 
   // Camera -------------------------------------------------------------------------------------------
@@ -1141,11 +1163,14 @@ async function start() {
   let current = 0;
   let last = performance.now();
   let lastStep = -1;
+  let lastShow = {};
+  let lastHud = {};
   const apiTabs = [...document.querySelectorAll('#api [role="tab"]')];
 
   function frame(now) {
     if (stopped) return;
     requestAnimationFrame(frame);
+    readLayout(lastShow, lastHud); // before the first write of the frame
     // The first callback can carry a timestamp from before the direct first call; a negative step
     // would push the camera below the first chapter.
     const dt = Math.min(MAX_FRAME_S, Math.max(0, (now - last) / 1000));
@@ -1160,6 +1185,7 @@ async function start() {
 
     // Overlay visibility per chapter, straight from the scroll position.
     const show = {};
+    const showHud = {};
     chapterEls.forEach((el, i) => {
       const p = progress[i];
       const name = chapterNames[i];
@@ -1178,7 +1204,10 @@ async function start() {
       el.style.setProperty('--hud', hud.toFixed(3));
       el.classList.toggle('is-live', copy > 0.5);
       show[name] = copy;
+      showHud[name] = hud;
     });
+    lastShow = show;
+    lastHud = showHud;
 
     // Scroll steps through the endpoints while the API chapter is on screen.
     const apiIndex = chapterIndex('api');
@@ -1195,7 +1224,6 @@ async function start() {
       }
     }
     const activeKind = apiTabs.find(t => t.getAttribute('aria-selected') === 'true')?.dataset.kind;
-    collectPanels(show);
 
     // Camera along the flight path.
     const { shift, drop, fovKick } = cameraAt(current);
@@ -1238,7 +1266,10 @@ async function start() {
       const isActive = p.kind === activeKind;
       if (p.label.el.classList.contains('is-active') !== isActive) {
         p.label.el.classList.toggle('is-active', isActive);
-        p.label.size = null; // the active label is set larger
+        p.label.stale = true; // the active label is set larger
+        // The endpoint shown in the panel keeps its label, even over the core's "/v1".
+        p.label.priority = isActive ? ACTIVE_LABEL_PRIORITY : 0;
+        labels.sort(byPriority);
       }
     }
     if (groups.scheduler.visible) updateLanes(dt, time);
@@ -1252,10 +1283,15 @@ async function start() {
     const screensIndex = chapterIndex('screens');
     if (screensIndex >= 0 && current > screensIndex - 1.2) loadScreens();
     const screenStep = 1 - Math.exp(-dt * SCREEN_FADE_EASE);
+    const dimStep = 1 - Math.exp(-dt * SCREEN_DIM_EASE);
     for (const s of screenPlanes) {
-      const behind = groups.screens.visible ? screenCover(s) : 0;
+      // Out of view a screenshot keeps its dimming, so it never re-enters under the copy at full brightness.
+      const behind = groups.screens.visible ? screenCover(s) : null;
       s.shown = lerp(s.shown, s.loaded ? 1 : 0, screenStep);
-      s.fade = lerp(s.fade, lerp(1, SCREEN_BEHIND_FACTOR, behind), screenStep);
+      if (behind !== null) {
+        const goal = lerp(1, SCREEN_BEHIND_FACTOR, behind);
+        s.fade = lerp(s.fade, goal, goal < s.fade ? dimStep : screenStep);
+      }
       s.material.opacity = SCREEN_OPACITY * s.shown * s.fade;
       s.frame.material.opacity = s.frame.material.userData.base * s.fade;
     }
