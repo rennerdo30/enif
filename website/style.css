@@ -564,8 +564,9 @@ progress::-moz-progress-bar { background: var(--bar); border-radius: 5px; }
   .world .copy { padding: 14px 16px; margin-inline: -8px; border-radius: 18px; background: color-mix(in srgb, var(--bg) 62%, transparent); }
   .world .chapter-hero .copy { background: color-mix(in srgb, var(--bg) 45%, transparent); }
   .world .copy::before { display: none; } /* the backing already does the job */
-  /* The scene sits right behind the panels here, so they get the denser glass. */
-  .world :is(.explorer, .sim, .bench, .route-demo, .terminal, .team-grid, .dl, .tiles li) { background: var(--glass-strong); }
+  /* The scene sits right behind the panels here, so they get the denser glass. The terminal is
+     already opaque and keeps its dark code background in both themes. */
+  .world :is(.explorer, .sim, .bench, .route-demo, .team-grid, .dl, .tiles li) { background: var(--glass-strong); }
   .world-label.is-star, .world-label.is-enif { display: none; }
   .world .hud-note, .world .rules li:nth-child(n+3), .world #scheduler .rules { display: none; }
   .world .lead { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }

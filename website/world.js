@@ -1065,8 +1065,10 @@ async function start() {
         continue;
       }
       projected.copy(entry.pos).project(camera);
-      // Behind the camera, or created this frame and not measured yet (it shows from the next frame).
-      if (projected.z > 1 || projected.z < -1 || !entry.size) {
+      // Behind the camera, or not measured yet: new this frame, or just restyled while it was hidden
+      // (a block reappearing as " · loading"). Either way it shows from the next frame.
+      const unmeasured = !entry.size || (entry.stale && entry.cover === undefined);
+      if (projected.z > 1 || projected.z < -1 || unmeasured) {
         entry.el.style.opacity = '0';
         entry.visible = false;
         continue;
