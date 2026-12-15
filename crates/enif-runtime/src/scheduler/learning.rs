@@ -68,9 +68,10 @@ impl LoadRequest {
                 .join(",")
         };
         format!(
-            "{}|{}|{group}",
+            "{}|{}|{}|{group}",
             crate::manager::learned_key(&self.model.id, self.backend, &preset),
-            self.model.total_bytes
+            self.model.total_bytes,
+            self.model.engine.short_name()
         )
     }
     pub(super) fn cost(&self, st: &State, device: Option<&str>) -> (u64, Option<u64>) {

@@ -53,6 +53,7 @@ impl State {
 impl Scheduler {
     pub fn close(&self) {
         self.inner.lock().closing = true;
+        self.inner.notify.notify_waiters();
     }
 
     // Identify the actual child using its slot UUID. A normal unload or a new
@@ -66,29 +67,27 @@ impl Scheduler {
         let mut failed = vec![];
         for (id, e) in &mut st.models {
             let dead = exited.iter().find(|(slot, _)| Some(*slot) == e.slot);
-            if !config.server.auto_recovery {
+            if !config.server.auto_recovery && e.oom {
                 e.oom = false;
+                self.inner.notify.notify_waiters();
             }
             if (e.oom || dead.is_some())
                 && matches!(e.phase, ModelPhase::Ready | ModelPhase::Draining)
             {
                 let oom = e.oom || dead.is_some_and(|(_, oom)| *oom);
                 if e.in_flight == 0 {
-                    failed.push((id.clone(), oom));
+                    failed.push((id.clone(), oom, dead.is_some()));
                 }
             }
         }
-        for (id, oom) in failed {
+        for (id, oom, dead) in failed {
             let enabled = config.server.auto_recovery && st.retry_allowed(&id, Instant::now());
             let generation = st.next_id;
             st.next_id += 1;
             let entry = st.models.get_mut(&id).unwrap();
-            let Some((model, preset)) = entry.recovery.clone() else {
+            let Some((model, preset, backend)) = entry.recovery.clone() else {
                 continue;
             };
-            let backend = discover_runtime_for(model.engine, config, hw)
-                .map(|r| r.backend)
-                .unwrap_or(hw.recommended_backend);
             let mut req = LoadRequest {
                 purpose: Purpose::User,
                 backend,
@@ -101,6 +100,15 @@ impl Scheduler {
                 reason: "Recovery".into(),
             };
             if !enabled || (oom && !req.reduce_memory()) {
+                if !dead {
+                    entry.oom = false;
+                    st.record(
+                        &id,
+                        "Memory error, keeping live engine with current settings",
+                    );
+                    self.inner.notify.notify_waiters();
+                    continue;
+                }
                 entry.phase = ModelPhase::Unloading;
                 let previous = entry.generation;
                 st.record(&id,"Engine stopped, recovery disabled, exhausted or explicit settings prevent offload");
@@ -122,7 +130,7 @@ impl Scheduler {
                 entry.key = req.key(entry.device.as_deref());
                 entry.placement.profile = Profile::default();
                 entry.placement.reason = "OOM offload".into();
-                entry.recovery = Some((req.model.clone(), req.preset.clone()));
+                entry.recovery = Some((req.model.clone(), req.preset.clone(), req.backend));
             }
             st.record(
                 &id,

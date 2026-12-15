@@ -149,7 +149,7 @@ struct ModelEntry {
     slot: Option<uuid::Uuid>,
     key: String,
     oom: bool,
-    recovery: Option<(LocalModel, LoadPreset)>,
+    recovery: Option<(LocalModel, LoadPreset, enif_core::BackendPreference)>,
     device: Option<String>,
     task: &'static str,
     phase: ModelPhase,
@@ -246,7 +246,7 @@ impl LoadRequest {
             let candidates = || {
                 devices
                     .iter()
-                    .filter(|(_, _, free, (bytes, _))| *free >= *bytes)
+                    .filter(|(_, _, free, (bytes, _))| *free >= *bytes && *bytes <= room)
             };
             let compare =
                 candidates().count() > 1 && candidates().all(|(_, _, _, (_, time))| time.is_some());
@@ -641,11 +641,17 @@ impl Scheduler {
     pub async fn unload(&self, model_id: &str) -> Result<(), RuntimeError> {
         let generation = {
             let mut st = self.inner.lock();
-            st.deferred.insert(
-                model_id.to_owned(),
-                Instant::now() + Duration::from_secs(3600),
-            );
-            st.knowledge.demand.remove(model_id);
+            if !st.closing {
+                st.deferred.insert(
+                    model_id.to_owned(),
+                    Instant::now() + Duration::from_secs(3600),
+                );
+                st.knowledge.demand.remove(model_id);
+            }
+            for waiter in st.queue.iter_mut().filter(|w| w.model_id == model_id) {
+                waiter.failure = Some("Model unloaded by operator".into());
+            }
+            self.inner.notify.notify_waiters();
             match st.models.get_mut(model_id) {
                 Some(e) if e.phase == ModelPhase::Loading => {
                     e.phase = ModelPhase::Unloading;
@@ -689,11 +695,13 @@ impl Scheduler {
             for ticket in st.queue.iter_mut().filter(|t| t.model_id == model_id) {
                 ticket.request.preset.keep_loaded = pinned;
             }
-            if let Some(entry) = st.models.get_mut(model_id)
-                && entry.pinned != pinned
-            {
+            if let Some(entry) = st.models.get_mut(model_id) {
+                if let Some((_, preset, _)) = &mut entry.recovery {
+                    preset.keep_loaded = pinned;
+                }
+                let changed = entry.pinned != pinned;
                 entry.pinned = pinned;
-                true
+                changed
             } else {
                 false
             }
@@ -796,11 +804,19 @@ impl Inner {
     }
 
     fn admit(self: &Arc<Self>, st: &mut State, model_id: &str) -> Option<Lease> {
+        if st.closing {
+            return None;
+        }
         let entry = st.models.get_mut(model_id)?;
         if entry.phase != ModelPhase::Ready || entry.oom {
             return None;
         }
         let upstream = entry.upstream.clone()?;
+        if entry.purpose != Purpose::User
+            && let Some((_, preset, _)) = &entry.recovery
+        {
+            entry.pinned = preset.keep_loaded;
+        }
         entry.purpose = Purpose::User;
         entry.in_flight += 1;
         entry.last_used = Instant::now();
@@ -845,6 +861,9 @@ impl Inner {
     }
 
     fn plan_locked(&self, st: &mut State, actions: &mut Vec<Action>) {
+        if st.closing {
+            return;
+        }
         // Draining marks are recomputed from the current queue on every pass.
         for entry in st.models.values_mut() {
             if entry.phase == ModelPhase::Draining {
@@ -943,14 +962,19 @@ impl Inner {
                             profile,
                             ..Default::default()
                         },
-                        recovery: Some((request.model.clone(), request.preset.clone())),
+                        recovery: Some((
+                            request.model.clone(),
+                            request.preset.clone(),
+                            request.backend,
+                        )),
                         key,
                         slot: None,
                         oom: false,
                         generation,
                         in_flight: 0,
                         vram_bytes: request.vram_bytes,
-                        pinned: request.preset.keep_loaded,
+                        // An idle check should never create a new permanent resident.
+                        pinned: request.purpose == Purpose::User && request.preset.keep_loaded,
                         device: request.preset.cuda_device.clone(),
                         task: request.model.task(&request.preset),
                         upstream: None,
@@ -1075,6 +1099,18 @@ impl Inner {
                 .unwrap_or_else(|_| request.hw.clone()),
             None => request.hw.clone(),
         };
+        let cancelled = {
+            let st = self.lock();
+            st.closing
+                || !st
+                    .models
+                    .get(&model_id)
+                    .is_some_and(|e| e.generation == generation && e.phase == ModelPhase::Loading)
+        };
+        if cancelled {
+            self.run_unload(model_id, generation).await;
+            return;
+        }
         let started = Instant::now();
         let mut retried = false;
         let result = loop {
@@ -1143,8 +1179,11 @@ impl Inner {
                                     .get(&entry.key)
                                     .cloned()
                                     .unwrap_or_default();
-                                entry.recovery =
-                                    Some((request.model.clone(), request.preset.clone()));
+                                entry.recovery = Some((
+                                    request.model.clone(),
+                                    request.preset.clone(),
+                                    request.backend,
+                                ));
                             }
                             entry.slot = Some(slot.slot_id);
                             learning::loaded(entry, started.elapsed());
@@ -1154,7 +1193,9 @@ impl Inner {
                             if slot.estimated_vram_bytes > 0
                                 && slot.backend != enif_core::BackendPreference::Cpu
                             {
-                                entry.vram_bytes = slot.estimated_vram_bytes;
+                                entry.vram_bytes = slot
+                                    .estimated_vram_bytes
+                                    .max(entry.placement.profile.peak_bytes);
                             }
                             entry.last_used = Instant::now();
                             st.record(&model_id, "Ready");
@@ -1186,6 +1227,14 @@ impl Inner {
     }
 
     async fn run_unload(self: Arc<Self>, model_id: String, generation: u64) {
+        if self
+            .lock()
+            .models
+            .get(&model_id)
+            .is_some_and(|e| e.generation != generation)
+        {
+            return;
+        }
         let _ = self.runtime.unload_model(&model_id).await;
         {
             let mut st = self.lock();
@@ -1546,6 +1595,23 @@ mod tests {
         let mut llm = t.request.clone();
         t.request.adapt(&st).unwrap();
         assert_eq!(t.request.preset.cuda_device.as_deref(), Some("GPU-1"));
+        let mut speed = llm.clone();
+        for (id, load_ms) in [("GPU-0", 200), ("GPU-1", 2000)] {
+            st.knowledge.profiles.insert(
+                speed.key(Some(id)),
+                Profile {
+                    requests: 3,
+                    peak_bytes: 2 * GIB,
+                    load_ms,
+                    ..Default::default()
+                },
+            );
+        }
+        speed.adapt(&st).unwrap();
+        assert_eq!(speed.preset.cuda_device.as_deref(), Some("GPU-0"));
+        assert_eq!(speed.reason, "Learned speed");
+        assert!(speed.vram_bytes > 2 * GIB);
+        st.knowledge.profiles.clear();
         let mut speech = pinned_entry(ModelPhase::Ready, 1, 2 * GIB);
         speech.device = t.request.preset.cuda_device;
         st.models.insert("whisper".into(), speech);
@@ -1553,6 +1619,45 @@ mod tests {
         llm.vram_bytes = 7 * GIB;
         llm.adapt(&st).unwrap();
         assert_eq!(llm.preset.cuda_device.as_deref(), Some("GPU-0"));
+    }
+
+    #[test]
+    fn background_load_restores_the_saved_pin_on_first_request() {
+        let mut standby = entry(ModelPhase::Ready, 0, 0);
+        standby.purpose = Purpose::Check;
+        let mut req = ticket(1, "speech", 0).request;
+        req.preset.keep_loaded = true;
+        standby.recovery = Some((req.model, req.preset, req.backend));
+        let s = Scheduler {
+            inner: scheduler_with(vec![("speech", standby)], vec![], limits(1, None)),
+        };
+        assert!(!s.snapshot().models[0].pinned);
+        let _lease = s.try_acquire_loaded("speech").unwrap();
+        assert!(s.snapshot().models[0].pinned);
+    }
+
+    #[tokio::test]
+    async fn closing_preserves_demand_but_explicit_unload_forgets_it() {
+        for shutdown in [true, false] {
+            let inner = scheduler_with(
+                vec![("a", entry(ModelPhase::Loading, 0, 0))],
+                vec![ticket(4, "a", 0)],
+                limits(2, None),
+            );
+            let scheduler = Scheduler { inner };
+            scheduler.observe("a", 1, true, None, 100, None);
+            if shutdown {
+                scheduler.close();
+            }
+            scheduler.unload_all().await;
+            let mut st = scheduler.inner.lock();
+            assert_eq!(st.knowledge.demand.contains_key("a"), shutdown);
+            assert!(st.queue[0].failure.is_some());
+            st.models.clear();
+            let mut actions = vec![];
+            scheduler.inner.plan_locked(&mut st, &mut actions);
+            assert!(actions.is_empty());
+        }
     }
 
     #[test]

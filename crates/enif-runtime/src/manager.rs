@@ -695,7 +695,8 @@ fn summarize_exit_logs(logs: &VecDeque<String>) -> String {
         .iter()
         .filter(|l| {
             let low = l.to_ascii_lowercase();
-            low.contains("error")
+            crate::scheduler::is_oom(&low)
+                || low.contains("error")
                 || low.contains("failed")
                 || low.contains("fatal")
                 || low.contains("out of memory")

@@ -92,11 +92,10 @@ impl Scheduler {
         let Some(binary) = discover_runtime_for(model.engine, config, hw) else {
             return false;
         };
-        let mut preset = config.preset_for(&model.id);
+        let preset = config.preset_for(&model.id);
         if !preset.extra_args.is_empty() {
             return false;
         }
-        preset.keep_loaded = false;
         let limits = Limits::from_config(config, hw);
         let vram_bytes = estimate_slot_vram_bytes(
             model,
