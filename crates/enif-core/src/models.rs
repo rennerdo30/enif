@@ -116,6 +116,7 @@ impl LocalModel {
         match self.engine {
             ModelEngine::WhisperCpp => "audio",
             ModelEngine::StableDiffusionCpp => "images",
+            _ if self.is_speech() => "speech",
             _ if self.is_rerank() || preset.reranking => "rerank",
             _ if self.is_embedding() || preset.embeddings => "embeddings",
             _ => "chat",
@@ -131,8 +132,15 @@ impl LocalModel {
             || self.id.to_ascii_lowercase().contains("rerank")
     }
 
+    /// Text-to-speech model (llama.cpp TTS: its projector generates audio).
+    pub fn is_speech(&self) -> bool {
+        self.metadata.as_ref().is_some_and(|m| m.generates_audio)
+    }
+
     pub fn supports_vision(&self) -> bool {
-        self.mmproj_path.is_some() || self.metadata.as_ref().is_some_and(|m| m.supports_vision)
+        !self.is_speech()
+            && (self.mmproj_path.is_some()
+                || self.metadata.as_ref().is_some_and(|m| m.supports_vision))
     }
 
     pub fn is_moe(&self) -> bool {
@@ -535,7 +543,7 @@ pub fn scan_model_directories(dirs: &[PathBuf]) -> Vec<LocalModel> {
             .and_then(|m| m.modified().ok())
             .map(DateTime::<Utc>::from);
 
-        let metadata = parse_gguf_file(&primary_path).ok();
+        let mut metadata = parse_gguf_file(&primary_path).ok();
         let quant = metadata
             .as_ref()
             .and_then(|m| m.quant_label.clone())
@@ -553,6 +561,10 @@ pub fn scan_model_directories(dirs: &[PathBuf]) -> Vec<LocalModel> {
             .unwrap_or_else(|| base_stem.clone());
 
         let mmproj_path = find_aux(&mmproj_by_dir, &parent, &root, None);
+        // A TTS model is a text model whose projector generates audio; only the projector says so.
+        if let (Some(meta), Some(proj)) = (metadata.as_mut(), mmproj_path.as_ref()) {
+            meta.generates_audio = parse_gguf_file(proj).is_ok_and(|p| p.generates_audio);
+        }
         let draft_path = find_aux(&draft_by_dir, &parent, &root, Some(DRAFT_DIR));
         let engine = if looks_like_diffusion_gguf(
             &primary_path,
@@ -882,6 +894,62 @@ mod tests {
             models[0].draft_path.is_some(),
             "mtp file next to the model is the draft"
         );
+    }
+
+    /// Minimal GGUF v3 header with string and bool keys (no tensors).
+    fn gguf_header(strings: &[(&str, &str)], bools: &[(&str, bool)]) -> Vec<u8> {
+        let put_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        let mut buf = b"GGUF".to_vec();
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&((strings.len() + bools.len()) as u64).to_le_bytes());
+        for (k, v) in strings {
+            put_str(&mut buf, k);
+            buf.extend_from_slice(&8u32.to_le_bytes());
+            put_str(&mut buf, v);
+        }
+        for (k, v) in bools {
+            put_str(&mut buf, k);
+            buf.extend_from_slice(&7u32.to_le_bytes());
+            buf.push(u8::from(*v));
+        }
+        buf
+    }
+
+    #[test]
+    fn audio_generating_projector_makes_a_speech_model() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let tts = tmp.path().join("ggml-org").join("ZONOS3-Mini-GGUF");
+        let vision = tmp.path().join("ggml-org").join("Vision-GGUF");
+        for (dir, audio) in [(&tts, true), (&vision, false)] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(
+                dir.join("model-Q8_0.gguf"),
+                gguf_header(&[("general.architecture", "zonos3")], &[]),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("mmproj-model-F32.gguf"),
+                gguf_header(
+                    &[("general.architecture", "clip")],
+                    &[("clip.has_gen_audio_encoder", audio)],
+                ),
+            )
+            .unwrap();
+        }
+        let models = scan_model_directories(&[tmp.path().to_path_buf()]);
+        let preset = crate::LoadPreset::default();
+        let tts_model = models.iter().find(|m| m.id.contains("ZONOS3")).unwrap();
+        assert!(tts_model.is_speech());
+        assert!(!tts_model.supports_vision());
+        assert_eq!(tts_model.task(&preset), "speech");
+        let vision_model = models.iter().find(|m| m.id.contains("Vision")).unwrap();
+        assert!(!vision_model.is_speech());
+        assert!(vision_model.supports_vision());
+        assert_eq!(vision_model.task(&preset), "chat");
     }
 
     #[test]

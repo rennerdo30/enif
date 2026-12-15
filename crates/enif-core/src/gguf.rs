@@ -86,6 +86,10 @@ pub struct GgufMetadata {
     /// Multi-token-prediction (NextN) layers inside the model file, usable for speculative decoding.
     #[serde(default)]
     pub nextn_predict_layers: Option<u32>,
+    /// Generates speech audio: set on a multimodal projector with an audio generation encoder
+    /// (`clip.has_gen_audio_encoder`), and copied onto the text model it belongs to.
+    #[serde(default)]
+    pub generates_audio: bool,
     /// Sizes derived from the tensor table.
     #[serde(default)]
     pub tensor_summary: Option<TensorSummary>,
@@ -519,6 +523,7 @@ pub fn parse_gguf_reader<R: Read>(reader: &mut R) -> Result<GgufMetadata, GgufEr
         || arch_lower.contains("llava")
         || arch_lower.contains("mllama");
 
+    let generates_audio = matches!(kv.get(GEN_AUDIO_ENCODER_KEY), Some(ScalarValue::Bool(true)));
     let has_chat_template = kv.contains_key("tokenizer.chat_template");
     let split_count = kv.get("split.count").and_then(ScalarValue::as_u32);
     let split_index = kv.get("split.no").and_then(ScalarValue::as_u32);
@@ -560,13 +565,18 @@ pub fn parse_gguf_reader<R: Read>(reader: &mut R) -> Result<GgufMetadata, GgufEr
         kv_lora_rank,
         rope_dimension_count,
         nextn_predict_layers,
+        generates_audio,
         tensor_summary,
         tensors,
     })
 }
 
+/// Projector key of llama.cpp's multimodal library for models that generate audio (TTS).
+const GEN_AUDIO_ENCODER_KEY: &str = "clip.has_gen_audio_encoder";
+
 fn is_interesting_key(key: &str) -> bool {
-    key.starts_with("general.")
+    key == GEN_AUDIO_ENCODER_KEY
+        || key.starts_with("general.")
         || key.starts_with("split.")
         || key == "tokenizer.chat_template"
         || key == "tokenizer.ggml.tokens"
@@ -982,9 +992,34 @@ mod tests {
         assert_eq!(meta.attention_head_count_kv, Some(8));
         assert!(meta.parameter_count.is_some());
         assert!(!meta.is_embedding_model);
+        assert!(!meta.generates_audio);
         assert!(!meta.is_moe());
         assert_eq!(meta.moe_layer_count(), 0);
         assert_eq!(meta.estimated_moe_weight_fraction(), 0.0);
+    }
+
+    /// A TTS projector: `clip.has_gen_audio_encoder` (GGUF bool, type 7) marks audio generation.
+    fn build_projector_gguf(generates_audio: bool) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&2u64.to_le_bytes());
+        write_str(&mut buf, "general.architecture");
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        write_str(&mut buf, "clip");
+        write_str(&mut buf, GEN_AUDIO_ENCODER_KEY);
+        buf.extend_from_slice(&7u32.to_le_bytes());
+        buf.push(u8::from(generates_audio));
+        buf
+    }
+
+    #[test]
+    fn detects_audio_generation_projector() {
+        let tts = parse_gguf_reader(&mut Cursor::new(build_projector_gguf(true))).unwrap();
+        assert!(tts.generates_audio);
+        let other = parse_gguf_reader(&mut Cursor::new(build_projector_gguf(false))).unwrap();
+        assert!(!other.generates_audio);
     }
 
     #[test]

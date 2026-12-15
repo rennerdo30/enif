@@ -160,8 +160,9 @@ function Library() {
                         </span>
                         {slot && <Badge tone="green">{t('models.inMemory')}</Badge>}
                         {moe && <Badge tone="violet">{t('models.moe', { experts: meta?.expert_count ?? 0, active: meta?.expert_used_count ?? 0 })}</Badge>}
-                        {(meta?.supports_vision || m.mmproj_path != null) && <Badge tone="accent">{t('models.vision')}</Badge>}
+                        {!meta?.generates_audio && (meta?.supports_vision || m.mmproj_path != null) && <Badge tone="accent">{t('models.vision')}</Badge>}
                         {m.engine === 'whisper_cpp' && <Badge tone="accent">{t('models.stt')}</Badge>}
+                        {meta?.generates_audio && <Badge tone="accent">{t('models.tts')}</Badge>}
                         {m.engine === 'stable_diffusion_cpp' && <Badge tone="violet">{t('models.image')}</Badge>}
                         {meta?.is_embedding_model && <Badge>{t('models.embedding')}</Badge>}
                         {(meta?.is_rerank_model || m.id.toLowerCase().includes('rerank')) && <Badge>{t('models.rerank')}</Badge>}

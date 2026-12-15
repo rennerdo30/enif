@@ -27,6 +27,7 @@ use crate::gateway::{
     RequestLogEntry, ServerState, Upstream, elapsed_ms, preview_request, resolve_upstream,
     truncate_preview,
 };
+use crate::speech;
 use crate::translate::{
     SseEvent, SseParser, StreamTranslator, UsageInfo, anthropic, error_message, gemini,
     openai_error_body,
@@ -59,6 +60,7 @@ pub enum Endpoint {
     ImagesEdits,
     AudioTranscriptions,
     AudioTranslations,
+    AudioSpeech,
 }
 
 impl Endpoint {
@@ -72,6 +74,7 @@ impl Endpoint {
             Self::ImagesEdits => "/images/edits",
             Self::AudioTranscriptions => "/audio/transcriptions",
             Self::AudioTranslations => "/audio/translations",
+            Self::AudioSpeech => "/audio/speech",
         }
     }
 
@@ -79,6 +82,7 @@ impl Endpoint {
         match self {
             Self::ImagesGenerations | Self::ImagesEdits => "images",
             Self::AudioTranscriptions | Self::AudioTranslations => "audio",
+            Self::AudioSpeech => "speech",
             Self::Embeddings => "embeddings",
             Self::Rerank => "rerank",
             _ => "chat",
@@ -99,13 +103,22 @@ pub struct MultipartPart {
     pub bytes: Bytes,
 }
 
-/// One multipart `/v1` request (`/v1/audio/transcriptions`, `/v1/audio/translations`, `/v1/images/edits`).
-pub struct MultipartCall {
+/// Body of a `/v1` request whose response may be a file rather than chat JSON.
+pub enum UploadBody {
+    /// `multipart/form-data` fields (audio upload or image edit).
+    Multipart(Vec<MultipartPart>),
+    /// JSON body (`/v1/audio/speech`).
+    Json(Value),
+}
+
+/// One `/v1` request answered with a file or plain JSON, without chat translation
+/// (`/v1/audio/transcriptions`, `/v1/audio/translations`, `/v1/images/edits`, `/v1/audio/speech`).
+pub struct UploadCall {
     pub path: &'static str,
     pub endpoint: Endpoint,
     pub model: String,
     pub preview: String,
-    pub parts: Vec<MultipartPart>,
+    pub body: UploadBody,
     pub client: Option<String>,
 }
 
@@ -1234,9 +1247,10 @@ fn build_multipart_form(
     form
 }
 
-/// Runs a multipart `/v1` request (`/v1/audio/transcriptions`, `/v1/audio/translations`,
-/// `/v1/images/edits`) through routing presets, scheduler leases, and cluster/provider failover.
-pub async fn run_multipart(state: &ServerState, call: MultipartCall) -> Response {
+/// Runs an upload `/v1` request (`/v1/audio/transcriptions`, `/v1/audio/translations`,
+/// `/v1/images/edits`, `/v1/audio/speech`) through routing presets, scheduler leases, and
+/// cluster/provider failover. The response body passes through with its content type.
+pub async fn run_upload(state: &ServerState, call: UploadCall) -> Response {
     let started = Instant::now();
     let cfg = state.config.read().await.clone();
     let route = plan(&cfg, &call.model, &json!({}));
@@ -1312,8 +1326,15 @@ pub async fn run_multipart(state: &ServerState, call: MultipartCall) -> Response
                 } else {
                     let base = provider.endpoint();
                     let url = format!("{base}{}", call.endpoint.openai_suffix());
-                    let form = build_multipart_form(&call.parts, &model.id, false, false);
-                    let mut req = state.http.post(url).multipart(form);
+                    let mut req = match &call.body {
+                        UploadBody::Multipart(parts) => state
+                            .http
+                            .post(url)
+                            .multipart(build_multipart_form(parts, &model.id, false, false)),
+                        UploadBody::Json(body) => {
+                            state.http.post(url).json(&with_model(body, &model.id))
+                        }
+                    };
                     if let Some(key) = provider
                         .api_key
                         .as_deref()
@@ -1347,7 +1368,7 @@ pub async fn run_multipart(state: &ServerState, call: MultipartCall) -> Response
                     }
                 }
             }
-            None => try_enif_multipart(state, &call, target).await,
+            None => try_enif_upload(state, &call, target).await,
         };
         match attempt {
             Attempt::Sent(s) if more && retryable(s.response.status()) => {
@@ -1422,6 +1443,9 @@ pub async fn run_multipart(state: &ServerState, call: MultipartCall) -> Response
                 .filter(|s| *s > 0. && s.is_finite());
         }
     }
+    if status.is_success() && call.endpoint == Endpoint::AudioSpeech {
+        log.audio_seconds = speech::wav_seconds(&bytes);
+    }
     let preview = if content_type
         .to_str()
         .is_ok_and(|ct| ct.contains("json") || ct.starts_with("text/"))
@@ -1438,7 +1462,16 @@ pub async fn run_multipart(state: &ServerState, call: MultipartCall) -> Response
     (status, headers, bytes).into_response()
 }
 
-async fn try_enif_multipart(state: &ServerState, call: &MultipartCall, target: &str) -> Attempt {
+/// `body` with its `model` field set to the id the upstream knows.
+fn with_model(body: &Value, model: &str) -> Value {
+    let mut body = body.clone();
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("model".into(), Value::String(model.to_string()));
+    }
+    body
+}
+
+async fn try_enif_upload(state: &ServerState, call: &UploadCall, target: &str) -> Attempt {
     let mut failed: Vec<String> = Vec::new();
     loop {
         let upstream = match resolve_upstream(state, call.endpoint, target, &failed, None).await {
@@ -1460,13 +1493,23 @@ async fn try_enif_multipart(state: &ServerState, call: &MultipartCall, target: &
         } else {
             format!("{}/v1{}", upstream.base, call.endpoint.openai_suffix())
         };
-        let form = build_multipart_form(
-            &call.parts,
-            &upstream.model_id,
-            is_local_whisper,
-            call.endpoint == Endpoint::AudioTranslations,
-        );
-        let mut req = state.http.post(url).multipart(form);
+        let mut req = match &call.body {
+            UploadBody::Multipart(parts) => state.http.post(url).multipart(build_multipart_form(
+                parts,
+                &upstream.model_id,
+                is_local_whisper,
+                call.endpoint == Endpoint::AudioTranslations,
+            )),
+            UploadBody::Json(body) => {
+                let mut body = with_model(body, &upstream.model_id);
+                // Another Enif node adapts the request to its own model; only this server's
+                // llama-server needs it here.
+                if upstream.node.is_none() && call.endpoint == Endpoint::AudioSpeech {
+                    speech::adapt_for_local(state, &upstream, &mut body).await;
+                }
+                state.http.post(url).json(&body)
+            }
+        };
         if let Some(key) = upstream
             .bearer
             .as_deref()

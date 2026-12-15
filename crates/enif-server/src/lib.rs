@@ -9,7 +9,9 @@ pub mod cluster;
 pub mod control;
 mod forward;
 mod replication;
+mod speech;
 pub use checks::silent_wav;
+pub use speech::wav_seconds;
 mod gateway;
 mod providers;
 mod translate;
@@ -326,7 +328,11 @@ mod tests {
         openai_auth: Option<String>,
         anthropic_key: Option<String>,
         gemini_key: Option<String>,
+        speech: Option<Value>,
     }
+
+    /// Start of an MP3 frame, as a provider's speech response.
+    const MOCK_MP3: [u8; 5] = [0xFF, 0xFB, 0x90, 0x64, 0x00];
 
     /// One server speaking all three provider protocols under different base paths.
     async fn spawn_mock_providers(seen: Arc<std::sync::Mutex<ProviderSeen>>) -> String {
@@ -382,6 +388,15 @@ mod tests {
                             "usage": { "prompt_tokens": 10, "completion_tokens": 2, "prompt_tokens_details": { "cached_tokens": 4 } }
                         }))
                         .into_response()
+                    },
+                ),
+            )
+            .route(
+                "/v1/audio/speech",
+                post(
+                    |State(seen): State<Arc<std::sync::Mutex<ProviderSeen>>>, axum::Json(b): axum::Json<Value>| async move {
+                        seen.lock().expect("seen").speech = Some(b);
+                        ([("content-type", "audio/mpeg")], MOCK_MP3.to_vec()).into_response()
                     },
                 ),
             )
@@ -611,6 +626,48 @@ mod tests {
             {"role":"user","content":"test tool replay"},call,{"type":"function_call_output","call_id":"call_1","output":"found"}
         ]})).await.unwrap().json().await.unwrap();
         assert_eq!(reply["output_text"], "Hello");
+
+        // 6. Speech through a preset with fallback: the provider gets the OpenAI request as sent
+        //    and its audio comes back unchanged.
+        let speech = post("/v1/audio/speech", serde_json::json!({"model":"coder","input":"Hello there.","voice":"alloy","response_format":"mp3"}))
+            .await
+            .expect("speech");
+        assert_eq!(speech.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            speech
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("audio/mpeg")
+        );
+        assert_eq!(speech.bytes().await.expect("audio").as_ref(), MOCK_MP3);
+        {
+            let s = seen.lock().expect("seen");
+            let sent = s.speech.as_ref().expect("provider saw speech");
+            assert_eq!(sent["model"], "model-a");
+            assert_eq!(sent["voice"], "alloy");
+            assert_eq!(sent["response_format"], "mp3");
+        }
+        let log = controller
+            .state()
+            .recent_logs()
+            .into_iter()
+            .next()
+            .expect("log");
+        assert_eq!(log.path, "/v1/audio/speech");
+        assert_eq!(log.request_preview, "Hello there.");
+        assert!(
+            log.response_preview.starts_with("binary response"),
+            "{}",
+            log.response_preview
+        );
+        let empty = post(
+            "/v1/audio/speech",
+            serde_json::json!({"model":"coder","input":"  "}),
+        )
+        .await
+        .expect("empty speech");
+        assert_eq!(empty.status(), reqwest::StatusCode::BAD_REQUEST);
 
         controller.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);

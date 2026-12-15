@@ -269,6 +269,9 @@ fn draw_library(app: &mut EnifApp, ui: &mut Ui, h: f32) {
                     if m.engine == enif_core::ModelEngine::WhisperCpp {
                         tags.push(("STT".into(), pal.accent, pal.accent_soft));
                     }
+                    if m.is_speech() {
+                        tags.push(("TTS".into(), pal.accent, pal.accent_soft));
+                    }
                     if m.engine == enif_core::ModelEngine::StableDiffusionCpp {
                         tags.push(("IMAGE".into(), pal.violet, pal.violet_soft));
                     }

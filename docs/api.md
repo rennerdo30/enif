@@ -164,6 +164,7 @@ Enif's canonical format is the OpenAI chat format. A request arrives as OpenAI o
 | `POST` | `/v1/rerank` | Reranking (also `/v1/reranking`; llama.cpp `--reranking`, Cohere/Jina-compatible JSON) |
 | `POST` | `/v1/audio/transcriptions` | OpenAI speech-to-text (`multipart/form-data`, routed to local `whisper-server` or OpenAI-compatible provider) |
 | `POST` | `/v1/audio/translations` | OpenAI audio translation to English (`multipart/form-data`, `whisper-server` or OpenAI-compatible provider) |
+| `POST` | `/v1/audio/speech` | OpenAI text-to-speech (JSON in, audio file out; llama.cpp TTS model or OpenAI-compatible provider) |
 | `POST` | `/v1/images/generations` | OpenAI image generation (JSON, routed to local `sd-server` or OpenAI-compatible provider) |
 | `POST` | `/v1/images/edits` | OpenAI image editing (`multipart/form-data`, `sd-server` or OpenAI-compatible provider) |
 | `POST` | `/v1/responses` | Minimal OpenAI Responses shim (non-streaming) |
@@ -307,6 +308,29 @@ curl -s -H "Authorization: Bearer $KEY" -H 'content-type: application/json' \
   -d '{"model":"bge-reranker-v2-m3","query":"local inference","documents":["first doc","second doc"],"top_n":2}' \
   $ENIF/v1/rerank
 ```
+
+### POST /v1/audio/speech
+
+Text-to-speech. The request is the OpenAI Speech API JSON (`model`, `input`, `voice`, `response_format`, `speed`); the response is the audio file with its own `Content-Type` (`audio/wav` from local models). Routing, presets and fallback work as for the other endpoints; Anthropic and Gemini targets fail over to the next target.
+
+A local target must be a [text-to-speech model](models.md#text-to-speech-models). For it, Enif adapts the request to what `llama-server` accepts, so OpenAI clients work without extra settings:
+
+| Field | What Enif does for a local model |
+|---|---|
+| `voice` | Kept when the model ships a voice of that name (listed in its `llama-server` `GET /props`, for example `Liesel_de_F_1`). Any other name, such as OpenAI's `alloy`, is replaced by the model's voice for the text's language, preferring the gender of the model's default voice; without one, the model's default voice speaks. Models without predefined voices (voice cloning models) always use their default. |
+| `lang` | When missing, detected from `input`: Japanese (kana), Korean (Hangul), Chinese (Han characters), German (umlauts or common German words), otherwise English. Only sent to models whose `llama-server` pipeline uses it (Qwen3-TTS, ZONOS3, LFM3-Audio). Set it yourself for other languages. |
+| `response_format` | `wav` (default) and `pcm` pass through. Other formats, including OpenAI's default `mp3`, are answered with WAV. |
+| `stream_format` | Removed: Enif returns complete files. |
+
+Other `llama-server` TTS options (`seed`, `speaker_ref_b64`, `speaker_ref_text`, `loudness`, ...) pass through unchanged; see llama.cpp's server documentation. Requests to providers and other Enif nodes are forwarded as sent. The request log shows the text as the request and the length of the returned WAV as audio seconds.
+
+```bash
+curl -s -H "Authorization: Bearer $KEY" -H 'content-type: application/json' \
+  -d '{"model":"ZONOS3-Mini-Q8_0","input":"Guten Morgen! Wie kann ich helfen?","voice":"alloy"}' \
+  -o speech.wav $ENIF/v1/audio/speech
+```
+
+An empty `input` returns `400 invalid_request_error`. A model that is not a text-to-speech model returns `400 incompatible_model`.
 
 ### POST /v1/messages (Anthropic Messages API)
 

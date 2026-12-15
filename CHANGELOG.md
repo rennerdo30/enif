@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Text-to-speech.** New OpenAI-compatible `/v1/audio/speech` endpoint for llama.cpp TTS models such as ZONOS3 Mini and Qwen3-TTS. Enif recognises them by their projector, labels them *Text-to-speech*, health-checks them and offers them in the Playground of both interfaces. OpenAI clients like Open WebUI work without extra settings: Enif picks the model's voice for the text's language, sets the language for models that need it and answers `mp3` requests with WAV. See [Models](docs/models.md#text-to-speech-models) for recommended models and [Clients](docs/clients.md#voice-speech-to-text-and-text-to-speech) for the Open WebUI setup.
+- **Fixed: text-to-speech projectors no longer mark a model as a vision model** in the web UI.
+
 ## 0.1.0-beta.10
 
 - **Fixed: garbled characters in streamed responses.** When a multi-byte character (umlauts, emoji, CJK text) was split across two network chunks, streamed `/v1/chat/completions`, `/v1/completions` and `/v1/messages` responses showed `��` in its place. Streams now keep every character intact.

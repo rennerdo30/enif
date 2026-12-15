@@ -18,7 +18,7 @@ This page explains how Enif fits together: what runs where, what happens to a re
 ```
 
 - **Enif server.** One program, `enif`, contains everything: the API gateway, the web UI, the scheduler and the process manager. You run it headless with `enif serve` (or as a service), or inside the desktop app. See [Installation](installation.md).
-- **Runtimes.** Each loaded model runs in its own process on a private local port. Enif uses `llama-server` for language, vision, embeddings and reranking, `whisper-server` for transcription and translation, and `sd-server` for image generation. See [Installation](installation.md).
+- **Runtimes.** Each loaded model runs in its own process on a private local port. Enif uses `llama-server` for language, vision, embeddings, reranking and text-to-speech, `whisper-server` for transcription and translation, and `sd-server` for image generation. See [Installation](installation.md).
 - **Model library.** Enif scans your folders for weights, shards and companions. It reads GGUF metadata such as layer counts, experts and tensor sizes to plan memory. See [Models](models.md).
 - **Web UI and desktop app.** Two front ends to the same server. The web UI is the full management interface; the desktop app is meant for local use on one PC. See [Web UI](web-ui.md) and [Desktop app](desktop.md).
 - **CLI.** `enif` also manages a running server (`ps`, `load`, `tune`, …) and does offline tasks (`ls`, `pull`, `hw`, `runtime install`). See [CLI](cli.md).

@@ -1,6 +1,6 @@
 # Enif documentation
 
-Enif serves models from your own hardware. A shared scheduler manages language models, embeddings and rerankers (llama.cpp), speech recognition (whisper.cpp) and image generation (stable-diffusion.cpp). Clients use one gateway. You can manage the server from the desktop, a browser or the CLI.
+Enif serves models from your own hardware. A shared scheduler manages language models, embeddings, rerankers and text-to-speech (llama.cpp), speech recognition (whisper.cpp) and image generation (stable-diffusion.cpp). Clients use one gateway. You can manage the server from the desktop, a browser or the CLI.
 
 - **First model** — [Install Enif and make a request](getting-started.md), then [connect a client](clients.md).
 - **Shared GPU** — Pin Whisper in [Presets](presets.md) and [let Enif manage the remaining memory](scheduling.md#automatic-scheduling). Inspect placement on the [dashboard](web-ui.md#local-server).

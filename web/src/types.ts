@@ -122,6 +122,8 @@ export interface GgufMetadata {
   is_embedding_model: boolean
   is_rerank_model?: boolean
   supports_vision: boolean
+  /** Text-to-speech model: its projector generates audio. */
+  generates_audio?: boolean
 }
 
 export interface SdModelComponents {

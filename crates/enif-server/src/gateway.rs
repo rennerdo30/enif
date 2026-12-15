@@ -28,7 +28,7 @@ use uuid::Uuid;
 
 use crate::auth::{AuthError, AuthService, AuthSource, ClientInfo, Principal};
 use crate::cluster::{self, Candidate, ClusterManager, NodeModel, Route};
-use crate::forward::{self, Endpoint, InferenceCall, MultipartCall, MultipartPart};
+use crate::forward::{self, Endpoint, InferenceCall, MultipartPart, UploadBody, UploadCall};
 use crate::usage::UsageStore;
 
 const MAX_REQUEST_LOGS: usize = 250;
@@ -38,6 +38,8 @@ const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const RETRY_AFTER_SECS: &str = "5";
 /// Largest `/v1` request body: images and long agent conversations exceed axum's 2 MB default.
 const MAX_INFERENCE_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// Characters of the spoken text kept in the request log.
+const SPEECH_PREVIEW_CHARS: usize = 240;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RequestLogEntry {
@@ -292,6 +294,7 @@ pub fn inference_routes(state: ServerState) -> Router {
             post(handle_audio_transcriptions),
         )
         .route("/v1/audio/translations", post(handle_audio_translations))
+        .route("/v1/audio/speech", post(handle_audio_speech))
         .route("/v1/images/generations", post(handle_images_generations))
         .route("/v1/images/edits", post(handle_images_edits))
         .route("/v1/responses", post(handle_responses_shim))
@@ -719,14 +722,14 @@ async fn handle_audio_transcriptions(
         Ok(parsed) => parsed,
         Err(resp) => return resp,
     };
-    forward::run_multipart(
+    forward::run_upload(
         &state,
-        MultipartCall {
+        UploadCall {
             path: "/v1/audio/transcriptions",
             endpoint: Endpoint::AudioTranscriptions,
             model,
             preview,
-            parts,
+            body: UploadBody::Multipart(parts),
             client: client.0,
         },
     )
@@ -742,14 +745,14 @@ async fn handle_audio_translations(
         Ok(parsed) => parsed,
         Err(resp) => return resp,
     };
-    forward::run_multipart(
+    forward::run_upload(
         &state,
-        MultipartCall {
+        UploadCall {
             path: "/v1/audio/translations",
             endpoint: Endpoint::AudioTranslations,
             model,
             preview,
-            parts,
+            body: UploadBody::Multipart(parts),
             client: client.0,
         },
     )
@@ -765,14 +768,51 @@ async fn handle_images_edits(
         Ok(parsed) => parsed,
         Err(resp) => return resp,
     };
-    forward::run_multipart(
+    forward::run_upload(
         &state,
-        MultipartCall {
+        UploadCall {
             path: "/v1/images/edits",
             endpoint: Endpoint::ImagesEdits,
             model,
             preview,
-            parts,
+            body: UploadBody::Multipart(parts),
+            client: client.0,
+        },
+    )
+    .await
+}
+
+/// OpenAI Speech API: text in, an audio file out (llama.cpp TTS model or provider).
+async fn handle_audio_speech(
+    State(state): State<ServerState>,
+    Extension(client): Extension<RequestClient>,
+    Json(payload): Json<Value>,
+) -> Response {
+    let input = payload
+        .get("input")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if input.trim().is_empty() {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "'input' must be a non-empty string.",
+            "invalid_request_error",
+        );
+    }
+    let model = payload
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let preview = truncate_preview(input, SPEECH_PREVIEW_CHARS);
+    forward::run_upload(
+        &state,
+        UploadCall {
+            path: "/v1/audio/speech",
+            endpoint: Endpoint::AudioSpeech,
+            model,
+            preview,
+            body: UploadBody::Json(payload),
             client: client.0,
         },
     )

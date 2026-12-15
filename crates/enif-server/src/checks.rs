@@ -46,12 +46,18 @@ fn valid(task: &str, v: &Value) -> bool {
     }
 }
 
+/// A speech check passes with a WAV file that holds some audio.
+fn valid_speech(data: &[u8]) -> bool {
+    crate::speech::wav_seconds(data).is_some_and(|s| s > 0.0)
+}
+
 async fn check(client: &Client, lease: &Lease) -> Result<(), (&'static str, bool)> {
     let base = lease.upstream_base_url();
     let model = lease.model_id();
     let task = lease.task();
     let request=match task {
         "audio"=>client.post(format!("{base}/inference")).multipart(multipart::Form::new().text("response_format","json").part("file",multipart::Part::bytes(silent_wav()).file_name("silence.wav"))),
+        "speech"=>client.post(format!("{base}/tts")).json(&json!({"input":"Hello."})),
         "images"=>client.post(format!("{base}/v1/images/generations")).json(&json!({"model":model,"prompt":"white square","size":"256x256","n":1,"steps":1,"response_format":"b64_json"})),
         "embeddings"=>client.post(format!("{base}/v1/embeddings")).json(&json!({"model":model,"input":"test"})),
         "rerank"=>client.post(format!("{base}/v1/rerank")).json(&json!({"model":model,"query":"test","documents":["test"]})),
@@ -79,6 +85,13 @@ async fn check(client: &Client, lease: &Lease) -> Result<(), (&'static str, bool
             .to_ascii_lowercase()
             .contains("out of memory");
         return Err((if oom { "Out of memory" } else { "Rejected" }, oom));
+    }
+    if task == "speech" {
+        return if valid_speech(&data) {
+            Ok(())
+        } else {
+            Err(("Invalid output", false))
+        };
     }
     if !serde_json::from_slice(&data).is_ok_and(|v| valid(task, &v)) {
         return Err(("Invalid output", false));
@@ -214,4 +227,8 @@ fn checks_validate_task_specific_inference() {
         assert!(!valid(task, &json!({"status":"ok"})));
         assert!(!valid(task, &json!({"error":"out of memory"})));
     }
+    assert!(valid_speech(&silent_wav()));
+    assert!(!valid_speech(
+        br#"{"error":"this server does not support audio generation"}"#
+    ));
 }

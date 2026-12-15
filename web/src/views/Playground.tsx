@@ -25,6 +25,7 @@ export function PlaygroundView() {
   const preset=active?.preset ?? config.config.model_presets[chosen] ?? config.config.default_preset
   const engine=active?.engine ?? local?.engine
   const task=engine==='whisper_cpp'?'audio/transcriptions':engine==='stable_diffusion_cpp'?'images/generations':
+    local?.metadata?.generates_audio?'audio/speech':
     preset.reranking || local?.metadata?.is_rerank_model || /rerank/i.test(chosen)?'rerank':
     preset.embeddings || local?.metadata?.is_embedding_model?'embeddings':'chat/completions'
   const [system, setSystem] = useState('')
@@ -237,12 +238,14 @@ function silence() {
 }
 
 function ModelCheck({model,task,disabled,setChecking}:{model:string;task:string;disabled:boolean;setChecking:(v:boolean)=>void}) {
-  const audio=task==='audio/transcriptions',chat=task==='chat/completions',rank=task==='rerank'
+  const audio=task==='audio/transcriptions',chat=task==='chat/completions',rank=task==='rerank',speech=task==='audio/speech'
   const [input,setInput]=useState('')
   const [docs,setDocs]=useState(t('playground.examples'))
   const [file,setFile]=useState<File>()
   const [result,setResult]=useState('')
   const [image,setImage]=useState('')
+  const [sound,setSound]=useState('')
+  useEffect(()=>()=>{if(sound)URL.revokeObjectURL(sound)},[sound])
   const [error,setError]=useState('')
   const [request,setRequest]=useState<AbortController>()
   const current=useRef<AbortController|null>(null)
@@ -251,7 +254,7 @@ function ModelCheck({model,task,disabled,setChecking}:{model:string;task:string;
     if(disabled||current.current)return
     const controller=new AbortController()
     current.current=controller
-    setRequest(controller);setChecking(true);setResult('');setImage('');setError('')
+    setRequest(controller);setChecking(true);setResult('');setImage('');setSound('');setError('')
     const text=sample?t('playground.sample'):input.trim()
     const headers=new Headers()
     const csrf=getCsrfToken()
@@ -268,10 +271,17 @@ function ModelCheck({model,task,disabled,setChecking}:{model:string;task:string;
         headers.set('Content-Type','application/json')
         const args=chat?{messages:[{role:'user',content:text}],max_tokens:16}:
           rank?{query:text,documents:(sample?t('playground.examples'):docs).split('\n').filter(d=>d.trim())}:
-          task==='embeddings'?{input:text}:{prompt:text,size:sample?'256x256':'512x512',n:1,response_format:'b64_json'}
+          task==='embeddings'||speech?{input:text}:{prompt:text,size:sample?'256x256':'512x512',n:1,response_format:'b64_json'}
         body=JSON.stringify({model,...args})
       }
       const response=await fetch('/v1/'+task,{method:'POST',body,headers,signal:controller.signal})
+      if(speech&&response.ok){
+        const clip=await response.blob()
+        if(!clip.size)throw new Error(t('playground.noResult'))
+        setSound(URL.createObjectURL(clip))
+        setResult('HTTP '+response.status+' · '+Math.round(performance.now()-start)+' ms')
+        return
+      }
       const data=await response.json()
       if(!response.ok||data.error) throw new Error(data.error?.message??String(data.error??response.status))
       const first=data.data?.[0]
@@ -287,7 +297,7 @@ function ModelCheck({model,task,disabled,setChecking}:{model:string;task:string;
   }
   return <div className="flex flex-col gap-2">
     {!chat && (audio?<Field label={t('playground.audio')}><input type="file" accept="audio/*" className="w-full text-xs" onChange={e=>setFile(e.target.files?.[0])}/></Field>:
-      <Field label={rank?t('playground.query'):t('playground.prompt')}><textarea className={cx(inputClass,'h-auto w-full')} value={input} onChange={e=>setInput(e.target.value)}/></Field>)}
+      <Field label={rank?t('playground.query'):speech?t('playground.speechText'):t('playground.prompt')}><textarea className={cx(inputClass,'h-auto w-full')} value={input} onChange={e=>setInput(e.target.value)}/></Field>)}
     {rank&&<Field label={t('playground.candidates')}><textarea className={cx(inputClass,'h-auto w-full')} rows={4} value={docs} onChange={e=>setDocs(e.target.value)}/></Field>}
     <div className="flex flex-wrap items-center gap-2">
       {request?<Button onClick={()=>request.abort()}>{t('playground.stop')}</Button>:<>
@@ -299,5 +309,6 @@ function ModelCheck({model,task,disabled,setChecking}:{model:string;task:string;
     {error&&<p role="alert" className="text-sm text-red [overflow-wrap:anywhere]">{error}</p>}
     {result&&<pre className="max-h-64 overflow-auto rounded-lg bg-raised p-3 text-xs whitespace-pre-wrap [overflow-wrap:anywhere]">{result}</pre>}
     {image&&<img className="max-w-full self-start rounded-lg" src={image} alt={t('playground.result')}/>}
+    {sound&&<audio className="w-full max-w-[32rem]" controls autoPlay src={sound} aria-label={t('playground.result')}/>}
   </div>
 }

@@ -412,7 +412,7 @@ While it runs, the panel below the preset fields shows *"Measuring: 4 of about 9
 
 ## Playground
 
-**Run sample** sends one real request and can queue a model load. The sample uses one second of silence for speech. Choose a model to transcribe audio, generate an image, inspect an embedding or rank documents. For chat models, `/playground` sends quick test messages through this server's `/v1/chat/completions` API, the same path your clients use. It is meant for checks, not as a chat app. Operators and admins only.
+**Run sample** sends one real request and can queue a model load. The sample uses one second of silence for speech recognition. Choose a model to transcribe audio, speak text (text-to-speech models play the result in the page), generate an image, inspect an embedding or rank documents. For chat models, `/playground` sends quick test messages through this server's `/v1/chat/completions` API, the same path your clients use. It is meant for checks, not as a chat app. Operators and admins only.
 
 - **Model**: loaded models are listed first. The hint says *"Loaded and ready."* or *"Not loaded; the first message loads it."*
 - **System prompt**, **Temperature** (0 to 2) and **Max tokens** under **Parameters**.

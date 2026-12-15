@@ -116,7 +116,7 @@ In **Presets**, enable **Always ready** on a speech model and save. Enif queues 
 
 ### Playground
 
-Choose **Run sample** to send one real request to the selected model. It can load a model or trigger a swap. The sample uses a second of silence for speech. You can also transcribe a file, generate and save a PNG, inspect embeddings or rank a list of documents.
+Choose **Run sample** to send one real request to the selected model. It can load a model or trigger a swap. The sample uses a second of silence for speech recognition. You can also transcribe a file, speak text and save the WAV, generate and save a PNG, inspect embeddings or rank a list of documents.
 
 A quick check that a model answers: choose the **Target model**, set **Temperature**, **Max tokens** and an optional **System prompt**, type a prompt and press Enter. The reply streams in, and **Last run** shows first-token latency and tokens per second. Requests go through the same `/v1/chat/completions` endpoint your clients use, so the server must be running.
 

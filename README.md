@@ -14,7 +14,7 @@
 
 ## Why Enif
 
-- **One endpoint for every kind of model.** Chat, embeddings, reranking, speech-to-text and image generation run on llama.cpp, whisper.cpp and stable-diffusion.cpp behind OpenAI-compatible `/v1` routes. Coding agents and other Anthropic-style clients use `/v1/messages` on the same server.
+- **One endpoint for every kind of model.** Chat, embeddings, reranking, speech-to-text, text-to-speech and image generation run on llama.cpp, whisper.cpp and stable-diffusion.cpp behind OpenAI-compatible `/v1` routes. Coding agents and other Anthropic-style clients use `/v1/messages` on the same server.
 - **A scheduler that shares your GPUs.** Pin Whisper or an embedding model so it is always ready while larger models take turns. Requests wait instead of failing, the oldest request decides the next swap, and busy models finish their answers before they unload.
 - **Models larger than your VRAM.** Mixture-of-experts models keep attention on the GPU and park experts in system RAM. A 45 GiB coding model decodes at 8.44 tok/s on a 16 GiB GPU.
 - **Several servers, one address.** Cluster mode sends each request to the server that already has the model loaded and can copy selected models to trusted workers after checking every SHA-256 digest.
@@ -71,6 +71,7 @@ Coding agents that speak the Anthropic API point at the server root and use a [r
 | `/v1/embeddings` | llama.cpp | Embeddings |
 | `/v1/rerank` (also `/v1/reranking`) | llama.cpp | Document reranking |
 | `/v1/audio/transcriptions`, `/v1/audio/translations` | whisper.cpp | Speech-to-text |
+| `/v1/audio/speech` | llama.cpp | Text-to-speech ([recommended models](docs/models.md#recommended-models)) |
 | `/v1/images/generations`, `/v1/images/edits` | stable-diffusion.cpp | Image generation |
 | `/v1/messages`, `/v1/messages/count_tokens` | every target | Anthropic Messages API for coding agents |
 | `/v1/responses` | every target | Minimal, non-streaming Responses API shim |

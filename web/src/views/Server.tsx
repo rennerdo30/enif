@@ -263,6 +263,7 @@ function SlotsCard() {
                     </span>
                     <Badge tone={phase.tone}>{phase.label}</Badge>
                     {slot.engine === 'whisper_cpp' && <Badge tone="accent">{t('models.stt')}</Badge>}
+                    {snapshot.models.find((m) => m.id === slot.model_id)?.metadata?.generates_audio && <Badge tone="accent">{t('models.tts')}</Badge>}
                     {slot.engine === 'stable_diffusion_cpp' && <Badge tone="violet">{t('models.image')}</Badge>}
                     {(snapshot.scheduler.models.find((m) => m.model_id === slot.model_id)?.pinned ?? slot.preset.keep_loaded) && (
                       <Badge tone="green">{t('models.pinned')}</Badge>
@@ -395,7 +396,7 @@ function ConnectCard() {
   const base = (snapshot.gateway.endpoint ?? `${window.location.origin}/v1`).replace('127.0.0.1', window.location.hostname)
   const chat = snapshot.models.filter(m => {
     const preset = snapshot.slots.find(s => s.model_id === m.id)?.preset ?? config.config.model_presets[m.id] ?? config.config.default_preset
-    return (!m.engine || m.engine === 'llama_cpp') && !m.metadata?.is_embedding_model && !m.metadata?.is_rerank_model && !preset.embeddings && !preset.reranking && !/rerank/i.test(m.id)
+    return (!m.engine || m.engine === 'llama_cpp') && !m.metadata?.generates_audio && !m.metadata?.is_embedding_model && !m.metadata?.is_rerank_model && !preset.embeddings && !preset.reranking && !/rerank/i.test(m.id)
   })
   const model = snapshot.slots.find(s => chat.some(m => m.id === s.model_id))?.model_id ?? chat[0]?.id ?? 'CHAT_MODEL_ID'
   const keyed = config.inference_auth_required

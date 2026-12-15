@@ -234,7 +234,7 @@ For each model, Enif looks for a file whose name contains `mmproj`:
 
 Enif goes no further up, and it never looks outside the model folder. A projector lying loose in the models folder, or in an organisation folder such as `models/bartowski/`, is not attached to models in deeper folders, so a stray file cannot turn unrelated models into vision models. It is only used by model files that lie in the same folder. Keep one projector per folder. If a folder holds several, Enif uses one of them.
 
-A model counts as a vision model when its GGUF header has vision keys or a vision architecture name. The web UI also shows the *Vision* badge when a projector file was found for the model. The projector's size is added to the model's planned GPU memory.
+A model counts as a vision model when its GGUF header has vision keys or a vision architecture name. The web UI also shows the *Vision* badge when a projector file was found for the model, unless the projector generates audio: then it is a [text-to-speech model](#text-to-speech-models). The projector's size is added to the model's planned GPU memory.
 
 To get a projector, download it from **Models → Discover** in the web UI, with the desktop app or the [API](#through-the-api), or copy it into the model's folder by hand, then rescan.
 
@@ -323,3 +323,31 @@ curl http://<enif-host>:1234/v1/embeddings \
 ```
 
 Embedding models are small, so they usually fit next to a chat model. To use a chat model for embeddings as well, turn on **Embeddings** in its preset. See [Clients](clients.md) for connecting RAG tools.
+
+## Text-to-speech models
+
+llama.cpp runs text-to-speech models as a language model plus a projector (`mmproj-*.gguf`) that turns its output into audio. Enif reads the projector's header: when it says the projector generates audio (`clip.has_gen_audio_encoder`), the model is a text-to-speech model (badge *Text-to-speech*, *TTS* in the desktop app). It is started with `llama-server` like any other model and serves [`/v1/audio/speech`](api.md#post-v1audiospeech); chat requests to it are rejected. It needs a llama.cpp build with TTS support (1.0.0 or newer).
+
+Download the model file and its projector into one folder, for example from **Models → Discover** (search `ZONOS3-Mini-GGUF`). TTS models are small, so pin one next to your chat and Whisper models for voice assistants (see [Presets](presets.md)).
+
+### Recommended models
+
+The ggml-org GGUF conversions below were compared on one 16 GB GPU (Vulkan) with 40 assistant-style sentences each in German, English, Chinese and Japanese, including dates, times, amounts and technical terms. Whisper transcribed every clip back, and every difference was checked by hand.
+
+| Model | Files (Q8_0 + projector) | Languages | Wrong words in 40 sentences (de / en / zh / ja) | Speed | Voices |
+|---|---|---|---|---|---|
+| **ZONOS3 Mini** (`ggml-org/ZONOS3-Mini-GGUF`) | 2.0 GB | 43, with number reading for de, en, fr, es, it, pt, ja, zh | 0 / 0 / 0 / 3 | 3.7× real time, first audio after 0.25 s | 27 built in (none for Japanese), voice cloning |
+| **Qwen3-TTS 1.7B** (`ggml-org/Qwen3-TTS-12Hz-1.7B-Base-GGUF`) | 2.3 GB | zh, en, de, ja, ko, fr, ru, pt, es, it | 1 / 0 / 1 / 1 | 2.6× real time, whole sentence at once | voice cloning only |
+| VoxCPM2 (`ggml-org/VoxCPM2-GGUF`) | 3.6 GB | 30 | 4 / 0 / 1 / 3 | 2.9× real time | voice design or cloning |
+
+- **ZONOS3 Mini** is the default choice: no errors in German, English and Chinese, the fastest, and built-in voices that Enif picks per language. Its Japanese errors were readings of kanji numerals and dates (二〇一九年, 三月末).
+- **Qwen3-TTS 1.7B** is the most accurate in Japanese. It has no built-in voices: without a reference clip (`speaker_ref_b64` with `speaker_ref_text`) it speaks with its default voice.
+- **VoxCPM2** made the most errors, including a wrong amount. With voice design (a description in parentheses before the text) every request gets a different voice.
+
+All three models are Apache-2.0. ZONOS3 Mini's model card states Apache-2.0, but its repository has no licence file.
+
+### Voices and languages
+
+OpenAI clients send OpenAI voice names and no language. For a local model Enif replaces an unknown voice with the model's voice for the detected language and sets the language for models that use it; see [`/v1/audio/speech`](api.md#post-v1audiospeech) for the rules. To keep one voice for every language, send one of the model's voice names. ZONOS3 Mini ships these (name, language or style, F/M):
+
+`Savannah_en-American_F_1`, `Wyatt_en-American_M_1`, `Imogen_en-British_F_1`, `Rupert_en-British_M_1`, `Cillian_en-Irish_M_1`, `Jett_en-energetic_M_1`, `Thaddeus_en-announcervoice_M_1`, `Willow_en-asrm_F_1`, `Morgana_en-witch_F_1`, `Sakura_en-anime_F_1`, `Liesel_de_F_1`, `Wolfgang_de_M_1`, `Meilin_zh-energetic_F_1`, `Haoran_zh-energetic_M_1`, `Seoyeon_ko_F_1`, `Minjun_ko_M_1`, `Gaspard_fr_M_1`, `Ginevra_it_F_1`, `Lorenzo_it_M_1`, `Leonor_pt_F_1`, `Thiago_pt_M_1`, `Ximena_es_F_1`, `Rodrigo_es_M_1`, `Ananya_hi_F_1`, `Arjun_hi_M_1`, `Sravya_te_F_1`, `Chaitanya_te_M_1`.

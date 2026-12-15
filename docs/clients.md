@@ -22,6 +22,7 @@ Enif listens on port `1234` by default. Replace `<enif-host>` with the server's 
 | `POST /v1/rerank` | OpenAI / Cohere | Document reranking (also `/v1/reranking`) |
 | `POST /v1/audio/transcriptions` | OpenAI | Speech-to-text (`whisper.cpp` `whisper-server` or provider) |
 | `POST /v1/audio/translations` | OpenAI | Audio translation to English (`whisper-server` or provider) |
+| `POST /v1/audio/speech` | OpenAI | Text-to-speech (llama.cpp TTS model or provider), see [Voice in Open WebUI](#voice-speech-to-text-and-text-to-speech) |
 | `POST /v1/images/generations` | OpenAI | Image generation (`stable-diffusion.cpp` `sd-server` or provider) |
 | `POST /v1/images/edits` | OpenAI | Image editing (`sd-server` or provider) |
 | `POST /v1/responses` | OpenAI | Basic compatibility only, see [Responses API](#responses-api) |
@@ -200,6 +201,24 @@ In Open WebUI, go to **Admin Settings → Connections → OpenAI API** and add a
 - **API Key:** an Enif key with the *Inference only* scope
 
 Open WebUI lists what `/v1/models` returns: every library model (when load-on-request is on), cluster models, presets and provider models. Picking an unloaded model loads it on the first message, and parallel chats with different models are queued and swapped automatically.
+
+### Voice: speech-to-text and text-to-speech
+
+Open WebUI's voice input and read-aloud (and voice calls) can use Enif too. Under **Admin Settings → Audio**:
+
+| Setting | Value |
+|---|---|
+| Speech-to-Text Engine | **OpenAI** |
+| API Base URL / API Key | `http://<enif-host>:1234/v1` and an *Inference only* key |
+| Request Format | **Multipart Upload** |
+| STT Model | the id of a Whisper model from `/v1/models`, for example `whisper-large-v3` |
+| Text-to-Speech Engine | **OpenAI** |
+| API Base URL / API Key | the same as above |
+| TTS Model | the id of a [text-to-speech model](models.md#text-to-speech-models), for example `ZONOS3-Mini-Q8_0` |
+| TTS Voice | leave the default (`alloy`) to let Enif pick the model's voice for each reply's language, or enter one of the model's voice names to always use that voice |
+| Response Splitting | **Punctuation**: one short request per sentence, so speech starts sooner |
+
+Open WebUI's server, not your browser, calls these URLs. If it runs in Docker, `<enif-host>` must resolve inside the container; a connection error with no request in Enif's request log means Open WebUI cannot reach Enif.
 
 ## Coding agents that speak the Anthropic API
 

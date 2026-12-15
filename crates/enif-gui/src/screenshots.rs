@@ -174,6 +174,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
                 kv_lora_rank: None,
                 rope_dimension_count: None,
                 nextn_predict_layers: None,
+                generates_audio: false,
                 tensor_summary: None,
                 tensors: Vec::new(),
             }),
@@ -233,6 +234,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
                 kv_lora_rank: None,
                 rope_dimension_count: None,
                 nextn_predict_layers: None,
+                generates_audio: false,
                 tensor_summary: None,
                 tensors: Vec::new(),
             }),
@@ -295,6 +297,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
                 kv_lora_rank: None,
                 rope_dimension_count: None,
                 nextn_predict_layers: None,
+                generates_audio: false,
                 tensor_summary: None,
                 tensors: Vec::new(),
             }),
@@ -361,6 +364,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
                 kv_lora_rank: None,
                 rope_dimension_count: None,
                 nextn_predict_layers: None,
+                generates_audio: false,
                 tensor_summary: None,
                 tensors: Vec::new(),
             }),
@@ -417,6 +421,27 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             }),
         },
     ];
+    // A text-to-speech model: a small llama.cpp model whose projector generates audio.
+    let mut local_models = local_models;
+    let mut tts = local_models[1].clone();
+    tts.id = "ggml-org/ZONOS3-Mini-Q8_0".into();
+    tts.display_name = "ZONOS3-Mini".into();
+    tts.path = PathBuf::from("models/ggml-org/ZONOS3-Mini-GGUF/ZONOS3-Mini-Q8_0.gguf");
+    tts.shard_paths = vec![tts.path.clone()];
+    tts.total_bytes = 855_000_000;
+    tts.mmproj_path = Some(PathBuf::from(
+        "models/ggml-org/ZONOS3-Mini-GGUF/mmproj-ZONOS3-Mini-F32.gguf",
+    ));
+    tts.mmproj_bytes = 1_142_000_000;
+    tts.source_repo = Some("ggml-org/ZONOS3-Mini-GGUF".into());
+    if let Some(meta) = tts.metadata.as_mut() {
+        meta.architecture = Some("zonos3".into());
+        meta.name = Some("ZONOS3-Mini".into());
+        meta.parameter_count = Some(800_000_000);
+        meta.is_embedding_model = false;
+        meta.generates_audio = true;
+    }
+    local_models.push(tts);
 
     let qwen_preset = LoadPreset {
         context_length: 16384,

@@ -926,6 +926,7 @@ mod tests {
                 kv_lora_rank: None,
                 rope_dimension_count: None,
                 nextn_predict_layers: None,
+                generates_audio: false,
                 tensor_summary: None,
                 tensors: Vec::new(),
             }),

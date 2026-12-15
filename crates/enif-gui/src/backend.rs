@@ -463,12 +463,19 @@ async fn playground_checks_use_inference_endpoints() {
         ),
         ("rerank", "rerank", r#"{"results":[{"index":0}]}"#),
         ("audio", "audio/transcriptions", r#"{"text":""}"#),
+        ("speech", "audio/speech", ""),
         (
             "images",
             "images/generations",
             r#"{"data":[{"b64_json":"iVBORw0KGgo="}]}"#,
         ),
     ] {
+        // A speech model answers with a WAV file instead of JSON.
+        let body = if task == "speech" {
+            silent_wav()
+        } else {
+            json.as_bytes().to_vec()
+        };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -497,11 +504,12 @@ async fn playground_checks_use_inference_endpoints() {
             if task == "audio" {
                 assert!(request.contains("RIFF") && request.contains("sample.wav"));
             }
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
-                json.len()
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
             );
-            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(&body).await.unwrap();
         });
         let result = tokio::time::timeout(
             Duration::from_secs(5),
@@ -541,6 +549,7 @@ async fn check_model(
     use serde_json::{Value, json};
     let suffix = match task {
         "audio" => "audio/transcriptions",
+        "speech" => "audio/speech",
         "images" => "images/generations",
         "embeddings" => "embeddings",
         "rerank" => "rerank",
@@ -563,11 +572,20 @@ async fn check_model(
         }
         "images"=>req.json(&json!({"model":model,"prompt":input,"size":if sample{"256x256"}else{"512x512"},"n":1,"response_format":"b64_json"})),
         "rerank"=>req.json(&json!({"model":model,"query":input,"documents":documents.lines().filter(|s| !s.trim().is_empty()).collect::<Vec<_>>()})),
-        "embeddings"=>req.json(&json!({"model":model,"input":input})),
+        "embeddings"|"speech"=>req.json(&json!({"model":model,"input":input})),
         _=>req.json(&json!({"model":model,"messages":[{"role":"user","content":input}],"max_tokens":16}))
     };
     let response = request.send().await.map_err(|e| e.to_string())?;
     let status = response.status();
+    if task == "speech" && status.is_success() {
+        let data = response.bytes().await.map_err(|e| e.to_string())?.to_vec();
+        let seconds = enif_server::wav_seconds(&data)
+            .ok_or_else(|| "No usable result returned by the model".to_owned())?;
+        return Ok((
+            format!("{seconds:.1} s of speech ready to save"),
+            Some(data),
+        ));
+    }
     let value = response
         .json::<Value>()
         .await

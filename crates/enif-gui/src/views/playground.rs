@@ -135,6 +135,7 @@ fn draw_settings(app: &mut EnifApp, ui: &mut Ui) {
         ui.add_space(12.);
         ui.label(overline(match kind {
             "audio" => "Transcription",
+            "speech" => "Text to speech",
             "images" => "Image generation",
             "rerank" => "Rerank documents",
             _ => "Text embeddings",
@@ -142,6 +143,23 @@ fn draw_settings(app: &mut EnifApp, ui: &mut Ui) {
         match kind {
             "audio" => {
                 ui.label("Choose a recording below to transcribe it.");
+            }
+            "speech" => {
+                ui.label("Enter text below to speak it.");
+                // The generated WAV arrives in the same slot as a generated image.
+                if let Some(data) = &app.playground_image
+                    && button_sm(ui, Btn::Secondary, None, "Save WAV").clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .set_file_name("speech.wav")
+                        .save_file()
+                {
+                    use std::io::Write;
+                    if let Err(e) =
+                        std::fs::File::create_new(path).and_then(|mut f| f.write_all(data))
+                    {
+                        app.push_toast(e.to_string(), true);
+                    }
+                }
             }
             "rerank" => {
                 ui.label("One document per line. Enter your query below.");
