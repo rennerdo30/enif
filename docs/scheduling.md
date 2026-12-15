@@ -10,7 +10,7 @@ Every local model runs in its own engine process (`llama-server` for LLMs/VLMs/e
 
 1. A request for a model that is already loaded and ready is admitted immediately.
 2. A request for a library model that is not loaded waits in a single queue. The scheduler loads the model if it fits next to the loaded ones, or frees room by unloading other models.
-3. When the model is ready, every request waiting for it is admitted and forwarded to its `llama-server`.
+3. When the model is ready, every request waiting for it is admitted and forwarded to its engine.
 
 Admitted requests hold a *lease* on their model until the response, including a streamed response, has ended. A model with leases counts as busy and is never killed to make room; it is drained instead (see [Draining](#draining-busy-models)).
 
@@ -43,7 +43,7 @@ The `model` field is matched against the library in this order:
 3. Display name, ignoring case.
 4. Part of a model id, but only when exactly one model contains it. `qwen3-30b` finds `Qwen3-30B-A3B-Instruct-Q4_K_M` if no other model id contains that text; if two do, the request fails with `404` instead of silently picking one.
 
-An empty model name or `default` uses the most recently used ready model, without queueing. If no model is loaded, the request gets `503` with `No models are currently loaded in Enif. Load a model first.`
+An empty model name or `default` picks the most recently used ready local model for the requested task without queueing. A background preload or idle check cannot change this choice. Explicitly load the model or request it by name to make it eligible. If no model qualifies, the request gets `503` with `No ready model for {task}. Load a compatible model first.`
 
 Routing presets and provider models are resolved before this step; see [Providers and routing](providers-and-routing.md).
 
@@ -98,7 +98,7 @@ Running requests are therefore never cut off by a swap. Only an explicit unload 
 
 ### When a load fails
 
-If `llama-server` exits during startup, or does not report healthy within 180 seconds, the load fails. Every request waiting for that model fails with `503` and the reason (for example the last error lines from `llama-server`, such as an out-of-memory message). Requests for other models are not affected.
+If `llama-server` exits during startup or times out, the load fails once any applicable [recovery attempt](#automatic-scheduling) is exhausted. Every request waiting for that model fails with `503` and the reason (for example the last error lines from `llama-server`, such as an out-of-memory message). Requests for other models are not affected.
 
 A client that disconnects while its request is queued leaves the queue right away; it does not hold a place or trigger a load.
 
@@ -184,7 +184,7 @@ More slots give more throughput when several clients use the same model, at the 
 | Queue full | `429` | `rate_limit_error` | `The model queue is full (<n> requests waiting); retry later` |
 | Waited longer than the queue timeout | `503` | `server_error` | `Timed out after <s>s waiting for model '<id>' to load` |
 | The model failed to load | `503` | `server_error` | The load error, e.g. the last `llama-server` error lines |
-| No model loaded and the request names none | `503` | `server_error` | `No models are currently loaded in Enif. Load a model first.` |
+| No eligible ready model for an empty name or `default` | `503` | `server_error` | `No ready model for {task}. Load a compatible model first.` |
 | Unknown model | `404` | `model_not_found` | `Model '<name>' was not found in the Enif model library.` |
 | Not loaded and JIT loading off | `404` | `model_not_found` | `Model '<id>' is not loaded. Load it in Enif or enable load-on-request.` |
 

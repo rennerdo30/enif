@@ -109,6 +109,8 @@ API keys have scopes that map onto the same roles, plus an **Inference only** sc
 
 ## Local Server
 
+![Example dashboard with GPU memory, placement, checks and live requests](images/web.webp)
+
 The memory panel breaks down usage by GPU. Driver measurements take precedence over planned CUDA placement. When the driver cannot identify a device, Enif leaves the allocation unattributed. Each resident model shows its placement reason, available performance measurements and the latest check. Configure [automatic scheduling](scheduling.md#automatic-scheduling) in Settings.
 
 The landing page (`/`). It answers "is the server up, what is loaded, how fast is it, and what is happening right now".
@@ -228,11 +230,13 @@ The latest failed requests with **Time**, **Status**, **Model**, **Client** and 
 
 ## Cluster
 
+![Example cluster with a worker and selected model transfers](images/cluster.webp)
+
 Admins can enable **Accept model copies** on the destination and choose which models the master should send under **Automatic model copies**. See [setup and transfer behavior](cluster.md#automatic-model-copies).
 
 `/cluster` lets one Enif server spread `/v1` requests over several Enif servers. Everyone can see it; only admins can change it. The full guide is [Cluster](cluster.md).
 
-### Settings
+### Cluster settings
 
 - **Load-balance across nodes**: each request goes to the node where its model is loaded, or where it fits with the least waiting.
 - **Also run models on this server**: turn off when this server only routes and has no suitable GPU (available while load balancing is on). When it is off, the *This server* row is dimmed.
@@ -432,6 +436,8 @@ If you change the address, port or CORS setting, a note says *"Address or port c
 
 ### Model scheduling
 
+![Model scheduling options including recovery, predictive loading and idle checks](images/settings.webp)
+
 *Loading, queueing and unloading.* See [Scheduling](scheduling.md).
 
 - **Load models on request**: a request naming a library model loads it automatically.
@@ -439,6 +445,12 @@ If you change the address, port or CORS setting, a note says *"Address or port c
 - **Max loaded models**: upper limit, even when VRAM is free.
 - **Unload when idle**: **Never** or 5, 30, 60 or 240 minutes.
 - **Queue timeout** (seconds) and **Max queued requests**.
+
+Three [automatic scheduling](scheduling.md#automatic-scheduling) options are enabled by default.
+
+- **Restart failed engines** can restart a crashed process or retry an automatic load with CPU offload after a memory error. Clients handle any interrupted requests.
+- **Preload frequently used models** uses recurring request intervals and spare capacity. Enable **Load models on request** for background loads.
+- **Check inference while idle** runs a small local request outside user statistics. With loading on request enabled, Enif can temporarily start an otherwise idle engine.
 
 ### API access
 

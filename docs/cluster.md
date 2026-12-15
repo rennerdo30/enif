@@ -16,6 +16,13 @@ Routing presets and external providers are resolved on the master first; cluster
 
 ## Automatic model copies
 
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="images/cluster-light.webp">
+  <img src="images/cluster.webp" alt="Example worker with GPU status and model copy selections on the master">
+</picture>
+
+Routing works without file transfers. To let a master send selected models, check the [worker permissions](security.md#model-imports-on-workers) first. The worker can receive files with its own cluster routing turned off.
+
 1. On the worker, enable **Cluster → Accept model copies**. Its management API must be reachable. Use a dedicated Operator key on the master. Every Operator or Admin API key on that worker can import models while this is enabled.
 2. On the master, enable cluster routing, add the worker and select base models under **Cluster → Automatic model copies**. Save the selection. Only select files you have permission to redistribute. Use HTTPS or a trusted private network. If using a reverse proxy, allow streaming uploads large enough for a full model.
 3. Enif checks online workers about every ten seconds and sends one missing bundle at a time. The worker checks available space with 2 GiB left over, verifies each SHA-256 digest, validates the model ID and publishes the complete folder before rescanning. The next poll makes the model routable. Monitor the latest transfer on **Cluster**.
@@ -172,7 +179,7 @@ Affinity also applies to this server when it serves locally. It only helps if th
 - Failover happens before the response starts. A stream that breaks halfway is not retried.
 - If no online server offers the model and the master does not serve locally, the client gets `503` with `No online cluster node offers model '<name>'.`
 
-Requests without a model name or with `default` are never routed to workers; they use the master's most recently used model.
+Requests without a model name or with `default` stay on the master. Enif picks the most recently used ready model for that task, excluding models loaded only for a prediction or idle check. Name a model explicitly to use a worker.
 
 ## Models in `/v1/models`
 

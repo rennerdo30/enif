@@ -1,6 +1,6 @@
 name: Website Pages
 
-# Deploys website/ to GitHub Pages (https://rennerdo30.github.io/enif/).
+# Deploys website/ to GitHub Pages (https://enif.renner.dev/).
 on:
   push:
     branches: [main]

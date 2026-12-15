@@ -47,7 +47,7 @@ Roles are ordered: **viewer** < **operator** < **admin**. A route that needs ope
 | Role | Typical rights |
 |---|---|
 | `viewer` | Read state, models, logs, statistics, cluster, providers, presets, tune status |
-| `operator` | Viewer plus load/unload, downloads, load presets, auto-tune, clearing the request log, inference |
+| `operator` | Viewer plus load/unload, downloads, load presets, auto-tune, clearing the request log, inference, and model imports with a named key on an opted-in worker |
 | `admin` | Everything: configuration, runtime installs, users, API keys, providers, routing presets, variants, cluster nodes |
 
 API keys carry a **scope**. The scope decides what the key may do:
@@ -185,7 +185,7 @@ Each target is then resolved:
 - **`<provider>/<model>`**: if the part before the first `/` is the name of an enabled provider (case-insensitive), the request goes to that provider with the rest as the model id, for example `openrouter/meta-llama/llama-4-maverick`. If the provider has a model list, only listed models (exact id) go to it; a name with an unlisted model is not a provider model and is looked up locally instead, which usually ends in `404`. A provider with no models listed passes any model through. Listed models also carry prices and appear in `/v1/models`. If a local model has exactly this id and the provider does not list it, the local model wins (Hugging Face style ids like `org/model` stay local).
 - **Cluster** (when cluster mode is on, and the name is not empty or `default`): Enif picks the best server among online workers that offer the model and, if **serve locally** is on, this server. Workers match on the exact id, or case-insensitively on the id or display name. See [Cluster](cluster.md).
 - **This server**:
-  - An empty name or `default` uses any model that is already loaded (`503 model_not_loaded` if none is).
+  - An empty name or `default` uses the most recently used ready local model for the requested task (`503` if none qualifies). A prediction or idle check alone cannot make a model the default.
   - A loaded model whose id or display name matches (case-insensitive) is used directly.
   - Otherwise Enif searches the model library: exact id, then id ignoring case, then display name ignoring case, then a **unique partial name**: a piece of the id that only one model contains (`gemma` finds `gemma-4-26b` if no other model id contains `gemma`). An ambiguous partial name finds nothing, so a typo cannot silently pick another model.
   - **Variants** (extra configurations of one model file, see [Load presets](presets.md)) are ordinary library entries with their own id.
@@ -590,6 +590,7 @@ The web UI is built entirely on these routes, so anything the UI can do is scrip
 | `PATCH` | `/api/cluster/nodes/{name}` | admin |
 | `DELETE` | `/api/cluster/nodes/{name}` | admin |
 | `POST` | `/api/cluster/test` | admin |
+| `POST` | [`/api/cluster/replicas`](#post-apiclusterreplicas) | Operator or Admin API key, imports enabled on receiver |
 | `GET` | `/api/providers` | viewer |
 | `POST` | `/api/providers` | admin |
 | `POST` | `/api/providers/discover` | admin |
@@ -1034,7 +1035,7 @@ Set `replicate` in a node PATCH to replace its list of base model IDs (up to 512
 
 #### POST /api/cluster/replicas
 
-Worker-to-master connections are unnecessary. The master streams a bundle to this worker endpoint with an Operator or Admin management API key. Requires `cluster.accept_replicas`. Enif handles the binary transfer automatically. See [Automatic model copies](cluster.md#automatic-model-copies).
+Worker-to-master connections are unnecessary. The master streams a bundle to this worker endpoint with an Operator or Admin management API key. The receiving worker requires `cluster.accept_replicas = true` and a named key. A browser session or shared inference key cannot authorize an upload. Enif handles the binary transfer automatically. See [Automatic model copies](cluster.md#automatic-model-copies).
 
 #### POST /api/cluster/test
 

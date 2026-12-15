@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 800" fill="none">
+  <defs>
+    <path id="star" d="M0-22 3-3 20 0 3 3 0 22-3 3-20 0-3-3Z" fill="#fff"/>
+    <circle id="dot" r="4" fill="#fff" stroke="#9cb4ff" stroke-width="2"/>
+    <pattern id="dust" width="283" height="203" patternUnits="userSpaceOnUse">
+      <g fill="#fff"><circle cx="21" cy="31" r="2"/><circle cx="249" cy="75" r="2.5"/><circle cx="145" cy="141" r="1.5"/></g>
+      <circle cx="85" cy="122" r="1.5" fill="#94acfa"/>
+      <use href="#star" transform="translate(180 52) scale(.34)"/>
+    </pattern>
+    <linearGradient id="fade">
+      <stop stop-color="white"/><stop offset=".29" stop-color="black"/><stop offset=".71" stop-color="black"/><stop offset="1" stop-color="white"/>
+    </linearGradient>
+    <mask id="sides"><rect width="1600" height="800" fill="url(#fade)"/></mask>
+  </defs>
+  <rect width="1600" height="800" fill="url(#dust)" mask="url(#sides)"/>
+  <g stroke="white" opacity=".72">
+    <ellipse cx="774" cy="600" rx="1160" ry="240" transform="rotate(-14 774 600)"/>
+    <ellipse cx="840" cy="632" rx="1120" ry="230" transform="rotate(17 840 632)"/>
+    <path d="M-50 520Q130 130 650 495M1030 455Q1370 80 1690 325" stroke-dasharray="3 7"/>
+  </g>
+  <path d="M-26 250 116 297 244 136 326 203M1280 234 1393 124 1500 196 1640 120" stroke="#91aafa" stroke-width="1.6"/>
+  <use href="#dot" x="244" y="136"/><use href="#dot" x="326" y="203"/>
+  <use href="#dot" x="1280" y="234"/><use href="#dot" x="1500" y="196"/>
+  <g stroke="#95adff">
+    <use href="#star" transform="translate(116 297) scale(1.55)"/>
+    <use href="#star" transform="translate(1393 124) scale(1.1)"/>
+    <use href="#star" transform="translate(1498 384) scale(.6)"/>
+    <use href="#star" transform="translate(197 70) scale(.5)"/>
+  </g>
+</svg>

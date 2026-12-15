@@ -69,7 +69,7 @@ The `model` field accepts:
 | A routing preset | `coder` | The preset's targets (see [Providers and routing](providers-and-routing.md)) |
 | A preset alias | `claude-sonnet-4-5` (with alias `claude-*`) | The preset |
 | A provider model | `openrouter/meta-llama/llama-4-maverick` | An external provider |
-| Empty or `default` | | The most recently used loaded model |
+| Empty or `default` | | The most recently used compatible, ready local model. [Background loads](scheduling.md#automatic-scheduling) are excluded until explicitly requested. |
 
 List what the server offers:
 

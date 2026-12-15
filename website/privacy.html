@@ -3,47 +3,57 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Privacy · Enif</title>
-  <meta name="color-scheme" content="dark light">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'">
-  <link rel="canonical" href="https://rennerdo30.github.io/enif/privacy.html">
+  <title>Privacy — Enif</title>
+  <meta name="description" content="What Enif stores on your server, which connections leave it and how to control access.">
+  <meta name="theme-color" content="#f6faff">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self'; style-src 'self'; script-src 'self'; connect-src https://api.github.com; base-uri 'none'; form-action 'none'">
+  <link rel="canonical" href="https://enif.renner.dev/privacy.html">
   <link rel="icon" href="favicon.ico" sizes="any">
   <link rel="icon" href="assets/logo.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="style.css">
+  <link rel="apple-touch-icon" href="assets/icon-180.png">
+  <link rel="manifest" href="site.webmanifest">
+  <meta property="og:title" content="Privacy — Enif">
+  <meta property="og:description" content="What Enif stores on your server, which connections leave it and how to control access.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://enif.renner.dev/privacy.html">
+  <meta property="og:image" content="https://enif.renner.dev/assets/og.jpg">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="stylesheet" href="style.css?v=8">
+
 </head>
 <body>
-  <header class="top">
-    <a class="brand" href="./" aria-label="Enif home">
-      <img src="assets/logo.svg" width="30" height="30" alt="">
-      <span>Enif</span>
-    </a>
-    <nav aria-label="Site">
-      <a href="./#download">Download</a>
-      <a class="nav-gh" href="https://github.com/rennerdo30/enif">GitHub</a>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="wrap">
+    <a class="brand" href="./"><img src="assets/logo.svg" alt="" width="37" height="37">Enif</a>
+    <nav aria-label="Main">
+      <a href="./#features">Features</a>
+      <a href="./#benchmarks">Benchmarks</a>
+      <a href="./#api">API</a>
+      <a href="https://github.com/rennerdo30/enif/tree/main/docs">Docs</a>
     </nav>
+    <a class="github" href="https://github.com/rennerdo30/enif">GitHub ↗</a>
+    <a class="button small" href="./#download">Download</a>
   </header>
-
-  <main class="doc">
+  <main class="wrap privacy" id="main">
+    <a href="./">← Back to Enif</a>
     <h1>Privacy</h1>
-
     <h2>This website</h2>
-    <p>This site sets no cookies, runs no analytics, and loads nothing from third parties except a single read-only request from your browser to the public GitHub Releases API so the download buttons point directly to the latest release archives. This site is hosted on GitHub Pages; see the <a href="https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement">GitHub Privacy Statement</a>.</p>
-
-    <h2>Enif</h2>
-    <p>Enif has no user accounts and sends zero telemetry. All prompts, completions and embeddings stay strictly on your machine (or your LAN if you bind <code>0.0.0.0</code>). Enif only contacts the internet when you ask it to:</p>
-    <ul>
-      <li><strong>Runtime installation:</strong> downloads official prebuilt <code>llama.cpp</code> binaries from <code>ggml-org/llama.cpp</code> on GitHub Releases when you click Install/Update runtime.</li>
-      <li><strong>Model discovery &amp; downloads:</strong> queries Hugging Face Hub and downloads GGUF files only when you search or pull a model.</li>
-      <li><strong>Update checks:</strong> installed release copies check <code>rennerdo30/enif</code> on GitHub Releases at most once per day and verify downloads against <code>SHA256SUMS.txt</code>. Set <code>ENIF_NO_UPDATE=1</code> to disable update checks completely.</li>
-    </ul>
-
-    <h2>Contact</h2>
-    <p>Open an issue or discussion on <a href="https://github.com/rennerdo30/enif/issues">GitHub</a>.</p>
+    <p>GitHub Pages serves these files. The homepage asks GitHub’s public API for release details to link each download to the right package. Your browser sends ordinary connection information such as your IP address to GitHub. This site adds no analytics scripts or advertising cookies. See the <a href="https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement">GitHub privacy statement</a>.</p>
+    <h2>Your Enif server</h2>
+    <p>When you choose a local model, its engine processes requests on the host. Enif can show prompt and response previews in the recent request log. People with viewer access or higher can read that log. Usage history includes model and client identifiers, timing, token counts and failures. Scheduling profiles record model demand, memory and performance on disk.</p>
+    <p>Server administrators control accounts, API keys and network access. Web sign-in uses a session cookie. Protect your server configuration and backups, which can contain credentials. See <a href="https://github.com/rennerdo30/enif/blob/main/docs/operations.md">storage and backups</a>.</p>
+    <h2>When data leaves the host</h2>
+    <p>Routing rules, including fallbacks, can send request content to another server or an external provider. Cluster model copies send selected weights and companion files to workers that accept imports. Review both settings before handling sensitive data.</p>
+    <p>Model searches and downloads, runtime installs and update checks contact their respective services. Single sign-on connects to your configured identity provider. Check the policies of any services you use.</p>
+    <p>For access controls, network setup and worker permissions, read the <a href="https://github.com/rennerdo30/enif/blob/main/docs/security.md">security guide</a>.</p>
   </main>
-
-  <footer class="foot">
-    <p><img src="assets/logo.svg" width="20" height="20" alt=""> Enif, an open-source project by <a href="https://github.com/rennerdo30">rennerdo30</a>.</p>
-    <p><a href="./">Home</a> <a href="https://github.com/rennerdo30/enif">GitHub</a></p>
+  <footer class="wrap">
+    <a class="brand" href="./"><img src="assets/logo.svg" alt="" width="30" height="30">Enif</a>
+    <a href="https://github.com/rennerdo30/enif">GitHub</a>
+    <a href="https://github.com/rennerdo30/enif/releases">Releases</a>
+    <a href="https://github.com/rennerdo30/enif/blob/main/CHANGELOG.md">Changelog</a>
+    <a href="https://github.com/rennerdo30/enif/issues">Report an issue</a>
+    <a href="privacy.html">Privacy</a>
   </footer>
 </body>
 </html>

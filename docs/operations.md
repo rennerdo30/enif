@@ -46,7 +46,8 @@ sudo -u enif ENIF_HOME=/var/lib/enif enif user list
 | `runtime/` | Managed llama.cpp builds (`runtime_dir`) | `runtime/<backend>/<build>/` plus `enif-runtime-meta.json` per backend. See [The llama.cpp runtime](installation.md#the-llamacpp-runtime). |
 | `logs/` | Daily log files of `enif serve` | `enif.YYYY-MM-DD.log`, 14 files kept |
 | `usage/` | Usage statistics | One JSON file per UTC day (`YYYY-MM-DD.json`), kept 90 days |
-| `vram-learned.json` | GPU memory each model really used, per model, backend and preset | Used for planning instead of the estimate. Delete it to forget all measurements. |
+| `vram-learned.json` | GPU memory each model really used, per model, backend and preset | Helps estimate the memory needed for a load. |
+| `scheduling.json` | Model demand and timing, memory peaks and performance by model, preset and GPU | Helps predict recurring requests and choose between GPUs. See [Automatic scheduling](scheduling.md#automatic-scheduling). |
 | `update-check` | Time of the last update check (desktop app) | Safe to delete |
 
 `models_dir`, `extra_model_dirs` and `runtime_dir` can point anywhere (**Settings → Storage**); the table shows the defaults.
@@ -215,16 +216,19 @@ The **Statistics** page shows the last 24 hours, 7, 30 or 90 days. Admins can de
 | `config.toml` | Yes | All settings, presets, providers, routing, cluster nodes. Contains secrets: store the backup securely. |
 | `auth.json` | Yes | Accounts and API keys. Without it everyone needs new accounts and keys. |
 | `usage/` | Optional | Statistics history |
-| `vram-learned.json` | Optional | Measured GPU memory; rebuilt as models run |
+| `vram-learned.json` | Optional | Measured GPU memory, rebuilt as models run |
+| `scheduling.json` | Optional | Retains placement profiles and demand history across restarts |
 | `models/` | Optional | Large; can be downloaded again. Back up models you cannot download again. |
 | `runtime/` | No | Reinstall with `enif runtime install` (pin the build to get the same one) |
 | `logs/`, `local-admin.token`, `update-check` | No | Recreated automatically |
 
-On Linux and Windows without `ENIF_HOME`, remember that `config.toml` and the data folder are in different places. A consistent copy of `config.toml` and `auth.json` can be taken while the server runs, since both are written atomically. For example, for a system install:
+On Linux and Windows without `ENIF_HOME`, remember that `config.toml` and the data folder are in different places. A consistent copy of `config.toml` and `auth.json` can be taken while the server runs, since both are written atomically. For a system install with all three optional history items present, use the following command. Omit any missing items.
 
 ```bash
-sudo tar -czf enif-backup-$(date +%F).tar.gz -C /var/lib/enif config.toml auth.json usage vram-learned.json
+sudo tar -czf enif-backup-$(date +%F).tar.gz -C /var/lib/enif config.toml auth.json usage vram-learned.json scheduling.json
 ```
+
+To reset placement and prediction history, stop Enif before moving `scheduling.json` out of the data directory. Move `vram-learned.json` too if you want to reset measured memory estimates. Neither file holds the usage statistics in `usage/`.
 
 To restore, stop the service, put the files back, make sure the service user owns them (`sudo chown enif:enif /var/lib/enif/config.toml /var/lib/enif/auth.json`) and start it again.
 

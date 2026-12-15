@@ -52,8 +52,8 @@ Every account has one of three roles. Roles are ordered: an operator can do ever
 | Role | Intended for | May do |
 |---|---|---|
 | **Viewer** | People who watch the server | See models, loaded slots, hardware telemetry, the request queue and log, downloads, statistics, cluster nodes, providers and routing presets, and settings without secrets. Cannot run inference. |
-| **Operator** | People who use and tune models | Viewer rights, plus run inference (`/v1` and the Playground), load and unload models, save load presets (without changing extra llama-server arguments), run and apply auto-tune, rescan model folders, search Hugging Face and manage downloads, clear the request log |
-| **Admin** | People who run the server | Everything: settings, gateway restart, runtime install and rollback, importing model files by server path, extra llama-server arguments, users, API keys, cluster nodes, providers, routing presets, model variants, clearing statistics |
+| **Operator** | People who use and tune models | Viewer rights, plus run inference (`/v1` and the Playground), load and unload models, save load presets (without changing extra llama-server arguments), run and apply auto-tune, rescan model folders, search Hugging Face and manage downloads, clear the request log. Named Operator keys can also upload models on workers that allow imports. |
+| **Admin** | People who run the server | Everything: settings, gateway restart, runtime install and rollback, importing model files by server path, extra llama-server arguments, users, API keys, cluster nodes, providers, routing presets, model variants, clearing statistics, enabling imports and selecting models to copy |
 
 Manage accounts on the **Users & API keys** page (admins only) or with the CLI:
 
@@ -121,6 +121,14 @@ x-api-key: enif_...
 | `admin` | Yes | As an admin |
 
 Use `inference` for chat front ends such as Open WebUI and for coding agents, `operator` for the `enif` CLI against a remote server and for cluster workers (see [Cluster](cluster.md)), and `admin` only for automation that must change settings.
+
+### Model imports on workers
+
+By default a worker refuses model uploads. An Admin can turn on **Cluster → Accept model copies** (`cluster.accept_replicas`). While enabled, **any named Operator or Admin API key on that worker** can send files to `POST /api/cluster/replicas`. Enif does not limit uploads to a particular master. Browser sessions, Viewer keys, inference keys and the shared API key cannot upload bundles.
+
+Use a dedicated Operator key per worker, restrict network access to trusted hosts and use HTTPS between machines. Review the worker's other management keys before enabling imports. A checksum verifies that the received bytes match the bundle. Only allow senders you trust to supply model files.
+
+On the master, select only models you have permission to distribute. The bundle includes recognized companion files, but no provider credentials or runtime arguments. Clearing the selection stops future copies and leaves existing files on the worker. See [Automatic model copies](cluster.md#automatic-model-copies).
 
 ### Creating keys
 
