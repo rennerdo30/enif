@@ -121,6 +121,8 @@ pub struct EnifApp {
     pub playground_temperature: f32,
     pub playground_max_tokens: u32,
     pub playground_input: String,
+    pub playground_documents: String,
+    pub playground_image: Option<Vec<u8>>,
     pub playground_messages: Vec<PlaygroundMessage>,
     pub playground_streaming: bool,
     pub playground_last_metrics: Option<(Option<u64>, Option<f64>)>,
@@ -196,6 +198,8 @@ impl EnifApp {
             playground_temperature: 0.7,
             playground_max_tokens: 512,
             playground_input: String::new(),
+            playground_documents: "Fresh fruit\nA railway station".into(),
+            playground_image: None,
             playground_messages: Vec::new(),
             playground_streaming: false,
             playground_last_metrics: None,
@@ -482,6 +486,7 @@ impl EnifApp {
                 BackendEvent::DownloadsUpdated(list) => {
                     self.downloads = list;
                 }
+                BackendEvent::PlaygroundImage(data) => self.playground_image = Some(data),
                 BackendEvent::PlaygroundDelta(delta) => {
                     if let Some(last) = self.playground_messages.last_mut()
                         && last.role == "assistant"

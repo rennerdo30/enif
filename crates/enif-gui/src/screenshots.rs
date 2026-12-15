@@ -866,6 +866,8 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
         playground_temperature: 0.2,
         playground_max_tokens: 512,
         playground_input: String::new(),
+        playground_documents: "Fresh fruit\nA railway station".into(),
+        playground_image: None,
         playground_messages: vec![
             PlaygroundMessage {
                 role: "user".into(),

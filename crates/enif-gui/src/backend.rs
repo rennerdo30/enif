@@ -50,6 +50,7 @@ pub enum BackendEvent {
         result: Result<Vec<HfGgufOption>, String>,
     },
     DownloadsUpdated(Vec<DownloadTaskInfo>),
+    PlaygroundImage(Vec<u8>),
     PlaygroundDelta(String),
     PlaygroundFinished {
         ttft_ms: Option<u64>,
@@ -99,6 +100,16 @@ pub enum BackendCommand {
         force: bool,
     },
     InstallAppUpdate(enif_update::Candidate),
+    ModelCheck {
+        endpoint: String,
+        key: Option<String>,
+        model: String,
+        task: &'static str,
+        input: String,
+        documents: String,
+        file: Option<PathBuf>,
+        sample: bool,
+    },
     PlaygroundSend {
         endpoint_v1: String,
         api_key: Option<String>,
@@ -358,6 +369,41 @@ async fn handle_command(
                 let _ = event_tx.send(BackendEvent::AppUpdateInstallFinished(res));
             });
         }
+        BackendCommand::ModelCheck {
+            endpoint,
+            key,
+            model,
+            task,
+            input,
+            documents,
+            file,
+            sample,
+        } => {
+            let tx = event_tx.clone();
+            tokio::spawn(async move {
+                let started = Instant::now();
+                let result =
+                    check_model(&endpoint, key, model, task, input, documents, file, sample).await;
+                let error = match result {
+                    Ok((summary, image)) => {
+                        if let Some(data) = image {
+                            let _ = tx.send(BackendEvent::PlaygroundImage(data));
+                        }
+                        let _ = tx.send(BackendEvent::PlaygroundDelta(format!(
+                            "{} ms · {summary}",
+                            started.elapsed().as_millis()
+                        )));
+                        None
+                    }
+                    Err(err) => Some(err),
+                };
+                let _ = tx.send(BackendEvent::PlaygroundFinished {
+                    ttft_ms: None,
+                    tokens_per_sec: None,
+                    error,
+                });
+            });
+        }
         BackendCommand::PlaygroundSend {
             endpoint_v1,
             api_key,
@@ -383,6 +429,195 @@ async fn handle_command(
             });
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn playground_checks_use_inference_endpoints() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for (task, path, json) in [
+        (
+            "chat",
+            "chat/completions",
+            r#"{"choices":[{"message":{"content":"ok"}}]}"#,
+        ),
+        (
+            "embeddings",
+            "embeddings",
+            r#"{"data":[{"embedding":[0.5,0.2]}]}"#,
+        ),
+        ("rerank", "rerank", r#"{"results":[{"index":0}]}"#),
+        ("audio", "audio/transcriptions", r#"{"text":""}"#),
+        (
+            "images",
+            "images/generations",
+            r#"{"data":[{"b64_json":"iVBORw0KGgo="}]}"#,
+        ),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0; 65536];
+            let mut n = 0;
+            loop {
+                let count = stream.read(&mut buf[n..]).await.unwrap();
+                assert!(count > 0);
+                n += count;
+                if let Some(end) = buf[..n].windows(4).position(|v| v == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&buf[..end]);
+                    let len = headers
+                        .lines()
+                        .find_map(|s| s.strip_prefix("content-length: "))
+                        .unwrap()
+                        .parse::<usize>()
+                        .unwrap();
+                    if n >= end + 4 + len {
+                        break;
+                    }
+                }
+            }
+            let request = String::from_utf8_lossy(&buf[..n]);
+            assert!(request.starts_with(&format!("POST /v1/{path} ")));
+            if task == "audio" {
+                assert!(request.contains("RIFF") && request.contains("sample.wav"));
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                json.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            check_model(
+                &endpoint,
+                None,
+                "test".into(),
+                task,
+                "apple".into(),
+                "fruit\ntrain".into(),
+                None,
+                true,
+            ),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert!(result.is_ok(), "{task}: {result:?}");
+    }
+}
+
+fn silent_wav() -> Vec<u8> {
+    let mut bytes = vec![0u8; 32044];
+    bytes[..4].copy_from_slice(b"RIFF");
+    bytes[8..16].copy_from_slice(b"WAVEfmt ");
+    bytes[36..40].copy_from_slice(b"data");
+    for (i, n) in [
+        (4, 32036u32),
+        (16, 16),
+        (24, 16000),
+        (28, 32000),
+        (40, 32000),
+    ] {
+        bytes[i..i + 4].copy_from_slice(&n.to_le_bytes());
+    }
+    for (i, n) in [(20, 1u16), (22, 1), (32, 2), (34, 16)] {
+        bytes[i..i + 2].copy_from_slice(&n.to_le_bytes());
+    }
+    bytes
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn check_model(
+    endpoint: &str,
+    key: Option<String>,
+    model: String,
+    task: &str,
+    input: String,
+    documents: String,
+    file: Option<PathBuf>,
+    sample: bool,
+) -> Result<(String, Option<Vec<u8>>), String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use reqwest::multipart::{Form, Part};
+    use serde_json::{Value, json};
+    let suffix = match task {
+        "audio" => "audio/transcriptions",
+        "images" => "images/generations",
+        "embeddings" => "embeddings",
+        "rerank" => "rerank",
+        _ => "chat/completions",
+    };
+    let client = reqwest::Client::new();
+    let mut req = client
+        .post(format!("{}/{suffix}", endpoint.trim_end_matches('/')))
+        .timeout(Duration::from_secs(180));
+    if let Some(key) = key.filter(|k| !k.is_empty()) {
+        req = req.bearer_auth(key);
+    }
+    let request=match task{
+        "audio"=>{
+            let part=if let Some(path)=file{
+                if tokio::fs::metadata(&path).await.map_err(|e|e.to_string())?.len()>=64*1024*1024{return Err("Audio must be smaller than 64 MiB".into())}
+                Part::file(path).await.map_err(|e|e.to_string())?
+            }else{Part::bytes(silent_wav()).file_name("sample.wav")};
+            req.multipart(Form::new().text("model",model).text("response_format","verbose_json").part("file",part))
+        }
+        "images"=>req.json(&json!({"model":model,"prompt":input,"size":if sample{"256x256"}else{"512x512"},"n":1,"response_format":"b64_json"})),
+        "rerank"=>req.json(&json!({"model":model,"query":input,"documents":documents.lines().filter(|s| !s.trim().is_empty()).collect::<Vec<_>>()})),
+        "embeddings"=>req.json(&json!({"model":model,"input":input})),
+        _=>req.json(&json!({"model":model,"messages":[{"role":"user","content":input}],"max_tokens":16}))
+    };
+    let response = request.send().await.map_err(|e| e.to_string())?;
+    let status = response.status();
+    let value = response
+        .json::<Value>()
+        .await
+        .map_err(|e| format!("{status} · {e}"))?;
+    if !status.is_success() || !value["error"].is_null() {
+        return Err(format!("{status} · {}", value["error"]));
+    }
+    let invalid = || "No usable result returned by the model".to_owned();
+    let text = match task {
+        "images" => {
+            let data = STANDARD
+                .decode(value["data"][0]["b64_json"].as_str().ok_or_else(invalid)?)
+                .map_err(|e| e.to_string())?;
+            if !data.starts_with(b"\x89PNG\r\n\x1a\n") {
+                return Err(invalid());
+            }
+            return Ok(("Image ready to save".into(), Some(data)));
+        }
+        "audio" => value["text"]
+            .as_str()
+            .map(|s| {
+                if s.is_empty() {
+                    "No speech detected"
+                } else {
+                    s
+                }
+            })
+            .ok_or_else(invalid)?
+            .to_owned(),
+        "embeddings" => {
+            let v = value["data"][0]["embedding"]
+                .as_array()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(invalid)?;
+            format!("{} dimensions · {}", v.len(), json!(&v[..v.len().min(12)]))
+        }
+        "rerank" => value
+            .get("results")
+            .filter(|v| v.is_array())
+            .ok_or_else(invalid)?
+            .to_string(),
+        _ => value
+            .pointer("/choices/0/message")
+            .ok_or_else(invalid)?
+            .to_string(),
+    };
+    Ok((text, None))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -415,7 +650,8 @@ async fn run_playground_stream(
         "messages": payload_msgs,
         "temperature": temperature,
         "max_tokens": max_tokens,
-        "stream": true
+        "stream": true,
+        "stream_options":{"include_usage":true}
     });
 
     let http = reqwest::Client::new();

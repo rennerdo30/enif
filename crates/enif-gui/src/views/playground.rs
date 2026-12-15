@@ -32,7 +32,8 @@ pub fn draw(app: &mut EnifApp, ui: &mut Ui) {
             tag(ui, "UTILITY", pal.text_2, pal.raised);
         },
     );
-    if clear {
+    if clear && !app.playground_streaming {
+        app.playground_image = None;
         app.playground_messages.clear();
         app.playground_last_metrics = None;
     }
@@ -51,6 +52,26 @@ fn target_model(app: &EnifApp) -> Option<String> {
     app.playground_model
         .clone()
         .or_else(|| app.slots.first().map(|s| s.model_id.clone()))
+}
+
+fn task(app: &EnifApp) -> &'static str {
+    let Some(id) = target_model(app) else {
+        return "chat";
+    };
+    let slot = app.slots.iter().find(|s| s.model_id == id);
+    let preset = slot
+        .map(|s| s.preset.clone())
+        .unwrap_or_else(|| app.config.preset_for(&id));
+    if let Some(m) = app.local_models.iter().find(|m| m.id == id) {
+        return m.task(&preset);
+    }
+    match slot.map(|s| s.engine) {
+        Some(enif_core::ModelEngine::WhisperCpp) => "audio",
+        Some(enif_core::ModelEngine::StableDiffusionCpp) => "images",
+        _ if preset.reranking => "rerank",
+        _ if preset.embeddings => "embeddings",
+        _ => "chat",
+    }
 }
 
 fn draw_settings(app: &mut EnifApp, ui: &mut Ui) {
@@ -95,8 +116,58 @@ fn draw_settings(app: &mut EnifApp, ui: &mut Ui) {
             }
         }
     });
-    if let Some(id) = pick {
+    if let Some(id) = pick
+        && !app.playground_streaming
+    {
         app.playground_model = Some(id);
+        app.playground_messages.clear();
+        app.playground_input.clear();
+        app.playground_last_metrics = None;
+        app.playground_image = None;
+    }
+    ui.add_space(10.);
+    let kind = task(app);
+    let ready = app.server_running && !app.playground_streaming && target_model(app).is_some();
+    ui.add_enabled_ui(ready,|ui|{
+        if button_sm(ui,Btn::Secondary,None,"Run sample").on_hover_text("Send one inference request. This can load or swap models. Speech uses one second of silence.").clicked(){check(app,true,None);}
+    });
+    if kind != "chat" {
+        ui.add_space(12.);
+        ui.label(overline(match kind {
+            "audio" => "Transcription",
+            "images" => "Image generation",
+            "rerank" => "Rerank documents",
+            _ => "Text embeddings",
+        }));
+        match kind {
+            "audio" => {
+                ui.label("Choose a recording below to transcribe it.");
+            }
+            "rerank" => {
+                ui.label("One document per line. Enter your query below.");
+                text_area(ui, &mut app.playground_documents, "Documents", w, 5);
+            }
+            "images" => {
+                ui.label("Enter an image prompt below.");
+                if let Some(data) = &app.playground_image
+                    && button_sm(ui, Btn::Secondary, None, "Save PNG").clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .set_file_name("image.png")
+                        .save_file()
+                {
+                    use std::io::Write;
+                    if let Err(e) =
+                        std::fs::File::create_new(path).and_then(|mut f| f.write_all(data))
+                    {
+                        app.push_toast(e.to_string(), true);
+                    }
+                }
+            }
+            _ => {
+                ui.label("Enter text to inspect the vector dimensions and first values.");
+            }
+        }
+        return;
     }
     ui.add_space(18.0);
 
@@ -276,6 +347,18 @@ fn draw_transcript(app: &mut EnifApp, ui: &mut Ui) {
     );
     crate::widgets::place(ui, composer, Layout::left_to_right(Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
+        if task(app) == "audio" {
+            ui.add_enabled_ui(app.server_running && !app.playground_streaming, |ui| {
+                if button_sm(ui, Btn::Primary, None, "Transcribe audio file…").clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Audio", &["wav", "mp3", "flac", "ogg", "m4a"])
+                        .pick_file()
+                {
+                    check(app, false, Some(path));
+                }
+            });
+            return;
+        }
         let can_send = !app.playground_streaming
             && !app.playground_input.trim().is_empty()
             && app.server_running;
@@ -313,8 +396,51 @@ fn draw_transcript(app: &mut EnifApp, ui: &mut Ui) {
             .inner
             .clicked();
         if can_send && (enter || clicked) {
-            submit(app);
+            if task(app) == "chat" {
+                submit(app);
+            } else {
+                check(app, false, None);
+            }
         }
+    });
+}
+
+fn check(app: &mut EnifApp, sample: bool, file: Option<std::path::PathBuf>) {
+    let Some(model) = target_model(app) else {
+        return;
+    };
+    let input = if sample {
+        "A red apple on a wooden table".to_owned()
+    } else if file.is_some() {
+        "Transcribe audio".to_owned()
+    } else {
+        std::mem::take(&mut app.playground_input)
+    };
+    app.playground_image = None;
+    app.playground_streaming = true;
+    app.playground_messages = vec![
+        PlaygroundMessage {
+            role: "user".into(),
+            content: input.clone(),
+        },
+        PlaygroundMessage {
+            role: "assistant".into(),
+            content: String::new(),
+        },
+    ];
+    app.send(BackendCommand::ModelCheck {
+        endpoint: app.active_endpoint_v1(),
+        key: app.config.server.api_key.clone(),
+        model,
+        task: task(app),
+        input,
+        documents: if sample {
+            "Fresh fruit\nA railway station".to_owned()
+        } else {
+            app.playground_documents.clone()
+        },
+        file,
+        sample,
     });
 }
 

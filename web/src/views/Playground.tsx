@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Eraser, Send, Square } from 'lucide-react'
 import { Button, Card, EmptyState, Field, InfoNote, NumberInput, Select, cx, inputClass } from '../components/ui'
 import { formatNumber, t } from '../i18n'
@@ -14,12 +14,19 @@ const DEFAULT_MAX_TOKENS = 1024
 const DEFAULT_TEMPERATURE = 0.7
 
 export function PlaygroundView() {
-  const { snapshot } = useAppData()
+  const { snapshot,config } = useAppData()
   const canInfer = useCan('operator')
   const ready = snapshot.slots.filter((s) => s.status === 'ready').map((s) => s.model_id)
   const options = [...new Set([...ready, ...snapshot.models.map((m) => m.id)])]
   const [model, setModel] = useState('')
   const chosen = model && options.includes(model) ? model : (options[0] ?? '')
+  const active = snapshot.slots.find(s=>s.model_id===chosen)
+  const local = snapshot.models.find(m=>m.id===chosen)
+  const preset=active?.preset ?? config.config.model_presets[chosen] ?? config.config.default_preset
+  const engine=active?.engine ?? local?.engine
+  const task=engine==='whisper_cpp'?'audio/transcriptions':engine==='stable_diffusion_cpp'?'images/generations':
+    preset.reranking || local?.metadata?.is_rerank_model || /rerank/i.test(chosen)?'rerank':
+    preset.embeddings || local?.metadata?.is_embedding_model?'embeddings':'chat/completions'
   const [system, setSystem] = useState('')
   const [input, setInput] = useState('')
   const [messages, setMessages] = useState<Message[]>([])
@@ -30,9 +37,11 @@ export function PlaygroundView() {
   const [stats, setStats] = useState<{ ttft: number | null; tps: number | null } | null>(null)
   const abort = useRef<AbortController | null>(null)
 
+  const [checking,setChecking]=useState(false)
+  useEffect(()=>()=>abort.current?.abort(),[])
   const send = async () => {
     const text = input.trim()
-    if (!text || !chosen) return
+    if (!text || !chosen || busy || checking || !canInfer) return
     const history: Message[] = [...messages, { role: 'user', content: text }]
     setMessages([...history, { role: 'assistant', content: '' }])
     setInput('')
@@ -56,6 +65,7 @@ export function PlaygroundView() {
         body: JSON.stringify({
           model: chosen,
           stream: true,
+          stream_options:{include_usage:true},
           temperature,
           max_tokens: maxTokens,
           messages: [...(system.trim() ? [{ role: 'system', content: system }] : []), ...history],
@@ -124,7 +134,18 @@ export function PlaygroundView() {
         <span className="text-xs text-text-3">{t('playground.subtitle')}</span>
       </div>
       {!canInfer && <InfoNote tone="amber">{t('playground.viewerNote')}</InfoNote>}
-      <div className="grid min-h-0 flex-1 grid-cols-1 gap-[0.875rem] lg:grid-cols-[minmax(0,1fr)_22rem]">
+      <div className="flex flex-wrap items-end gap-3">
+        <div className="min-w-0 flex-[1_1_18rem]">
+          <Field label={t('requests.model')} hint={ready.includes(chosen) ? t('playground.loadedHint') : t('playground.jitHint')}>
+            <Select ariaLabel={t('requests.model')} value={chosen} disabled={busy||checking}
+              onChange={v=>{setMessages([]);setModel(v);setError(null);setStats(null);setInput('')}}
+              options={options.map(id=>({value:id,label:snapshot.models.find(m=>m.id===id)?.display_name ?? id}))}/>
+          </Field>
+        </div>
+        <code className="text-xs text-text-2">/v1/{task}</code>
+      </div>
+      <ModelCheck key={chosen+task} model={chosen} task={task} disabled={!canInfer||busy||!chosen} setChecking={setChecking}/>
+      {task==='chat/completions' && <div className="grid min-h-0 flex-1 grid-cols-1 gap-[0.875rem] lg:grid-cols-[minmax(0,1fr)_22rem]">
         <Card
           className="min-h-[26.25rem]"
           bodyClassName="flex min-h-0 flex-col p-0"
@@ -170,7 +191,7 @@ export function PlaygroundView() {
                 {t('playground.stop')}
               </Button>
             ) : (
-              <Button variant="primary" icon={<Send className="size-3.5" />} onClick={send} disabled={!canInfer || !input.trim() || !chosen}>
+              <Button variant="primary" icon={<Send className="size-3.5" />} onClick={send} disabled={!canInfer || checking || !input.trim() || !chosen}>
                 {t('playground.send')}
               </Button>
             )}
@@ -178,14 +199,6 @@ export function PlaygroundView() {
         </Card>
         <Card title={t('playground.settings')}>
           <div className="flex flex-col gap-4">
-            <Field label={t('requests.model')} hint={ready.includes(chosen) ? t('playground.loadedHint') : t('playground.jitHint')}>
-              <Select
-                ariaLabel={t('requests.model')}
-                value={chosen}
-                onChange={setModel}
-                options={options.map((id) => ({ value: id, label: snapshot.models.find((m) => m.id === id)?.display_name ?? id }))}
-              />
-            </Field>
             <Field label={t('playground.system')}>
               <textarea value={system} onChange={(e) => setSystem(e.target.value)} rows={4} className={cx(inputClass, 'h-auto w-full resize-y py-2')} />
             </Field>
@@ -209,7 +222,82 @@ export function PlaygroundView() {
             )}
           </div>
         </Card>
-      </div>
+      </div>}
     </div>
   )
+}
+
+function silence() {
+  const bytes=new Uint8Array(32044)
+  const view=new DataView(bytes.buffer)
+  for(const [i,s] of [[0,'RIFF'],[8,'WAVEfmt '],[36,'data']] as const)bytes.set(new TextEncoder().encode(s),i)
+  for(const [i,v] of [[4,32036],[16,16],[24,16000],[28,32000],[40,32000]])view.setUint32(i,v,true)
+  for(const [i,v] of [[20,1],[22,1],[32,2],[34,16]])view.setUint16(i,v,true)
+  return new File([bytes],'sample.wav',{type:'audio/wav'})
+}
+
+function ModelCheck({model,task,disabled,setChecking}:{model:string;task:string;disabled:boolean;setChecking:(v:boolean)=>void}) {
+  const audio=task==='audio/transcriptions',chat=task==='chat/completions',rank=task==='rerank'
+  const [input,setInput]=useState('')
+  const [docs,setDocs]=useState(t('playground.examples'))
+  const [file,setFile]=useState<File>()
+  const [result,setResult]=useState('')
+  const [image,setImage]=useState('')
+  const [error,setError]=useState('')
+  const [request,setRequest]=useState<AbortController>()
+  const current=useRef<AbortController|null>(null)
+  useEffect(()=>()=>{current.current?.abort();current.current=null;setChecking(false)},[setChecking])
+  async function run(sample:boolean){
+    if(disabled||current.current)return
+    const controller=new AbortController()
+    current.current=controller
+    setRequest(controller);setChecking(true);setResult('');setImage('');setError('')
+    const text=sample?t('playground.sample'):input.trim()
+    const headers=new Headers()
+    const csrf=getCsrfToken()
+    if(csrf)headers.set('X-CSRF-Token',csrf)
+    const start=performance.now()
+    const timer=setTimeout(()=>controller.abort(),180000)
+    try{
+      let body:BodyInit
+      if(audio){
+        const form=new FormData()
+        form.set('model',model);form.set('file',sample?silence():file!);form.set('response_format','verbose_json')
+        body=form
+      }else{
+        headers.set('Content-Type','application/json')
+        const args=chat?{messages:[{role:'user',content:text}],max_tokens:16}:
+          rank?{query:text,documents:(sample?t('playground.examples'):docs).split('\n').filter(d=>d.trim())}:
+          task==='embeddings'?{input:text}:{prompt:text,size:sample?'256x256':'512x512',n:1,response_format:'b64_json'}
+        body=JSON.stringify({model,...args})
+      }
+      const response=await fetch('/v1/'+task,{method:'POST',body,headers,signal:controller.signal})
+      const data=await response.json()
+      if(!response.ok||data.error) throw new Error(data.error?.message??String(data.error??response.status))
+      const first=data.data?.[0]
+      const output=audio?data.text:chat?data.choices?.[0]?.message:rank?data.results:
+        task==='embeddings'?first?.embedding:first?.b64_json
+      if(output==null || (Array.isArray(output)&&!output.length))throw new Error(t('playground.noResult'))
+      const pic=task==='images/generations'
+      if(pic)setImage('data:image/png;base64,'+output)
+      const detail=pic?'':task==='embeddings'?output.length+' · '+JSON.stringify(output.slice(0,12)):JSON.stringify(output,null,2)
+      setResult('HTTP '+response.status+' · '+Math.round(performance.now()-start)+' ms\n'+detail)
+    }catch(e){setError(String(e))}
+    finally{clearTimeout(timer);if(current.current===controller){current.current=null;setRequest(undefined);setChecking(false)}}
+  }
+  return <div className="flex flex-col gap-2">
+    {!chat && (audio?<Field label={t('playground.audio')}><input type="file" accept="audio/*" className="w-full text-xs" onChange={e=>setFile(e.target.files?.[0])}/></Field>:
+      <Field label={rank?t('playground.query'):t('playground.prompt')}><textarea className={cx(inputClass,'h-auto w-full')} value={input} onChange={e=>setInput(e.target.value)}/></Field>)}
+    {rank&&<Field label={t('playground.candidates')}><textarea className={cx(inputClass,'h-auto w-full')} rows={4} value={docs} onChange={e=>setDocs(e.target.value)}/></Field>}
+    <div className="flex flex-wrap items-center gap-2">
+      {request?<Button onClick={()=>request.abort()}>{t('playground.stop')}</Button>:<>
+        {!chat&&<Button variant="primary" disabled={disabled||(audio?!file:!input.trim())||(rank&&!docs.trim())} onClick={()=>run(false)}>{t('playground.send')}</Button>}
+        <Button size="sm" disabled={disabled} onClick={()=>run(true)}>{t('playground.check')}</Button>
+      </>}
+      <span className="max-w-full text-xs text-text-3">{t('playground.checkHint')}</span>
+    </div>
+    {error&&<p role="alert" className="text-sm text-red [overflow-wrap:anywhere]">{error}</p>}
+    {result&&<pre className="max-h-64 overflow-auto rounded-lg bg-raised p-3 text-xs whitespace-pre-wrap [overflow-wrap:anywhere]">{result}</pre>}
+    {image&&<img className="max-w-full self-start rounded-lg" src={image} alt={t('playground.result')}/>}
+  </div>
 }

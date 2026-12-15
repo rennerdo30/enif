@@ -1325,6 +1325,7 @@ dependencies = [
 name = "enif-gui"
 version = "0.1.0-beta.6"
 dependencies = [
+ "base64",
  "chrono",
  "eframe",
  "egui_kittest",
