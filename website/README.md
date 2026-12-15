@@ -29,7 +29,9 @@ npx esbuild three-entry.mjs --bundle --format=esm --minify --target=es2022 \
 
 The build must contain no `eval` or `new Function`, because the policy blocks them.
 
-The social preview `assets/og.jpg` is a 1200 × 630 capture of the dark hero with the chapter rail and scroll cue hidden and the download button showing its default label.
+The social preview `assets/og.jpg` is a 1200 × 630 capture of the dark hero with the chapter rail, scroll cue and version pill hidden and the download button showing its default label. Leaving out the version means the image does not need a new capture for each release.
+
+The version and Docker tag written into `index.html` are fallbacks for visitors without JavaScript or when the GitHub API is unavailable; `site.js` replaces them with the latest release. Update them when you publish a release.
 
 ## Domain and HTTPS
 

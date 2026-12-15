@@ -23,11 +23,11 @@
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="Enif: Your GPUs. Your models. One API.">
   <meta name="twitter:card" content="summary_large_image">
-  <link rel="stylesheet" href="style.css?v=10">
-  <script src="theme.js?v=10"></script>
-  <script src="site.js?v=10" defer></script>
-  <script src="scheduler.js?v=10" defer></script>
-  <script type="module" src="world.js?v=10"></script>
+  <link rel="stylesheet" href="style.css?v=11">
+  <script src="theme.js?v=11"></script>
+  <script src="site.js?v=11" defer></script>
+  <script src="scheduler.js?v=11" defer></script>
+  <script type="module" src="world.js?v=11"></script>
 </head>
 <body>
   <svg class="sprite" aria-hidden="true" focusable="false">
@@ -116,7 +116,7 @@
         <div class="wrap stage-grid">
           <div class="copy">
             <a class="pill" href="https://github.com/rennerdo30/enif/releases" data-release="notes">
-              <span class="pill-tag" data-version>v0.1.0-beta.8</span>
+              <span class="pill-tag" data-version>v0.1.0-beta.9</span>
               <span>What's new</span>
               <svg class="i" aria-hidden="true"><use href="#i-arrow"/></svg>
             </a>
@@ -535,7 +535,7 @@ qwen3-30b-a3b-Q4_K_M  cuda     19.84 GiB  42
               <button type="button" role="tab" id="dl-tab-docker" aria-controls="dl-docker" aria-selected="false" tabindex="-1" data-os="docker"><svg class="i" aria-hidden="true"><use href="#i-box"/></svg>Docker</button>
             </div>
             <div class="dl-panel" role="tabpanel" id="dl-windows" aria-labelledby="dl-tab-windows">
-              <p class="dl-title">Windows <span>Desktop app and CLI · 64-bit Windows 10 and 11 · <span data-version>v0.1.0-beta.8</span></span></p>
+              <p class="dl-title">Windows <span>Desktop app and CLI · 64-bit Windows 10 and 11 · <span data-version>v0.1.0-beta.9</span></span></p>
               <div class="dl-buttons">
                 <a class="btn btn-primary" data-release="setup" href="https://github.com/rennerdo30/enif/releases"><svg class="i" aria-hidden="true"><use href="#i-download"/></svg>Installer <small>.exe</small></a>
                 <a class="btn btn-ghost" data-release="win-zip" href="https://github.com/rennerdo30/enif/releases"><svg class="i" aria-hidden="true"><use href="#i-download"/></svg>Portable <small>.zip</small></a>
@@ -567,7 +567,7 @@ qwen3-30b-a3b-Q4_K_M  cuda     19.84 GiB  42
               <p class="dl-title">Docker <span>NVIDIA image for amd64 · CPU image for amd64 and arm64</span></p>
               <div class="cmd"><pre id="cmd-docker"><code>docker run -d --name enif --restart unless-stopped \
   --gpus all -p 1234:1234 -v enif-data:/var/lib/enif \
-  ghcr.io/rennerdo30/enif:<span data-docker-tag>0.1.0-beta.8</span>-cuda</code></pre><button class="copy-btn" type="button" data-copy="#cmd-docker"><svg class="i" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></div>
+  ghcr.io/rennerdo30/enif:<span data-docker-tag>0.1.0-beta.9</span>-cuda</code></pre><button class="copy-btn" type="button" data-copy="#cmd-docker"><svg class="i" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></div>
               <p class="dl-note">Without an NVIDIA GPU, leave out <code>--gpus all</code> and use the <code>-cpu</code> tag. Pre-releases use version tags only; <code>cuda</code>, <code>cpu</code> and <code>latest</code> follow stable releases.</p>
             </div>
           </div>

@@ -154,9 +154,11 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .no-js .theme-btn { display: none; }
 .menu-btn, .no-js .menu-btn { display: none; }
 
-.rail { position: fixed; right: 26px; top: 50%; z-index: 30; display: flex; flex-direction: column; gap: 4px; transform: translateY(-50%); }
-.rail a { display: flex; align-items: center; justify-content: flex-end; gap: 10px; padding: 4px 0; color: var(--faint); font: 650 10.5px var(--mono); letter-spacing: .14em; text-transform: uppercase; text-shadow: 0 0 10px var(--bg); }
+.rail { position: fixed; right: 18px; top: 50%; z-index: 30; display: flex; flex-direction: column; gap: 4px; transform: translateY(-50%); }
+.rail a { display: flex; align-items: center; justify-content: flex-end; gap: 10px; padding: 4px 8px 4px 10px; border: 1px solid transparent; border-radius: 999px; color: var(--faint); font: 650 10.5px var(--mono); letter-spacing: .14em; text-transform: uppercase; text-shadow: 0 0 10px var(--bg); transition: background-color .25s, border-color .25s; }
 .rail a:hover { color: var(--text); text-decoration: none; }
+/* The visible label gets a glass backing so it stays readable over the 3D scenes. */
+.rail a:hover, .rail a[aria-current] { background: var(--glass); border-color: var(--glass-line); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); }
 .rail span, .rail b { opacity: 0; transform: translateX(6px); transition: opacity .25s, transform .25s; }
 .rail a:hover span, .rail a:hover b, .rail a[aria-current] span, .rail a[aria-current] b { opacity: 1; transform: none; }
 .rail b { font-weight: 700; }
@@ -260,7 +262,13 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .world .chapter-download { --chapter-h: 230vh; }
 .world .stage { position: sticky; top: 0; height: 100vh; height: 100svh; min-height: 0; overflow: hidden; padding: calc(var(--header-h) + 8px) 0 16px; }
 .world .stage-grid { grid-template-columns: minmax(0, 600px); align-content: center; gap: 22px; }
-.world .copy { opacity: var(--copy, 1); transform: translateY(calc((1 - var(--copy, 1)) * 36px)); }
+.world .copy { position: relative; opacity: var(--copy, 1); transform: translateY(calc((1 - var(--copy, 1)) * 36px)); }
+/* A soft pool of background colour behind the copy keeps it readable when something bright (a distant
+   star, a screenshot) drifts behind it. It fades with the copy and is invisible over open sky. */
+.world .copy::before {
+  content: ""; position: absolute; inset: -56px -80px; z-index: -1; pointer-events: none;
+  background: radial-gradient(closest-side, color-mix(in srgb, var(--bg) 78%, transparent) 55%, transparent);
+}
 .world .hud { opacity: var(--hud, 1); transform: translateY(calc((1 - var(--hud, 1)) * 48px)); }
 .world .chapter:not(.is-live) .stage { pointer-events: none; }
 .world .chapter-hero .copy { opacity: var(--copy, 1); }
@@ -283,7 +291,9 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .world-labels { position: fixed; inset: 0; z-index: -1; overflow: hidden; pointer-events: none; }
 .world-label {
   position: absolute; left: 0; top: 0; display: flex; flex-direction: column; align-items: center; gap: 1px; padding-bottom: 6px;
-  white-space: nowrap; opacity: 0; will-change: transform, opacity; text-shadow: 0 0 14px var(--bg), 0 0 4px var(--bg);
+  /* A tight halo keeps labels readable where the camera sweep moves them over a bright glow. */
+  white-space: nowrap; opacity: 0; will-change: transform, opacity;
+  text-shadow: 0 0 1px var(--bg), 0 0 2px var(--bg), 0 0 4px var(--bg), 0 0 8px var(--bg), 0 0 14px var(--bg);
 }
 .world-label b { font: 650 13px var(--font); color: var(--text); letter-spacing: .01em; }
 .world-label span { font: 550 10.5px var(--mono); color: var(--muted); letter-spacing: .04em; }
@@ -483,6 +493,9 @@ progress::-moz-progress-bar { background: var(--bar); border-radius: 5px; }
 
 /* Download ------------------------------------------------------------------------------------------------ */
 .chapter-download h2 { max-width: none; margin-bottom: 28px; text-align: center; }
+/* The accent line sits on the star's glow. A drop-shadow follows the gradient glyphs, where a
+   text-shadow would show through their transparent fill. */
+.chapter-download h2 .accent { filter: drop-shadow(0 0 2px var(--bg)) drop-shadow(0 0 12px var(--bg)); }
 .chapter-download .kicker { justify-content: center; padding: 5px 14px 5px 5px; border: 1px solid var(--glass-line); border-radius: 999px; background: var(--glass); }
 .dl { width: min(100%, 760px); padding: 8px; text-align: left; }
 .dl-tabs { display: flex; flex-wrap: wrap; gap: 4px; padding-bottom: 8px; border-bottom: 1px solid var(--glass-line); }
@@ -550,6 +563,7 @@ progress::-moz-progress-bar { background: var(--bar); border-radius: 5px; }
   /* Small screens put copy right over the 3D objects, so it gets a translucent backing. */
   .world .copy { padding: 14px 16px; margin-inline: -8px; border-radius: 18px; background: color-mix(in srgb, var(--bg) 62%, transparent); }
   .world .chapter-hero .copy { background: color-mix(in srgb, var(--bg) 45%, transparent); }
+  .world .copy::before { display: none; } /* the backing already does the job */
   .world-label.is-star, .world-label.is-enif { display: none; }
   .world .hud-note, .world .rules li:nth-child(n+3), .world #scheduler .rules { display: none; }
   .world .lead { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }

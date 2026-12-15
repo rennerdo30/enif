@@ -36,6 +36,14 @@ const TRAVEL_LIFT = 7;
 const ANCHOR_P = 0.22; // just after the panel fades in, still on the first API endpoint
 const LAST_ANCHOR_P = 0.6;
 const TALL_MARGIN_PX = 24; // the pinned stage's extra top and bottom padding (style.css)
+const MIN_LABEL_OPACITY = 0.02;
+// World labels fade out where they would show through a chapter's headline or glass panel, or run
+// into a label placed before them. Higher priority places first.
+const LABEL_PANEL_MARGIN_PX = 10;
+const LABEL_GAP_PX = 4;
+const LABEL_HYSTERESIS_PX = 6;
+const LABEL_COVER_EASE = 12;
+const BLOCK_LABEL_PRIORITY = 1;
 
 const PALETTE = {
   dark: {
@@ -108,6 +116,14 @@ const SCREENS = [
 ];
 const SCREEN_RADIUS = 15;
 const SCREEN_HEIGHT = 5.4;
+const SCREEN_OPACITY = 0.96;
+const SCREEN_FADE_EASE = 3;
+// A screenshot behind the chapter's copy or panel dims to a faint backdrop so the text stays readable.
+// Blending is linear and the output is sRGB, so a small opacity still reads brighter than it sounds.
+const SCREEN_BEHIND_FACTOR = 0.02;
+const SCREEN_OVERLAP_FULL = 0.2; // share of a screenshot under a panel that dims it all the way
+const SCREEN_SAMPLES_X = 8;
+const SCREEN_SAMPLES_Y = 5;
 
 // Shaders ---------------------------------------------------------------------------------------
 const POINT_VERTEX = /* glsl */ `
@@ -405,7 +421,7 @@ async function start() {
   labelLayer.className = 'world-labels';
   labelLayer.setAttribute('aria-hidden', 'true');
   const labels = [];
-  function label(chapter, pos, html, cls = '') {
+  function label(chapter, pos, html, cls = '', priority = 0) {
     const el = document.createElement('div');
     el.className = `world-label ${cls}`;
     const parts = html.split('|');
@@ -418,8 +434,9 @@ async function start() {
       el.append(sub);
     }
     labelLayer.append(el);
-    const entry = { chapter, pos: pos.clone ? pos.clone() : v3(pos), el, active: false };
+    const entry = { chapter, pos: pos.clone ? pos.clone() : v3(pos), el, active: false, priority };
     labels.push(entry);
+    labels.sort((a, b) => b.priority - a.priority); // stable: equal priority keeps creation order
     return entry;
   }
 
@@ -619,7 +636,7 @@ async function start() {
       group.add(fill, edges);
       const pin = model.pinned ? lines(group, [0, 0.5, 0, 0, 2.2, 0], 'gold', 0.95) : null;
       sched.add(group);
-      const tag = label('scheduler', new THREE.Vector3(), model.label, `is-block k-${model.kind}`);
+      const tag = label('scheduler', new THREE.Vector3(), model.label, `is-block k-${model.kind}`, BLOCK_LABEL_PRIORITY);
       block = { group, fill, edges, pin, tag, x: 0, w: 0.01, h: 0.01, opacity: 0 };
       blocks.set(model.key, block);
     }
@@ -727,7 +744,7 @@ async function start() {
     frame.quaternion.copy(plane.quaternion);
     frame.scale.setScalar(1.015);
     screens.add(plane, frame);
-    return { plane, material, url, loaded: false };
+    return { plane, frame, material, url, loaded: false, shown: 0, fade: 1 };
   });
   let screensRequested = false;
   function loadScreens() {
@@ -800,6 +817,8 @@ async function start() {
       camera.updateProjectionMatrix();
       wide = camera.aspect > WIDE_ASPECT;
       for (const m of shaderMaterials) if (m.uniforms.uScale) m.uniforms.uScale.value = vh * POINT_SCALE * ratio;
+      // Breakpoints can restyle labels; measure them again on the next frame.
+      for (const entry of labels) entry.size = null;
     }
     // A chapter whose content cannot fit one screen stops pinning and flows normally, so nothing is
     // clipped. The content height does not depend on pinning, so this cannot oscillate.
@@ -965,20 +984,61 @@ async function start() {
       block.edges.material.opacity = block.edges.material.userData.base * fade;
       block.tag.pos.copy(tmpVec.set(block.x, block.h + (block.pin ? 2.6 : 0.7), block.z).multiplyScalar(SCHED_SCALE).add(sched.position));
       const status = block.model ? block.model.status : '';
-      block.tag.el.dataset.status = status;
+      if (block.tag.el.dataset.status !== status) {
+        block.tag.el.dataset.status = status; // adds or removes the " · loading" suffix
+        block.tag.size = null;
+      }
     }
   }
 
   // Labels -------------------------------------------------------------------------------------------
   const projected = new THREE.Vector3();
-  function updateLabels(show) {
+  const panelEls = chapterEls.map(el => [...el.querySelectorAll('.stage > .wrap > .copy, .stage > .wrap > .hud')]);
+  const rail = document.querySelector('[data-rail]');
+  const panelRects = [];
+  const placed = []; // left, top, right, bottom of every label already shown this frame
+  function coversPanel(left, top, right, bottom, extra) {
+    const m = LABEL_PANEL_MARGIN_PX + extra;
+    return panelRects.some(r => left < r.right + m && right > r.left - m && top < r.bottom + m && bottom > r.top - m);
+  }
+  function hitsPlaced(left, top, right, bottom, extra) {
+    const m = LABEL_GAP_PX + extra;
+    for (let k = 0; k < placed.length; k += 4) {
+      if (left < placed[k + 2] + m && right > placed[k] - m && top < placed[k + 3] + m && bottom > placed[k + 1] - m) return true;
+    }
+    return false;
+  }
+  // Screen rectangles of the copy and panels of every visible chapter, read once per frame.
+  function collectPanels(show) {
+    panelRects.length = 0;
+    chapterEls.forEach((el, i) => {
+      if ((show[chapterNames[i]] ?? 0) < MIN_LABEL_OPACITY) return;
+      for (const panel of panelEls[i]) {
+        const rect = panel.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) panelRects.push(rect);
+      }
+    });
+    // The chapter rail's current entry is a glass pill at the right edge (hidden on narrow screens).
+    const railRect = rail?.querySelector('a[aria-current]')?.getBoundingClientRect();
+    if (railRect && railRect.width > 0 && railRect.height > 0) panelRects.push(railRect);
+  }
+  function updateLabels(show, dt) {
+    // Sizes are read before the first write, so the loop below never forces a reflow.
+    placed.length = 0;
+    for (const entry of labels) {
+      if (!entry.size && !entry.hidden && (show[entry.chapter] ?? 0) >= MIN_LABEL_OPACITY) {
+        entry.size = { w: entry.el.offsetWidth, h: entry.el.offsetHeight };
+      }
+    }
+    const coverStep = 1 - Math.exp(-dt * LABEL_COVER_EASE);
     for (const entry of labels) {
       const opacity = show[entry.chapter] ?? 0;
-      if (opacity < 0.02 || entry.hidden) {
+      if (opacity < MIN_LABEL_OPACITY || entry.hidden) {
         if (entry.visible !== false) {
           entry.el.style.opacity = '0';
           entry.visible = false;
         }
+        entry.cover = undefined;
         continue;
       }
       projected.copy(entry.pos).project(camera);
@@ -989,10 +1049,42 @@ async function start() {
       }
       const x = (projected.x + 1) / 2 * vw;
       const y = (1 - projected.y) / 2 * vh;
+      const { w, h } = entry.size;
+      const left = x - w / 2;
+      const top = y - h;
+      const right = x + w / 2;
+      // A hidden label needs a little more room to come back, so it does not flicker at the edge.
+      const extra = entry.cover > 0.5 ? LABEL_HYSTERESIS_PX : 0;
+      const covered = coversPanel(left, top, right, y, extra) || hitsPlaced(left, top, right, y, extra) ? 1 : 0;
+      if (!covered) placed.push(left, top, right, y);
+      entry.cover = entry.cover === undefined ? covered : lerp(entry.cover, covered, coverStep);
       entry.el.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px) translate(-50%, -100%)`;
-      entry.el.style.opacity = String(opacity);
+      entry.el.style.opacity = String(opacity * (1 - entry.cover));
       entry.visible = true;
     }
+  }
+
+  // How much of a ring screenshot sits behind a panel: 0 clear, 1 enough to dim it fully. A grid of
+  // points across the plane is projected; points off screen or behind the camera do not count, so a
+  // screenshot that is only partly in view is judged by the part you can see.
+  const sample = new THREE.Vector3();
+  function screenCover(s) {
+    const { width, height } = s.plane.geometry.parameters;
+    let onScreen = 0;
+    let under = 0;
+    for (let ix = 0; ix < SCREEN_SAMPLES_X; ix += 1) {
+      for (let iy = 0; iy < SCREEN_SAMPLES_Y; iy += 1) {
+        const u = (ix + 0.5) / SCREEN_SAMPLES_X - 0.5;
+        const v = (iy + 0.5) / SCREEN_SAMPLES_Y - 0.5;
+        sample.set(u * width, v * height, 0).applyMatrix4(s.plane.matrixWorld).project(camera);
+        if (sample.z > 1 || sample.z < -1 || Math.abs(sample.x) > 1 || Math.abs(sample.y) > 1) continue;
+        onScreen += 1;
+        const x = (sample.x + 1) / 2 * vw;
+        const y = (1 - sample.y) / 2 * vh;
+        if (panelRects.some(r => x >= r.left && x <= r.right && y >= r.top && y <= r.bottom)) under += 1;
+      }
+    }
+    return onScreen ? clamp01(under / onScreen / SCREEN_OVERLAP_FULL) : 0;
   }
 
   // Camera -------------------------------------------------------------------------------------------
@@ -1054,7 +1146,9 @@ async function start() {
   function frame(now) {
     if (stopped) return;
     requestAnimationFrame(frame);
-    const dt = Math.min(MAX_FRAME_S, (now - last) / 1000);
+    // The first callback can carry a timestamp from before the direct first call; a negative step
+    // would push the camera below the first chapter.
+    const dt = Math.min(MAX_FRAME_S, Math.max(0, (now - last) / 1000));
     last = now;
     const time = now / 1000;
     const progress = raw();
@@ -1101,6 +1195,7 @@ async function start() {
       }
     }
     const activeKind = apiTabs.find(t => t.getAttribute('aria-selected') === 'true')?.dataset.kind;
+    collectPanels(show);
 
     // Camera along the flight path.
     const { shift, drop, fovKick } = cameraAt(current);
@@ -1140,7 +1235,11 @@ async function start() {
       const targetScale = p.kind === activeKind ? 1.55 : 1;
       p.scale = lerp(p.scale, targetScale, 1 - Math.exp(-dt * 6));
       p.group.scale.setScalar(p.scale);
-      p.label.el.classList.toggle('is-active', p.kind === activeKind);
+      const isActive = p.kind === activeKind;
+      if (p.label.el.classList.contains('is-active') !== isActive) {
+        p.label.el.classList.toggle('is-active', isActive);
+        p.label.size = null; // the active label is set larger
+      }
     }
     if (groups.scheduler.visible) updateLanes(dt, time);
     const moeIndex = chapterIndex('moe');
@@ -1152,7 +1251,14 @@ async function start() {
     copyCube.rotation.set(time, time * 1.3, 0);
     const screensIndex = chapterIndex('screens');
     if (screensIndex >= 0 && current > screensIndex - 1.2) loadScreens();
-    for (const s of screenPlanes) s.material.opacity = lerp(s.material.opacity, s.loaded ? 0.96 : 0, 1 - Math.exp(-dt * 3));
+    const screenStep = 1 - Math.exp(-dt * SCREEN_FADE_EASE);
+    for (const s of screenPlanes) {
+      const behind = groups.screens.visible ? screenCover(s) : 0;
+      s.shown = lerp(s.shown, s.loaded ? 1 : 0, screenStep);
+      s.fade = lerp(s.fade, lerp(1, SCREEN_BEHIND_FACTOR, behind), screenStep);
+      s.material.opacity = SCREEN_OPACITY * s.shown * s.fade;
+      s.frame.material.opacity = s.frame.material.userData.base * s.fade;
+    }
     billboard.quaternion.copy(camera.quaternion);
     const downloadIndex = chapterIndex('download');
     const approach = downloadIndex >= 0 ? clamp01(current - downloadIndex) : 0;
@@ -1161,7 +1267,7 @@ async function start() {
     bloom.strength = BLOOM_STRENGTH + approach * 0.25;
     root.style.setProperty('--flash', (Math.sin(Math.PI * smoothstep(0.02, 0.22, approach)) * 0.85).toFixed(3));
 
-    updateLabels(show);
+    updateLabels(show, dt);
     composer.render(dt);
   }
 
