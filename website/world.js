@@ -32,6 +32,10 @@ const COPY_IN = [0, 0.05];
 const HUD_IN = [0.1, 0.18];
 const OUT = [0.62, 0.7];
 const TRAVEL_LIFT = 7;
+// In-page links land where a chapter's headline and panel are fully visible.
+const ANCHOR_P = 0.22; // just after the panel fades in, still on the first API endpoint
+const LAST_ANCHOR_P = 0.6;
+const TALL_MARGIN_PX = 24; // the pinned stage's extra top and bottom padding (style.css)
 
 const PALETTE = {
   dark: {
@@ -204,14 +208,23 @@ void main() {
   gl_FragColor = vec4(mix(color, color * 0.6, uLight), alpha);
 }`;
 
+let stopped = false;
+
 if (root.classList.contains('world')) {
   start().catch(fallBack);
 }
 
+// Back to the plain document: stop the render loop and undo everything the world changed.
 function fallBack() {
+  stopped = true;
   root.classList.remove('world', 'world-ready');
+  root.style.removeProperty('--flash');
   document.querySelector('.world-canvas')?.remove();
   document.querySelector('.world-labels')?.remove();
+  for (const chapter of document.querySelectorAll('[data-chapter]')) {
+    for (const prop of ['--p', '--copy', '--hud']) chapter.style.removeProperty(prop);
+    chapter.classList.remove('is-live', 'is-tall');
+  }
 }
 
 // Small helpers -------------------------------------------------------------------------------------
@@ -788,18 +801,27 @@ async function start() {
       wide = camera.aspect > WIDE_ASPECT;
       for (const m of shaderMaterials) if (m.uniforms.uScale) m.uniforms.uScale.value = vh * POINT_SCALE * ratio;
     }
+    // A chapter whose content cannot fit one screen stops pinning and flows normally, so nothing is
+    // clipped. The content height does not depend on pinning, so this cannot oscillate.
+    const headerH = parseFloat(getComputedStyle(root).getPropertyValue('--header-h')) || 0;
+    for (const el of chapterEls) {
+      const content = el.querySelector('.stage > .wrap');
+      el.classList.toggle('is-tall', Boolean(content) && content.offsetHeight + headerH + TALL_MARGIN_PX > vh);
+    }
     tops = chapterEls.map(el => el.getBoundingClientRect().top + scrollY);
     heights = chapterEls.map(el => el.offsetHeight);
   }
 
   // Raw progress of every chapter straight from the scroll position (0 before, 1 after). It spans the
   // whole chapter so the camera never stalls; the last chapter completes at the bottom of the page.
-  const raw = () => {
-    const maxScroll = Math.max(1, document.documentElement.scrollHeight - vh);
-    return chapterEls.map((el, i) => {
-      const span = i === chapterEls.length - 1 ? Math.max(1, maxScroll - tops[i]) : heights[i];
-      return clamp01((scrollY - tops[i]) / span);
-    });
+  const maxScroll = () => Math.max(1, document.documentElement.scrollHeight - vh);
+  const span = i => (i === chapterEls.length - 1 ? Math.max(1, maxScroll() - tops[i]) : heights[i]);
+  const raw = () => chapterEls.map((el, i) => clamp01((scrollY - tops[i]) / span(i)));
+  // Scroll position where a chapter's overlay is fully shown (the hero starts at the very top).
+  const dwellTop = i => {
+    if (i <= 0) return 0;
+    if (chapterEls[i].classList.contains('is-tall')) return tops[i];
+    return Math.round(tops[i] + span(i) * (i === chapterEls.length - 1 ? LAST_ANCHOR_P : ANCHOR_P));
   };
   function timeline(progress) {
     for (let i = progress.length - 1; i >= 0; i -= 1) if (scrollY >= tops[i] - 1) return i + progress[i];
@@ -1030,6 +1052,7 @@ async function start() {
   const apiTabs = [...document.querySelectorAll('#api [role="tab"]')];
 
   function frame(now) {
+    if (stopped) return;
     requestAnimationFrame(frame);
     const dt = Math.min(MAX_FRAME_S, (now - last) / 1000);
     last = now;
@@ -1047,11 +1070,15 @@ async function start() {
       const p = progress[i];
       const name = chapterNames[i];
       const isLast = i === chapterEls.length - 1;
-      const inside = scrollY >= tops[i] - vh * 0.5 && scrollY < tops[i] + heights[i];
-      const fadeIn = i === 0 ? 1 : smoothstep(COPY_IN[0], COPY_IN[1], p);
-      const fadeOut = isLast ? 1 : 1 - smoothstep(OUT[0], OUT[1], p);
+      const tall = el.classList.contains('is-tall');
+      // Tall chapters flow like a document: fully shown, but only while they are on screen.
+      const inside = tall
+        ? scrollY + vh > tops[i] && scrollY < tops[i] + heights[i]
+        : scrollY >= tops[i] - vh * 0.5 && scrollY < tops[i] + heights[i];
+      const fadeIn = i === 0 || tall ? 1 : smoothstep(COPY_IN[0], COPY_IN[1], p);
+      const fadeOut = isLast || tall ? 1 : 1 - smoothstep(OUT[0], OUT[1], p);
       const copy = inside ? fadeIn * fadeOut : 0;
-      const hud = inside ? (i === 0 ? 1 : smoothstep(HUD_IN[0], HUD_IN[1], p)) * fadeOut : 0;
+      const hud = inside ? (i === 0 || tall ? 1 : smoothstep(HUD_IN[0], HUD_IN[1], p)) * fadeOut : 0;
       el.style.setProperty('--p', p.toFixed(4));
       el.style.setProperty('--copy', copy.toFixed(3));
       el.style.setProperty('--hud', hud.toFixed(3));
@@ -1155,9 +1182,40 @@ async function start() {
     fallBack();
   });
 
+  // In-page links, shared #links, back/forward and keyboard focus all land where a chapter's
+  // overlay is visible, not at its first pixel where the overlay is still faded out.
+  const chapterOf = id => document.getElementById(id)?.closest('[data-chapter]') ?? null;
+  const smooth = () => (matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth');
+  function goTo(chapter, behavior) {
+    const i = chapterEls.indexOf(chapter);
+    if (i >= 0) scrollTo({ top: dwellTop(i), behavior });
+  }
+  document.addEventListener('click', event => {
+    if (stopped || event.defaultPrevented || event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    const link = event.target.closest('a[href^="#"]');
+    const id = link?.getAttribute('href').slice(1);
+    const chapter = id ? chapterOf(id) : null;
+    if (!chapter) return;
+    event.preventDefault();
+    goTo(chapter, smooth());
+    if (location.hash !== `#${id}`) history.pushState(null, '', `#${id}`);
+  });
+  const followHash = () => {
+    const chapter = location.hash.length > 1 ? chapterOf(decodeURIComponent(location.hash.slice(1))) : null;
+    if (chapter && !stopped) goTo(chapter, 'auto');
+  };
+  addEventListener('popstate', followHash);
+  addEventListener('hashchange', followHash);
+  addEventListener('load', followHash, { once: true }); // the browser's own fragment jump may come later
+  document.addEventListener('focusin', event => {
+    const chapter = event.target.closest?.('[data-chapter]');
+    if (!stopped && chapter && !chapter.classList.contains('is-live')) goTo(chapter, 'auto');
+  });
+
   document.body.prepend(canvas, labelLayer);
   measure();
   applyTheme();
+  followHash();
   frame(performance.now());
   root.classList.add('world-ready');
 }

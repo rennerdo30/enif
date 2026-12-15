@@ -280,7 +280,7 @@ data: [DONE]</code></pre>
             <p class="kicker"><b>02</b>GPU scheduler</p>
             <h2 id="scheduler-title">Pin what matters. Swap the rest.</h2>
             <ul class="rules">
-              <li><svg class="i" aria-hidden="true"><use href="#i-pin"/></svg><span><b>Always ready.</b> Pinned models load at startup and never unload.</span></li>
+              <li><svg class="i" aria-hidden="true"><use href="#i-pin"/></svg><span><b>Always ready.</b> Pinned models load at startup and are never swapped out.</span></li>
               <li><svg class="i" aria-hidden="true"><use href="#i-queue"/></svg><span><b>Fair queue.</b> The oldest request decides the next swap.</span></li>
               <li><svg class="i" aria-hidden="true"><use href="#i-finish"/></svg><span><b>Answers finish.</b> Busy models drain before they unload.</span></li>
               <li><svg class="i" aria-hidden="true"><use href="#i-gauge"/></svg><span><b>Planned from the file.</b> Kept under 95% of GPU memory, then measured.</span></li>
@@ -386,7 +386,7 @@ data: [DONE]</code></pre>
               <div class="bench-panel" role="tabpanel" id="b-2" aria-labelledby="b-tab-2">
                 <p class="bench-title">Qwen4-35B-A3B UD-IQ1_S <span>19.8 GiB on the same desktop · decode</span></p>
                 <ul class="bench-rows">
-                  <li class="is-best"><span class="bench-label">14 layers in RAM, 1 GiB cache</span><progress max="70" value="65.16" aria-hidden="true"></progress><span class="bench-value">65.2</span></li>
+                  <li class="is-best"><span class="bench-label">Experts of 14 layers in RAM, 1 GiB cache</span><progress max="70" value="65.16" aria-hidden="true"></progress><span class="bench-value">65.2</span></li>
                   <li><span class="bench-label">Experts of 16 layers in RAM</span><progress max="70" value="62.01" aria-hidden="true"></progress><span class="bench-value">62.0</span></li>
                   <li class="is-naive"><span class="bench-label">Naive layer offload</span><progress max="70" value="41.53" aria-hidden="true"></progress><span class="bench-value">41.5</span></li>
                   <li><span class="bench-label">All experts in RAM</span><progress max="70" value="37.2" aria-hidden="true"></progress><span class="bench-value">37.2</span></li>
@@ -423,7 +423,7 @@ data: [DONE]</code></pre>
             <ul class="rules">
               <li><svg class="i" aria-hidden="true"><use href="#i-server"/></svg><span><b>Loaded models first.</b> Requests go where the model is already loaded.</span></li>
               <li><svg class="i" aria-hidden="true"><use href="#i-pulse"/></svg><span><b>Warm conversations.</b> Follow-ups return to the server with the cache.</span></li>
-              <li><svg class="i" aria-hidden="true"><use href="#i-verified"/></svg><span><b>Verified copies.</b> Selected models travel to trusted workers, SHA-256 checked.</span></li>
+              <li><svg class="i" aria-hidden="true"><use href="#i-verified"/></svg><span><b>Verified copies.</b> Models reach trusted workers, SHA-256 checked.</span></li>
             </ul>
           </header>
           <div class="hud">
@@ -568,7 +568,7 @@ qwen3-30b-a3b-Q4_K_M  cuda     19.84 GiB  42
               <div class="cmd"><pre id="cmd-docker"><code>docker run -d --name enif --restart unless-stopped \
   --gpus all -p 1234:1234 -v enif-data:/var/lib/enif \
   ghcr.io/rennerdo30/enif:<span data-docker-tag>0.1.0-beta.8</span>-cuda</code></pre><button class="copy-btn" type="button" data-copy="#cmd-docker"><svg class="i" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></div>
-              <p class="dl-note">Use the <code>-cpu</code> tag without a GPU. Pre-releases use version tags only; <code>cuda</code>, <code>cpu</code> and <code>latest</code> follow stable releases.</p>
+              <p class="dl-note">Without an NVIDIA GPU, leave out <code>--gpus all</code> and use the <code>-cpu</code> tag. Pre-releases use version tags only; <code>cuda</code>, <code>cpu</code> and <code>latest</code> follow stable releases.</p>
             </div>
           </div>
           <p class="dl-links">

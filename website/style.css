@@ -11,13 +11,42 @@
   --wrap: 1280px;
   --header-h: 64px;
   --ease: cubic-bezier(.2, .7, .2, 1);
+  /* Light values first: browsers without light-dark() keep a complete, readable light theme. */
   --bg: #edf2f9;
   --text: #0b1430;
   --muted: #45557a;
-  --faint: #66779a;
+  --faint: #5a6a8c;
   --line: rgb(31 91 216 / .16);
+  --line-strong: rgb(31 91 216 / .28);
   --blue: #1f5bd8;
+  --btn: #1f5bd8;
+  --btn-hover: #1749b4;
+  --btn-glow: rgb(31 91 216 / .35);
   --gold: #a86a08;
+  --accent-1: #1b4fc4;
+  --accent-2: #2463e8;
+  --accent-3: #3a7bff;
+  --glass: rgb(255 255 255 / .8);
+  --glass-strong: rgb(255 255 255 / .94);
+  --glass-line: rgb(31 91 216 / .2);
+  --chip: rgb(31 91 216 / .07);
+  --code-bg: #0d1424;
+  --ok: #12865a;
+  --warn: #a86200;
+  --bad: #c42c3f;
+  --k-chat: #2c6ce0;
+  --k-embed: #7a4ed8;
+  --k-rerank: #0b857d;
+  --k-speech: #b86605;
+  --k-image: #c4306c;
+  --k-agent: #45557a;
+  --label: rgb(29 58 138 / .7);
+  --shadow: rgb(20 32 66 / .18);
+  --sky-1: #e3ecfb;
+  --sky-2: #f1f5fc;
+  --star: rgb(36 66 160 / .3);
+  --const-line: rgb(31 91 216 / .34);
+  --const-star: #1d3a8a;
 }
 :root[data-theme="light"] { color-scheme: light; }
 :root[data-theme="dark"] { color-scheme: dark; }
@@ -27,7 +56,7 @@
     --bg: light-dark(#edf2f9, #03050a);
     --text: light-dark(#0b1430, #eef2fb);
     --muted: light-dark(#45557a, #a3b0c9);
-    --faint: light-dark(#66779a, #6d7a94);
+    --faint: light-dark(#5a6a8c, #6d7a94);
     --line: light-dark(rgb(31 91 216 / .16), rgb(140 170 240 / .16));
     --line-strong: light-dark(rgb(31 91 216 / .28), rgb(140 170 240 / .28));
     --blue: light-dark(#1f5bd8, #8db6ff);
@@ -123,7 +152,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .theme-btn .i-system, [data-theme-pref="light"] .theme-btn .i-sun, [data-theme-pref="dark"] .theme-btn .i-moon { display: block; }
 [data-theme-pref="light"] .theme-btn .i-system, [data-theme-pref="dark"] .theme-btn .i-system { display: none; }
 .no-js .theme-btn { display: none; }
-.menu-btn { display: none; }
+.menu-btn, .no-js .menu-btn { display: none; }
 
 .rail { position: fixed; right: 26px; top: 50%; z-index: 30; display: flex; flex-direction: column; gap: 4px; transform: translateY(-50%); }
 .rail a { display: flex; align-items: center; justify-content: flex-end; gap: 10px; padding: 4px 0; color: var(--faint); font: 650 10.5px var(--mono); letter-spacing: .14em; text-transform: uppercase; text-shadow: 0 0 10px var(--bg); }
@@ -135,14 +164,16 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .rail a[aria-current] { color: var(--gold); }
 .rail a[aria-current]::after { opacity: 1; transform: scale(1.5); box-shadow: 0 0 10px var(--gold); }
 
-.flash { position: fixed; inset: 0; z-index: 40; pointer-events: none; opacity: var(--flash, 0); background: radial-gradient(circle at 50% 50%, #fffdf4 0%, #ffe7a3 32%, rgb(255 211 106 / .55) 58%, rgb(255 211 106 / 0) 80%); }
+.flash { display: none; }
+.world-ready .flash { display: block; position: fixed; inset: 0; z-index: 40; pointer-events: none; opacity: var(--flash, 0); background: radial-gradient(circle at 50% 50%, #fffdf4 0%, #ffe7a3 32%, rgb(255 211 106 / .55) 58%, rgb(255 211 106 / 0) 80%); }
 .grain { position: fixed; inset: -60px; z-index: 45; pointer-events: none; opacity: .055; background: url(assets/grain.svg) repeat; animation: grain 1s steps(6) infinite; }
 :root[data-theme="light"] .grain { opacity: .03; }
 @keyframes grain { 0% { transform: translate(0, 0); } 20% { transform: translate(-22px, 14px); } 40% { transform: translate(18px, -26px); } 60% { transform: translate(-12px, 30px); } 80% { transform: translate(26px, 8px); } 100% { transform: translate(0, 0); } }
 
 /* Chapters ------------------------------------------------------------------------------------------ */
 .chapter { position: relative; }
-.stage { position: relative; display: flex; align-items: center; min-height: 100vh; padding: calc(var(--header-h) + 32px) 0 48px; }
+/* isolation keeps the fallback sky (z-index -1) above the body background. */
+.stage { position: relative; isolation: isolate; display: flex; align-items: center; min-height: 100vh; padding: calc(var(--header-h) + 32px) 0 48px; }
 /* Without the WebGL world, chapters flow as an ordinary document. */
 :root:not(.world) .chapter:not(.chapter-hero) .stage { min-height: 0; padding: 72px 0; }
 .stage-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.08fr); gap: 32px 56px; align-items: center; width: min(var(--wrap), calc(100% - 64px)); }
@@ -227,7 +258,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .world #apps { --chapter-h: 300vh; }
 .world #teams { --chapter-h: 240vh; }
 .world .chapter-download { --chapter-h: 230vh; }
-.world .stage { position: sticky; top: 0; height: 100vh; height: 100svh; min-height: 0; overflow: hidden; padding: calc(var(--header-h) + 16px) 0 28px; }
+.world .stage { position: sticky; top: 0; height: 100vh; height: 100svh; min-height: 0; overflow: hidden; padding: calc(var(--header-h) + 8px) 0 16px; }
 .world .stage-grid { grid-template-columns: minmax(0, 600px); align-content: center; gap: 22px; }
 .world .copy { opacity: var(--copy, 1); transform: translateY(calc((1 - var(--copy, 1)) * 36px)); }
 .world .hud { opacity: var(--hud, 1); transform: translateY(calc((1 - var(--hud, 1)) * 48px)); }
@@ -244,6 +275,9 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .world .sim-log { min-height: 0; }
 .world #scheduler .rules li:nth-child(n+4) { display: none; }
 .world .bench-rows progress { transform: scaleX(var(--hud, 1)); transform-origin: left; }
+/* Chapters whose content is taller than the screen (set by world.js) flow instead of pinning. */
+.world .chapter.is-tall { height: auto; }
+.world .chapter.is-tall .stage { position: relative; height: auto; min-height: 100vh; overflow: visible; }
 
 /* World labels pinned to 3D objects. */
 .world-labels { position: fixed; inset: 0; z-index: -1; overflow: hidden; pointer-events: none; }
@@ -539,14 +573,10 @@ progress::-moz-progress-bar { background: var(--bar); border-radius: 5px; }
   .cmd .copy-btn { align-self: flex-end; }
   .footer-inner nav { margin-left: 0; }
 }
-@media (max-height: 760px) and (min-width: 721px) {
+@media (max-height: 820px) and (min-width: 721px) {
   .world .hud-note { display: none; }
   .world .chapter h2 { font-size: clamp(2rem, 6.4vh, 3.4rem); }
   .world .lead { font-size: .98rem; }
-}
-@media (max-height: 600px) {
-  .world .stage { position: relative; height: auto; min-height: 100vh; overflow: visible; }
-  .world .chapter { height: auto; }
 }
 
 /* Motion preferences ----------------------------------------------------------------------------------------- */

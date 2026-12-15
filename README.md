@@ -29,7 +29,7 @@
 | **macOS** (Apple Silicon) | `curl -fsSL https://raw.githubusercontent.com/rennerdo30/enif/main/install.sh \| sh` or the `macos-aarch64` archive |
 | **Linux desktop** | `curl -fsSL https://raw.githubusercontent.com/rennerdo30/enif/main/install.sh \| sh -s -- --gui` or the `linux-x86_64` archive |
 | **Linux server** | `curl -fsSL https://raw.githubusercontent.com/rennerdo30/enif/main/install.sh \| sudo sh -s -- --system` installs a systemd service with the web UI on port 1234 and the llama.cpp build for your GPU. Drop `sudo` and `--system` for a user install. |
-| **Docker** | `docker run -d --gpus all -p 1234:1234 -v enif-data:/var/lib/enif ghcr.io/rennerdo30/enif:<version>-cuda` (or `-cpu`). The `cuda`, `cpu` and `latest` tags follow stable releases only. |
+| **Docker** | `docker run -d --gpus all -p 1234:1234 -v enif-data:/var/lib/enif ghcr.io/rennerdo30/enif:<version>-cuda`. Without an NVIDIA GPU, leave out `--gpus all` and use the `-cpu` tag. The `cuda`, `cpu` and `latest` tags follow stable releases only. |
 
 Every release ships `SHA256SUMS.txt` for all archives. The Windows and macOS binaries are not signed or notarized; see [Installation](docs/installation.md) for details and the manual install.
 

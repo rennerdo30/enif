@@ -158,7 +158,11 @@
       for (const entry of entries) {
         if (!entry.isIntersecting) continue;
         const name = entry.target.dataset.chapter;
-        for (const link of railLinks) link.toggleAttribute('aria-current', link.dataset.for === name);
+        for (const link of railLinks) {
+          // An empty aria-current counts as false, so set an explicit value.
+          if (link.dataset.for === name) link.setAttribute('aria-current', 'true');
+          else link.removeAttribute('aria-current');
+        }
       }
     }, { rootMargin: '-50% 0px -50% 0px' });
     for (const chapter of $$('[data-chapter]')) railObserver.observe(chapter);
@@ -269,7 +273,10 @@
       label.textContent = TEXT.download.linux;
     }
   }
-  loadRelease().catch(() => {
-    // Offline or rate limited: the release links keep pointing at the releases page.
-  });
+  // Only pages with release links contact GitHub (the privacy page promises exactly that).
+  if ($('[data-release], [data-version], [data-docker-tag]')) {
+    loadRelease().catch(() => {
+      // Offline or rate limited: the release links keep pointing at the releases page.
+    });
+  }
 })();
