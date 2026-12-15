@@ -268,6 +268,7 @@ impl Controller {
         state.cluster.spawn_poller(Arc::clone(&state.config));
         let this = self.clone();
         tokio::spawn(async move { this.telemetry_loop().await });
+        tokio::spawn(crate::checks::run(self.clone()));
         let startup = self.clone();
         tokio::spawn(async move { startup.load_startup_models().await });
     }

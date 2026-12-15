@@ -21,7 +21,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use enif_core::{AppConfig, LoadPreset, LocalModel};
+mod background;
 mod learning;
+use background::Purpose;
 mod recovery;
 use enif_hw::HardwareSnapshot;
 pub use learning::{Placement, Profile};
@@ -142,6 +144,7 @@ impl Limits {
 }
 
 struct ModelEntry {
+    purpose: Purpose,
     placement: Placement,
     slot: Option<uuid::Uuid>,
     key: String,
@@ -163,6 +166,7 @@ struct ModelEntry {
 
 #[derive(Clone)]
 struct LoadRequest {
+    purpose: Purpose,
     reason: String,
     launch_limit: Option<u64>,
     backend: enif_core::BackendPreference,
@@ -341,6 +345,7 @@ struct State {
     knowledge: learning::Knowledge,
     retries: HashMap<String, VecDeque<Instant>>,
     closing: bool,
+    deferred: HashMap<String, Instant>,
     history: VecDeque<SchedulingEvent>,
     models: HashMap<String, ModelEntry>,
     queue: VecDeque<Ticket>,
@@ -395,6 +400,7 @@ impl Drop for TicketGuard {
 /// Admission of one request to a loaded model. The slot counts as busy until the lease drops;
 /// keep it alive for the whole request, including streamed responses.
 pub struct Lease {
+    probe: bool,
     task: &'static str,
     inner: Arc<Inner>,
     model_id: String,
@@ -426,7 +432,9 @@ impl Drop for Lease {
                 && entry.generation == self.generation
             {
                 entry.in_flight = entry.in_flight.saturating_sub(1);
-                entry.last_used = Instant::now();
+                if !self.probe {
+                    entry.last_used = Instant::now();
+                }
             }
         }
         if tokio::runtime::Handle::try_current().is_ok() {
@@ -446,6 +454,7 @@ impl Scheduler {
                     knowledge: Default::default(),
                     retries: Default::default(),
                     closing: false,
+                    deferred: HashMap::new(),
                     history: VecDeque::new(),
                     models: HashMap::new(),
                     queue: VecDeque::new(),
@@ -509,6 +518,7 @@ impl Scheduler {
             });
         let request = LoadRequest {
             launch_limit: None,
+            purpose: Purpose::User,
             reason: String::new(),
             backend,
             model: model.clone(),
@@ -531,6 +541,9 @@ impl Scheduler {
 
             {
                 let mut st = self.inner.lock();
+                if st.closing {
+                    return Err(ScheduleError::LoadFailed("Shutting down".into()));
+                }
                 st.limits = limits;
                 if let Some(lease) = self.inner.admit(&mut st, &model_id) {
                     if let Some(id) = ticket.id.take() {
@@ -628,6 +641,11 @@ impl Scheduler {
     pub async fn unload(&self, model_id: &str) -> Result<(), RuntimeError> {
         let generation = {
             let mut st = self.inner.lock();
+            st.deferred.insert(
+                model_id.to_owned(),
+                Instant::now() + Duration::from_secs(3600),
+            );
+            st.knowledge.demand.remove(model_id);
             match st.models.get_mut(model_id) {
                 Some(e) if e.phase == ModelPhase::Loading => {
                     e.phase = ModelPhase::Unloading;
@@ -783,9 +801,11 @@ impl Inner {
             return None;
         }
         let upstream = entry.upstream.clone()?;
+        entry.purpose = Purpose::User;
         entry.in_flight += 1;
         entry.last_used = Instant::now();
         Some(Lease {
+            probe: false,
             task: entry.task,
             inner: Arc::clone(self),
             model_id: model_id.to_string(),
@@ -866,6 +886,9 @@ impl Inner {
                 self.notify.notify_waiters();
                 continue;
             }
+            if request.purpose != Purpose::User && !request.has_headroom() {
+                continue;
+            }
             let active = st.models.len();
             let pinned_count = st.models.values().filter(|e| e.pinned).count();
             let used: u64 = st.models.values().map(|e| e.vram_bytes).sum();
@@ -906,10 +929,17 @@ impl Inner {
                 st.models.insert(
                     model_id.clone(),
                     ModelEntry {
+                        purpose: request.purpose,
                         phase: ModelPhase::Loading,
                         placement: Placement {
                             device: device.cloned(),
-                            reason: request.reason.clone(),
+                            reason: match request.purpose {
+                                Purpose::User => request.reason.clone(),
+                                Purpose::Check => format!("Health check · {}", request.reason),
+                                Purpose::Predict => {
+                                    format!("Predicted demand · {}", request.reason)
+                                }
+                            },
                             profile,
                             ..Default::default()
                         },
@@ -960,6 +990,9 @@ impl Inner {
                 continue;
             }
 
+            if request.purpose != Purpose::User {
+                continue;
+            }
             let mut candidates: Vec<(&String, &ModelEntry)> = st
                 .models
                 .iter()
@@ -1206,6 +1239,7 @@ mod tests {
 
     fn entry(phase: ModelPhase, in_flight: usize, vram: u64) -> ModelEntry {
         ModelEntry {
+            purpose: Purpose::User,
             placement: Default::default(),
             slot: None,
             key: String::new(),
@@ -1245,6 +1279,7 @@ mod tests {
             enqueued: Instant::now(),
             request: LoadRequest {
                 launch_limit: None,
+                purpose: Purpose::User,
                 reason: String::new(),
                 backend: enif_core::BackendPreference::Auto,
                 model,
@@ -1518,6 +1553,62 @@ mod tests {
         llm.vram_bytes = 7 * GIB;
         llm.adapt(&st).unwrap();
         assert_eq!(llm.preset.cuda_device.as_deref(), Some("GPU-0"));
+    }
+
+    #[test]
+    fn spare_work_cannot_drain_and_probes_yield_to_foreground() {
+        let mut t = ticket(1, "other", 0);
+        t.request.purpose = Purpose::Check;
+        let inner = scheduler_with(
+            vec![("live", entry(ModelPhase::Ready, 0, 0))],
+            vec![t],
+            limits(1, None),
+        );
+        let mut actions = vec![];
+        {
+            let mut st = inner.lock();
+            inner.plan_locked(&mut st, &mut actions);
+            assert!(actions.is_empty());
+            assert_eq!(st.models["live"].phase, ModelPhase::Ready);
+            st.queue.clear();
+            st.models.get_mut("live").unwrap().last_used = Instant::now() - Duration::from_secs(11);
+        }
+        let s = Scheduler { inner };
+        let before = s.inner.lock().models["live"].last_used;
+        let lease = s.probe("live").unwrap();
+        assert!(!lease.interrupted());
+        drop(lease);
+        assert_eq!(s.inner.lock().models["live"].last_used, before);
+        let lease = s.probe("live").unwrap();
+        let _user = s.try_acquire_loaded("live").unwrap();
+        assert!(lease.interrupted());
+        assert!(s.probe("live").is_none());
+    }
+
+    #[test]
+    fn predictions_need_repeated_recent_demand() {
+        let s = Scheduler::new(RuntimeManager::new());
+        let m = [ticket(1, "hot", 0).request.model];
+        let now = chrono::Utc::now().timestamp();
+        s.inner.lock().knowledge.demand.insert(
+            "hot".into(),
+            learning::Demand {
+                count: 2,
+                last: now - 50,
+                interval: 60,
+            },
+        );
+        assert!(s.predicted(&m).is_none());
+        s.inner
+            .lock()
+            .knowledge
+            .demand
+            .get_mut("hot")
+            .unwrap()
+            .count = 3;
+        assert_eq!(s.predicted(&m).as_deref(), Some("hot"));
+        s.inner.lock().knowledge.demand.get_mut("hot").unwrap().last = now - 500;
+        assert!(s.predicted(&m).is_none());
     }
 
     #[test]

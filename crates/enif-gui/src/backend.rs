@@ -523,25 +523,7 @@ async fn playground_checks_use_inference_endpoints() {
     }
 }
 
-fn silent_wav() -> Vec<u8> {
-    let mut bytes = vec![0u8; 32044];
-    bytes[..4].copy_from_slice(b"RIFF");
-    bytes[8..16].copy_from_slice(b"WAVEfmt ");
-    bytes[36..40].copy_from_slice(b"data");
-    for (i, n) in [
-        (4, 32036u32),
-        (16, 16),
-        (24, 16000),
-        (28, 32000),
-        (40, 32000),
-    ] {
-        bytes[i..i + 4].copy_from_slice(&n.to_le_bytes());
-    }
-    for (i, n) in [(20, 1u16), (22, 1), (32, 2), (34, 16)] {
-        bytes[i..i + 2].copy_from_slice(&n.to_le_bytes());
-    }
-    bytes
-}
+use enif_server::silent_wav;
 
 #[allow(clippy::too_many_arguments)]
 async fn check_model(

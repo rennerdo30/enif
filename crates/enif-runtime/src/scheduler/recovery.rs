@@ -90,6 +90,7 @@ impl Scheduler {
                 .map(|r| r.backend)
                 .unwrap_or(hw.recommended_backend);
             let mut req = LoadRequest {
+                purpose: Purpose::User,
                 backend,
                 model,
                 config: config.clone(),
