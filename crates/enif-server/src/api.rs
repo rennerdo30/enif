@@ -94,6 +94,7 @@ pub fn routes(controller: Controller) -> Router {
         .route("/api/routing/presets", get(list_presets).put(save_presets))
         .route("/api/variants", post(add_variant))
         .route("/api/variants/{*id}", delete(remove_variant))
+        .route("/api/cluster/replicas", post(receive_replica))
         .route("/api/cluster/nodes", post(add_node))
         .route(
             "/api/cluster/nodes/{name}",
@@ -654,7 +655,7 @@ async fn put_config(
         current.auth.oidc.client_secret.clone(),
     );
     // Nodes (and their keys) are managed through /api/cluster, never through the settings form.
-    cfg.cluster.nodes = current.cluster.nodes.clone();
+    cfg.cluster = current.cluster.clone();
     // Providers (with their keys) and presets have their own endpoints.
     cfg.providers = current.providers.clone();
     cfg.presets = current.presets.clone();
@@ -1297,6 +1298,32 @@ async fn revoke_key(
 
 const MAX_NODE_NAME_CHARS: usize = 48;
 
+async fn receive_replica(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    body: axum::body::Body,
+) -> ApiResult<Json<Value>> {
+    p.require(Role::Operator)?;
+    if p.source != crate::auth::AuthSource::ApiKey || !c.config().await.cluster.accept_replicas {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "Worker must allow replicas and use a management API key",
+        ));
+    }
+    let _permit =
+        c.state().cluster.receiving.try_lock().map_err(|_| {
+            ApiError::new(StatusCode::CONFLICT, "Worker is receiving another model")
+        })?;
+    tokio::time::timeout(
+        Duration::from_secs(86400),
+        crate::replication::receive(&c, body),
+    )
+    .await
+    .map_err(|_| ApiError::new(StatusCode::REQUEST_TIMEOUT, "Transfer expired"))?
+    .map_err(|reason| ApiError::bad_request(reason))?;
+    Ok(ok())
+}
+
 async fn cluster_view(
     State(c): State<Controller>,
     Authed(p): Authed,
@@ -1308,6 +1335,7 @@ async fn cluster_view(
 
 #[derive(Deserialize)]
 struct ClusterSettings {
+    accept_replicas: Option<bool>,
     enabled: bool,
     serve_locally: bool,
 }
@@ -1319,6 +1347,9 @@ async fn cluster_settings(
 ) -> ApiResult<Json<Value>> {
     p.require(Role::Admin)?;
     let mut cfg = c.config().await;
+    if let Some(accept) = req.accept_replicas {
+        cfg.cluster.accept_replicas = accept;
+    }
     cfg.cluster.enabled = req.enabled;
     cfg.cluster.serve_locally = req.serve_locally;
     c.update_config(cfg)
@@ -1384,6 +1415,7 @@ async fn add_node(
         ));
     }
     cfg.cluster.nodes.push(enif_core::ClusterNode {
+        replicate: Vec::new(),
         name: name.clone(),
         url,
         api_key: req
@@ -1401,6 +1433,7 @@ async fn add_node(
 
 #[derive(Deserialize)]
 struct NodeUpdate {
+    replicate: Option<Vec<String>>,
     #[serde(default)]
     url: Option<String>,
     /// `""` removes the key; absent keeps it.
@@ -1427,10 +1460,25 @@ async fn update_node(
     if let Some(url) = req.url {
         let url = url.trim().trim_end_matches('/').to_string();
         validate_node(&name, &url)?;
+        if node.url != url {
+            node.replicate.clear();
+        }
         node.url = url;
     }
     if let Some(key) = req.api_key {
         node.api_key = Some(key.trim().to_string()).filter(|k| !k.is_empty());
+    }
+    if let Some(ids) = req.replicate {
+        let models = c.state().models.read().await;
+        if ids.len() > 512
+            || ids.iter().any(|id| {
+                !models.iter().any(|m| m.id == *id && m.variant_of.is_none())
+                    && !node.replicate.contains(id)
+            })
+        {
+            return Err(ApiError::bad_request("Select up to 512 local base models"));
+        }
+        node.replicate = ids;
     }
     if let Some(enabled) = req.enabled {
         node.enabled = enabled;

@@ -421,6 +421,13 @@ pub fn scan_model_directories(dirs: &[PathBuf]) -> Vec<LocalModel> {
             .follow_links(true)
             .max_depth(6)
             .into_iter()
+            .filter_entry(|e| {
+                e.depth() == 0
+                    || !e
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".enif-incoming-")
+            })
             .flatten()
         {
             if !entry.file_type().is_file() {

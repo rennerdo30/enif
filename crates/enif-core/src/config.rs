@@ -728,6 +728,8 @@ impl Default for AuthConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClusterNode {
+    /// Local model IDs to copy to this worker when absent.
+    pub replicate: Vec<String>,
     /// Unique display name.
     pub name: String,
     /// Base URL of the worker, e.g. `http://gpu-2:1234`.
@@ -741,6 +743,7 @@ pub struct ClusterNode {
 impl Default for ClusterNode {
     fn default() -> Self {
         Self {
+            replicate: Vec::new(),
             name: String::new(),
             url: String::new(),
             api_key: None,
@@ -753,6 +756,7 @@ impl Default for ClusterNode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClusterConfig {
+    pub accept_replicas: bool,
     pub enabled: bool,
     /// Also run models on this server's own GPUs (otherwise it only routes).
     pub serve_locally: bool,
@@ -764,6 +768,7 @@ impl Default for ClusterConfig {
         Self {
             enabled: false,
             serve_locally: true,
+            accept_replicas: false,
             nodes: Vec::new(),
         }
     }

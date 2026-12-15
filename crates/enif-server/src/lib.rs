@@ -8,6 +8,7 @@ mod checks;
 pub mod cluster;
 pub mod control;
 mod forward;
+mod replication;
 pub use checks::silent_wav;
 mod gateway;
 mod providers;
@@ -766,6 +767,7 @@ mod tests {
         cfg.cluster.enabled = true;
         cfg.cluster.serve_locally = true;
         cfg.cluster.nodes.push(enif_core::ClusterNode {
+            replicate: Vec::new(),
             name: "gpu-2".into(),
             url: worker_url,
             api_key: Some(WORKER_KEY.into()),

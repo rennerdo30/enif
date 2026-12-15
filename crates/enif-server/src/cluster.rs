@@ -90,6 +90,9 @@ pub struct NodeView {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ClusterView {
+    pub accept_replicas: bool,
+    pub replicate: HashMap<String, Vec<String>>,
+    pub transfers: HashMap<String, String>,
     pub enabled: bool,
     pub serve_locally: bool,
     pub nodes: Vec<NodeView>,
@@ -251,6 +254,8 @@ struct ClusterInner {
 
 #[derive(Clone)]
 pub struct ClusterManager {
+    pub(crate) transfers: Arc<Mutex<HashMap<String, String>>>,
+    pub(crate) receiving: Arc<tokio::sync::Mutex<()>>,
     inner: Arc<ClusterInner>,
 }
 
@@ -263,6 +268,8 @@ impl Default for ClusterManager {
 impl ClusterManager {
     pub fn new() -> Self {
         Self {
+            transfers: Default::default(),
+            receiving: Default::default(),
             inner: Arc::new(ClusterInner {
                 http: reqwest::Client::builder()
                     .timeout(POLL_TIMEOUT)
@@ -427,6 +434,14 @@ impl ClusterManager {
             .collect();
         list.sort_by(|a, b| a.name.cmp(&b.name));
         ClusterView {
+            accept_replicas: cfg.cluster.accept_replicas,
+            replicate: cfg
+                .cluster
+                .nodes
+                .iter()
+                .map(|n| (n.name.clone(), n.replicate.clone()))
+                .collect(),
+            transfers: self.transfers.lock().map(|m| m.clone()).unwrap_or_default(),
             enabled: cfg.cluster.enabled,
             serve_locally: cfg.cluster.serve_locally,
             nodes: list,
