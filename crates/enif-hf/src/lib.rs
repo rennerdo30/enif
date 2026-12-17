@@ -77,6 +77,21 @@ impl HfGgufOption {
         available_vram_bytes: u64,
         available_ram_bytes: u64,
     ) -> VramEstimate {
+        if self.is_onnx() {
+            // Runs on the CPU (built-in ONNX engine): no VRAM.
+            return VramEstimate {
+                weights_bytes: 0,
+                kv_cache_bytes: 0,
+                compute_overhead_bytes: 0,
+                total_required_bytes: 0,
+                available_vram_bytes,
+                available_ram_bytes,
+                fit: enif_core::VramFitLevel::FullGpu,
+                recommended_gpu_layers: None,
+                total_layers: None,
+                moe_plan: None,
+            };
+        }
         estimate_vram_fit(
             self.total_bytes,
             None,
@@ -84,6 +99,11 @@ impl HfGgufOption {
             available_vram_bytes,
             available_ram_bytes,
         )
+    }
+
+    /// An ONNX speech model (with its companion files) for the built-in ONNX engine.
+    pub fn is_onnx(&self) -> bool {
+        self.quant.as_deref() == Some(ONNX_LABEL)
     }
 
     pub fn download_url(&self, part: &HfFilePart) -> String {
@@ -205,6 +225,16 @@ impl HfClient {
 
         let entries: Vec<RawTreeEntry> = resp.json().await?;
         let mut grouped: BTreeMap<String, Vec<HfFilePart>> = BTreeMap::new();
+        let files: Vec<HfFilePart> = entries
+            .iter()
+            .filter(|e| e.entry_type == "file")
+            .map(|e| HfFilePart {
+                rfilename: e.path.clone(),
+                size: e.lfs.as_ref().map_or(e.size, |l| l.size),
+                sha256: e.lfs.as_ref().and_then(|l| l.oid.clone()),
+            })
+            .collect();
+        let onnx_options = onnx_speech_options(repo_id, &files);
 
         for e in entries {
             if e.entry_type != "file" {
@@ -241,6 +271,7 @@ impl HfClient {
             });
         }
 
+        options.extend(onnx_options);
         // Put main standalone model weights first (sorted by size ascending); auxiliary files
         // (`mmproj`, `mtp-*`, `imatrix`, `vocab`) go at the bottom.
         options.sort_by(|a, b| {
@@ -251,6 +282,65 @@ impl HfClient {
 
         Ok(options)
     }
+}
+
+/// Format label of ONNX download options.
+const ONNX_LABEL: &str = "ONNX";
+/// Name fragments of the companion models an ONNX speech model needs next to it.
+const ONNX_COMPANION_MARKERS: [&str; 2] = ["g2p", "vocos"];
+/// The companion that is required (letter-to-sound); the vocoder is optional.
+const ONNX_REQUIRED_COMPANION: &str = "g2p";
+
+/// ONNX speech models of a repository (for Enif's built-in ONNX engine): each `.onnx` with its `.json`
+/// description at the repository root, downloaded together with the root's letter-to-sound model and
+/// vocoder so they land in one folder. Repositories without a letter-to-sound model offer none.
+fn onnx_speech_options(repo_id: &str, files: &[HfFilePart]) -> Vec<HfGgufOption> {
+    let root: Vec<&HfFilePart> = files
+        .iter()
+        .filter(|f| !f.rfilename.contains('/'))
+        .collect();
+    let lower = |f: &HfFilePart| f.rfilename.to_ascii_lowercase();
+    let is_companion = |f: &HfFilePart| {
+        let n = lower(f);
+        (n.ends_with(".onnx") || n.ends_with(".json"))
+            && ONNX_COMPANION_MARKERS.iter().any(|m| n.contains(m))
+    };
+    let companions: Vec<HfFilePart> = root
+        .iter()
+        .filter(|f| is_companion(f))
+        .map(|f| (*f).clone())
+        .collect();
+    if !companions
+        .iter()
+        .any(|f| lower(f).contains(ONNX_REQUIRED_COMPANION) && lower(f).ends_with(".onnx"))
+    {
+        return Vec::new();
+    }
+    let mut options = Vec::new();
+    for model in root
+        .iter()
+        .filter(|f| lower(f).ends_with(".onnx") && !is_companion(f))
+    {
+        let stem = &model.rfilename[..model.rfilename.len() - ".onnx".len()];
+        let Some(json) = root
+            .iter()
+            .find(|f| f.rfilename.eq_ignore_ascii_case(&format!("{stem}.json")))
+        else {
+            continue;
+        };
+        let mut parts = vec![(*model).clone(), (*json).clone()];
+        parts.extend(companions.iter().cloned());
+        options.push(HfGgufOption {
+            repo_id: repo_id.to_string(),
+            display_name: model.rfilename.clone(),
+            quant: Some(ONNX_LABEL.to_string()),
+            total_bytes: parts.iter().map(|p| p.size).sum(),
+            parts,
+            is_mmproj: false,
+            is_auxiliary: false,
+        });
+    }
+    options
 }
 
 fn group_key_for_hf_path(rfilename: &str) -> String {
@@ -859,6 +949,50 @@ pub fn repo_dest_dir(models_dir: &Path, repo_id: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn file(name: &str, size: u64) -> HfFilePart {
+        HfFilePart {
+            rfilename: name.into(),
+            size,
+            sha256: None,
+        }
+    }
+
+    #[test]
+    fn onnx_speech_models_download_with_their_companions() {
+        let files = [
+            file("README.md", 1),
+            file("apptor-tiny-tts-at.onnx", 100),
+            file("apptor-tiny-tts-at.json", 1),
+            file("apptor-g2p-de.onnx", 50),
+            file("apptor-g2p-de.json", 1),
+            file("apptor-vocos-de.int8.onnx", 70),
+            file("speak.py", 1),
+            // the repository's browser demo keeps copies in a subfolder: not offered
+            file("web/models/apptor-tiny-tts-at2.onnx", 100),
+            file("web/models/apptor-tiny-tts-at2.json", 1),
+        ];
+        let options = onnx_speech_options("apptor/apptor-tiny-tts-at", &files);
+        assert_eq!(options.len(), 1);
+        let o = &options[0];
+        assert_eq!(o.display_name, "apptor-tiny-tts-at.onnx");
+        assert_eq!(o.quant.as_deref(), Some("ONNX"));
+        let names: Vec<&str> = o.parts.iter().map(|p| p.rfilename.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "apptor-tiny-tts-at.onnx",
+                "apptor-tiny-tts-at.json",
+                "apptor-g2p-de.onnx",
+                "apptor-g2p-de.json",
+                "apptor-vocos-de.int8.onnx"
+            ]
+        );
+        assert_eq!(o.total_bytes, 222);
+        // without a letter-to-sound model nothing can be run
+        let bare = [file("model.onnx", 1), file("model.json", 1)];
+        assert!(onnx_speech_options("x/y", &bare).is_empty());
+    }
 
     #[test]
     fn groups_hf_split_paths() {

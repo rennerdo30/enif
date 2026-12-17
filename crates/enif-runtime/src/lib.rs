@@ -5,7 +5,7 @@ pub mod manager;
 pub mod scheduler;
 
 pub use backend::{
-    InferenceBackend, LaunchNote, LaunchSpec, LlamaServerBackend, SdServerBackend,
+    InferenceBackend, LaunchNote, LaunchSpec, LlamaServerBackend, OnnxBackend, SdServerBackend,
     WhisperServerBackend, expert_stats_path,
 };
 pub use installer::{

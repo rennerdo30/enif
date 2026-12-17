@@ -21,6 +21,10 @@ import { TuneButton, TunePanel, useTuneStatus } from './Tune'
 
 const CONTEXT_PRESETS = [4096, 8192, 16384, 32768, 65536, 131072]
 const DEFAULT_TARGET = '__default__'
+/** Built-in ONNX engine defaults (Enif's `ONNX_DEFAULT_THREADS` / `ONNX_DEFAULT_PARALLEL`). */
+const ONNX_DEFAULT_THREADS = 4
+const ONNX_DEFAULT_PARALLEL = 2
+const ONNX_MAX_PARALLEL = 16
 const MAX_CONTEXT = 1_048_576
 const DEFAULT_CONTEXT_WARNING = 65_536
 /** Smallest reusable chunk when cache reuse is switched on (llama.cpp's own presets use 256). */
@@ -118,7 +122,9 @@ function PresetStudio() {
       : run(() => api.post('/api/presets', { model_id: target, preset: null }), t('preset.resetDone'))
 
   const subtitle =
-    engine === 'whisper_cpp'
+    engine === 'onnx'
+      ? t('preset.subtitle.onnx')
+      : engine === 'whisper_cpp'
       ? t('preset.subtitle.whisper_cpp')
       : engine === 'stable_diffusion_cpp'
         ? t('preset.subtitle.stable_diffusion_cpp')
@@ -160,11 +166,34 @@ function PresetStudio() {
         {model && <div className="col-span-full"><Row label={t('preset.ready')} hint={t('preset.readyHint')}>
           <Toggle checked={!!(preset.keep_loaded && preset.load_on_startup)} onChange={v=>setPreset(p=>({...p,keep_loaded:v,load_on_startup:v}))} label={t('preset.readyToggle')}/>
         </Row></div>}
-        {snapshot.hardware.gpus.some(g => g.details?.cuda_uuid) && <div className="col-span-full">
+        {engine !== 'onnx' && snapshot.hardware.gpus.some(g => g.details?.cuda_uuid) && <div className="col-span-full">
           <Row label={t('preset.device')}><Select ariaLabel={t('preset.device')} value={preset.cuda_device ?? ''} onChange={v => set('cuda_device',v || null)}
             options={[{value:'',label:t('preset.autoDevice')},...snapshot.hardware.gpus.flatMap(g => g.details?.cuda_uuid ? [{value:g.details.cuda_uuid,label:g.index+' · '+g.name}]:[])]} /></Row>
         </div>}
-        {engine === 'whisper_cpp' ? (
+        {engine === 'onnx' ? (
+          <>
+            <div>
+              <Row label={t('preset.residency')} hint={t('preset.residencyHint')}>
+                <Toggle checked={preset.keep_loaded ?? false} onChange={(v) => set('keep_loaded', v)} label={t('preset.keepLoaded')} />
+                <Toggle checked={preset.load_on_startup ?? false} onChange={(v) => set('load_on_startup', v)} label={t('preset.loadOnStartup')} />
+              </Row>
+            </div>
+            <div>
+              <Row label={t('preset.threads')} hint={t('preset.onnxThreadsHint')}>
+                <Toggle checked={preset.threads == null} onChange={(auto) => set('threads', auto ? null : ONNX_DEFAULT_THREADS)} label={t('preset.onnxThreadsAuto', { count: ONNX_DEFAULT_THREADS })} />
+                {preset.threads != null && (
+                  <NumberInput className="w-20" ariaLabel={t('preset.threads')} value={preset.threads} min={1} max={snapshot.hardware.cpu_logical_cores} onChange={(v) => set('threads', v)} />
+                )}
+              </Row>
+              <Row label={t('preset.onnxParallel')} hint={t('preset.onnxParallelHint')}>
+                <Toggle checked={preset.parallel_slots == null} onChange={(auto) => set('parallel_slots', auto ? null : ONNX_DEFAULT_PARALLEL)} label={t('preset.onnxParallelAuto', { count: ONNX_DEFAULT_PARALLEL })} />
+                {preset.parallel_slots != null && (
+                  <NumberInput className="w-20" ariaLabel={t('preset.onnxParallel')} value={preset.parallel_slots} min={1} max={ONNX_MAX_PARALLEL} onChange={(v) => set('parallel_slots', v)} />
+                )}
+              </Row>
+            </div>
+          </>
+        ) : engine === 'whisper_cpp' ? (
           <>
             <div>
               <Row label={t('preset.residency')} hint={t('preset.residencyHint')}>

@@ -18,7 +18,7 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::backend::{
-    InferenceBackend, LaunchNote, LaunchSpec, LlamaServerBackend, SdServerBackend,
+    InferenceBackend, LaunchNote, LaunchSpec, LlamaServerBackend, OnnxBackend, SdServerBackend,
     WhisperServerBackend,
 };
 use crate::installer::{RuntimeBinary, discover_runtime, discover_runtime_for};
@@ -393,6 +393,13 @@ impl RuntimeManager {
                 .build_launch_spec(model, &preset, port, available_vram, hw.ram_available_bytes),
             ModelEngine::StableDiffusionCpp => SdServerBackend::new(runtime.backend)
                 .build_launch_spec(model, &preset, port, available_vram, hw.ram_available_bytes),
+            ModelEngine::Onnx => OnnxBackend.build_launch_spec(
+                model,
+                &preset,
+                port,
+                available_vram,
+                hw.ram_available_bytes,
+            ),
         };
         if spec.args.iter().any(|a| a == "--moe-expert-stats") {
             let _ = std::fs::create_dir_all(&stats_dir);

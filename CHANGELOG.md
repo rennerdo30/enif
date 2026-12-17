@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **German text-to-speech on the CPU.** A new ONNX Runtime engine is built into Enif and runs small speech models without a GPU, starting with the German **apptor-tiny-tts** and its Austrian-accent variant. They read German numbers, dates, times, prices and formulas, speak a sentence in a few tens of milliseconds and work in `/v1/audio/speech`, the Playground and Realtime voice calls. They need no VRAM and take no GPU model slot, so they load next to your GPU models without evicting anything. Download them with `enif pull apptor/apptor-tiny-tts` or from **Models → Discover**. See [Models](docs/models.md#cpu-speech-models-built-in-onnx-engine).
+- **Playground voice choice** for ONNX speech models in the web UI.
+
 ## 0.1.0-beta.12
 
 - **Realtime voice calls.** New `/v1/realtime` WebSocket in the format of OpenAI's Realtime API, so Open WebUI's **Realtime** call mode works with Enif. Enif detects when you speak and stop, transcribes each turn with a Whisper model, hands your words to the conversation's chat model and speaks the answer sentence by sentence with a text-to-speech model, all with models on your own server. See [Clients](docs/clients.md#realtime-voice-calls) for the Open WebUI settings.

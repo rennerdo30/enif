@@ -186,6 +186,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             source_repo: Some("bartowski/Qwen2.5-Coder-14B-Instruct-GGUF".into()),
             engine: enif_core::ModelEngine::LlamaCpp,
             sd_components: None,
+            onnx: None,
         },
         LocalModel {
             id: "nomic-ai/nomic-embed-text-v1.5-Q8_0".into(),
@@ -246,6 +247,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             source_repo: Some("nomic-ai/nomic-embed-text-v1.5-GGUF".into()),
             engine: enif_core::ModelEngine::LlamaCpp,
             sd_components: None,
+            onnx: None,
         },
         LocalModel {
             id: "bartowski/Llama-3.3-70B-Instruct-Q4_K_M".into(),
@@ -309,6 +311,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             source_repo: Some("bartowski/Llama-3.3-70B-Instruct-GGUF".into()),
             engine: enif_core::ModelEngine::LlamaCpp,
             sd_components: None,
+            onnx: None,
         },
         LocalModel {
             id: "unsloth/Qwen4-35B-A3B-UD-IQ1_S".into(),
@@ -376,6 +379,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             source_repo: Some("unsloth/Qwen4-35B-A3B-GGUF".into()),
             engine: ModelEngine::LlamaCpp,
             sd_components: None,
+            onnx: None,
         },
         LocalModel {
             id: "whisper/ggml-large-v3-turbo".into(),
@@ -394,6 +398,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             source_repo: Some("ggerganov/whisper.cpp".into()),
             engine: ModelEngine::WhisperCpp,
             sd_components: None,
+            onnx: None,
         },
         LocalModel {
             id: "flux/flux1-schnell-Q4_K_S".into(),
@@ -419,6 +424,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
                 llm_path: None,
                 total_bytes: 5_400_000_000,
             }),
+            onnx: None,
         },
     ];
     // A text-to-speech model: a small llama.cpp model whose projector generates audio.
@@ -442,6 +448,30 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
         meta.generates_audio = true;
     }
     local_models.push(tts);
+    // A German CPU speech model for the built-in ONNX engine.
+    let onnx_dir = PathBuf::from("models/apptor/apptor-tiny-tts-at");
+    let mut onnx = local_models[1].clone();
+    onnx.id = "apptor/apptor-tiny-tts-at/apptor-tiny-tts-at".into();
+    onnx.display_name = "apptor-tiny-tts-at".into();
+    onnx.path = onnx_dir.join("apptor-tiny-tts-at.onnx");
+    onnx.shard_paths = vec![onnx.path.clone()];
+    onnx.total_bytes = 50_400_000;
+    onnx.quant = Some("ONNX".into());
+    onnx.metadata = None;
+    onnx.mmproj_path = None;
+    onnx.mmproj_bytes = 0;
+    onnx.source_repo = Some("apptor/apptor-tiny-tts-at".into());
+    onnx.engine = ModelEngine::Onnx;
+    onnx.onnx = Some(enif_core::OnnxSpeechModel {
+        family: enif_core::OnnxFamily::TinyVocaGerman,
+        voices: vec!["F2".into(), "M2".into()],
+        sample_rate: 24_000,
+        accent: true,
+        g2p_path: onnx_dir.join("apptor-g2p-de.onnx"),
+        vocoder_path: Some(onnx_dir.join("apptor-vocos-de.int8.onnx")),
+        companion_bytes: 29_000_000,
+    });
+    local_models.push(onnx);
 
     let qwen_preset = LoadPreset {
         context_length: 16384,
@@ -789,6 +819,18 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
                 backend: BackendPreference::Vulkan,
                 version: Some("b5907".into()),
                 source: RuntimeSource::Managed,
+                channel: None,
+                capabilities: Default::default(),
+            },
+        );
+        runtimes.insert(
+            ModelEngine::Onnx,
+            RuntimeBinary {
+                engine: ModelEngine::Onnx,
+                path: PathBuf::from("enif-gui.exe"),
+                backend: BackendPreference::Cpu,
+                version: Some(enif_core::onnx::ONNX_RUNTIME_VERSION.into()),
+                source: RuntimeSource::BuiltIn,
                 channel: None,
                 capabilities: Default::default(),
             },

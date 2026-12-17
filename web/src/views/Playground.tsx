@@ -3,6 +3,7 @@ import { Eraser, Send, Square } from 'lucide-react'
 import { Button, Card, EmptyState, Field, InfoNote, NumberInput, Select, cx, inputClass } from '../components/ui'
 import { formatNumber, t } from '../i18n'
 import { getCsrfToken } from '../api'
+import type { LocalModel } from '../types'
 import { useAppData, useCan } from '../state'
 
 interface Message {
@@ -25,7 +26,7 @@ export function PlaygroundView() {
   const preset=active?.preset ?? config.config.model_presets[chosen] ?? config.config.default_preset
   const engine=active?.engine ?? local?.engine
   const task=engine==='whisper_cpp'?'audio/transcriptions':engine==='stable_diffusion_cpp'?'images/generations':
-    local?.metadata?.generates_audio?'audio/speech':
+    engine==='onnx' || local?.metadata?.generates_audio?'audio/speech':
     preset.reranking || local?.metadata?.is_rerank_model || /rerank/i.test(chosen)?'rerank':
     preset.embeddings || local?.metadata?.is_embedding_model?'embeddings':'chat/completions'
   const [system, setSystem] = useState('')
@@ -145,7 +146,7 @@ export function PlaygroundView() {
         </div>
         <code className="text-xs text-text-2">/v1/{task}</code>
       </div>
-      <ModelCheck key={chosen+task} model={chosen} task={task} disabled={!canInfer||busy||!chosen} setChecking={setChecking}/>
+      <ModelCheck key={chosen+task} model={chosen} task={task} voices={onnxVoices(local)} german={local?.engine==='onnx'} disabled={!canInfer||busy||!chosen} setChecking={setChecking}/>
       {task==='chat/completions' && <div className="grid min-h-0 flex-1 grid-cols-1 gap-[0.875rem] lg:grid-cols-[minmax(0,1fr)_22rem]">
         <Card
           className="min-h-[26.25rem]"
@@ -228,6 +229,16 @@ export function PlaygroundView() {
   )
 }
 
+/** Suffix of an accent model's standard-German voices (the ONNX engine's naming). */
+const STANDARD_VOICE_SUFFIX = '-standard'
+
+/** Voices of an ONNX speech model as the ONNX engine offers them (accent models add standard-German ones). */
+function onnxVoices(model: LocalModel | undefined): string[] {
+  const onnx = model?.onnx
+  if (!onnx) return []
+  return onnx.accent ? [...onnx.voices, ...onnx.voices.map((v) => v + STANDARD_VOICE_SUFFIX)] : onnx.voices
+}
+
 function silence() {
   const bytes=new Uint8Array(32044)
   const view=new DataView(bytes.buffer)
@@ -237,9 +248,10 @@ function silence() {
   return new File([bytes],'sample.wav',{type:'audio/wav'})
 }
 
-function ModelCheck({model,task,disabled,setChecking}:{model:string;task:string;disabled:boolean;setChecking:(v:boolean)=>void}) {
+function ModelCheck({model,task,voices,german,disabled,setChecking}:{model:string;task:string;voices:string[];german:boolean;disabled:boolean;setChecking:(v:boolean)=>void}) {
   const audio=task==='audio/transcriptions',chat=task==='chat/completions',rank=task==='rerank',speech=task==='audio/speech'
   const [input,setInput]=useState('')
+  const [voice,setVoice]=useState('')
   const [docs,setDocs]=useState(t('playground.examples'))
   const [file,setFile]=useState<File>()
   const [result,setResult]=useState('')
@@ -255,7 +267,7 @@ function ModelCheck({model,task,disabled,setChecking}:{model:string;task:string;
     const controller=new AbortController()
     current.current=controller
     setRequest(controller);setChecking(true);setResult('');setImage('');setSound('');setError('')
-    const text=sample?t('playground.sample'):input.trim()
+    const text=sample?t(speech&&german?'playground.sampleGerman':'playground.sample'):input.trim()
     const headers=new Headers()
     const csrf=getCsrfToken()
     if(csrf)headers.set('X-CSRF-Token',csrf)
@@ -271,7 +283,7 @@ function ModelCheck({model,task,disabled,setChecking}:{model:string;task:string;
         headers.set('Content-Type','application/json')
         const args=chat?{messages:[{role:'user',content:text}],max_tokens:16}:
           rank?{query:text,documents:(sample?t('playground.examples'):docs).split('\n').filter(d=>d.trim())}:
-          task==='embeddings'||speech?{input:text}:{prompt:text,size:sample?'256x256':'512x512',n:1,response_format:'b64_json'}
+          speech?{input:text,...(voice?{voice}:{})}:task==='embeddings'?{input:text}:{prompt:text,size:sample?'256x256':'512x512',n:1,response_format:'b64_json'}
         body=JSON.stringify({model,...args})
       }
       const response=await fetch('/v1/'+task,{method:'POST',body,headers,signal:controller.signal})
@@ -298,6 +310,8 @@ function ModelCheck({model,task,disabled,setChecking}:{model:string;task:string;
   return <div className="flex flex-col gap-2">
     {!chat && (audio?<Field label={t('playground.audio')}><input type="file" accept="audio/*" className="w-full text-xs" onChange={e=>setFile(e.target.files?.[0])}/></Field>:
       <Field label={rank?t('playground.query'):speech?t('playground.speechText'):t('playground.prompt')}><textarea className={cx(inputClass,'h-auto w-full')} value={input} onChange={e=>setInput(e.target.value)}/></Field>)}
+    {speech&&voices.length>0&&<Field label={t('playground.voice')}><Select className="max-w-xs" ariaLabel={t('playground.voice')} value={voice} onChange={setVoice}
+      options={[{value:'',label:t('playground.voiceDefault')},...voices.map(v=>({value:v,label:v}))]}/></Field>}
     {rank&&<Field label={t('playground.candidates')}><textarea className={cx(inputClass,'h-auto w-full')} rows={4} value={docs} onChange={e=>setDocs(e.target.value)}/></Field>}
     <div className="flex flex-wrap items-center gap-2">
       {request?<Button onClick={()=>request.abort()}>{t('playground.stop')}</Button>:<>

@@ -1,12 +1,14 @@
-//! `/v1/audio/speech` for llama.cpp TTS models.
+//! `/v1/audio/speech` for local TTS models (llama.cpp and the built-in ONNX engine).
 //!
 //! OpenAI clients send OpenAI voice names (`alloy`), no language and `mp3` as the default format.
 //! llama-server rejects voices its model does not ship, reads some models' text with the wrong
 //! language when none is given, and only writes WAV or raw PCM. Requests for this server's own
-//! llama-server are adapted here; providers and other Enif nodes get the request unchanged.
+//! llama-server are adapted here; providers and other Enif nodes get the request unchanged. The ONNX
+//! engine maps voices itself, so its requests only lose formats it cannot write.
 
 use std::time::Duration;
 
+use enif_core::ModelEngine;
 use serde_json::Value;
 
 use crate::gateway::{ServerState, Upstream};
@@ -38,14 +40,22 @@ const STREAMED_SIZE: u32 = u32::MAX;
 
 /// Adapts a speech request for this server's llama-server (see the module docs).
 pub(crate) async fn adapt_for_local(state: &ServerState, upstream: &Upstream, body: &mut Value) {
-    let voices = model_voices(state, &upstream.base).await;
-    let architecture = state
+    let (architecture, engine) = state
         .models
         .read()
         .await
         .iter()
         .find(|m| m.id == upstream.model_id)
-        .map(|m| m.architecture().to_ascii_lowercase());
+        .map(|m| (m.architecture().to_ascii_lowercase(), m.engine))
+        .unzip();
+    if engine == Some(ModelEngine::Onnx) {
+        // The ONNX engine maps OpenAI voice names itself (by gender) and reads `speed` and `accent`.
+        if let Some(obj) = body.as_object_mut() {
+            finish_format(obj);
+        }
+        return;
+    }
+    let voices = model_voices(state, &upstream.base).await;
     prepare_local(body, voices.as_deref(), architecture.as_deref());
     tracing::debug!(
         model = %upstream.model_id,

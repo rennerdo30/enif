@@ -1,0 +1,22 @@
+[package]
+name = "enif-onnx"
+description = "Built-in ONNX Runtime engine for Enif: small CPU speech models served over a loopback HTTP API."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+axum.workspace = true
+enif-core.workspace = true
+fancy-regex.workspace = true
+ort.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+unicode-normalization.workspace = true

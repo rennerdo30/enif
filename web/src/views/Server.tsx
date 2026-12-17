@@ -61,7 +61,8 @@ export function ServerView() {
   const [showHistory,setShowHistory] = useState(false)
   const history=useQuery({queryKey:['schedulerHistory'],queryFn:()=>api.get<[number,string,string][]>('/api/scheduler/history'),enabled:showHistory,refetchInterval:showHistory?5000:false})
   const { snapshot } = useAppData()
-  const ready = snapshot.slots.filter((s) => s.status === 'ready').length
+  // CPU-only (ONNX) models take no GPU model slot, so they are not counted against the limit.
+  const ready = snapshot.slots.filter((s) => s.status === 'ready' && s.engine !== 'onnx').length
   const recent = snapshot.logs.slice(0, RECENT_FOR_STATS)
   const tps = recent.map((l) => l.tokens_per_sec).filter((v): v is number => v != null)
   const avgTps = tps.length ? tps.reduce((a, b) => a + b, 0) / tps.length : null
@@ -146,7 +147,9 @@ function SlotsCard() {
   const gpus = hw.gpus.filter((g) => !g.is_integrated)
   const shown = gpus.length ? gpus : hw.gpus
   const total = shown.reduce((a, g) => a + g.vram_total_bytes, 0)
-  const memory = gpuMemory(snapshot.slots, shown.reduce((a, g) => a + g.vram_used_bytes, 0), total)
+  // CPU-only (ONNX) models hold no GPU memory and take no GPU model slot.
+  const gpuSlots = snapshot.slots.map((s, i) => ({ s, i })).filter(({ s }) => s.engine !== 'onnx')
+  const memory = gpuMemory(gpuSlots.map(({ s }) => s), shown.reduce((a, g) => a + g.vram_used_bytes, 0), total)
   const phases = new Map(snapshot.scheduler.models.map((m) => [m.model_id, m]))
   const loadedIds = new Set(snapshot.slots.map((s) => s.model_id))
   const candidates = snapshot.models.filter((m) => !loadedIds.has(m.id))
@@ -160,7 +163,7 @@ function SlotsCard() {
   return (
     <Card
       title={t('server.inMemory')}
-      subtitle={t('server.slotsOf', { used: snapshot.slots.length, max: snapshot.scheduler.max_loaded_models })}
+      subtitle={t('server.slotsOf', { used: gpuSlots.length, max: snapshot.scheduler.max_loaded_models })}
       actions={
         canOperate && snapshot.slots.length > 0 ? (
           <Button size="sm" variant="ghost" icon={<Eject className="size-3.5" />} onClick={unloadAll}>
@@ -175,7 +178,7 @@ function SlotsCard() {
             total={total}
             budget={snapshot.scheduler.vram_budget_bytes}
             segments={[
-              ...snapshot.slots.map((s, i) => ({
+              ...gpuSlots.map(({ s, i }) => ({
                 key: s.slot_id,
                 label: s.display_name,
                 bytes: slotBytes(s),
@@ -187,7 +190,7 @@ function SlotsCard() {
             ]}
           />
           <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-text-3">
-            {snapshot.slots.map((s, i) => (
+            {gpuSlots.map(({ s, i }) => (
               <span key={s.slot_id} className="inline-flex max-w-full flex-wrap items-center gap-1.5">
                 <span className="slot-swatch size-2 rounded-sm" style={{ background: slotColor(i) }} />
                 <span className="[overflow-wrap:anywhere] text-text-2">{s.display_name}</span>
@@ -263,7 +266,8 @@ function SlotsCard() {
                     </span>
                     <Badge tone={phase.tone}>{phase.label}</Badge>
                     {slot.engine === 'whisper_cpp' && <Badge tone="accent">{t('models.stt')}</Badge>}
-                    {snapshot.models.find((m) => m.id === slot.model_id)?.metadata?.generates_audio && <Badge tone="accent">{t('models.tts')}</Badge>}
+                    {(slot.engine === 'onnx' || snapshot.models.find((m) => m.id === slot.model_id)?.metadata?.generates_audio) && <Badge tone="accent">{t('models.tts')}</Badge>}
+                    {slot.engine === 'onnx' && <Badge title={t('models.cpuHint')}>{t('models.cpu')}</Badge>}
                     {slot.engine === 'stable_diffusion_cpp' && <Badge tone="violet">{t('models.image')}</Badge>}
                     {(snapshot.scheduler.models.find((m) => m.model_id === slot.model_id)?.pinned ?? slot.preset.keep_loaded) && (
                       <Badge tone="green">{t('models.pinned')}</Badge>
@@ -296,7 +300,7 @@ function SlotsCard() {
                     {placement?.health && <span>{t('server.probe', {status: placement.health})}</span>}
                     <span>{t('slot.served', { count: slot.requests_served })}</span>
                   </div>
-                  {slot.vram_breakdown && (
+                  {slot.vram_breakdown && slot.engine !== 'onnx' && (
                     <div className="tabular mt-0.5 text-xs text-text-3">
                       {t('slot.plan', {
                         weights: formatBytes(slot.vram_breakdown.weights_bytes, 1),
@@ -316,17 +320,21 @@ function SlotsCard() {
                   {typeof slot.status === 'object' && <div className="mt-1 text-xs text-red">{slot.status.error}</div>}
                 </div>
                 <div className="hidden shrink-0 text-right text-xs sm:block">
-                  <div
-                    className="tabular font-medium text-text"
-                    title={slot.measured_vram_bytes != null ? t('slot.measuredHint') : t('slot.plannedHint')}
-                  >
-                    {formatBytes(slotBytes(slot), 1)}{' '}
-                    <span className="font-normal text-text-3">
-                      {slot.measured_vram_bytes != null
-                        ? t('slot.ofPlanned', { planned: formatBytes(slot.estimated_vram_bytes, 1) })
-                        : t('slot.planned')}
-                    </span>
-                  </div>
+                  {slot.engine === 'onnx' ? (
+                    <div className="font-medium text-text" title={t('models.cpuHint')}>{t('slot.noVram')}</div>
+                  ) : (
+                    <div
+                      className="tabular font-medium text-text"
+                      title={slot.measured_vram_bytes != null ? t('slot.measuredHint') : t('slot.plannedHint')}
+                    >
+                      {formatBytes(slotBytes(slot), 1)}{' '}
+                      <span className="font-normal text-text-3">
+                        {slot.measured_vram_bytes != null
+                          ? t('slot.ofPlanned', { planned: formatBytes(slot.estimated_vram_bytes, 1) })
+                          : t('slot.planned')}
+                      </span>
+                    </div>
+                  )}
                   <div className="font-mono text-text-3">
                     {slot.backend.toUpperCase()} · :{slot.port}
                   </div>

@@ -164,7 +164,7 @@ Enif's canonical format is the OpenAI chat format. A request arrives as OpenAI o
 | `POST` | `/v1/rerank` | Reranking (also `/v1/reranking`; llama.cpp `--reranking`, Cohere/Jina-compatible JSON) |
 | `POST` | `/v1/audio/transcriptions` | OpenAI speech-to-text (`multipart/form-data`, routed to local `whisper-server` or OpenAI-compatible provider) |
 | `POST` | `/v1/audio/translations` | OpenAI audio translation to English (`multipart/form-data`, `whisper-server` or OpenAI-compatible provider) |
-| `POST` | `/v1/audio/speech` | OpenAI text-to-speech (JSON in, audio file out; llama.cpp TTS model or OpenAI-compatible provider) |
+| `POST` | `/v1/audio/speech` | OpenAI text-to-speech (JSON in, audio file out; llama.cpp TTS model, ONNX speech model on the CPU or OpenAI-compatible provider) |
 | `GET` | `/v1/realtime` | OpenAI Realtime voice sessions (WebSocket), built from a Whisper model, the client's chat model and a text-to-speech model |
 | `POST` | `/v1/images/generations` | OpenAI image generation (JSON, routed to local `sd-server` or OpenAI-compatible provider) |
 | `POST` | `/v1/images/edits` | OpenAI image editing (`multipart/form-data`, `sd-server` or OpenAI-compatible provider) |
@@ -322,6 +322,8 @@ A local target must be a [text-to-speech model](models.md#text-to-speech-models)
 | `lang` | When missing, detected from `input`: Japanese (kana), Korean (Hangul), Chinese (Han characters), German (umlauts or common German words), otherwise English. Only sent to models whose `llama-server` pipeline uses it (Qwen3-TTS, ZONOS3, LFM3-Audio). Set it yourself for other languages. |
 | `response_format` | `wav` (default) and `pcm` pass through. Other formats, including OpenAI's default `mp3`, are answered with WAV. |
 | `stream_format` | Removed: Enif returns complete files. |
+
+**ONNX speech models** (the [built-in CPU engine](models.md#cpu-speech-models-built-in-onnx-engine)) map voices themselves: a voice of the model (`F2`, `M2`, `M2-standard`) is used as sent, an OpenAI voice name picks a voice of the same gender, anything else the model's default. `speed` (0.5 to 2.0) changes the speaking rate, and models with an accent control accept `accent` (0 = standard German, 1 = Austrian, up to 1.6). `response_format` `pcm` returns raw 16-bit mono PCM at 24 kHz, everything else WAV. Input is limited to 20,000 characters.
 
 Other `llama-server` TTS options (`seed`, `speaker_ref_b64`, `speaker_ref_text`, `loudness`, ...) pass through unchanged; see llama.cpp's server documentation. Requests to providers and other Enif nodes are forwarded as sent. The request log shows the text as the request and the length of the returned WAV as audio seconds.
 

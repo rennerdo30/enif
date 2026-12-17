@@ -358,8 +358,20 @@ fn init_logging(to_file: bool) -> Option<tracing_appender::non_blocking::WorkerG
     guard
 }
 
+fn main() -> std::process::ExitCode {
+    // Started by the scheduler as an ONNX model server (`enif onnx-serve ...`): serve and exit.
+    if let Some(code) = enif_onnx::run_child_if_requested() {
+        return code;
+    }
+    cli_main();
+    std::process::ExitCode::SUCCESS
+}
+
+/// Fit column of models that run on the CPU (the built-in ONNX engine).
+const CPU_FIT_LABEL: &str = "CPU";
+
 #[tokio::main]
-async fn main() {
+async fn cli_main() {
     let cli = Cli::parse();
     let _log_guard = init_logging(matches!(cli.command, Commands::Serve { .. }));
     let config = AppConfig::load_or_default();
@@ -512,7 +524,7 @@ async fn run(
                     })
             );
             println!(
-                "  Library  : {} local GGUF model(s) in {}",
+                "  Library  : {} local model(s) in {}",
                 snapshot.models.len(),
                 config.models_dir.display()
             );
@@ -666,7 +678,11 @@ Shutting down Enif server..."
                     m.quant_display(),
                     params,
                     format_bytes(m.total_bytes),
-                    est.fit.label()
+                    if m.engine.is_cpu_only() {
+                        CPU_FIT_LABEL
+                    } else {
+                        est.fit.label()
+                    }
                 );
             }
             Ok(())
@@ -853,14 +869,17 @@ Shutting down Enif server..."
         Commands::Pull { repo, quant } => {
             let client = HfClient::new(config.hf_token.clone());
             let hw = detect_hardware();
-            println!("Inspecting GGUF files in '{repo}'...");
+            println!("Inspecting model files in '{repo}'...");
             let options = client.list_gguf_files(&repo).await?;
             let candidates: Vec<_> = options
                 .into_iter()
                 .filter(|o| !o.is_mmproj && !o.is_auxiliary)
                 .collect();
             if candidates.is_empty() {
-                return Err(format!("No .gguf files found in repository '{repo}'").into());
+                return Err(format!(
+                    "No .gguf files or ONNX speech models found in repository '{repo}'"
+                )
+                .into());
             }
 
             let chosen = if let Some(q) = quant {
@@ -898,7 +917,11 @@ Shutting down Enif server..."
                 chosen.display_name,
                 format_bytes(chosen.total_bytes),
                 format_bytes(fit.total_required_bytes),
-                fit.fit.label()
+                if chosen.is_onnx() {
+                    CPU_FIT_LABEL
+                } else {
+                    fit.fit.label()
+                }
             );
 
             let files = download_option_blocking(
@@ -987,7 +1010,11 @@ Shutting down Enif server..."
                     for engine in ModelEngine::ALL {
                         match runtimes.get(&engine) {
                             Some(bin) => {
-                                println!("{} ({}):", engine.label(), engine.binary_name());
+                                if engine.is_built_in() {
+                                    println!("{} (built in):", engine.label());
+                                } else {
+                                    println!("{} ({}):", engine.label(), engine.binary_name());
+                                }
                                 println!("  Path    : {}", bin.path.display());
                                 println!("  Backend : {}", bin.backend.label());
                                 println!("  Source  : {:?}", bin.source);

@@ -574,6 +574,52 @@ impl InferenceBackend for WhisperServerBackend {
     }
 }
 
+/// Enif's built-in ONNX engine: the Enif executable itself, started as `<enif> onnx-serve ...` (CPU only).
+pub struct OnnxBackend;
+
+impl OnnxBackend {
+    fn cpu_threads() -> u32 {
+        std::thread::available_parallelism()
+            .ok()
+            .and_then(|n| u32::try_from(n.get()).ok())
+            .unwrap_or(1)
+    }
+}
+
+impl InferenceBackend for OnnxBackend {
+    fn kind(&self) -> BackendPreference {
+        BackendPreference::Cpu
+    }
+
+    fn build_server_args(&self, model: &LocalModel, preset: &LoadPreset, port: u16) -> Vec<String> {
+        self.build_launch_spec(model, preset, port, 0, 0).args
+    }
+
+    fn build_launch_spec(
+        &self,
+        model: &LocalModel,
+        preset: &LoadPreset,
+        port: u16,
+        _available_vram_bytes: u64,
+        _available_ram_bytes: u64,
+    ) -> LaunchSpec {
+        let serve = enif_core::onnx::OnnxServeArgs::new(
+            model.path.clone(),
+            model.id.clone(),
+            port,
+            preset.onnx_threads(Self::cpu_threads()) as usize,
+            preset.onnx_parallel() as usize,
+        );
+        let mut args = vec![enif_core::onnx::CHILD_COMMAND.to_string()];
+        args.extend(serve.to_args());
+        LaunchSpec {
+            args,
+            health_path: enif_core::onnx::HEALTH_PATH,
+            ..LaunchSpec::default()
+        }
+    }
+}
+
 /// Image generation backend backed by `stable-diffusion.cpp`'s `sd-server`.
 pub struct SdServerBackend {
     pub backend: BackendPreference,
@@ -696,6 +742,7 @@ mod tests {
             source_repo: None,
             engine: enif_core::ModelEngine::LlamaCpp,
             sd_components: None,
+            onnx: None,
         };
         let preset = LoadPreset {
             gpu_layers: Some(33),
@@ -938,6 +985,7 @@ mod tests {
             source_repo: None,
             engine: enif_core::ModelEngine::LlamaCpp,
             sd_components: None,
+            onnx: None,
         }
     }
 

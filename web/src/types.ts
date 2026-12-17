@@ -83,7 +83,7 @@ export interface Hardware {
   recommended_backend: Backend
 }
 
-export type ModelEngine = 'llama_cpp' | 'whisper_cpp' | 'stable_diffusion_cpp'
+export type ModelEngine = 'llama_cpp' | 'whisper_cpp' | 'stable_diffusion_cpp' | 'onnx'
 
 export type RuntimeChannel = 'official' | 'enif_fork'
 
@@ -95,7 +95,7 @@ export interface RuntimeBinary {
   engine?: ModelEngine
   path: string
   backend: Backend
-  source: 'custom' | 'managed' | 'system_path'
+  source: 'custom' | 'managed' | 'system_path' | 'built_in'
   version: string | null
   channel?: RuntimeChannel | null
   capabilities?: RuntimeCapabilities
@@ -149,6 +149,17 @@ export interface LocalModel {
   source_repo: string | null
   engine?: ModelEngine
   sd_components?: SdModelComponents | null
+  onnx?: OnnxSpeechModel | null
+}
+
+/** ONNX speech model for the built-in ONNX engine. */
+export interface OnnxSpeechModel {
+  family: string
+  voices: string[]
+  sample_rate: number
+  accent: boolean
+  g2p_path: string
+  vocoder_path: string | null
 }
 
 export interface LoadPreset {

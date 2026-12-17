@@ -157,6 +157,8 @@ struct ModelEntry {
     in_flight: usize,
     vram_bytes: u64,
     pinned: bool,
+    /// CPU-only engine (ONNX): takes no GPU model slot and is never a swap victim for one.
+    cpu_only: bool,
     upstream: Option<String>,
     last_used: Instant,
     /// Requests that were already waiting when this model became ready. While any of them is
@@ -180,6 +182,13 @@ struct LoadRequest {
 impl LoadRequest {
     // Recompute against non-evictable memory. Never mutate the saved preset.
     fn adapt(&mut self, st: &State) -> Result<(), String> {
+        if self.model.engine.is_cpu_only() {
+            // Runs on the CPU: no GPU placement, no VRAM, whatever GPU the preset names.
+            self.preset.cuda_device = None;
+            self.vram_bytes = 0;
+            self.reason = "CPU".into();
+            return Ok(());
+        }
         self.reason = if self.preset.cuda_device.is_some() {
             "Preset GPU"
         } else if self.backend == enif_core::BackendPreference::Cpu {
@@ -914,8 +923,14 @@ impl Inner {
             if request.purpose != Purpose::User && !request.has_headroom() {
                 continue;
             }
-            let active = st.models.len();
-            let pinned_count = st.models.values().filter(|e| e.pinned).count();
+            // CPU-only models neither take nor free a GPU model slot.
+            let cpu_only = request.model.engine.is_cpu_only();
+            let active = st.models.values().filter(|e| !e.cpu_only).count();
+            let pinned_count = st
+                .models
+                .values()
+                .filter(|e| e.pinned && !e.cpu_only)
+                .count();
             let used: u64 = st.models.values().map(|e| e.vram_bytes).sum();
             let device = request.preset.cuda_device.as_ref();
             let mut on_device: u64 = st
@@ -938,8 +953,10 @@ impl Inner {
                         .saturating_sub(reserve(g.vram_total_bytes, &request.config))
                 });
             let fits = |count, bytes, placed: u64| {
-                limits.fits(count, pinned_count, bytes, request.vram_bytes)
-                    && cap.is_none_or(|limit| placed.saturating_add(request.vram_bytes) <= limit)
+                cpu_only
+                    || limits.fits(count, pinned_count, bytes, request.vram_bytes)
+                        && cap
+                            .is_none_or(|limit| placed.saturating_add(request.vram_bytes) <= limit)
             };
             if fits(active, used, on_device) {
                 // Carry the actual room admitted here through the final hardware probe.
@@ -981,6 +998,7 @@ impl Inner {
                         vram_bytes: request.vram_bytes,
                         // An idle check should never create a new permanent resident.
                         pinned: request.purpose == Purpose::User && request.preset.keep_loaded,
+                        cpu_only,
                         device: request.preset.cuda_device.clone(),
                         task: request.model.task(&request.preset),
                         upstream: None,
@@ -1029,6 +1047,7 @@ impl Inner {
                 .filter(|(id, e)| {
                     e.phase == ModelPhase::Ready
                         && !e.pinned
+                        && !e.cpu_only
                         && !wanted_earlier.contains(*id)
                         && e.batch.is_disjoint(&queued_ids)
                 })
@@ -1305,6 +1324,7 @@ mod tests {
             in_flight,
             vram_bytes: vram,
             pinned: false,
+            cpu_only: false,
             task: "chat",
             device: None,
             upstream: Some("http://127.0.0.1:1".into()),
@@ -1847,5 +1867,37 @@ mod tests {
             "on-demand LLM is evicted to make room for image generation"
         );
         assert!(matches!(&actions[..], [Action::Unload { model_id, .. }] if model_id == "llm-a"));
+    }
+
+    #[test]
+    fn cpu_only_models_take_no_gpu_slot() {
+        // One GPU slot, taken by an LLM. A CPU speech model still loads next to it, nothing is evicted,
+        // and it does not block the next GPU model either.
+        let mut speech = ticket(1, "tts-onnx", 0);
+        speech.request.model.engine = enif_core::ModelEngine::Onnx;
+        speech.request.preset.cuda_device = Some("GPU-ignored".into());
+        let inner = scheduler_with(
+            vec![("llm-a", entry(ModelPhase::Ready, 0, 16 * GIB))],
+            vec![speech],
+            limits(1, Some(24 * GIB)),
+        );
+        let mut actions = Vec::new();
+        let mut st = inner.lock();
+        inner.plan_locked(&mut st, &mut actions);
+        assert_eq!(
+            st.models["llm-a"].phase,
+            ModelPhase::Ready,
+            "LLM stays loaded"
+        );
+        assert!(
+            matches!(&actions[..], [Action::Load { model_id, request, .. }]
+            if model_id == "tts-onnx" && request.preset.cuda_device.is_none() && request.vram_bytes == 0)
+        );
+        assert!(st.models["tts-onnx"].cpu_only);
+        assert_eq!(
+            st.models.values().filter(|e| !e.cpu_only).count(),
+            1,
+            "only the LLM counts against the slot limit"
+        );
     }
 }

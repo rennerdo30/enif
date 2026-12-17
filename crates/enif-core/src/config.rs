@@ -340,7 +340,24 @@ impl LoadPreset {
         }
         self.parallel_slots.unwrap_or(AUTO_PARALLEL_SLOTS).max(1)
     }
+
+    /// Requests the ONNX engine runs at once (one ONNX Runtime session set each).
+    pub fn onnx_parallel(&self) -> u32 {
+        self.parallel_slots.unwrap_or(ONNX_DEFAULT_PARALLEL).max(1)
+    }
+
+    /// CPU threads per ONNX request: the preset's, else a few (small models gain little from more).
+    pub fn onnx_threads(&self, cpu_threads: u32) -> u32 {
+        self.threads
+            .unwrap_or_else(|| cpu_threads.clamp(1, ONNX_DEFAULT_THREADS))
+            .max(1)
+    }
 }
+
+/// Parallel requests of the ONNX engine without a preset value (voice calls speak one sentence at a time).
+pub const ONNX_DEFAULT_PARALLEL: u32 = 2;
+/// CPU threads per ONNX request without a preset value.
+pub const ONNX_DEFAULT_THREADS: u32 = 4;
 
 impl Default for LoadPreset {
     fn default() -> Self {
@@ -1011,16 +1028,24 @@ pub enum ModelEngine {
     WhisperCpp,
     /// `sd-server` (stable-diffusion.cpp): image generation and editing.
     StableDiffusionCpp,
+    /// Enif's built-in ONNX Runtime engine: small CPU speech models (no separate install).
+    Onnx,
 }
 
 impl ModelEngine {
-    pub const ALL: [Self; 3] = [Self::LlamaCpp, Self::WhisperCpp, Self::StableDiffusionCpp];
+    pub const ALL: [Self; 4] = [
+        Self::LlamaCpp,
+        Self::WhisperCpp,
+        Self::StableDiffusionCpp,
+        Self::Onnx,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::LlamaCpp => "llama.cpp",
             Self::WhisperCpp => "whisper.cpp",
             Self::StableDiffusionCpp => "stable-diffusion.cpp",
+            Self::Onnx => "ONNX Runtime",
         }
     }
 
@@ -1029,7 +1054,18 @@ impl ModelEngine {
             Self::LlamaCpp => "llama",
             Self::WhisperCpp => "whisper",
             Self::StableDiffusionCpp => "sd",
+            Self::Onnx => "onnx",
         }
+    }
+
+    /// Ships inside Enif itself: nothing to download, and its child process is Enif's own executable.
+    pub fn is_built_in(self) -> bool {
+        self == Self::Onnx
+    }
+
+    /// Runs on the CPU only: needs no VRAM and does not take one of the GPU model slots.
+    pub fn is_cpu_only(self) -> bool {
+        self == Self::Onnx
     }
 
     pub fn binary_name(self) -> &'static str {
@@ -1055,6 +1091,8 @@ impl ModelEngine {
                     "sd-server"
                 }
             }
+            // Served by Enif's own executable (`enif onnx-serve`), never looked up on disk.
+            Self::Onnx => "",
         }
     }
 }

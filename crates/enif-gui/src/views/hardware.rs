@@ -553,25 +553,18 @@ fn draw_runtime(app: &mut EnifApp, ui: &mut Ui) {
     });
 }
 
+/// Narrowest engine column that still shows the engine name next to its title.
+const ENGINE_SUBTITLE_MIN_WIDTH: f32 = 420.0;
+
 fn draw_companion_engines(app: &mut EnifApp, ui: &mut Ui) {
     let pal = p();
     panel_header(
         ui,
         "Companion engines",
-        Some("Shared GPU scheduler for speech-to-text and image generation"),
+        Some("Shared scheduler for speech-to-text, text-to-speech and image generation"),
         |_| {},
     );
     ui.add_space(10.0);
-
-    let area = ui.available_rect_before_wrap();
-    let gap = 36.0;
-    let col_w = (area.width() - gap) / 2.0;
-    vline(
-        ui.painter(),
-        area.left() + col_w + gap / 2.0,
-        area.top() + 2.0,
-        area.bottom() - 2.0,
-    );
 
     let specs = [
         (
@@ -586,7 +579,26 @@ fn draw_companion_engines(app: &mut EnifApp, ui: &mut Ui) {
             "stable-diffusion.cpp",
             "/v1/images/generations · /v1/images/edits",
         ),
+        (
+            ModelEngine::Onnx,
+            "Text-to-speech (CPU)",
+            "ONNX Runtime",
+            "/v1/audio/speech · voice calls",
+        ),
     ];
+
+    let area = ui.available_rect_before_wrap();
+    let gap = 36.0;
+    let columns = specs.len() as f32;
+    let col_w = (area.width() - gap * (columns - 1.0)) / columns;
+    for i in 1..specs.len() {
+        vline(
+            ui.painter(),
+            area.left() + i as f32 * (col_w + gap) - gap / 2.0,
+            area.top() + 2.0,
+            area.bottom() - 2.0,
+        );
+    }
 
     for (idx, (engine, title, sub, routes)) in specs.into_iter().enumerate() {
         let x = area.left() + idx as f32 * (col_w + gap);
@@ -607,7 +619,10 @@ fn draw_companion_engines(app: &mut EnifApp, ui: &mut Ui) {
                         .font(semibold_font(type_scale::BODY))
                         .color(pal.text),
                 );
-                ui.label(regular(sub, type_scale::LABEL, pal.text_3));
+                // Narrow columns show the engine in the detail line and buttons instead.
+                if col_w >= ENGINE_SUBTITLE_MIN_WIDTH {
+                    ui.label(regular(sub, type_scale::LABEL, pal.text_3));
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if let Some(bin) = &installed {
                         tag(ui, "READY", pal.green, pal.green_soft);
@@ -626,17 +641,21 @@ fn draw_companion_engines(app: &mut EnifApp, ui: &mut Ui) {
                 });
             });
             ui.add_space(4.0);
-            let detail = installed
-                .as_ref()
-                .map(|b| b.path.display().to_string())
-                .unwrap_or_else(|| routes.to_string());
+            let detail = if engine.is_built_in() {
+                format!("Built into Enif · {sub} · {routes}")
+            } else {
+                installed
+                    .as_ref()
+                    .map(|b| b.path.display().to_string())
+                    .unwrap_or_else(|| routes.to_string())
+            };
             let (pr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
             paint_text_fit(
                 ui.painter(),
                 pr.left_center(),
                 Align2::LEFT_CENTER,
                 &detail,
-                if installed.is_some() {
+                if installed.is_some() && !engine.is_built_in() {
                     mono_font(type_scale::CAPTION)
                 } else {
                     regular_font(type_scale::CAPTION)
@@ -649,7 +668,9 @@ fn draw_companion_engines(app: &mut EnifApp, ui: &mut Ui) {
                 pr.width(),
             );
             ui.add_space(8.0);
-            if let Some((_, done, total, msg)) = installing_this {
+            if engine.is_built_in() {
+                // Nothing to install or update: it ships with Enif.
+            } else if let Some((_, done, total, msg)) = installing_this {
                 ui.label(regular(msg, type_scale::CAPTION, pal.accent));
                 ui.add_space(4.0);
                 let frac = (total > 0).then(|| (done as f32 / total as f32).clamp(0.0, 1.0));
@@ -694,7 +715,7 @@ fn draw_companion_engines(app: &mut EnifApp, ui: &mut Ui) {
                                     app.config.custom_sd_server_path = Some(path);
                                     app.push_toast("Using custom sd-server binary", false);
                                 }
-                                ModelEngine::LlamaCpp => {}
+                                ModelEngine::LlamaCpp | ModelEngine::Onnx => {}
                             }
                             app.save_config();
                         }
@@ -734,6 +755,7 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
         ModelEngine::WhisperCpp => "whisper-server launch parameters",
         ModelEngine::StableDiffusionCpp => "sd-server launch parameters",
         ModelEngine::LlamaCpp => "llama-server launch parameters",
+        ModelEngine::Onnx => "ONNX speech engine parameters",
     };
     panel_header(ui, "Load preset studio", Some(studio_subtitle), |ui| {
         if button(ui, Btn::Primary, Some(IconKind::Check), "Save preset").clicked() {
@@ -928,6 +950,68 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
                         {
                             preset.extra_args =
                                 joined.split_whitespace().map(ToString::to_string).collect();
+                        }
+                    }),
+                ),
+            ],
+        ),
+        ModelEngine::Onnx => (
+            vec![(
+                "Residency",
+                Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                    ui.spacing_mut().item_spacing.x = 16.0;
+                    toggle(ui, &mut preset.keep_loaded, "Keep loaded (pin)");
+                    toggle(ui, &mut preset.load_on_startup, "Load on startup");
+                }),
+            )],
+            vec![
+                (
+                    "CPU threads",
+                    Box::new(move |ui: &mut Ui, preset: &mut LoadPreset| {
+                        let mut auto = preset.threads.is_none();
+                        if toggle(ui, &mut auto, "Auto").changed() {
+                            preset.threads = if auto {
+                                None
+                            } else {
+                                Some(enif_core::config::ONNX_DEFAULT_THREADS)
+                            };
+                        }
+                        if let Some(t) = preset.threads.as_mut() {
+                            stepper_u32(ui, "threads", t, (1, 64), 1, "", 104.0);
+                        } else {
+                            ui.label(
+                                eframe::egui::RichText::new(format!(
+                                    "{} per request",
+                                    enif_core::config::ONNX_DEFAULT_THREADS
+                                ))
+                                .font(regular_font(type_scale::LABEL))
+                                .color(pal.text_3),
+                            );
+                        }
+                    }),
+                ),
+                (
+                    "Parallel requests",
+                    Box::new(move |ui: &mut Ui, preset: &mut LoadPreset| {
+                        let mut auto = preset.parallel_slots.is_none();
+                        if toggle(ui, &mut auto, "Auto").changed() {
+                            preset.parallel_slots = if auto {
+                                None
+                            } else {
+                                Some(enif_core::config::ONNX_DEFAULT_PARALLEL)
+                            };
+                        }
+                        if let Some(n) = preset.parallel_slots.as_mut() {
+                            stepper_u32(ui, "parallel", n, (1, 16), 1, "", 104.0);
+                        } else {
+                            ui.label(
+                                eframe::egui::RichText::new(format!(
+                                    "{} at once",
+                                    enif_core::config::ONNX_DEFAULT_PARALLEL
+                                ))
+                                .font(regular_font(type_scale::LABEL))
+                                .color(pal.text_3),
+                            );
                         }
                     }),
                 ),

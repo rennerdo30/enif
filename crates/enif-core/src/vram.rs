@@ -5,6 +5,10 @@ use crate::gguf::GgufMetadata;
 use crate::models::LocalModel;
 
 const MIB: u64 = 1024 * 1024;
+/// RAM of an ONNX model per parallel request, as a multiple of its files (weights plus ONNX Runtime arenas).
+const ONNX_RAM_FACTOR: u64 = 3;
+/// Smallest RAM reservation of an ONNX model.
+const ONNX_MIN_RAM: u64 = 128 * MIB;
 /// Rough recurrent (SSM / linear attention) state per slot and layer, in bytes per embedding
 /// dimension (convolution and state matrices in f32).
 const RECURRENT_STATE_BYTES_PER_DIM: f64 = 64.0;
@@ -635,6 +639,31 @@ pub fn estimate_model_vram(
     available_ram_bytes: u64,
 ) -> VramEstimate {
     match model.engine {
+        // CPU only: no VRAM. The RAM it needs (the ONNX files plus ONNX Runtime's working memory per
+        // parallel request) is reported as compute so the fit check can still refuse a full machine.
+        ModelEngine::Onnx => {
+            let ram = model
+                .total_bytes
+                .saturating_mul(ONNX_RAM_FACTOR)
+                .saturating_mul(u64::from(preset.onnx_parallel()))
+                .max(ONNX_MIN_RAM);
+            VramEstimate {
+                weights_bytes: 0,
+                kv_cache_bytes: 0,
+                compute_overhead_bytes: 0,
+                total_required_bytes: 0,
+                available_vram_bytes,
+                available_ram_bytes,
+                fit: if available_ram_bytes == 0 || ram <= available_ram_bytes {
+                    VramFitLevel::FullGpu
+                } else {
+                    VramFitLevel::TooLarge
+                },
+                recommended_gpu_layers: None,
+                total_layers: None,
+                moe_plan: None,
+            }
+        }
         ModelEngine::LlamaCpp => estimate_vram_fit(
             model.total_bytes,
             model.metadata.as_ref(),

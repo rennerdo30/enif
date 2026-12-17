@@ -8,6 +8,7 @@ use walkdir::WalkDir;
 
 use crate::config::ModelEngine;
 use crate::gguf::{GgufMetadata, infer_quant_from_filename, parse_gguf_file};
+use crate::onnx::{OnnxFamily, OnnxFileKind, OnnxSpeechModel, classify_onnx_file};
 
 /// Companion weights paired automatically with a modular diffusion model (FLUX, SD3.5, Z-Image, …).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,10 +80,21 @@ pub struct LocalModel {
     /// Companion VAE / text encoder weights for modular diffusion models.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sd_components: Option<SdModelComponents>,
+    /// ONNX speech model description (family, voices, companion files) for the built-in ONNX engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onnx: Option<OnnxSpeechModel>,
 }
+
+/// Format label of ONNX models in model lists.
+const ONNX_FORMAT_LABEL: &str = "ONNX";
 
 impl LocalModel {
     pub fn architecture(&self) -> &str {
+        if let Some(onnx) = &self.onnx {
+            return match onnx.family {
+                OnnxFamily::TinyVocaGerman => "tiny-voca",
+            };
+        }
         self.metadata
             .as_ref()
             .and_then(|m| m.architecture.as_deref())
@@ -97,7 +109,11 @@ impl LocalModel {
                     .as_ref()
                     .and_then(|m| m.quant_label.as_deref())
             })
-            .unwrap_or("GGUF")
+            .unwrap_or(if self.engine == ModelEngine::Onnx {
+                ONNX_FORMAT_LABEL
+            } else {
+                "GGUF"
+            })
     }
 
     pub fn context_length(&self) -> Option<u32> {
@@ -132,9 +148,9 @@ impl LocalModel {
             || self.id.to_ascii_lowercase().contains("rerank")
     }
 
-    /// Text-to-speech model (llama.cpp TTS: its projector generates audio).
+    /// Text-to-speech model (llama.cpp TTS: its projector generates audio; ONNX speech models).
     pub fn is_speech(&self) -> bool {
-        self.metadata.as_ref().is_some_and(|m| m.generates_audio)
+        self.onnx.is_some() || self.metadata.as_ref().is_some_and(|m| m.generates_audio)
     }
 
     pub fn supports_vision(&self) -> bool {
@@ -417,6 +433,7 @@ pub fn scan_model_directories(dirs: &[PathBuf]) -> Vec<LocalModel> {
     let mut gguf_files: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut whisper_files: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut sd_files: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut onnx_files: Vec<(PathBuf, PathBuf, OnnxSpeechModel)> = Vec::new();
     let mut mmproj_by_dir: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
     let mut draft_by_dir: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
     let mut sd_aux_by_dir: BTreeMap<PathBuf, Vec<(SdAuxKind, PathBuf)>> = BTreeMap::new();
@@ -504,6 +521,14 @@ pub fn scan_model_directories(dirs: &[PathBuf]) -> Vec<LocalModel> {
                         sd_files.push((root.clone(), path));
                     }
                 }
+                "onnx" => match classify_onnx_file(&path) {
+                    OnnxFileKind::Speech(model) => onnx_files.push((root.clone(), path, *model)),
+                    OnnxFileKind::Incomplete(missing) => tracing::warn!(
+                        "ONNX speech model {} is missing its {missing}; it is not listed",
+                        path.display()
+                    ),
+                    OnnxFileKind::Companion | OnnxFileKind::Unknown => {}
+                },
                 _ => {}
             }
         }
@@ -598,6 +623,7 @@ pub fn scan_model_directories(dirs: &[PathBuf]) -> Vec<LocalModel> {
             source_repo,
             engine,
             sd_components,
+            onnx: None,
         });
     }
 
@@ -636,6 +662,7 @@ pub fn scan_model_directories(dirs: &[PathBuf]) -> Vec<LocalModel> {
             source_repo,
             engine: ModelEngine::WhisperCpp,
             sd_components: None,
+            onnx: None,
         });
     }
 
@@ -683,6 +710,45 @@ pub fn scan_model_directories(dirs: &[PathBuf]) -> Vec<LocalModel> {
             source_repo,
             engine: ModelEngine::StableDiffusionCpp,
             sd_components,
+            onnx: None,
+        });
+    }
+
+    // ONNX speech models (paired with their letter-to-sound model and vocoder).
+    for (root, path, onnx) in onnx_files {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("speech")
+            .to_string();
+        let total_bytes = std::fs::metadata(&path).map_or(0, |m| m.len()) + onnx.companion_bytes;
+        let modified_at = std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .map(DateTime::<Utc>::from);
+        let source_repo = infer_repo_from_relpath(&root, &path);
+        let id = match &source_repo {
+            Some(repo) => format!("{repo}/{stem}"),
+            None => stem.clone(),
+        };
+        models.push(LocalModel {
+            id,
+            display_name: stem,
+            path: path.clone(),
+            shard_paths: vec![path],
+            total_bytes,
+            modified_at,
+            quant: Some(ONNX_FORMAT_LABEL.to_string()),
+            metadata: None,
+            mmproj_path: None,
+            mmproj_bytes: 0,
+            draft_path: None,
+            draft_bytes: 0,
+            variant_of: None,
+            source_repo,
+            engine: ModelEngine::Onnx,
+            sd_components: None,
+            onnx: Some(onnx),
         });
     }
 
@@ -773,6 +839,7 @@ pub fn import_local_gguf(
         source_repo: None,
         engine,
         sd_components: None,
+        onnx: None,
     })
 }
 

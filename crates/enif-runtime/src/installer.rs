@@ -45,6 +45,8 @@ pub enum RuntimeSource {
     Custom,
     Managed,
     SystemPath,
+    /// Part of Enif itself (the ONNX engine runs in a child process of Enif's own executable).
+    BuiltIn,
 }
 
 /// Optional capabilities probed once from `llama-server --help`.
@@ -183,7 +185,23 @@ fn engine_runtime_root(runtime_dir: &Path, engine: ModelEngine) -> PathBuf {
         ModelEngine::LlamaCpp => runtime_dir.to_path_buf(),
         ModelEngine::WhisperCpp => runtime_dir.join("whisper"),
         ModelEngine::StableDiffusionCpp => runtime_dir.join("sd"),
+        ModelEngine::Onnx => runtime_dir.join("onnx"),
     }
+}
+
+/// The built-in ONNX engine: Enif's own executable, which serves ONNX models when started as
+/// `<enif> onnx-serve`. `None` when the executable's path cannot be read.
+fn built_in_onnx_runtime() -> Option<RuntimeBinary> {
+    let path = std::env::current_exe().ok()?;
+    Some(RuntimeBinary {
+        engine: ModelEngine::Onnx,
+        path,
+        backend: BackendPreference::Cpu,
+        version: Some(enif_core::onnx::ONNX_RUNTIME_VERSION.to_string()),
+        source: RuntimeSource::BuiltIn,
+        channel: None,
+        capabilities: RuntimeCapabilities::default(),
+    })
 }
 
 /// Discovers the best available server binary for `engine`:
@@ -196,11 +214,15 @@ pub fn discover_runtime_for(
     config: &AppConfig,
     hw: &HardwareSnapshot,
 ) -> Option<RuntimeBinary> {
+    if engine.is_built_in() {
+        return built_in_onnx_runtime();
+    }
     let resolved = hw.resolve_backend(config.backend_preference);
     let custom_path = match engine {
         ModelEngine::LlamaCpp => config.custom_llama_server_path.as_ref(),
         ModelEngine::WhisperCpp => config.custom_whisper_server_path.as_ref(),
         ModelEngine::StableDiffusionCpp => config.custom_sd_server_path.as_ref(),
+        ModelEngine::Onnx => None,
     };
 
     if let Some(custom) = custom_path
@@ -628,7 +650,8 @@ where
     })
 }
 
-/// Installs the requested engine (`llama.cpp`, `whisper.cpp`, or `stable-diffusion.cpp`).
+/// Installs the requested engine (`llama.cpp`, `whisper.cpp`, or `stable-diffusion.cpp`). The built-in
+/// ONNX engine needs no install and is returned as it is.
 pub async fn install_engine_runtime<F>(
     engine: ModelEngine,
     backend: BackendPreference,
@@ -641,6 +664,11 @@ where
     F: FnMut(u64, u64, &str),
 {
     match engine {
+        ModelEngine::Onnx => built_in_onnx_runtime().ok_or_else(|| {
+            InstallError::Io(std::io::Error::other(
+                "the path of the running Enif executable cannot be read",
+            ))
+        }),
         ModelEngine::LlamaCpp => {
             install_llama_cpp(backend, runtime_dir, channel, build, on_progress).await
         }
@@ -802,7 +830,7 @@ where
             let pick = match engine {
                 ModelEngine::WhisperCpp => select_whisper_asset(&rel.assets, os, arch, backend),
                 ModelEngine::StableDiffusionCpp => select_sd_asset(&rel.assets, os, arch, backend),
-                ModelEngine::LlamaCpp => None,
+                ModelEngine::LlamaCpp | ModelEngine::Onnx => None,
             }
             .map(|(a, eff)| {
                 (
@@ -1056,7 +1084,7 @@ fn select_companion_cudart<'a>(
     let engine_prefix = match engine {
         ModelEngine::StableDiffusionCpp => "cudart-sd-",
         ModelEngine::WhisperCpp => "cudart-whisper-",
-        ModelEngine::LlamaCpp => "cudart-llama-",
+        ModelEngine::LlamaCpp | ModelEngine::Onnx => "cudart-llama-",
     };
     let main_lower = main_name.to_ascii_lowercase();
     let major = cuda_major_hint(&main_lower);

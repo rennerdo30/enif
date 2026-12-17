@@ -1276,6 +1276,7 @@ mod lookup_tests {
             source_repo: None,
             engine: enif_core::ModelEngine::LlamaCpp,
             sd_components: None,
+            onnx: None,
         }
     }
 

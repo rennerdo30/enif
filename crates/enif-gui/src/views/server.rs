@@ -318,7 +318,11 @@ fn draw_models_panel(app: &mut EnifApp, ui: &mut Ui) {
     panel_header(
         ui,
         "Models in memory",
-        Some(&format!("{} of {max_slots} slots", app.slots.len())),
+        // CPU-only (ONNX) models take no GPU model slot.
+        Some(&format!(
+            "{} of {max_slots} slots",
+            app.slots.iter().filter(|s| !s.engine.is_cpu_only()).count()
+        )),
         |ui| {
             if has_slots && button_sm(ui, Btn::Ghost, Some(IconKind::Eject), "Unload all").clicked()
             {
@@ -734,6 +738,11 @@ fn preset_pills(
             if let Some(steps) = preset.sd_steps {
                 v.push(format!("{steps} steps"));
             }
+            return v;
+        }
+        enif_core::ModelEngine::Onnx => {
+            v.push("TTS".into());
+            v.push("CPU".into());
             return v;
         }
         enif_core::ModelEngine::LlamaCpp => {}

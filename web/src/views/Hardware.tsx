@@ -387,6 +387,7 @@ function RuntimeCard({ backend, onBackendChange }: { backend: Backend; onBackend
 const COMPANION_ENGINES: { engine: Exclude<ModelEngine, 'llama_cpp'>; short: string }[] = [
   { engine: 'whisper_cpp', short: 'whisper.cpp' },
   { engine: 'stable_diffusion_cpp', short: 'stable-diffusion.cpp' },
+  { engine: 'onnx', short: 'ONNX Runtime' },
 ]
 
 function CompanionEnginesCard({ backend }: { backend: Backend }) {
@@ -406,7 +407,7 @@ function CompanionEnginesCard({ backend }: { backend: Backend }) {
     })
   return (
     <Card title={t('runtime.enginesTitle')} subtitle={t('runtime.enginesSubtitle')}>
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
         {COMPANION_ENGINES.map(({ engine, short }) => {
           const bin = snapshot.runtimes?.[engine]
           const installingThis = install.active && install.engine === engine
@@ -425,9 +426,11 @@ function CompanionEnginesCard({ backend }: { backend: Backend }) {
                     {bin.version && <Badge>{bin.version}</Badge>}
                     <Badge>{t(`runtime.source_${bin.source}`)}</Badge>
                   </div>
-                  <code className="truncate font-mono text-xs text-text-2" title={bin.path}>
-                    {bin.path}
-                  </code>
+                  {bin.source !== 'built_in' && (
+                    <code className="truncate font-mono text-xs text-text-2" title={bin.path}>
+                      {bin.path}
+                    </code>
+                  )}
                 </>
               ) : (
                 <p className="text-xs text-text-3">{t('runtime.engineMissing')}</p>
@@ -442,7 +445,7 @@ function CompanionEnginesCard({ backend }: { backend: Backend }) {
                 </div>
               )}
               {errorThis && <ErrorNote>{errorThis}</ErrorNote>}
-              {isAdmin && (
+              {isAdmin && bin?.source !== 'built_in' && (
                 <div className="mt-auto pt-1">
                   <Button
                     size="sm"

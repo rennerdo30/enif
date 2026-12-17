@@ -37,7 +37,7 @@ Enif scans the folders at startup and again when:
 
 ## How files become models
 
-Enif walks every model folder recursively, up to six folders deep, following symbolic links, and collects files ending in `.gguf` (any case).
+Enif walks every model folder recursively, up to six folders deep, following symbolic links, and collects files ending in `.gguf` (any case), Whisper GGML `.bin` files, Stable Diffusion `.safetensors` / `.ckpt` files and ONNX speech models (`.onnx` with a `.json` description next to it, see [CPU speech models](#cpu-speech-models-built-in-onnx-engine)).
 
 ### Auxiliary files are not models
 
@@ -345,6 +345,35 @@ The ggml-org GGUF conversions below were compared on one 16 GB GPU (Vulkan) with
 - **VoxCPM2** made the most errors, including a wrong amount. With voice design (a description in parentheses before the text) every request gets a different voice.
 
 All three models are Apache-2.0. ZONOS3 Mini's model card states Apache-2.0, but its repository has no licence file.
+
+### CPU speech models (built-in ONNX engine)
+
+Enif has an ONNX Runtime engine built in for small text-to-speech models that run on the CPU. Nothing has to be installed: the engine is part of the Enif executable, and Enif starts it as a separate process per model (`enif onnx-serve`), so the scheduler loads, health-checks, logs and stops it like any other engine.
+
+These models need **no VRAM and take no GPU model slot**: they load next to your GPU models even when every slot (`max_loaded_models`) is in use, and they are never unloaded to make room for one. Idle unloading and **Always ready** work as for other models.
+
+Supported family:
+
+| Model | Language | Voices | Notes |
+|---|---|---|---|
+| **apptor-tiny-tts** (`apptor/apptor-tiny-tts`) | German | `F2`, `M2` | 4.5M parameters, about 50 MB with its companions. Reads German numbers, dates, times, prices and formulas. |
+| **apptor-tiny-tts-at** (`apptor/apptor-tiny-tts-at`) | German with Austrian accent | `F2`, `M2` (Austrian), `F2-standard`, `M2-standard` (standard German) | Same voices with an accent control: send `"accent": 0` (standard German) up to `1.6` (strong Austrian accent). |
+
+Both are Apache-2.0 (the optional Vocos vocoder is MIT). They are German only: English words are read with German pronunciation, apart from a list of common loan words (Meeting, Download, GitHub, ...). For other languages keep a llama.cpp model such as ZONOS3 Mini.
+
+**Download.** Enter the repository id (for example `apptor/apptor-tiny-tts`) in **Models → Discover**, or run `enif pull apptor/apptor-tiny-tts`. Enif downloads the speech model together with its companions into one folder:
+
+| File | Role |
+|---|---|
+| `apptor-tiny-tts-de.onnx` + `.json` | the speech model and its description (voices, phoneme symbols, sample rate) |
+| `apptor-g2p-de.onnx` + `.json` | letter-to-sound model, **required** |
+| `apptor-vocos-de.int8.onnx` | vocoder, optional (without it the voice sounds buzzy) |
+
+A model whose letter-to-sound model is missing is not listed (the log says what is missing); the letter-to-sound model and the vocoder are never listed as models of their own.
+
+**Speed.** On a desktop CPU a sentence takes a few tens of milliseconds (about 40x faster than real time with 4 threads), so voice calls start speaking almost at once. The preset sets the CPU threads per request (default 4) and how many requests run at once (default 2; each one holds its own copy of the model in RAM).
+
+**Voices.** Send one of the model's voice names, or any OpenAI voice name: `coral`, `nova`, `sage`, `shimmer` and `marin` map to `F2`, `ash`, `ballad`, `echo`, `fable`, `onyx`, `verse` and `cedar` to `M2`, everything else to the model's default (`F2`).
 
 ### Voices and languages
 

@@ -312,6 +312,18 @@ fn draw_library(app: &mut EnifApp, ui: &mut Ui, h: f32) {
                         ModelEngine::WhisperCpp => {
                             vec!["whisper.cpp".to_string(), "speech-to-text".to_string()]
                         }
+                        ModelEngine::Onnx => {
+                            // The ONNX and TTS badges and the CPU fit column say the rest.
+                            let mut parts = Vec::new();
+                            if let Some(onnx) = &m.onnx {
+                                parts.push(onnx.family.label().to_string());
+                                parts.push(format!("{} voices", onnx.voices.len()));
+                                if onnx.accent {
+                                    parts.push("accent control".to_string());
+                                }
+                            }
+                            parts
+                        }
                         ModelEngine::StableDiffusionCpp => {
                             let mut parts = vec![
                                 "stable-diffusion.cpp".to_string(),
@@ -391,15 +403,19 @@ fn draw_library(app: &mut EnifApp, ui: &mut Ui, h: f32) {
                     } else {
                         fit_text(fit.fit)
                     };
-                    draw_fit_gauge(
-                        ui,
-                        pos2(gx, r.center().y),
-                        gw,
-                        display_vram,
-                        total_vram,
-                        fit.fit,
-                        fit_lbl,
-                    );
+                    if m.engine.is_cpu_only() {
+                        draw_cpu_fit(ui, pos2(gx, r.center().y), gw);
+                    } else {
+                        draw_fit_gauge(
+                            ui,
+                            pos2(gx, r.center().y),
+                            gw,
+                            display_vram,
+                            total_vram,
+                            fit.fit,
+                            fit_lbl,
+                        );
+                    }
 
                     // Actions.
                     let ar = Rect::from_min_max(
@@ -464,6 +480,34 @@ fn draw_library(app: &mut EnifApp, ui: &mut Ui, h: f32) {
             app.nav = NavTab::Presets;
         }
     });
+}
+
+/// Fit column of a CPU-only model (built-in ONNX engine): no VRAM, no GPU model slot.
+fn draw_cpu_fit(ui: &Ui, left_center: eframe::egui::Pos2, width: f32) {
+    let pal = p();
+    let painter = ui.painter();
+    let top = left_center.y - 12.0;
+    painter.text(
+        pos2(left_center.x, top),
+        Align2::LEFT_CENTER,
+        "No VRAM",
+        mono_font(type_scale::CAPTION),
+        pal.text,
+    );
+    painter.text(
+        pos2(left_center.x + width, top),
+        Align2::RIGHT_CENTER,
+        "Runs on CPU",
+        semibold_font(type_scale::CAPTION),
+        fit_color(VramFitLevel::FullGpu),
+    );
+    painter.text(
+        pos2(left_center.x, left_center.y + 9.0),
+        Align2::LEFT_CENTER,
+        "no GPU model slot",
+        regular_font(type_scale::CAPTION),
+        pal.text_3,
+    );
 }
 
 /// Proportional VRAM-fit gauge: required memory vs GPU capacity with a 100% marker.
