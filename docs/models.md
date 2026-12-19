@@ -375,6 +375,12 @@ A model whose letter-to-sound model is missing is not listed (the log says what 
 
 **Voices.** Send one of the model's voice names, or any OpenAI voice name: `coral`, `nova`, `sage`, `shimmer` and `marin` map to `F2`, `ash`, `ballad`, `echo`, `fable`, `onyx`, `verse` and `cedar` to `M2`, everything else to the model's default (`F2`).
 
+**Limitations.** The ONNX engine is not a general ONNX model loader:
+
+- It runs only the model families listed above. Other ONNX models (other text-to-speech families, speech-to-text, embeddings, language models) are not recognised and do not appear in the model list.
+- It runs on the CPU only. There is no GPU acceleration (CUDA, ROCm, DirectML, CoreML); for the supported models this is intentional, because they are faster on the CPU than the time a GPU round trip would cost.
+- It serves only `/v1/audio/speech`, and returns `wav` or raw `pcm`. Other formats such as `mp3` or `opus` and streamed audio are not available.
+
 ### Voices and languages
 
 OpenAI clients send OpenAI voice names and no language. For a local model Enif replaces an unknown voice with the model's voice for the detected language and sets the language for models that use it; see [`/v1/audio/speech`](api.md#post-v1audiospeech) for the rules. To keep one voice for every language, send one of the model's voice names. ZONOS3 Mini ships these (name, language or style, F/M):

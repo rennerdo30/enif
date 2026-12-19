@@ -23,6 +23,7 @@ enif/
 │   ├── enif-hw        # Cross-platform GPU/VRAM/RAM/CPU detection & live telemetry
 │   ├── enif-hf        # Hugging Face Hub search, GGUF file listing, resumable SHA256 downloader
 │   ├── enif-runtime   # InferenceBackend trait, llama.cpp installer, multi-slot supervisor, request scheduler
+│   ├── enif-onnx      # Built-in ONNX Runtime engine for CPU speech models (per-family front ends, child server)
 │   ├── enif-server    # Gateway (/v1), management API (/api), auth, shared Controller, embedded web UI
 │   ├── enif-cli       # `enif` CLI (serve, load, unload, ps, ls, pull, hw, runtime, user, apikey, service)
 │   └── enif-gui       # Cross-platform desktop UI (eframe/egui) + headless screenshot harness
@@ -70,6 +71,29 @@ Rather than statically linking a single GPU SDK (which breaks cross-vendor porta
   - `kv_cache_bytes = 2 * n_layers * n_ctx * n_kv_heads * head_dim * kv_dtype_bytes`
   - `overhead_bytes` (compute buffer + CUDA/Vulkan runtime reserve)
   - Classifies fit against detected GPU free/total VRAM: **Full GPU**, **Partial Offload** (with recommended GPU layers), or **Too Large**.
+
+### Built-in ONNX engine (`enif-onnx`): status
+An ONNX file contains only the network. Its tokenizer/text front end, input and output names, companion models (vocoder, encoder/decoder) and generation loop all differ per model family, and the file carries no standard description of them. The engine is therefore built as **one shared runtime plus one adapter per family**, not as a generic "load any `.onnx`" loader.
+
+**Implemented (shared runtime):**
+- ONNX Runtime 1.31 linked statically via the `ort` crate (prebuilt binaries for the release targets); nothing to install.
+- One child process per loaded model (`enif onnx-serve`, hidden subcommand of the Enif executable), so the scheduler loads, health-checks (`/health`), logs, idle-unloads, pins (**Always ready**) and stops it like `llama-server`, `whisper-server` and `sd-server`.
+- CPU-only scheduling: ONNX models count no VRAM and take no GPU model slot, and are never evicted to make room for GPU models. Presets set CPU threads per request and parallel requests (one session copy each).
+- Family detection from the JSON description next to the model, with companion pairing in the scanner and in Hugging Face downloads (`enif pull`, Discover); companions are never listed as models.
+- `/v1/audio/speech` (and `/tts`), OpenAI voice-name mapping, `speed`, sentence splitting at the model's token limit, `wav` and raw `pcm` output, `/props` with voices, sample rate and languages.
+- Desktop and web UI: listing with a CPU fit, preset fields, engine card, Playground voice picker.
+
+**Implemented (families):**
+- `TinyVocaGerman`: `apptor-tiny-tts` and the Austrian-accent `apptor-tiny-tts-at` (accent input). Rust port of the German front end (numbers, dates, times, money, formulas, abbreviations, loan-word list), letter-to-sound ONNX model, tokenizer and optional Vocos vocoder. Tokens match the Python reference on the golden test set.
+
+**Missing:**
+- **More text-to-speech families.** Each needs its own front end and adapter (typically a few hundred lines plus golden tests):
+  - English tiny-voca: same architecture, but its pronunciation component must be ported to Rust first.
+  - Kokoro, Piper/VITS, Kitten and similar: their reference front ends use eSpeak NG (GPL), which conflicts with the permissive-only license policy. They need a permissively licensed phonemizer (lexicon plus letter-to-sound model) before they can be supported.
+- **Other model categories.** The engine handles only single-pass text-to-speech. Speech-to-text (for example Parakeet or Whisper ONNX), embeddings/rerankers, voice activity detection and ONNX language models need new pieces: encoder/decoder chaining, autoregressive generation loops with cached state, tokenizers, audio feature extraction, and the matching gateway endpoints (`/v1/audio/transcriptions`, `/v1/embeddings`, ...) routed to the ONNX engine. Whisper, embeddings and language models are already served by llama.cpp/whisper.cpp, so these are only worth adding for models those engines cannot run.
+- **GPU acceleration.** No execution providers are enabled (CPU only). ONNX Runtime offers CUDA/TensorRT (NVIDIA), ROCm/MIGraphX (AMD, Linux), DirectML (Windows), CoreML (Apple Silicon) and OpenVINO (Intel). Enabling them would need per-platform runtime builds (CUDA builds are several hundred MB, so they would be an optional download like the llama.cpp CUDA runtime, not linked in), VRAM estimates for ONNX models, and GPU-slot accounting like whisper.cpp. Not worth it for the current tiny models (a warm sentence takes about 25 ms on the CPU); only for larger future families.
+- **Audio output.** No `mp3`/`opus`/`aac`/`flac` encoding and no streamed audio; clients must accept `wav` or `pcm`.
+- **Platform verification.** Built and tested end to end on Windows only so far; macOS and Linux release builds and the binary-size increase still need to be checked in CI and on real machines.
 
 ### Planned: MLX engine on Apple Silicon (not implemented)
 On macOS, GPU inference currently goes through llama.cpp's Metal backend (GGUF only). MLX-format models (`config.json` + MLX-quantized `.safetensors`) cannot be loaded yet. The intended design follows the existing engine pattern rather than a new API layer:
