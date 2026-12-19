@@ -71,6 +71,14 @@ Rather than statically linking a single GPU SDK (which breaks cross-vendor porta
   - `overhead_bytes` (compute buffer + CUDA/Vulkan runtime reserve)
   - Classifies fit against detected GPU free/total VRAM: **Full GPU**, **Partial Offload** (with recommended GPU layers), or **Too Large**.
 
+### Planned: MLX engine on Apple Silicon (not implemented)
+On macOS, GPU inference currently goes through llama.cpp's Metal backend (GGUF only). MLX-format models (`config.json` + MLX-quantized `.safetensors`) cannot be loaded yet. The intended design follows the existing engine pattern rather than a new API layer:
+
+- **Child process, proxied by the gateway:** `mlx_lm.server` already exposes an OpenAI-compatible API. Enif would launch one process per loaded model on a loopback port, health-check it, capture its logs and forward `/v1` requests to it, exactly as with `llama-server`, `whisper-server` and `sd-server`.
+- **New pieces:** a `ModelEngine` variant, MLX folder detection in the scanner and Hugging Face downloads, launch-argument mapping from `LoadPreset` (context, KV size, port), and a managed Python environment for the MLX package (the main packaging cost, since it is not a single binary).
+- **Coexistence with llama.cpp:** both engines share unified memory through Metal, so the scheduler would plan them against one shared memory budget. MLX memory would be estimated from weight size plus KV cache, and the MLX process must be started with cache/memory limits, because MLX keeps freed buffers cached and could otherwise grow into other models' budget. Concurrent requests to both engines share the same GPU and slow each other down.
+- **Before building:** benchmark the same model under llama.cpp (Metal) and MLX on Apple Silicon to confirm the decode-speed gain justifies the Python dependency and the less complete server.
+
 ---
 
 ## 4. OpenAI-Compatible API Gateway (`enif-server`)
