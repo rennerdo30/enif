@@ -16,7 +16,7 @@ use chrono::{Duration as ChronoDuration, Utc};
 use enif_core::{
     AppConfig, BackendPreference, LoadPreset, Role, VramEstimate, estimate_model_vram,
 };
-use enif_hf::HfGgufOption;
+use enif_hf::{HfGgufOption, HfSearchDirection, HfSearchSort};
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1031,6 +1031,8 @@ async fn rollback_runtime(
 #[derive(Deserialize)]
 struct SearchQuery {
     q: String,
+    sort: Option<HfSearchSort>,
+    direction: Option<HfSearchDirection>,
 }
 
 async fn hf_search(
@@ -1040,7 +1042,11 @@ async fn hf_search(
 ) -> ApiResult<Json<Value>> {
     p.require(Role::Operator)?;
     let results = c
-        .search_hf(&q.q)
+        .search_hf_detailed(
+            &q.q,
+            q.sort.unwrap_or_default(),
+            q.direction.unwrap_or_default(),
+        )
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e))?;
     Ok(Json(json!({ "results": results })))

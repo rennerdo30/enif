@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -8,7 +9,7 @@ use enif_core::{
     LoadPreset, VramEstimate, estimate_vram_fit, infer_quant_from_filename,
     is_auxiliary_gguf_filename,
 };
-use futures_util::StreamExt;
+use futures_util::{StreamExt, stream};
 use reqwest::header::{AUTHORIZATION, RANGE};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -40,6 +41,45 @@ pub enum HfError {
     Paused,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HfSearchSort {
+    #[default]
+    Downloads,
+    Likes,
+    LastModified,
+    CreatedAt,
+    Size,
+}
+
+impl HfSearchSort {
+    fn hub_sort(self) -> &'static str {
+        match self {
+            Self::Downloads | Self::Size => "downloads",
+            Self::Likes => "likes",
+            Self::LastModified => "lastModified",
+            Self::CreatedAt => "createdAt",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HfSearchDirection {
+    Asc,
+    #[default]
+    Desc,
+}
+
+impl HfSearchDirection {
+    fn hub_direction(self) -> &'static str {
+        match self {
+            Self::Asc => "1",
+            Self::Desc => "-1",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HfRepoSummary {
     pub id: String,
@@ -47,8 +87,21 @@ pub struct HfRepoSummary {
     pub downloads: u64,
     pub likes: u64,
     pub last_modified: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
     pub tags: Vec<String>,
     pub gated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HfRepoSearchResult {
+    #[serde(flatten)]
+    pub repo: HfRepoSummary,
+    #[serde(default)]
+    pub files: Vec<HfGgufOptionSummary>,
+    /// True when the repository tree could not be fetched; an empty list alone is ambiguous.
+    #[serde(default)]
+    pub files_error: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,6 +121,34 @@ pub struct HfGgufOption {
     pub is_mmproj: bool,
     #[serde(default)]
     pub is_auxiliary: bool,
+}
+
+/// Lightweight file metadata included in discovery results. The full parts are fetched only
+/// when a repository is opened or a download is started.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HfGgufOptionSummary {
+    pub repo_id: String,
+    pub display_name: String,
+    pub quant: Option<String>,
+    pub total_bytes: u64,
+    pub part_count: usize,
+    pub is_mmproj: bool,
+    #[serde(default)]
+    pub is_auxiliary: bool,
+}
+
+impl From<HfGgufOption> for HfGgufOptionSummary {
+    fn from(option: HfGgufOption) -> Self {
+        Self {
+            repo_id: option.repo_id,
+            display_name: option.display_name,
+            quant: option.quant,
+            total_bytes: option.total_bytes,
+            part_count: option.parts.len(),
+            is_mmproj: option.is_mmproj,
+            is_auxiliary: option.is_auxiliary,
+        }
+    }
 }
 
 impl HfGgufOption {
@@ -152,6 +233,42 @@ impl HfClient {
         query: &str,
         limit: usize,
     ) -> Result<Vec<HfRepoSummary>, HfError> {
+        Ok(self
+            .search_gguf_models_inner(
+                query,
+                limit,
+                HfSearchSort::Downloads,
+                HfSearchDirection::Desc,
+                false,
+            )
+            .await?
+            .into_iter()
+            .map(|result| result.repo)
+            .collect())
+    }
+
+    /// Searches Hub repositories and includes lightweight file summaries for sorting and fit
+    /// estimates. A repository whose tree cannot be fetched remains in the results with an empty
+    /// file list instead of failing the whole search.
+    pub async fn search_gguf_models_detailed(
+        &self,
+        query: &str,
+        limit: usize,
+        sort: HfSearchSort,
+        direction: HfSearchDirection,
+    ) -> Result<Vec<HfRepoSearchResult>, HfError> {
+        self.search_gguf_models_inner(query, limit, sort, direction, true)
+            .await
+    }
+
+    async fn search_gguf_models_inner(
+        &self,
+        query: &str,
+        limit: usize,
+        sort: HfSearchSort,
+        direction: HfSearchDirection,
+        include_files: bool,
+    ) -> Result<Vec<HfRepoSearchResult>, HfError> {
         let trimmed = query.trim();
         let mut results = Vec::new();
 
@@ -159,16 +276,34 @@ impl HfClient {
             && !trimmed.contains(' ')
             && let Ok(Some(direct)) = self.fetch_repo_info(trimmed).await
         {
-            results.push(direct);
+            results.push(HfRepoSearchResult {
+                repo: direct,
+                files: Vec::new(),
+                files_error: false,
+            });
         }
 
         let url = format!("{HF_API_BASE}/api/models");
         let limit_str = limit.clamp(1, 50).to_string();
+        // Size is ranked after reading the trees. Use the popular Hub page as the candidate pool;
+        // the requested direction applies to the final size ordering instead.
+        let hub_direction = if sort == HfSearchSort::Size {
+            HfSearchDirection::Desc
+        } else {
+            direction
+        };
         let mut params = vec![
             ("filter", "gguf".to_string()),
-            ("sort", "downloads".to_string()),
-            ("direction", "-1".to_string()),
+            ("sort", sort.hub_sort().to_string()),
+            ("direction", hub_direction.hub_direction().to_string()),
             ("limit", limit_str),
+            // Ask for metadata explicitly instead of full=true, which also returns every sibling.
+            ("expand[]", "author".to_string()),
+            ("expand[]", "gated".to_string()),
+            ("expand[]", "likes".to_string()),
+            ("expand[]", "lastModified".to_string()),
+            ("expand[]", "createdAt".to_string()),
+            ("expand[]", "tags".to_string()),
         ];
         if !trimmed.is_empty() {
             params.push(("search", trimmed.to_string()));
@@ -186,12 +321,47 @@ impl HfClient {
 
         let raw: Vec<RawHfModel> = resp.json().await?;
         for item in raw {
-            if results.iter().any(|r| r.id == item.id) {
+            if results.iter().any(|r| r.repo.id == item.id) {
                 continue;
             }
-            results.push(item.into_summary());
+            results.push(HfRepoSearchResult {
+                repo: item.into_summary(),
+                files: Vec::new(),
+                files_error: false,
+            });
         }
 
+        if include_files {
+            let client = self.clone();
+            results = stream::iter(results.into_iter().map(move |mut result| {
+                let client = client.clone();
+                async move {
+                    let (files, files_error) = match tokio::time::timeout(
+                        Duration::from_secs(20),
+                        client.list_gguf_files(&result.repo.id),
+                    )
+                    .await
+                    {
+                        Ok(Ok(options)) => (
+                            options.into_iter().map(HfGgufOptionSummary::from).collect(),
+                            false,
+                        ),
+                        _ => (Vec::new(), true),
+                    };
+                    result.files = files;
+                    result.files_error = files_error;
+                    result
+                }
+            }))
+            .buffered(6)
+            .collect()
+            .await;
+        }
+
+        sort_search_results(&mut results, sort, direction);
+        if include_files {
+            results.truncate(limit.clamp(1, 50));
+        }
         Ok(results)
     }
 
@@ -257,8 +427,15 @@ impl HfClient {
         for (display_name, mut parts) in grouped {
             parts.sort_by(|a, b| a.rfilename.cmp(&b.rfilename));
             let total_bytes: u64 = parts.iter().map(|p| p.size).sum();
-            let is_mmproj = display_name.to_ascii_lowercase().contains("mmproj");
-            let is_auxiliary = is_mmproj || is_auxiliary_gguf_filename(&display_name);
+            let is_mmproj = display_name.to_ascii_lowercase().contains("mmproj")
+                || parts
+                    .iter()
+                    .any(|part| part.rfilename.to_ascii_lowercase().contains("mmproj"));
+            let is_auxiliary = is_mmproj
+                || is_auxiliary_hf_path(&display_name)
+                || parts
+                    .iter()
+                    .any(|part| is_auxiliary_hf_path(&part.rfilename));
             let quant = infer_quant_from_filename(&display_name);
             options.push(HfGgufOption {
                 repo_id: repo_id.to_string(),
@@ -343,6 +520,26 @@ fn onnx_speech_options(repo_id: &str, files: &[HfFilePart]) -> Vec<HfGgufOption>
     options
 }
 
+/// Hub repositories often keep drafts and adapters in subdirectories. Classify using the full
+/// path before grouping strips it, so those files never become the repository's primary size/fit.
+fn is_auxiliary_hf_path(rfilename: &str) -> bool {
+    let lower = rfilename.to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+    lower.split('/').any(|part| part == "mtp")
+        || file_name.contains("mmproj")
+        || file_name.contains("imatrix")
+        || file_name.contains("lora")
+        || file_name.contains("adapter")
+        || file_name.contains("repair")
+        || file_name.contains("denseonly")
+        || file_name.contains("dense-only")
+        || file_name.starts_with("patch-")
+        || file_name.contains("-patch-")
+        || file_name.starts_with("dflash-")
+        || file_name.starts_with("dflash_")
+        || is_auxiliary_gguf_filename(file_name)
+}
+
 fn group_key_for_hf_path(rfilename: &str) -> String {
     let fname = rfilename.rsplit('/').next().unwrap_or(rfilename);
     let stem = fname
@@ -364,6 +561,59 @@ fn group_key_for_hf_path(rfilename: &str) -> String {
     fname.to_string()
 }
 
+fn repo_size(result: &HfRepoSearchResult) -> Option<u64> {
+    result
+        .files
+        .iter()
+        .filter(|file| !file.is_auxiliary)
+        .map(|file| file.total_bytes)
+        .min()
+}
+
+fn compare_values<T: Ord>(a: T, b: T, direction: HfSearchDirection) -> Ordering {
+    match direction {
+        HfSearchDirection::Asc => a.cmp(&b),
+        HfSearchDirection::Desc => b.cmp(&a),
+    }
+}
+
+fn compare_optional<T: Ord>(a: Option<T>, b: Option<T>, direction: HfSearchDirection) -> Ordering {
+    match (a, b) {
+        (Some(a), Some(b)) => compare_values(a, b, direction),
+        // Missing metadata is always placed after known values.
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+fn sort_search_results(
+    results: &mut [HfRepoSearchResult],
+    sort: HfSearchSort,
+    direction: HfSearchDirection,
+) {
+    results.sort_by(|a, b| {
+        let ordering = match sort {
+            HfSearchSort::Downloads => {
+                compare_values(a.repo.downloads, b.repo.downloads, direction)
+            }
+            HfSearchSort::Likes => compare_values(a.repo.likes, b.repo.likes, direction),
+            HfSearchSort::LastModified => compare_optional(
+                a.repo.last_modified.as_deref(),
+                b.repo.last_modified.as_deref(),
+                direction,
+            ),
+            HfSearchSort::CreatedAt => compare_optional(
+                a.repo.created_at.as_deref(),
+                b.repo.created_at.as_deref(),
+                direction,
+            ),
+            HfSearchSort::Size => compare_optional(repo_size(a), repo_size(b), direction),
+        };
+        ordering.then_with(|| a.repo.id.cmp(&b.repo.id))
+    });
+}
+
 #[derive(Debug, Deserialize)]
 struct RawHfModel {
     id: String,
@@ -375,6 +625,8 @@ struct RawHfModel {
     likes: u64,
     #[serde(rename = "lastModified", default)]
     last_modified: Option<String>,
+    #[serde(rename = "createdAt", default)]
+    created_at: Option<String>,
     #[serde(default)]
     tags: Vec<String>,
     #[serde(default)]
@@ -397,6 +649,7 @@ impl RawHfModel {
             downloads: self.downloads,
             likes: self.likes,
             last_modified: self.last_modified,
+            created_at: self.created_at,
             tags: self.tags,
             gated,
         }
@@ -958,6 +1211,42 @@ mod tests {
         }
     }
 
+    fn search_result(
+        id: &str,
+        downloads: u64,
+        likes: u64,
+        modified: Option<&str>,
+        created: Option<&str>,
+        sizes: &[u64],
+    ) -> HfRepoSearchResult {
+        HfRepoSearchResult {
+            repo: HfRepoSummary {
+                id: id.into(),
+                author: "test".into(),
+                downloads,
+                likes,
+                last_modified: modified.map(str::to_string),
+                created_at: created.map(str::to_string),
+                tags: Vec::new(),
+                gated: false,
+            },
+            files: sizes
+                .iter()
+                .enumerate()
+                .map(|(index, size)| HfGgufOptionSummary {
+                    repo_id: id.into(),
+                    display_name: format!("model-{index}.gguf"),
+                    quant: Some("Q4_K_M".into()),
+                    total_bytes: *size,
+                    part_count: 1,
+                    is_mmproj: false,
+                    is_auxiliary: false,
+                })
+                .collect(),
+            files_error: false,
+        }
+    }
+
     #[test]
     fn onnx_speech_models_download_with_their_companions() {
         let files = [
@@ -1004,5 +1293,100 @@ mod tests {
             group_key_for_hf_path("Qwen2.5-7B-Instruct-Q6_K.gguf"),
             "Qwen2.5-7B-Instruct-Q6_K.gguf"
         );
+    }
+
+    #[test]
+    fn hub_auxiliary_paths_are_not_primary_models() {
+        assert!(is_auxiliary_hf_path("MTP/dflash-model-Q4_K_M.gguf"));
+        assert!(is_auxiliary_hf_path("recompute/model-LoRA.gguf"));
+        assert!(is_auxiliary_hf_path("model-Repair-LoRA.gguf"));
+        assert!(is_auxiliary_hf_path("model-DenseOnly.gguf"));
+        assert!(is_auxiliary_hf_path("patch-all/model-patch-all-5.gguf"));
+        assert!(is_auxiliary_hf_path("mmproj-F16.gguf"));
+        assert!(!is_auxiliary_hf_path("Q4_K_M/model-Q4_K_M.gguf"));
+    }
+
+    #[test]
+    fn detailed_results_sort_by_size_and_activity() {
+        let mut results = vec![
+            search_result("unknown", 1, 1, None, None, &[]),
+            search_result("large", 10, 20, None, None, &[8_000]),
+            search_result("small", 30, 10, None, None, &[4_000, 2_000]),
+        ];
+        let json = serde_json::to_value(&results[0]).unwrap();
+        assert_eq!(json["id"], "unknown");
+        assert!(json["files"].is_array());
+        assert!(json.get("repo").is_none());
+        assert_eq!(json["files_error"], false);
+
+        sort_search_results(&mut results, HfSearchSort::Size, HfSearchDirection::Asc);
+        assert_eq!(
+            results
+                .iter()
+                .map(|r| r.repo.id.as_str())
+                .collect::<Vec<_>>(),
+            ["small", "large", "unknown"]
+        );
+        sort_search_results(&mut results, HfSearchSort::Size, HfSearchDirection::Desc);
+        assert_eq!(
+            results
+                .iter()
+                .map(|r| r.repo.id.as_str())
+                .collect::<Vec<_>>(),
+            ["large", "small", "unknown"]
+        );
+        sort_search_results(&mut results, HfSearchSort::Likes, HfSearchDirection::Desc);
+        assert_eq!(results[0].repo.id, "large");
+        sort_search_results(
+            &mut results,
+            HfSearchSort::Downloads,
+            HfSearchDirection::Asc,
+        );
+        assert_eq!(results[0].repo.id, "unknown");
+    }
+
+    #[test]
+    fn detailed_results_sort_by_dates_and_parse_hub_timestamps() {
+        let mut results = vec![
+            search_result(
+                "old",
+                0,
+                0,
+                Some("2025-01-01T00:00:00Z"),
+                Some("2024-01-01T00:00:00Z"),
+                &[1],
+            ),
+            search_result(
+                "new",
+                0,
+                0,
+                Some("2026-01-01T00:00:00Z"),
+                Some("2026-01-01T00:00:00Z"),
+                &[1],
+            ),
+        ];
+        sort_search_results(
+            &mut results,
+            HfSearchSort::LastModified,
+            HfSearchDirection::Desc,
+        );
+        assert_eq!(results[0].repo.id, "new");
+        sort_search_results(
+            &mut results,
+            HfSearchSort::CreatedAt,
+            HfSearchDirection::Asc,
+        );
+        assert_eq!(results[0].repo.id, "old");
+
+        let raw: RawHfModel = serde_json::from_str(
+            r#"{"id":"org/model","lastModified":"2026-02-03T04:05:06Z","createdAt":"2026-01-02T03:04:05Z"}"#,
+        )
+        .unwrap();
+        let summary = raw.into_summary();
+        assert_eq!(
+            summary.last_modified.as_deref(),
+            Some("2026-02-03T04:05:06Z")
+        );
+        assert_eq!(summary.created_at.as_deref(), Some("2026-01-02T03:04:05Z"));
     }
 }

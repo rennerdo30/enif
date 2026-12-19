@@ -14,7 +14,8 @@ use enif_core::{
     ServerConfig, import_local_gguf, scan_model_directories, with_variants,
 };
 use enif_hf::{
-    DownloadManager, DownloadStatus, DownloadTaskInfo, HfClient, HfGgufOption, HfRepoSummary,
+    DownloadManager, DownloadStatus, DownloadTaskInfo, HfClient, HfGgufOption, HfRepoSearchResult,
+    HfRepoSummary, HfSearchDirection, HfSearchSort,
 };
 use enif_hw::{HardwareMonitor, HardwareSnapshot};
 use enif_runtime::{
@@ -691,6 +692,18 @@ impl Controller {
     pub async fn search_hf(&self, query: &str) -> Result<Vec<HfRepoSummary>, String> {
         HfClient::new(self.config().await.hf_token)
             .search_gguf_models(query, HF_SEARCH_LIMIT)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn search_hf_detailed(
+        &self,
+        query: &str,
+        sort: HfSearchSort,
+        direction: HfSearchDirection,
+    ) -> Result<Vec<HfRepoSearchResult>, String> {
+        HfClient::new(self.config().await.hf_token)
+            .search_gguf_models_detailed(query, HF_SEARCH_LIMIT, sort, direction)
             .await
             .map_err(|e| e.to_string())
     }

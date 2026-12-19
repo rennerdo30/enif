@@ -343,14 +343,27 @@ export interface Download {
   started_at: string
 }
 
+export interface HfRepoFile {
+  repo_id: string
+  display_name: string
+  quant: string | null
+  total_bytes: number
+  part_count: number
+  is_mmproj: boolean
+  is_auxiliary: boolean
+}
+
 export interface HfRepo {
   id: string
   author: string
   downloads: number
   likes: number
   last_modified: string | null
+  created_at: string | null
   tags: string[]
   gated: boolean
+  files: HfRepoFile[]
+  files_error: boolean
 }
 
 export interface HfOption {

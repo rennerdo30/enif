@@ -1,6 +1,8 @@
 import { useMemo, useState, type FormEvent } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import {
+  ArrowUpDown,
+  Clock,
   Download as DownloadIcon,
   Eject,
   FolderInput,
@@ -11,6 +13,7 @@ import {
   RefreshCw,
   Search,
   SlidersHorizontal,
+  Sparkles,
   Copy,
   Trash2,
   X,
@@ -25,15 +28,16 @@ import {
   Field,
   Meter,
   Modal,
+  Select,
   Segmented,
   TextInput,
   Toggle,
   cx,
 } from '../components/ui'
-import { formatBytes, formatCompact, formatNumber, formatParams, t } from '../i18n'
+import { formatBytes, formatCompact, formatDate, formatNumber, formatParams, t } from '../i18n'
 import { navigate } from '../router'
 import { errorMessage, run, toast, useAppData, useCan } from '../state'
-import type { Download, FitLevel, HfOption, HfRepo, LocalModel, VramEstimate } from '../types'
+import type { Download, FitLevel, HfOption, HfRepo, HfRepoFile, LocalModel, VramEstimate } from '../types'
 
 type Tab = 'library' | 'discover' | 'downloads'
 
@@ -285,7 +289,7 @@ const QUICK_FIT_OVERHEAD = 1.15
 /** Names of mixture-of-experts models (active-parameter suffix like A3B, or known families). */
 const MOE_NAME = /-a\d+(\.\d+)?b\b|moe|mixtral|gpt-oss|qwen3-?next|deepseek-(v3|r1)/i
 /** Speculative-decoding draft files (`mtp-*.gguf` and similar), mirroring the server's rule. */
-const MTP_FILE = /(^|[/_-])mtp([_-]|\.gguf$)/i
+const MTP_FILE = /(^|[/_-])(mtp|dflash)([_-]|\.gguf$)/i
 
 function quickFit(name: string, bytes: number, vram: number, ram: number): FitLevel {
   const need = bytes * QUICK_FIT_OVERHEAD
@@ -295,15 +299,79 @@ function quickFit(name: string, bytes: number, vram: number, ram: number): FitLe
   return MOE_NAME.test(name) ? 'nvme_streaming' : 'too_large'
 }
 
+type HfSort = 'downloads' | 'likes' | 'last_modified' | 'created_at' | 'size'
+type HfDirection = 'desc' | 'asc'
+
+type RepoFit = { file: HfRepoFile; fit: FitLevel; cpu: boolean }
+
+const FIT_RANK: Record<FitLevel, number> = {
+  full_gpu: 0,
+  partial_offload: 1,
+  nvme_streaming: 2,
+  too_large: 3,
+  unknown: 4,
+}
+
+const FIT_SCORE: Record<FitLevel, number> = {
+  full_gpu: 100,
+  partial_offload: 70,
+  nvme_streaming: 40,
+  too_large: 0,
+  unknown: 10,
+}
+
+function primaryRepoFiles(repo: HfRepo): HfRepoFile[] {
+  return repo.files.filter((file) => !file.is_auxiliary)
+}
+
+/** The smallest main model artifact is the useful repository-level size for comparison. */
+function repoSize(repo: HfRepo): number | null {
+  const sizes = primaryRepoFiles(repo).map((file) => file.total_bytes)
+  return sizes.length ? Math.min(...sizes) : null
+}
+
+/** Best loadable quantization in a repository, using the same estimate as the file panel. */
+function bestRepoFit(repo: HfRepo, vram: number, ram: number): RepoFit | null {
+  let best: RepoFit | null = null
+  for (const file of primaryRepoFiles(repo)) {
+    const cpu = file.quant === ONNX_QUANT
+    const fit: FitLevel = cpu ? 'full_gpu' : quickFit(`${repo.id}/${file.display_name}`, file.total_bytes, vram, ram)
+    const candidate = { file, fit, cpu }
+    if (
+      !best ||
+      FIT_RANK[fit] < FIT_RANK[best.fit] ||
+      (fit === best.fit && file.total_bytes < best.file.total_bytes)
+    ) {
+      best = candidate
+    }
+  }
+  return best
+}
+
+function recommendationScore(repo: HfRepo, best: RepoFit | null, hasToken: boolean, now: number): number {
+  const date = repo.last_modified ?? repo.created_at
+  const timestamp = date ? Date.parse(date) : Number.NaN
+  const ageDays = Number.isFinite(timestamp) ? Math.max(0, (now - timestamp) / 86_400_000) : 3650
+  const recency = ageDays <= 30 ? 25 : ageDays <= 90 ? 15 : ageDays <= 365 ? 7 : 0
+  const popularity = Math.log10(repo.downloads + 1) * 4 + Math.log10(repo.likes + 1) * 3
+  const accessPenalty = repo.gated && !hasToken ? 12 : 0
+  return (best ? FIT_SCORE[best.fit] : 0) + recency + popularity - accessPenalty
+}
+
 function Discover({ onStarted }: { onStarted: () => void }) {
-  const { snapshot } = useAppData()
+  const { snapshot, config } = useAppData()
   const [query, setQuery] = useState('')
   const [submitted, setSubmitted] = useState('')
   const [repo, setRepo] = useState<string | null>(null)
+  const [sort, setSort] = useState<HfSort>('downloads')
+  const [direction, setDirection] = useState<HfDirection>('desc')
   const search = useQuery({
-    queryKey: ['hf-search', submitted],
-    enabled: submitted.length > 0,
-    queryFn: () => api.get<{ results: HfRepo[] }>(`/api/hf/search?q=${encodeURIComponent(submitted)}`),
+    queryKey: ['hf-search', submitted, sort, direction],
+    queryFn: () =>
+      api.get<{ results: HfRepo[] }>(
+        `/api/hf/search?q=${encodeURIComponent(submitted)}&sort=${sort}&direction=${direction}`,
+      ),
+    staleTime: 60_000,
   })
   const files = useQuery({
     queryKey: ['hf-files', repo],
@@ -312,98 +380,218 @@ function Discover({ onStarted }: { onStarted: () => void }) {
   })
   const hw = snapshot.hardware
   const vram = hw.gpus.filter((g) => !g.is_integrated).reduce((a, g) => a + g.vram_total_bytes, 0)
+  const ram = hw.ram_total_bytes
+  const hasToken = config.secrets.hf_token
+  const recommendations = useMemo(() => {
+    const now = Date.now()
+    return (search.data?.results ?? [])
+      .map((r) => {
+        const best = bestRepoFit(r, vram, ram)
+        return { repo: r, best, score: recommendationScore(r, best, hasToken, now) }
+      })
+      .sort((a, b) => b.score - a.score || a.repo.id.localeCompare(b.repo.id))
+      .slice(0, 3)
+  }, [search.data, vram, ram, hasToken])
 
   const download = (option: HfOption) =>
     run(() => api.post('/api/downloads', { option }), t('models.downloadStarted', { name: option.display_name })).then((ok) => ok && onStarted())
 
   return (
-    <div className="grid grid-cols-1 gap-[0.875rem] xl:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)]">
-      <Card title={t('discover.title')} subtitle={t('discover.subtitle')} bodyClassName="p-0">
-        <form
-          className="flex gap-2 border-b border-line-soft px-[1.125rem] py-3"
-          onSubmit={(e) => {
-            e.preventDefault()
-            setSubmitted(query.trim())
-            setRepo(null)
-          }}
+    <div className="flex flex-col gap-[0.875rem]">
+      {recommendations.length > 0 && (
+        <Card
+          title={t('discover.recommendations')}
+          subtitle={t('discover.recommendationsSub')}
+          bodyClassName="p-0"
         >
-          <TextInput aria-label={t('discover.search')} placeholder={t('discover.placeholder')} value={query} onChange={(e) => setQuery(e.target.value)} />
-          <Button type="submit" variant="primary" icon={<Search className="size-3.5" />} disabled={!query.trim()} busy={search.isFetching}>
-            {t('discover.search')}
-          </Button>
-        </form>
-        {search.isError && (
-          <div className="p-[1.125rem]">
-            <ErrorNote>{errorMessage(search.error)}</ErrorNote>
-          </div>
-        )}
-        {!submitted && <EmptyState icon={<Search className="size-6" />} title={t('discover.prompt')} />}
-        {search.data && search.data.results.length === 0 && <EmptyState title={t('discover.noResults')} />}
-        <ul className="max-h-[35rem] overflow-y-auto">
-          {search.data?.results.map((r) => (
-            <li key={r.id}>
+          <div className="grid gap-3 p-[1.125rem] md:grid-cols-3">
+            {recommendations.map(({ repo: r, best }) => (
               <button
+                key={r.id}
                 onClick={() => setRepo(r.id)}
-                className={cx(
-                  'flex w-full items-center gap-3 border-b border-line-soft px-[1.125rem] py-2.5 text-left hover:bg-hover',
-                  repo === r.id && 'bg-raised',
-                )}
+                className="flex min-w-0 flex-col gap-3 rounded-lg border border-line-soft p-3 text-left hover:bg-hover"
               >
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2">
-                    <span className="truncate font-medium">{r.id}</span>
-                    {r.gated && (
-                      <Badge tone="amber">
-                        <Lock className="size-3" aria-hidden /> {t('discover.gated')}
-                      </Badge>
-                    )}
-                  </div>
-                </div>
-                <span className="tabular flex items-center gap-1 text-xs text-text-3">
-                  <DownloadIcon className="size-3" aria-hidden /> {formatCompact(r.downloads)}
-                </span>
-                <span className="tabular flex w-14 items-center justify-end gap-1 text-xs text-text-3">
-                  <Heart className="size-3" aria-hidden /> {formatCompact(r.likes)}
-                </span>
-              </button>
-            </li>
-          ))}
-        </ul>
-      </Card>
-      <Card title={repo ?? t('discover.files')} subtitle={repo ? t('discover.filesSub') : undefined} bodyClassName="p-0">
-        {!repo && <EmptyState title={t('discover.pickRepo')} />}
-        {files.isFetching && <EmptyState title={t('common.loading')} />}
-        {files.isError && (
-          <div className="p-[1.125rem]">
-            <ErrorNote>{errorMessage(files.error)}</ErrorNote>
-          </div>
-        )}
-        {files.data && !files.isFetching && (
-          <ul>
-            {files.data.files
-              // Vision projectors and MTP drafts are useful downloads; imatrix and vocab files are not.
-              .filter((f) => !f.is_auxiliary || f.is_mmproj || MTP_FILE.test(f.display_name))
-              .map((f) => (
-                <li key={f.display_name} className="flex items-center gap-3 border-b border-line-soft px-[1.125rem] py-2.5 last:border-0">
+                <div className="flex items-start gap-2">
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
-                      <span className="truncate font-medium">{f.display_name}</span>
-                      {f.is_mmproj && <Badge tone="accent">{t('discover.projector')}</Badge>}
-                      {!f.is_mmproj && f.is_auxiliary && <Badge tone="accent">{t('discover.draft')}</Badge>}
-                      {f.parts.length > 1 && <Badge>{t('discover.parts', { count: f.parts.length })}</Badge>}
+                      <Sparkles className="size-3.5 shrink-0 text-accent" aria-hidden />
+                      <span className="truncate font-medium" title={r.id}>{r.id}</span>
                     </div>
-                    <div className="font-mono text-xs text-text-3">{f.quant ?? '–'}</div>
+                    <div className="mt-1 truncate font-mono text-xs text-text-3" title={best?.file.display_name}>
+                      {best ? best.file.display_name : r.files_error ? t('discover.filesUnavailable') : t('discover.noFiles')}
+                    </div>
                   </div>
-                  <span className="tabular text-xs text-text-2">{formatBytes(f.total_bytes, 1)}</span>
-                  {f.quant === ONNX_QUANT ? <CpuFitBadge /> : !f.is_auxiliary && <FitBadge fit={quickFit(`${repo ?? ''}/${f.display_name}`, f.total_bytes, vram, hw.ram_total_bytes)} />}
-                  <Button size="sm" icon={<DownloadIcon className="size-3.5" />} onClick={() => download(f)}>
-                    {t('discover.download')}
-                  </Button>
+                  {best ? best.cpu ? <CpuFitBadge /> : <FitBadge fit={best.fit} /> : <FitBadge fit="unknown" />}
+                </div>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-text-3">
+                  {best && <span className="tabular">{formatBytes(best.file.total_bytes, 1)}</span>}
+                  <span className="tabular flex items-center gap-1">
+                    <DownloadIcon className="size-3" aria-hidden /> {formatCompact(r.downloads)}
+                  </span>
+                  <span className="tabular flex items-center gap-1">
+                    <Heart className="size-3" aria-hidden /> {formatCompact(r.likes)}
+                  </span>
+                  <span className="flex items-center gap-1">
+                    <Clock className="size-3" aria-hidden />
+                    {r.last_modified ? formatDate(r.last_modified) : t('discover.dateUnknown')}
+                  </span>
+                </div>
+                {r.gated && (
+                  <div className="self-start">
+                    <Badge tone="amber">
+                      <Lock className="size-3" aria-hidden /> {t('discover.gated')}
+                    </Badge>
+                  </div>
+                )}
+              </button>
+            ))}
+          </div>
+        </Card>
+      )}
+      <div className="grid grid-cols-1 gap-[0.875rem] xl:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)]">
+        <Card title={t('discover.title')} subtitle={t('discover.subtitle')} bodyClassName="p-0">
+          <form
+            className="flex flex-wrap gap-2 border-b border-line-soft px-[1.125rem] py-3"
+            onSubmit={(e) => {
+              e.preventDefault()
+              setSubmitted(query.trim())
+              setRepo(null)
+            }}
+          >
+            <TextInput
+              aria-label={t('discover.search')}
+              placeholder={t('discover.placeholder')}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              className="min-w-[12rem] flex-1"
+            />
+            <Button type="submit" variant="primary" icon={<Search className="size-3.5" />} disabled={!query.trim()} busy={search.isFetching}>
+              {t('discover.search')}
+            </Button>
+          </form>
+          <div className="flex flex-wrap items-center gap-2 border-b border-line-soft px-[1.125rem] py-2">
+            <Select
+              ariaLabel={t('discover.sort')}
+              value={sort}
+              onChange={(value) => {
+                setSort(value)
+                setDirection(value === 'size' ? 'asc' : 'desc')
+                setRepo(null)
+              }}
+              className="w-44"
+              options={[
+                { value: 'downloads', label: t('discover.sortDownloads') },
+                { value: 'likes', label: t('discover.sortLikes') },
+                { value: 'last_modified', label: t('discover.sortModified') },
+                { value: 'created_at', label: t('discover.sortCreated') },
+                { value: 'size', label: t('discover.sortSize') },
+              ]}
+            />
+            <Button
+              size="sm"
+              variant="ghost"
+              icon={<ArrowUpDown className="size-3.5" />}
+              title={t('discover.direction')}
+              onClick={() => setDirection((value) => (value === 'desc' ? 'asc' : 'desc'))}
+            >
+              {direction === 'desc' ? t('discover.descending') : t('discover.ascending')}
+            </Button>
+            <span className="ml-auto text-xs text-text-3">
+              {t('discover.resultCount', { count: search.data?.results.length ?? 0 })}
+            </span>
+          </div>
+          {search.isError && (
+            <div className="p-[1.125rem]">
+              <ErrorNote>{errorMessage(search.error)}</ErrorNote>
+            </div>
+          )}
+          {search.isFetching && !search.data && <EmptyState title={t('common.loading')} />}
+          {search.data && search.data.results.length === 0 && <EmptyState title={t('discover.noResults')} />}
+          <ul className="max-h-[35rem] overflow-y-auto">
+            {search.data?.results.map((r) => {
+              const best = bestRepoFit(r, vram, ram)
+              const size = repoSize(r)
+              return (
+                <li key={r.id}>
+                  <button
+                    onClick={() => setRepo(r.id)}
+                    className={cx(
+                      'flex w-full flex-col gap-2 border-b border-line-soft px-[1.125rem] py-3 text-left hover:bg-hover',
+                      repo === r.id && 'bg-raised',
+                    )}
+                  >
+                    <div className="flex w-full items-start gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <span className="truncate font-medium" title={r.id}>{r.id}</span>
+                          {r.gated && (
+                            <Badge tone="amber">
+                              <Lock className="size-3" aria-hidden /> {t('discover.gated')}
+                            </Badge>
+                          )}
+                        </div>
+                        <div className="mt-0.5 truncate font-mono text-xs text-text-3" title={best?.file.display_name}>
+                          {best ? best.file.display_name : r.files_error ? t('discover.filesUnavailable') : t('discover.noFiles')}
+                        </div>
+                      </div>
+                      {best ? best.cpu ? <CpuFitBadge /> : <FitBadge fit={best.fit} /> : <FitBadge fit="unknown" />}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-text-3">
+                      <span className="tabular">
+                        {size == null ? t('discover.sizeUnknown') : t('discover.fromSize', { size: formatBytes(size, 1) })}
+                      </span>
+                      <span className="flex items-center gap-1">
+                        <Clock className="size-3" aria-hidden />
+                        {r.last_modified ? t('discover.modified', { date: formatDate(r.last_modified) }) : t('discover.dateUnknown')}
+                      </span>
+                      <span className="tabular flex items-center gap-1">
+                        <DownloadIcon className="size-3" aria-hidden /> {formatCompact(r.downloads)}
+                      </span>
+                      <span className="tabular flex items-center gap-1">
+                        <Heart className="size-3" aria-hidden /> {formatCompact(r.likes)}
+                      </span>
+                    </div>
+                  </button>
                 </li>
-              ))}
+              )
+            })}
           </ul>
-        )}
-      </Card>
+        </Card>
+        <Card title={repo ?? t('discover.files')} subtitle={repo ? t('discover.filesSub') : undefined} bodyClassName="p-0">
+          {!repo && <EmptyState title={t('discover.pickRepo')} />}
+          {files.isFetching && <EmptyState title={t('common.loading')} />}
+          {files.isError && (
+            <div className="p-[1.125rem]">
+              <ErrorNote>{errorMessage(files.error)}</ErrorNote>
+            </div>
+          )}
+          {files.data && !files.isFetching && (
+            <ul>
+              {files.data.files
+                // Vision projectors and MTP drafts are useful downloads; imatrix and vocab files are not.
+                .filter((f) => !f.is_auxiliary || f.is_mmproj || MTP_FILE.test(f.display_name))
+                .map((f) => (
+                  <li key={f.display_name} className="flex items-center gap-3 border-b border-line-soft px-[1.125rem] py-2.5 last:border-0">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <span className="truncate font-medium">{f.display_name}</span>
+                        {f.is_mmproj && <Badge tone="accent">{t('discover.projector')}</Badge>}
+                        {!f.is_mmproj && f.is_auxiliary && <Badge tone="accent">{t('discover.draft')}</Badge>}
+                        {f.parts.length > 1 && <Badge>{t('discover.parts', { count: f.parts.length })}</Badge>}
+                      </div>
+                      <div className="font-mono text-xs text-text-3">{f.quant ?? '–'}</div>
+                    </div>
+                    <span className="tabular text-xs text-text-2">{formatBytes(f.total_bytes, 1)}</span>
+                    {f.quant === ONNX_QUANT ? <CpuFitBadge /> : !f.is_auxiliary && <FitBadge fit={quickFit(`${repo ?? ''}/${f.display_name}`, f.total_bytes, vram, ram)} />}
+                    <Button size="sm" icon={<DownloadIcon className="size-3.5" />} onClick={() => download(f)}>
+                      {t('discover.download')}
+                    </Button>
+                  </li>
+                ))}
+            </ul>
+          )}
+        </Card>
+      </div>
     </div>
   )
 }
