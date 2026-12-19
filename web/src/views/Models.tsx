@@ -303,6 +303,13 @@ type HfSort = 'downloads' | 'likes' | 'last_modified' | 'created_at' | 'size'
 type HfDirection = 'desc' | 'asc'
 
 type RepoFit = { file: HfRepoFile; fit: FitLevel; cpu: boolean }
+type Recommendation = {
+  repo: HfRepo
+  best: RepoFit | null
+  score: number
+  isNew: boolean
+  isHot: boolean
+}
 
 const FIT_RANK: Record<FitLevel, number> = {
   full_gpu: 0,
@@ -373,6 +380,16 @@ function Discover({ onStarted }: { onStarted: () => void }) {
       ),
     staleTime: 60_000,
   })
+  const recent = useQuery({
+    queryKey: ['hf-search', '', 'last_modified', 'desc'],
+    queryFn: () => api.get<{ results: HfRepo[] }>('/api/hf/search?q=&sort=last_modified&direction=desc'),
+    staleTime: 60_000,
+  })
+  const hot = useQuery({
+    queryKey: ['hf-search', '', 'downloads', 'desc'],
+    queryFn: () => api.get<{ results: HfRepo[] }>('/api/hf/search?q=&sort=downloads&direction=desc'),
+    staleTime: 60_000,
+  })
   const files = useQuery({
     queryKey: ['hf-files', repo],
     enabled: repo != null,
@@ -384,14 +401,34 @@ function Discover({ onStarted }: { onStarted: () => void }) {
   const hasToken = config.secrets.hf_token
   const recommendations = useMemo(() => {
     const now = Date.now()
-    return (search.data?.results ?? [])
-      .map((r) => {
-        const best = bestRepoFit(r, vram, ram)
-        return { repo: r, best, score: recommendationScore(r, best, hasToken, now) }
-      })
-      .sort((a, b) => b.score - a.score || a.repo.id.localeCompare(b.repo.id))
-      .slice(0, 3)
-  }, [search.data, vram, ram, hasToken])
+    const currentRepos = search.data?.results ?? []
+    const recentRepos = recent.data?.results ?? []
+    const hotRepos = hot.data?.results ?? []
+    const recentIds = new Set(recentRepos.map((r) => r.id))
+    const hotIds = new Set(hotRepos.map((r) => r.id))
+    const makeRecommendation = (r: HfRepo): Recommendation => {
+      const best = bestRepoFit(r, vram, ram)
+      return {
+        repo: r,
+        best,
+        score: recommendationScore(r, best, hasToken, now) + (hotIds.has(r.id) ? 50 : 0),
+        isNew: recentIds.has(r.id),
+        isHot: hotIds.has(r.id),
+      }
+    }
+    const rank = (repos: HfRepo[]) =>
+      repos
+        .map(makeRecommendation)
+        .sort((a, b) => b.score - a.score || a.repo.id.localeCompare(b.repo.id))
+    const unique = (repos: HfRepo[]) => {
+      const byId = new Map<string, HfRepo>()
+      repos.forEach((r) => byId.set(r.id, r))
+      return [...byId.values()]
+    }
+    // A recent edit alone is not a recommendation: require real download activity.
+    const candidates = unique([...currentRepos, ...hotRepos, ...recentRepos]).filter((r) => r.downloads > 0)
+    return rank(candidates).slice(0, 6)
+  }, [search.data, recent.data, hot.data, vram, ram, hasToken])
 
   const download = (option: HfOption) =>
     run(() => api.post('/api/downloads', { option }), t('models.downloadStarted', { name: option.display_name })).then((ok) => ok && onStarted())
@@ -405,7 +442,7 @@ function Discover({ onStarted }: { onStarted: () => void }) {
           bodyClassName="p-0"
         >
           <div className="grid gap-3 p-[1.125rem] md:grid-cols-3">
-            {recommendations.map(({ repo: r, best }) => (
+            {recommendations.map(({ repo: r, best, isNew, isHot }) => (
               <button
                 key={r.id}
                 onClick={() => setRepo(r.id)}
@@ -436,11 +473,15 @@ function Discover({ onStarted }: { onStarted: () => void }) {
                     {r.last_modified ? formatDate(r.last_modified) : t('discover.dateUnknown')}
                   </span>
                 </div>
-                {r.gated && (
-                  <div className="self-start">
-                    <Badge tone="amber">
-                      <Lock className="size-3" aria-hidden /> {t('discover.gated')}
-                    </Badge>
+                {(isNew || isHot || r.gated) && (
+                  <div className="flex flex-wrap gap-1 self-start">
+                    {isNew && <Badge tone="accent">{t('discover.new')}</Badge>}
+                    {isHot && <Badge tone="violet">{t('discover.hot')}</Badge>}
+                    {r.gated && (
+                      <Badge tone="amber">
+                        <Lock className="size-3" aria-hidden /> {t('discover.gated')}
+                      </Badge>
+                    )}
                   </div>
                 )}
               </button>
