@@ -84,13 +84,16 @@ An ONNX file contains only the network. Its tokenizer/text front end, input and 
 - `/v1/audio/speech` (and `/tts`), OpenAI voice-name mapping, `speed`, sentence splitting at the model's token limit, `wav` and raw `pcm` output, `/props` with voices, sample rate and languages.
 - Desktop and web UI: engine install/update/rollback card, backend/version display, CPU/GPU fit badges, preset controls (including GPU offload toggle for GPU-capable families), and Playground voice picker.
 
-**Implemented (families):**
+**Implemented (families & internal neural helpers):**
 - `TinyVocaGerman`: `apptor-tiny-tts` and the Austrian-accent `apptor-tiny-tts-at` (accent input). Rust port of the German front end (numbers, dates, times, money, formulas, abbreviations, loan-word list), letter-to-sound ONNX model, tokenizer and optional Vocos vocoder. Tokens match the Python reference on the golden test set.
 - `TinyVocaEnglish`: `n4ze3m/tiny-voca`. Pure-Rust port of the Apache-2.0 `dizione` English phonemizer (text normalization, CMUdict-derived lexicon, morphology, homograph classifier, Viterbi aligner, and pure-Rust neural G2P loaded from `g2p.npz`) plus sentence splitting and peak limiting. Tokens match the Python reference 100% on the golden test set.
+- `Kokoro`: `onnx-community/Kokoro-82M-v1.0-ONNX` (Apache-2.0, GPU-capable). Pure-Rust ARPABET/narrow-IPA → Kokoro Misaki IPA converter reusing `dizione` (zero GPL eSpeak), lazy-cached `voices/*.bin` style tables, 510-token sentence chunking, and OpenAI voice aliases (`nova` → `af_nova`, `onyx` → `am_onyx`, `marin` → `af_heart`, etc.).
+- `ParakeetTdt`: `istupakov/parakeet-tdt-0.6b-v2-onnx` and `v3-onnx` (CC-BY-4.0, GPU-capable, 16 kHz STT). Serves `/v1/audio/transcriptions`, `/v1/audio/translations`, and `/inference` with WAV/PCM decoding, silence-aware chunking, NeMo `nemo128.onnx` preprocessor, FastConformer encoder, TDT duration-aware greedy decoder, SentencePiece detokenization, and `json`/`text`/`verbose_json`/`srt`/`vtt` output.
+- **Silero VAD (`crates/enif-onnx/src/vad.rs`):** MIT-licensed `snakers4/silero-vad` `v6.3` (~2 MB, SHA-256 verified), auto-fetched with ONNX Runtime and wired into `/v1/realtime` (`Vad::with_silero`) with OpenAI `turn_detection.threshold` hysteresis and automatic fallback to the RMS energy gate.
 
-**Next stages:**
-- **Kokoro & Parakeet TDT adapters:** `OnnxFamily::Kokoro` (speech, GPU-capable) and `OnnxFamily::ParakeetTdt` (transcription, GPU-capable) are wired into `enif-core`, VRAM estimation, and scheduler placement; family detection and inference adapters follow next.
-- **Audio output:** No `mp3`/`opus`/`aac`/`flac` encoding and no streamed audio yet; clients receive `wav` or `pcm`.
+**Remaining limitations:**
+- **Audio output:** Speech endpoints return `wav` or raw `pcm`; `mp3`/`opus`/`aac`/`flac` encoding and streamed TTS chunks are not implemented yet.
+- **Kokoro languages:** Built-in phonemization currently covers American English (via `dizione` → Misaki IPA); non-English Kokoro voices still need permissive phonemizers for their languages.
 
 ### MLX engine on Apple Silicon (status)
 On macOS, GGUF models use llama.cpp's Metal backend, and `enif convert mlx` converts Safetensors checkpoints into quantized MLX directories (`config.json` + MLX-quantized `.safetensors`). Native MLX serving via a supervised child process (`mlx_lm.server` proxied behind `/v1`) follows the same engine pattern as `llama-server`, `whisper-server`, and `sd-server`:

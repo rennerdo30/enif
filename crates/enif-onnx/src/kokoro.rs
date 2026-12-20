@@ -227,7 +227,18 @@ fn resolve_model_root(model: &Path, info: &OnnxSpeechModel) -> Result<PathBuf, E
     Ok(dir.to_path_buf())
 }
 
+const MAX_VOICE_BIN_BYTES: u64 = 8 * 1024 * 1024;
+
 fn read_voice_bin(path: &Path) -> Result<Vec<f32>, EngineError> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| EngineError::Model(format!("reading voice {}: {e}", path.display())))?;
+    if meta.len() > MAX_VOICE_BIN_BYTES {
+        return Err(EngineError::Model(format!(
+            "Kokoro voice file {} exceeds {} byte limit",
+            path.display(),
+            MAX_VOICE_BIN_BYTES
+        )));
+    }
     let bytes = std::fs::read(path)
         .map_err(|e| EngineError::Model(format!("reading voice {}: {e}", path.display())))?;
     let row_bytes = STYLE_DIM * std::mem::size_of::<f32>();
@@ -241,7 +252,14 @@ fn read_voice_bin(path: &Path) -> Result<Vec<f32>, EngineError> {
     let (chunks, _) = bytes.as_chunks::<4>();
     let mut floats = Vec::with_capacity(chunks.len());
     for chunk in chunks {
-        floats.push(f32::from_le_bytes(*chunk));
+        let v = f32::from_le_bytes(*chunk);
+        if !v.is_finite() {
+            return Err(EngineError::Model(format!(
+                "Kokoro voice file {} contains non-finite float values",
+                path.display()
+            )));
+        }
+        floats.push(v);
     }
     Ok(floats)
 }
@@ -317,7 +335,12 @@ impl Worker {
 
     /// Synthesizes `text` into mono 24 kHz float audio.
     pub fn speak(&mut self, text: &str, options: &SpeakOptions) -> Result<Vec<f32>, EngineError> {
-        let speed = options.speed.clamp(SPEED_RANGE.0, SPEED_RANGE.1);
+        let raw_speed = if options.speed.is_finite() {
+            options.speed
+        } else {
+            1.0
+        };
+        let speed = raw_speed.clamp(SPEED_RANGE.0, SPEED_RANGE.1);
         let finished = crate::english::finished(text);
         let mut chunks = Vec::new();
         for sentence in crate::english::sentences(&finished) {
@@ -390,8 +413,17 @@ impl Worker {
 
         let outputs = self.session.run(feeds)?;
         let value = match &self.output_name {
-            Some(name) => &outputs[name.as_str()],
-            None => &outputs[0],
+            Some(name) => outputs.get(name.as_str()).ok_or_else(|| {
+                EngineError::Model(format!("Kokoro model missing output {name:?}"))
+            })?,
+            None => {
+                if outputs.len() == 0 {
+                    return Err(EngineError::Model(
+                        "Kokoro model returned no outputs".into(),
+                    ));
+                }
+                &outputs[0]
+            }
         };
         let (_, data) = value.try_extract_tensor::<f32>()?;
         Ok(data.to_vec())

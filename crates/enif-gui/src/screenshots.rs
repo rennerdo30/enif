@@ -480,6 +480,10 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
         vocoder_path: Some(onnx_dir.join("apptor-vocos-de.int8.onnx")),
         phonemizer_dir: None,
         config_path: Some(onnx_dir.join("apptor-tiny-tts-at.json")),
+        decoder_path: None,
+        preprocessor_path: None,
+        vocab_path: None,
+        multilingual: None,
         companion_bytes: 29_000_000,
     });
     local_models.push(onnx);

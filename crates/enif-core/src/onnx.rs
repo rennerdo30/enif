@@ -48,6 +48,14 @@ const DIZIONE_REQUIRED_FILES: [&str; 5] = [
 const ONNX_EXTENSION: &str = "onnx";
 const JSON_EXTENSION: &str = "json";
 const BIN_EXTENSION: &str = "bin";
+const PARAKEET_MODEL_TYPE: &str = "nemo-conformer-tdt";
+const PARAKEET_ENCODER_PREFIX: &str = "encoder-model";
+const PARAKEET_DECODER_PREFIX: &str = "decoder_joint-model";
+const PARAKEET_VOCAB_FILE: &str = "vocab.txt";
+const PARAKEET_SAMPLE_RATE: u32 = 16_000;
+const PARAKEET_DEFAULT_FEATURES: u64 = 128;
+/// Parakeet v2 (English-only) has 1,025 vocab entries; v3 (25 European languages) has 8,193.
+const PARAKEET_MULTILINGUAL_VOCAB_THRESHOLD: usize = 2048;
 
 /// Inference task served by an ONNX model family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -97,8 +105,7 @@ impl OnnxFamily {
     pub fn languages(self) -> &'static [&'static str] {
         match self {
             Self::TinyVocaGerman => &["de"],
-            Self::TinyVocaEnglish => &["en"],
-            Self::Kokoro => &["en", "es", "fr", "hi", "it", "ja", "pt", "zh"],
+            Self::TinyVocaEnglish | Self::Kokoro => &["en"],
             Self::ParakeetTdt => &[
                 "en", "bg", "hr", "cs", "da", "nl", "et", "fi", "fr", "de", "el", "hu", "it", "lv",
                 "lt", "mt", "pl", "pt", "ro", "sk", "sl", "es", "sv", "ru", "uk",
@@ -141,6 +148,19 @@ pub struct OnnxSpeechModel {
     /// Model configuration JSON (`config.json` or `<model>.json`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_path: Option<PathBuf>,
+    /// Decoder/joint ONNX model (`decoder_joint-model*.onnx`), required for Parakeet TDT.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoder_path: Option<PathBuf>,
+    /// Audio feature preprocessor ONNX model (`nemo128.onnx`), required for Parakeet TDT.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preprocessor_path: Option<PathBuf>,
+    /// SentencePiece vocabulary file (`vocab.txt`), required for Parakeet TDT.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vocab_path: Option<PathBuf>,
+    /// Whether a multi-variant family (such as Parakeet TDT v3 vs v2) is multilingual.
+    /// `Some(false)` marks English-only v2; `None` or `Some(true)` uses the family's full list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multilingual: Option<bool>,
     /// Combined size of the companion files.
     #[serde(default)]
     pub companion_bytes: u64,
@@ -148,6 +168,9 @@ pub struct OnnxSpeechModel {
 
 impl OnnxSpeechModel {
     pub fn languages(&self) -> &'static [&'static str] {
+        if self.family == OnnxFamily::ParakeetTdt && self.multilingual == Some(false) {
+            return &["en"];
+        }
         self.family.languages()
     }
 
@@ -372,7 +395,10 @@ pub fn classify_onnx_file(path: &Path) -> OnnxFileKind {
         .and_then(|n| n.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if name.contains(VOCODER_MARKER) {
+    if name.contains(VOCODER_MARKER)
+        || name.starts_with(PARAKEET_DECODER_PREFIX)
+        || is_parakeet_preprocessor_name(&name)
+    {
         return OnnxFileKind::Companion;
     }
     let sidecar = sidecar_path(path);
@@ -390,7 +416,126 @@ pub fn classify_onnx_file(path: &Path) -> OnnxFileKind {
     if let Some(kind) = classify_kokoro(path) {
         return kind;
     }
+    if let Some(kind) = classify_parakeet_tdt(path) {
+        return kind;
+    }
     OnnxFileKind::Unknown
+}
+
+fn is_parakeet_preprocessor_name(lower_name: &str) -> bool {
+    matches!(lower_name, "nemo128.onnx" | "nemo80.onnx")
+}
+
+/// Extracts the precision suffix of a Parakeet-TDT encoder filename (e.g. `encoder-model.int8.onnx`
+/// → `".int8"`, `encoder-model.onnx` → `""`).
+pub fn parakeet_encoder_suffix(file_name: &str) -> Option<&str> {
+    let lower = file_name.to_ascii_lowercase();
+    if !lower.starts_with(PARAKEET_ENCODER_PREFIX) || !lower.ends_with(".onnx") {
+        return None;
+    }
+    let suffix = &file_name[PARAKEET_ENCODER_PREFIX.len()..file_name.len() - ".onnx".len()];
+    if suffix.is_empty() || suffix.starts_with('.') {
+        Some(suffix)
+    } else {
+        None
+    }
+}
+
+/// Quantization label for a Parakeet-TDT encoder path (`INT8`, `FP16`, `FP32`, ...).
+pub fn parakeet_quant_label(path: &Path) -> Option<String> {
+    let file_name = path.file_name()?.to_str()?;
+    let suffix = parakeet_encoder_suffix(file_name)?;
+    let tag = suffix.strip_prefix('.').unwrap_or(suffix);
+    if tag.is_empty() {
+        Some("FP32".to_string())
+    } else {
+        Some(tag.to_ascii_uppercase())
+    }
+}
+
+fn external_data_path(onnx: &Path) -> PathBuf {
+    let mut name = onnx.as_os_str().to_os_string();
+    name.push(".data");
+    PathBuf::from(name)
+}
+
+fn classify_parakeet_tdt(path: &Path) -> Option<OnnxFileKind> {
+    let file_name = path.file_name()?.to_str()?;
+    let suffix = parakeet_encoder_suffix(file_name)?;
+    let dir = path.parent()?;
+    let config_path = dir.join(CONFIG_JSON);
+    let meta = read_json(&config_path)?;
+    if meta["model_type"].as_str() != Some(PARAKEET_MODEL_TYPE) {
+        return None;
+    }
+    let decoder_name = format!("{PARAKEET_DECODER_PREFIX}{suffix}.{ONNX_EXTENSION}");
+    let decoder_path = find_file_case_insensitive(dir, &decoder_name);
+    let Some(decoder_path) = decoder_path else {
+        return Some(OnnxFileKind::Incomplete(
+            "decoder/joint model (decoder_joint-model*.onnx)",
+        ));
+    };
+    let features = meta["features_size"]
+        .as_u64()
+        .unwrap_or(PARAKEET_DEFAULT_FEATURES);
+    let preproc_name = format!("nemo{features}.{ONNX_EXTENSION}");
+    let Some(preprocessor_path) = find_file_case_insensitive(dir, &preproc_name) else {
+        return Some(OnnxFileKind::Incomplete(
+            "audio preprocessor (nemo128.onnx)",
+        ));
+    };
+    let Some(vocab_path) = find_file_case_insensitive(dir, PARAKEET_VOCAB_FILE) else {
+        return Some(OnnxFileKind::Incomplete("vocabulary (vocab.txt)"));
+    };
+    let vocab_entries = std::fs::read_to_string(&vocab_path)
+        .map(|text| text.lines().filter(|l| !l.trim().is_empty()).count())
+        .unwrap_or(0);
+    let multilingual = Some(vocab_entries > PARAKEET_MULTILINGUAL_VOCAB_THRESHOLD);
+
+    let file_len = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+    let encoder_data = external_data_path(path);
+    let decoder_data = external_data_path(&decoder_path);
+    let companion_bytes = file_len(&decoder_path)
+        + file_len(&decoder_data)
+        + file_len(&encoder_data)
+        + file_len(&preprocessor_path)
+        + file_len(&vocab_path)
+        + file_len(&config_path);
+
+    Some(OnnxFileKind::Speech(Box::new(OnnxSpeechModel {
+        family: OnnxFamily::ParakeetTdt,
+        task: OnnxFamily::ParakeetTdt.task(),
+        voices: Vec::new(),
+        sample_rate: PARAKEET_SAMPLE_RATE,
+        accent: false,
+        g2p_path: None,
+        vocoder_path: None,
+        phonemizer_dir: None,
+        config_path: Some(config_path),
+        decoder_path: Some(decoder_path),
+        preprocessor_path: Some(preprocessor_path),
+        vocab_path: Some(vocab_path),
+        multilingual,
+        companion_bytes,
+    })))
+}
+
+fn find_file_case_insensitive(dir: &Path, name: &str) -> Option<PathBuf> {
+    let direct = dir.join(name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        })
 }
 
 fn classify_german_tiny_voca(
@@ -436,6 +581,10 @@ fn classify_german_tiny_voca(
         vocoder_path,
         phonemizer_dir: None,
         config_path: Some(sidecar.to_path_buf()),
+        decoder_path: None,
+        preprocessor_path: None,
+        vocab_path: None,
+        multilingual: None,
         companion_bytes,
     }))
 }
@@ -517,6 +666,10 @@ fn classify_english_tiny_voca(path: &Path) -> Option<OnnxFileKind> {
             vocoder_path: None,
             phonemizer_dir: Some(phonemizer_dir),
             config_path: Some(config_path),
+            decoder_path: None,
+            preprocessor_path: None,
+            vocab_path: None,
+            multilingual: None,
             companion_bytes,
         })));
     }
@@ -631,6 +784,10 @@ fn classify_kokoro(path: &Path) -> Option<OnnxFileKind> {
             vocoder_path: None,
             phonemizer_dir: Some(phonemizer_dir),
             config_path: Some(primary_config),
+            decoder_path: None,
+            preprocessor_path: None,
+            vocab_path: None,
+            multilingual: None,
             companion_bytes,
         })));
     }
@@ -988,6 +1145,100 @@ mod tests {
         write(no_phon.path(), "voices/af_heart.bin", "v");
         assert!(matches!(
             classify_onnx_file(&np_model),
+            OnnxFileKind::Incomplete(_)
+        ));
+    }
+
+    const PARAKEET_CONFIG_JSON: &str = r#"{
+        "model_type": "nemo-conformer-tdt",
+        "max_audio_samples": 6399999,
+        "features_size": 128,
+        "subsampling_factor": 8,
+        "encoder_hidden_size": 1024,
+        "decoder_layers": 2,
+        "decoder_hidden_size": 640
+    }"#;
+
+    #[test]
+    fn detects_parakeet_tdt_v2_and_v3_variants_and_hides_companions() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "config.json", PARAKEET_CONFIG_JSON);
+        let preproc = write(dir.path(), "nemo128.onnx", "preproc");
+
+        // v3 multilingual vocab (> 2048 tokens)
+        let v3_vocab: String = (0..2100).map(|i| format!("tok{i} {i}\n")).collect();
+        let vocab = write(dir.path(), "vocab.txt", &v3_vocab);
+
+        let enc_int8 = write(dir.path(), "encoder-model.int8.onnx", "enc8");
+        let dec_int8 = write(dir.path(), "decoder_joint-model.int8.onnx", "dec8");
+        let enc_fp16 = write(dir.path(), "encoder-model.fp16.onnx", "enc16");
+        let dec_fp16 = write(dir.path(), "decoder_joint-model.fp16.onnx", "dec16");
+        let enc_fp32 = write(dir.path(), "encoder-model.onnx", "enc32");
+        write(dir.path(), "encoder-model.onnx.data", "extweights");
+        let dec_fp32 = write(dir.path(), "decoder_joint-model.onnx", "dec32");
+
+        // Companions are never listed as standalone models.
+        assert_eq!(classify_onnx_file(&preproc), OnnxFileKind::Companion);
+        assert_eq!(classify_onnx_file(&dec_int8), OnnxFileKind::Companion);
+        assert_eq!(classify_onnx_file(&dec_fp16), OnnxFileKind::Companion);
+        assert_eq!(classify_onnx_file(&dec_fp32), OnnxFileKind::Companion);
+
+        let OnnxFileKind::Speech(m8) = classify_onnx_file(&enc_int8) else {
+            panic!("INT8 Parakeet encoder not detected");
+        };
+        assert_eq!(m8.family, OnnxFamily::ParakeetTdt);
+        assert_eq!(m8.task, OnnxTask::Transcription);
+        assert_eq!(m8.sample_rate, 16_000);
+        assert_eq!(m8.decoder_path.as_deref(), Some(dec_int8.as_path()));
+        assert_eq!(m8.preprocessor_path.as_deref(), Some(preproc.as_path()));
+        assert_eq!(m8.vocab_path.as_deref(), Some(vocab.as_path()));
+        assert_eq!(m8.multilingual, Some(true));
+        assert!(m8.languages().contains(&"de"));
+        assert!(m8.languages().contains(&"en"));
+        assert_eq!(parakeet_quant_label(&enc_int8).as_deref(), Some("INT8"));
+
+        let OnnxFileKind::Speech(m16) = classify_onnx_file(&enc_fp16) else {
+            panic!("FP16 Parakeet encoder not detected");
+        };
+        assert_eq!(m16.decoder_path.as_deref(), Some(dec_fp16.as_path()));
+        assert_eq!(parakeet_quant_label(&enc_fp16).as_deref(), Some("FP16"));
+
+        let OnnxFileKind::Speech(m32) = classify_onnx_file(&enc_fp32) else {
+            panic!("FP32 Parakeet encoder not detected");
+        };
+        assert_eq!(m32.decoder_path.as_deref(), Some(dec_fp32.as_path()));
+        assert_eq!(parakeet_quant_label(&enc_fp32).as_deref(), Some("FP32"));
+        assert_eq!(
+            m32.companion_bytes,
+            "dec32".len() as u64
+                + "extweights".len() as u64
+                + "preproc".len() as u64
+                + v3_vocab.len() as u64
+                + PARAKEET_CONFIG_JSON.len() as u64
+        );
+
+        // v2 English-only vocab (1025 lines)
+        let v2_dir = tempfile::tempdir().unwrap();
+        write(v2_dir.path(), "config.json", PARAKEET_CONFIG_JSON);
+        write(v2_dir.path(), "nemo128.onnx", "preproc");
+        let v2_vocab: String = (0..1025).map(|i| format!("t{i} {i}\n")).collect();
+        write(v2_dir.path(), "vocab.txt", &v2_vocab);
+        let v2_enc = write(v2_dir.path(), "encoder-model.int8.onnx", "enc");
+        write(v2_dir.path(), "decoder_joint-model.int8.onnx", "dec");
+        let OnnxFileKind::Speech(v2) = classify_onnx_file(&v2_enc) else {
+            panic!("v2 Parakeet encoder not detected");
+        };
+        assert_eq!(v2.multilingual, Some(false));
+        assert_eq!(v2.languages(), ["en"]);
+
+        // Missing matching decoder -> Incomplete
+        let inc_dir = tempfile::tempdir().unwrap();
+        write(inc_dir.path(), "config.json", PARAKEET_CONFIG_JSON);
+        write(inc_dir.path(), "nemo128.onnx", "preproc");
+        write(inc_dir.path(), "vocab.txt", &v2_vocab);
+        let orphan_enc = write(inc_dir.path(), "encoder-model.fp16.onnx", "enc");
+        assert!(matches!(
+            classify_onnx_file(&orphan_enc),
             OnnxFileKind::Incomplete(_)
         ));
     }

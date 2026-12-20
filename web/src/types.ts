@@ -179,6 +179,10 @@ export interface OnnxSpeechModel {
   vocoder_path?: string | null
   phonemizer_dir?: string | null
   config_path?: string | null
+  decoder_path?: string | null
+  preprocessor_path?: string | null
+  vocab_path?: string | null
+  multilingual?: boolean | null
 }
 
 export interface LoadPreset {
@@ -400,7 +404,7 @@ export interface HfOption {
   display_name: string
   quant: string | null
   total_bytes: number
-  parts: { rfilename: string; size: number; sha256: string | null }[]
+  parts: { rfilename: string; size: number; sha256: string | null; source_repo?: string | null }[]
   is_mmproj: boolean
   is_draft: boolean
   is_auxiliary: boolean

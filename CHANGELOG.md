@@ -2,7 +2,11 @@
 
 ## Unreleased
 
-- **German and English text-to-speech on the CPU.** A new ONNX Runtime engine is built into Enif and runs small speech models without a GPU, supporting English **tiny-voca** (`n4ze3m/tiny-voca`, with a pure-Rust port of its Apache-2.0 `dizione` phonemizer) and German **apptor-tiny-tts** (plus its Austrian-accent variant). They read numbers, dates, times, prices, units, abbreviations and homographs, speak a sentence in a few tens of milliseconds and work in `/v1/audio/speech`, the Playground and Realtime voice calls. They need no VRAM and take no GPU model slot, so they load next to your GPU models without evicting anything. Download them with `enif pull n4ze3m/tiny-voca`, `enif pull apptor/apptor-tiny-tts` or from **Models → Discover**. See [Models](docs/models.md#cpu-speech-models-built-in-onnx-engine).
+- **Managed ONNX Runtime engine with GPU acceleration.** Install official `microsoft/onnxruntime` shared libraries (CPU, NVIDIA CUDA 12/13, or Apple Silicon CoreML) from **Hardware & Runtime** or `enif runtime install --engine onnx` with startup verification and rollback. Enif supports four ONNX model families out of the box:
+  - **Kokoro-82M** (`onnx-community/Kokoro-82M-v1.0-ONNX`, Apache-2.0): 50+ English voices with pure-Rust Misaki IPA phonemization (zero GPL eSpeak) and CUDA/CoreML/CPU execution.
+  - **NVIDIA Parakeet-TDT 0.6B v2 & v3** (`istupakov/parakeet-tdt-0.6b-v3-onnx`, CC-BY-4.0): fast English and 25-language European speech-to-text on `/v1/audio/transcriptions` (`json`, `text`, `verbose_json`, `srt`, `vtt`) with CUDA/CoreML/CPU execution.
+  - **tiny-voca** (`n4ze3m/tiny-voca`, English) and **apptor-tiny-tts** / **apptor-tiny-tts-at** (German & Austrian accent): ultra-fast CPU-only speech models that take 0 VRAM and 0 GPU slots, loading alongside GPU models without eviction.
+- **Silero neural VAD for `/v1/realtime` voice calls.** Automatically fetched with ONNX Runtime (`snakers4/silero-vad` `v6.3`, MIT, SHA-256 verified) to detect speech turns cleanly over background noise, respecting `turn_detection.threshold` and falling back automatically to the adaptive RMS gate when not installed.
 - **Playground voice choice** for ONNX speech models in the web UI.
 
 ## 0.1.0-beta.12

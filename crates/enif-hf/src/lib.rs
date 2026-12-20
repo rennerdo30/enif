@@ -208,15 +208,45 @@ impl HfGgufOption {
         available_ram_bytes: u64,
     ) -> VramEstimate {
         if self.is_onnx() {
-            // Runs on the CPU (built-in ONNX engine): no VRAM.
+            let gpu_capable = self.parts.iter().any(|p| {
+                let lower = p.rfilename.to_ascii_lowercase();
+                lower.starts_with("voices/")
+                    || lower.starts_with("encoder-model")
+                    || lower.starts_with("decoder_joint-model")
+            });
+            if !gpu_capable || preset.gpu_layers == Some(0) {
+                return VramEstimate {
+                    weights_bytes: 0,
+                    kv_cache_bytes: 0,
+                    compute_overhead_bytes: 0,
+                    total_required_bytes: 0,
+                    available_vram_bytes,
+                    available_ram_bytes,
+                    fit: enif_core::VramFitLevel::FullGpu,
+                    recommended_gpu_layers: None,
+                    total_layers: None,
+                    moe_plan: None,
+                };
+            }
+            const ONNX_GPU_OVERHEAD_BYTES: u64 = 256 * 1024 * 1024;
+            let weights_bytes = self.total_bytes;
+            let compute_overhead_bytes = self.total_bytes.saturating_add(ONNX_GPU_OVERHEAD_BYTES);
+            let total_required_bytes = weights_bytes.saturating_add(compute_overhead_bytes);
+            let fit = if available_vram_bytes >= total_required_bytes {
+                enif_core::VramFitLevel::FullGpu
+            } else if available_ram_bytes >= total_required_bytes {
+                enif_core::VramFitLevel::PartialOffload
+            } else {
+                enif_core::VramFitLevel::TooLarge
+            };
             return VramEstimate {
-                weights_bytes: 0,
+                weights_bytes,
                 kv_cache_bytes: 0,
-                compute_overhead_bytes: 0,
-                total_required_bytes: 0,
+                compute_overhead_bytes,
+                total_required_bytes,
                 available_vram_bytes,
                 available_ram_bytes,
-                fit: enif_core::VramFitLevel::FullGpu,
+                fit,
                 recommended_gpu_layers: None,
                 total_layers: None,
                 moe_plan: None,
@@ -231,13 +261,46 @@ impl HfGgufOption {
         )
     }
 
-    /// An ONNX speech model (with its companion files) for the built-in ONNX engine.
+    /// An ONNX speech or transcription model (with its companion files) for the managed ONNX Runtime engine.
     pub fn is_onnx(&self) -> bool {
         self.quant.as_deref() == Some(ONNX_LABEL)
             || self
                 .parts
                 .iter()
                 .any(|p| p.rfilename.to_ascii_lowercase().ends_with(".onnx"))
+    }
+
+    /// Validates that `repo_id`, all `parts[*].rfilename`, and any `parts[*].source_repo`
+    /// override are safe Hugging Face identifiers and paths (defense against URL/path injection).
+    pub fn validate(&self) -> Result<(), HfError> {
+        if !is_valid_hf_repo_id(&self.repo_id) {
+            return Err(HfError::InvalidPath(format!(
+                "invalid Hugging Face repository id: {}",
+                self.repo_id
+            )));
+        }
+        if self.parts.is_empty() {
+            return Err(HfError::InvalidPath("download option has no files".into()));
+        }
+        for part in &self.parts {
+            if !is_safe_relative_hf_path(&part.rfilename) {
+                return Err(HfError::InvalidPath(part.rfilename.clone()));
+            }
+            if let Some(src) = &part.source_repo
+                && (!is_valid_hf_repo_id(src)
+                    || src != DIZIONE_PHONEMIZER_REPO
+                    || !part
+                        .rfilename
+                        .to_ascii_lowercase()
+                        .starts_with("phonemizer/"))
+            {
+                return Err(HfError::InvalidPath(format!(
+                    "disallowed cross-repo source {src:?} for {}",
+                    part.rfilename
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub fn download_url(&self, part: &HfFilePart) -> String {
@@ -991,6 +1054,10 @@ fn onnx_speech_options(repo_id: &str, files: &[HfFilePart]) -> (Vec<HfGgufOption
     if !kokoro.is_empty() {
         return (kokoro, false);
     }
+    let parakeet = parakeet_tdt_options(repo_id, files);
+    if !parakeet.is_empty() {
+        return (parakeet, false);
+    }
     let root: Vec<&HfFilePart> = files
         .iter()
         .filter(|f| !f.rfilename.contains('/'))
@@ -1196,6 +1263,68 @@ fn kokoro_onnx_options(repo_id: &str, files: &[HfFilePart]) -> Vec<HfGgufOption>
             is_auxiliary: false,
         });
     }
+    options
+}
+
+/// Parakeet-TDT ONNX bundles (`istupakov/parakeet-tdt-0.6b-v2-onnx`, `v3-onnx`):
+/// pairs each root `encoder-model*.onnx` with its matching `decoder_joint-model*.onnx`, optional
+/// external `.onnx.data` weights (for FP32), `nemo128.onnx` (or `nemo80.onnx`), `vocab.txt`,
+/// and `config.json`.
+fn parakeet_tdt_options(repo_id: &str, files: &[HfFilePart]) -> Vec<HfGgufOption> {
+    let root: Vec<&HfFilePart> = files
+        .iter()
+        .filter(|f| !f.rfilename.contains('/'))
+        .collect();
+    let find = |name: &str| {
+        root.iter()
+            .copied()
+            .find(|f| f.rfilename.eq_ignore_ascii_case(name))
+    };
+    let Some(config) = find("config.json") else {
+        return Vec::new();
+    };
+    let Some(vocab) = find("vocab.txt") else {
+        return Vec::new();
+    };
+    let Some(preproc) = find("nemo128.onnx").or_else(|| find("nemo80.onnx")) else {
+        return Vec::new();
+    };
+
+    let repo_name = repo_id.rsplit('/').next().unwrap_or(repo_id);
+    let mut options = Vec::new();
+    for encoder in &root {
+        let Some(suffix) = enif_core::onnx::parakeet_encoder_suffix(&encoder.rfilename) else {
+            continue;
+        };
+        let decoder_name = format!("decoder_joint-model{suffix}.onnx");
+        let Some(decoder) = find(&decoder_name) else {
+            continue;
+        };
+        let quant = enif_core::onnx::parakeet_quant_label(Path::new(&encoder.rfilename))
+            .unwrap_or_else(|| ONNX_LABEL.to_string());
+        let mut parts = vec![(*encoder).clone()];
+        if let Some(ext) = find(&format!("{}.data", encoder.rfilename)) {
+            parts.push(ext.clone());
+        }
+        parts.push(decoder.clone());
+        if let Some(ext) = find(&format!("{}.data", decoder.rfilename)) {
+            parts.push(ext.clone());
+        }
+        parts.push(preproc.clone());
+        parts.push(vocab.clone());
+        parts.push(config.clone());
+        options.push(HfGgufOption {
+            repo_id: repo_id.to_string(),
+            display_name: format!("{repo_name}-{quant}"),
+            quant: Some(quant),
+            total_bytes: parts.iter().map(|p| p.size).sum(),
+            parts,
+            is_mmproj: false,
+            is_draft: false,
+            is_auxiliary: false,
+        });
+    }
+    options.sort_by_key(|o| o.total_bytes);
     options
 }
 
@@ -1698,6 +1827,7 @@ pub async fn download_option_blocking<F>(
 where
     F: FnMut(u64, u64, u64),
 {
+    option.validate()?;
     let dest_dir = repo_dest_dir(models_dir, &option.repo_id);
     tokio::fs::create_dir_all(&dest_dir).await?;
 
@@ -1807,6 +1937,7 @@ async fn run_download_job(
     tasks: &Arc<Mutex<HashMap<Uuid, ManagedTask>>>,
     ctrl_rx: watch::Receiver<ControlSignal>,
 ) -> Result<Vec<PathBuf>, HfError> {
+    option.validate()?;
     tokio::fs::create_dir_all(dest_dir).await?;
     set_task_status(tasks, id, DownloadStatus::Downloading);
 
@@ -2662,5 +2793,135 @@ mod tests {
         .unwrap();
         assert_eq!(legacy.safetensors_total_bytes, None);
         assert_eq!(legacy.safetensors_count, None);
+    }
+
+    #[test]
+    fn parakeet_tdt_repos_expose_int8_fp16_and_fp32_with_exact_companions() {
+        let files = [
+            file(".gitattributes", 1579),
+            file("README.md", 2582),
+            file("config.json", 221),
+            file("vocab.txt", 93_939),
+            file("nemo128.onnx", 138_778),
+            file("encoder-model.int8.onnx", 636_386_400),
+            file("decoder_joint-model.int8.onnx", 30_045_854),
+            file("encoder-model.fp16.onnx", 1_393_389_769),
+            file("decoder_joint-model.fp16.onnx", 72_520_894),
+            file("encoder-model.onnx", 3_410_015),
+            file("encoder-model.onnx.data", 2_476_376_064),
+            file("decoder_joint-model.onnx", 72_520_894),
+        ];
+        let (options, skip_gguf) =
+            onnx_speech_options("istupakov/parakeet-tdt-0.6b-v3-onnx", &files);
+        assert!(!skip_gguf);
+        assert_eq!(options.len(), 3);
+
+        let quants: Vec<Option<&str>> = options.iter().map(|o| o.quant.as_deref()).collect();
+        assert_eq!(quants, [Some("INT8"), Some("FP16"), Some("FP32")]);
+        assert!(options.iter().all(HfGgufOption::is_onnx));
+
+        let int8 = &options[0];
+        assert_eq!(int8.display_name, "parakeet-tdt-0.6b-v3-onnx-INT8");
+        let int8_names: Vec<&str> = int8.parts.iter().map(|p| p.rfilename.as_str()).collect();
+        assert_eq!(
+            int8_names,
+            [
+                "encoder-model.int8.onnx",
+                "decoder_joint-model.int8.onnx",
+                "nemo128.onnx",
+                "vocab.txt",
+                "config.json",
+            ]
+        );
+        assert_eq!(
+            int8.total_bytes,
+            636_386_400 + 30_045_854 + 138_778 + 93_939 + 221
+        );
+
+        let fp16 = &options[1];
+        assert_eq!(fp16.display_name, "parakeet-tdt-0.6b-v3-onnx-FP16");
+        let fp16_names: Vec<&str> = fp16.parts.iter().map(|p| p.rfilename.as_str()).collect();
+        assert_eq!(
+            fp16_names,
+            [
+                "encoder-model.fp16.onnx",
+                "decoder_joint-model.fp16.onnx",
+                "nemo128.onnx",
+                "vocab.txt",
+                "config.json",
+            ]
+        );
+
+        let fp32 = &options[2];
+        assert_eq!(fp32.display_name, "parakeet-tdt-0.6b-v3-onnx-FP32");
+        let fp32_names: Vec<&str> = fp32.parts.iter().map(|p| p.rfilename.as_str()).collect();
+        assert_eq!(
+            fp32_names,
+            [
+                "encoder-model.onnx",
+                "encoder-model.onnx.data",
+                "decoder_joint-model.onnx",
+                "nemo128.onnx",
+                "vocab.txt",
+                "config.json",
+            ]
+        );
+        assert_eq!(
+            fp32.total_bytes,
+            3_410_015 + 2_476_376_064 + 72_520_894 + 138_778 + 93_939 + 221
+        );
+
+        // v2 repo also resolves cleanly.
+        let v2_files = [
+            file("config.json", 221),
+            file("vocab.txt", 9_384),
+            file("nemo128.onnx", 138_778),
+            file("encoder-model.int8.onnx", 636_386_400),
+            file("decoder_joint-model.int8.onnx", 16_218_774),
+        ];
+        let (v2_opts, _) = onnx_speech_options("istupakov/parakeet-tdt-0.6b-v2-onnx", &v2_files);
+        assert_eq!(v2_opts.len(), 1);
+        assert_eq!(v2_opts[0].display_name, "parakeet-tdt-0.6b-v2-onnx-INT8");
+        assert_eq!(v2_opts[0].quant.as_deref(), Some("INT8"));
+    }
+
+    #[test]
+    fn download_option_validate_rejects_untrusted_source_repo_and_bad_paths() {
+        let mut ok = HfGgufOption {
+            repo_id: "onnx-community/Kokoro-82M-v1.0-ONNX".into(),
+            display_name: "model_quantized.onnx".into(),
+            quant: Some("INT8".into()),
+            total_bytes: 100,
+            parts: vec![
+                file("onnx/model_quantized.onnx", 50),
+                HfFilePart {
+                    rfilename: "phonemizer/lexicon.tsv".into(),
+                    size: 50,
+                    sha256: None,
+                    source_repo: Some(DIZIONE_PHONEMIZER_REPO.into()),
+                },
+            ],
+            is_mmproj: false,
+            is_draft: false,
+            is_auxiliary: false,
+        };
+        assert!(ok.validate().is_ok());
+
+        // Arbitrary cross-repo override or URL injection must be rejected.
+        ok.parts[1].source_repo = Some("../api/whoami-v2?".into());
+        assert!(ok.validate().is_err());
+
+        ok.parts[1].source_repo = Some("attacker/evil-repo".into());
+        assert!(ok.validate().is_err());
+
+        // Even allowlisted source_repo is restricted to phonemizer/* files.
+        ok.parts[1].source_repo = Some(DIZIONE_PHONEMIZER_REPO.into());
+        ok.parts[1].rfilename = "onnx/model.onnx".into();
+        assert!(ok.validate().is_err());
+
+        // Bad repo_id is rejected.
+        ok.parts[1].rfilename = "phonemizer/lexicon.tsv".into();
+        ok.repo_id = "../evil".into();
+        assert!(ok.validate().is_err());
     }
 }
