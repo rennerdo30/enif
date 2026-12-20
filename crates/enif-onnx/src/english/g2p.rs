@@ -51,7 +51,9 @@ fn parse_npy(bytes: &[u8], name: &str) -> Result<Array, EngineError> {
             )));
         }
     };
-    let data_start = header_start + header_len;
+    let data_start = header_start
+        .checked_add(header_len)
+        .ok_or_else(|| EngineError::Model(format!("{name}: .npy header length overflow")))?;
     if data_start > bytes.len() {
         return Err(EngineError::Model(format!("{name}: truncated .npy header")));
     }
@@ -93,10 +95,15 @@ fn parse_npy(bytes: &[u8], name: &str) -> Result<Array, EngineError> {
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    let elem_count: usize = shape.iter().copied().product();
+    let elem_count: usize = shape.iter().try_fold(1usize, |acc, &d| {
+        acc.checked_mul(d)
+            .ok_or_else(|| EngineError::Model(format!("{name}: .npy shape element count overflow")))
+    })?;
     let payload = &bytes[data_start..];
     let data = if is_f4 {
-        let needed = elem_count * 4;
+        let needed = elem_count
+            .checked_mul(4)
+            .ok_or_else(|| EngineError::Model(format!("{name}: .npy byte length overflow")))?;
         if payload.len() < needed {
             return Err(EngineError::Model(format!(
                 "{name}: expected {needed} bytes of f32 data, got {}",
@@ -110,7 +117,9 @@ fn parse_npy(bytes: &[u8], name: &str) -> Result<Array, EngineError> {
             .map(|&c| f32::from_le_bytes(c))
             .collect()
     } else {
-        let needed = elem_count * 8;
+        let needed = elem_count
+            .checked_mul(8)
+            .ok_or_else(|| EngineError::Model(format!("{name}: .npy byte length overflow")))?;
         if payload.len() < needed {
             return Err(EngineError::Model(format!(
                 "{name}: expected {needed} bytes of f64 data, got {}",
@@ -128,6 +137,9 @@ fn parse_npy(bytes: &[u8], name: &str) -> Result<Array, EngineError> {
     Ok(Array { shape, data })
 }
 
+/// Hard cap on any single uncompressed `.npy` entry inside `g2p.npz` (the real model is ~2 MiB total).
+const MAX_NPZ_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+
 fn load_npz(path: &Path) -> Result<HashMap<String, Array>, EngineError> {
     let file = std::fs::File::open(path)
         .map_err(|e| EngineError::Model(format!("opening {}: {e}", path.display())))?;
@@ -135,23 +147,43 @@ fn load_npz(path: &Path) -> Result<HashMap<String, Array>, EngineError> {
         .map_err(|e| EngineError::Model(format!("reading zip {}: {e}", path.display())))?;
     let mut arrays = HashMap::with_capacity(archive.len());
     for i in 0..archive.len() {
-        let mut entry = archive
+        let entry = archive
             .by_index(i)
             .map_err(|e| EngineError::Model(format!("{}: zip entry {i}: {e}", path.display())))?;
+        if entry.is_dir() {
+            continue;
+        }
         let raw_name = entry
             .name()
             .map_err(|e| {
                 EngineError::Model(format!("{}: zip entry {i} name: {e}", path.display()))
             })?
             .into_owned();
+        if entry.size() > MAX_NPZ_ENTRY_BYTES {
+            return Err(EngineError::Model(format!(
+                "{}: zip entry {raw_name} exceeds {} byte limit",
+                path.display(),
+                MAX_NPZ_ENTRY_BYTES
+            )));
+        }
         let key = raw_name
             .strip_suffix(".npy")
             .unwrap_or(&raw_name)
             .to_string();
-        let mut buf = Vec::with_capacity(entry.size() as usize);
-        entry.read_to_end(&mut buf).map_err(|e| {
-            EngineError::Model(format!("{}: reading {raw_name}: {e}", path.display()))
-        })?;
+        let mut buf = Vec::with_capacity(entry.size().min(MAX_NPZ_ENTRY_BYTES) as usize);
+        entry
+            .take(MAX_NPZ_ENTRY_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| {
+                EngineError::Model(format!("{}: reading {raw_name}: {e}", path.display()))
+            })?;
+        if buf.len() as u64 > MAX_NPZ_ENTRY_BYTES {
+            return Err(EngineError::Model(format!(
+                "{}: zip entry {raw_name} exceeds {} byte limit",
+                path.display(),
+                MAX_NPZ_ENTRY_BYTES
+            )));
+        }
         arrays.insert(key, parse_npy(&buf, &raw_name)?);
     }
     Ok(arrays)
@@ -339,12 +371,23 @@ impl G2pModel {
         let out_w = take("out__weight")?;
         let out_b = take("out__bias")?;
 
-        let letters = settings
+        let letters: HashMap<char, usize> = settings
             .letters
             .chars()
             .enumerate()
             .map(|(i, c)| (c, i + 1))
             .collect();
+
+        validate_g2p_weights(
+            &settings,
+            letters.len(),
+            &embed,
+            &slot,
+            &convs,
+            &gru_layers,
+            &out_w,
+            &out_b,
+        )?;
 
         Ok(Self {
             letters,
@@ -447,5 +490,145 @@ impl G2pModel {
             prev = best_label;
         }
         out
+    }
+}
+
+fn expect_shape(name: &str, actual: &[usize], expected: &[usize]) -> Result<(), EngineError> {
+    if actual != expected {
+        return Err(EngineError::Model(format!(
+            "g2p.npz array {name:?} has shape {actual:?}, expected {expected:?}"
+        )));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_g2p_weights(
+    settings: &G2pSettings,
+    letter_count: usize,
+    embed: &Array,
+    slot: &Array,
+    convs: &[ConvBlock],
+    gru_layers: &[BiGruLayer],
+    out_w: &Array,
+    out_b: &Array,
+) -> Result<(), EngineError> {
+    if settings.slots == 0 {
+        return Err(EngineError::Model("g2p.json: slots must be > 0".into()));
+    }
+    if settings.symbols.is_empty() {
+        return Err(EngineError::Model(
+            "g2p.json: symbols must not be empty".into(),
+        ));
+    }
+    if embed.shape.len() != 2 || embed.shape[0] <= letter_count || embed.shape[1] == 0 {
+        return Err(EngineError::Model(format!(
+            "g2p.npz embed__weight invalid shape {:?} for {letter_count} letters",
+            embed.shape
+        )));
+    }
+    let width = embed.shape[1];
+    let slot_valid = (slot.shape == [settings.slots, width])
+        || (slot.shape == [1, settings.slots, width])
+        || (slot.data.len() == settings.slots.saturating_mul(width));
+    if !slot_valid || slot.data.len() < settings.slots.saturating_mul(width) {
+        return Err(EngineError::Model(format!(
+            "g2p.npz slot has shape {:?}, expected [{}, {width}]",
+            slot.shape, settings.slots
+        )));
+    }
+    for (b, block) in convs.iter().enumerate() {
+        expect_shape(
+            &format!("norms__{b}__weight"),
+            &block.norm_w.shape,
+            &[width],
+        )?;
+        expect_shape(&format!("norms__{b}__bias"), &block.norm_b.shape, &[width])?;
+        if block.conv_w.shape.len() != 3
+            || block.conv_w.shape[0] != width
+            || block.conv_w.shape[1] != width
+            || block.conv_w.shape[2] == 0
+        {
+            return Err(EngineError::Model(format!(
+                "g2p.npz convs__{b}__weight invalid shape {:?}",
+                block.conv_w.shape
+            )));
+        }
+        expect_shape(&format!("convs__{b}__bias"), &block.conv_b.shape, &[width])?;
+    }
+    let mut cur_dim = width;
+    for (l, layer) in gru_layers.iter().enumerate() {
+        for (suffix, dir) in [("", &layer.fwd), ("_reverse", &layer.rev)] {
+            if dir.w_hh.shape.len() != 2 || dir.w_hh.shape[1] == 0 {
+                return Err(EngineError::Model(format!(
+                    "g2p.npz gru__weight_hh_l{l}{suffix} invalid shape {:?}",
+                    dir.w_hh.shape
+                )));
+            }
+            let hidden = dir.w_hh.shape[1];
+            let gates = hidden
+                .checked_mul(3)
+                .ok_or_else(|| EngineError::Model("g2p.npz GRU hidden dim overflow".into()))?;
+            expect_shape(
+                &format!("gru__weight_ih_l{l}{suffix}"),
+                &dir.w_ih.shape,
+                &[gates, cur_dim],
+            )?;
+            expect_shape(
+                &format!("gru__weight_hh_l{l}{suffix}"),
+                &dir.w_hh.shape,
+                &[gates, hidden],
+            )?;
+            expect_shape(
+                &format!("gru__bias_ih_l{l}{suffix}"),
+                &dir.b_ih.shape,
+                &[gates],
+            )?;
+            expect_shape(
+                &format!("gru__bias_hh_l{l}{suffix}"),
+                &dir.b_hh.shape,
+                &[gates],
+            )?;
+        }
+        let fwd_h = layer.fwd.w_hh.shape[1];
+        let rev_h = layer.rev.w_hh.shape[1];
+        if fwd_h != rev_h {
+            return Err(EngineError::Model(format!(
+                "g2p.npz gru layer {l} forward/reverse hidden mismatch: {fwd_h} vs {rev_h}"
+            )));
+        }
+        cur_dim = fwd_h
+            .checked_mul(2)
+            .ok_or_else(|| EngineError::Model("g2p.npz GRU output dim overflow".into()))?;
+    }
+    let expected_labels = settings.symbols.len() + 1;
+    if out_w.shape.len() != 2
+        || out_w.shape[0] == 0
+        || out_w.shape[0] > expected_labels
+        || out_w.shape[1] != cur_dim
+    {
+        return Err(EngineError::Model(format!(
+            "g2p.npz out__weight invalid shape {:?} (expected [1..={expected_labels}, {cur_dim}])",
+            out_w.shape
+        )));
+    }
+    expect_shape("out__bias", &out_b.shape, &[out_w.shape[0]])?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_npy_rejects_shape_overflow() {
+        let header = format!(
+            "{{'descr': '<f4', 'fortran_order': False, 'shape': ({}, 4), }}",
+            usize::MAX / 2 + 1
+        );
+        let mut bytes = b"\x93NUMPY\x01\x00".to_vec();
+        bytes.extend_from_slice(&(header.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(header.as_bytes());
+        assert!(parse_npy(&bytes, "bad.npy").is_err());
     }
 }

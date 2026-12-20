@@ -726,26 +726,26 @@ pub fn scan_model_directories(dirs: &[PathBuf]) -> Vec<LocalModel> {
             .ok()
             .and_then(|m| m.modified().ok())
             .map(DateTime::<Utc>::from);
-        let source_repo = infer_repo_from_relpath(&root, &path);
+        let logical_path = path
+            .parent()
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("onnx"))
+            })
+            .and_then(Path::parent)
+            .map(|grandparent| grandparent.join(path.file_name().unwrap_or_default()));
+        let source_repo = infer_repo_from_relpath(&root, logical_path.as_deref().unwrap_or(&path));
         let name = if stem.eq_ignore_ascii_case("model") {
             source_repo
                 .as_deref()
                 .and_then(|r| r.rsplit('/').next())
                 .or_else(|| {
-                    let parent = path.parent()?;
-                    let dir = if parent
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.eq_ignore_ascii_case("onnx"))
-                    {
-                        parent.parent()?
-                    } else {
-                        parent
-                    };
-                    if dir == root {
+                    let parent = logical_path.as_deref().unwrap_or(&path).parent()?;
+                    if parent == root {
                         None
                     } else {
-                        dir.file_name().and_then(|n| n.to_str())
+                        parent.file_name().and_then(|n| n.to_str())
                     }
                 })
                 .unwrap_or(&stem)
@@ -1223,5 +1223,31 @@ mod tests {
         let onnx = m.onnx.as_ref().unwrap();
         assert_eq!(onnx.family, OnnxFamily::TinyVocaEnglish);
         assert_eq!(onnx.languages(), ["en"]);
+
+        // Single-subfolder checkout (`<root>/tiny-voca/onnx/model.onnx`) must not treat `onnx` as the model name.
+        let single_root = tempfile::tempdir().unwrap();
+        let single_repo = single_root.path().join("tiny-voca");
+        std::fs::create_dir_all(single_repo.join("onnx")).unwrap();
+        std::fs::create_dir_all(single_repo.join("phonemizer")).unwrap();
+        std::fs::write(single_repo.join("config.json"), cfg).unwrap();
+        std::fs::write(
+            single_repo.join("onnx").join("model.onnx"),
+            b"model-weights",
+        )
+        .unwrap();
+        for name in [
+            "lexicon.tsv",
+            "align.json",
+            "g2p.json",
+            "g2p.npz",
+            "homographs.json",
+        ] {
+            std::fs::write(single_repo.join("phonemizer").join(name), b"comp").unwrap();
+        }
+        let single_models = scan_model_directories(&[single_root.path().to_path_buf()]);
+        assert_eq!(single_models.len(), 1);
+        assert_eq!(single_models[0].id, "tiny-voca");
+        assert_eq!(single_models[0].display_name, "tiny-voca");
+        assert_eq!(single_models[0].source_repo, None);
     }
 }

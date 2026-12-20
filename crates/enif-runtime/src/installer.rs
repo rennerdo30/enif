@@ -207,19 +207,30 @@ fn built_in_onnx_runtime() -> Option<RuntimeBinary> {
     })
 }
 
-fn resolve_built_in_onnx_path(current_exe: &Path, path_env: Option<&OsStr>) -> Option<PathBuf> {
-    if !current_exe
-        .file_stem()
+fn is_gui_binary(path: &Path) -> bool {
+    path.file_stem()
         .is_some_and(|stem| stem.eq_ignore_ascii_case("enif-gui"))
-    {
+}
+
+fn resolve_built_in_onnx_path(current_exe: &Path, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    let canonical = std::fs::canonicalize(current_exe).ok();
+    let running_gui = is_gui_binary(current_exe) || canonical.as_deref().is_some_and(is_gui_binary);
+    if !running_gui {
         return Some(current_exe.to_owned());
     }
 
-    // Prefer the matching CLI shipped in the desktop package. The GUI cannot serve ONNX.
+    // Prefer the matching CLI shipped in the desktop package (next to the link or its canonical target).
+    // The GUI executable itself does not link ONNX Runtime and cannot serve `onnx-serve`.
     let cli = if cfg!(windows) { "enif.exe" } else { "enif" };
     let sibling = current_exe.with_file_name(cli);
     if sibling.is_file() {
         return Some(sibling);
+    }
+    if let Some(real) = canonical {
+        let real_sibling = real.with_file_name(cli);
+        if real_sibling.is_file() {
+            return Some(real_sibling);
+        }
     }
     find_on_path(cli, path_env)
 }
