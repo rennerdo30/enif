@@ -12,10 +12,13 @@
 //!   normalization, CMUdict-derived lexicon, homograph disambiguator, neural G2P) and the speech model.
 //! - Kokoro-82M (`onnx-community/Kokoro-82M-v1.0-ONNX`): multi-voice neural TTS driven by our pure-Rust
 //!   `dizione` English phonemizer mapped to Kokoro/Misaki IPA (zero eSpeak, GPU-capable).
+//! - NVIDIA Parakeet-TDT (`istupakov/parakeet-tdt-0.6b-v2-onnx`, `v3-onnx`): 16 kHz speech-to-text
+//!   with NeMo feature preprocessor, FastConformer encoder, and TDT duration-aware greedy decoder.
 
 pub mod english;
 pub mod german;
 pub mod kokoro;
+pub mod parakeet;
 mod server;
 pub mod tiny_voca;
 pub mod vad;

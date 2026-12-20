@@ -1471,6 +1471,25 @@ fn with_model(body: &Value, model: &str) -> Value {
     body
 }
 
+/// Upstream URL and whisper-server mode for an audio upload (transcription or translation).
+/// Local `whisper.cpp` servers expose `/inference`; local ONNX transcription servers (Parakeet)
+/// and remote Enif cluster nodes expose OpenAI `/v1/audio/{transcriptions,translations}`.
+fn local_upload_target(
+    base: &str,
+    endpoint: Endpoint,
+    is_remote_node: bool,
+    engine: Option<enif_core::ModelEngine>,
+) -> (String, bool) {
+    let is_local_whisper =
+        !is_remote_node && endpoint.is_audio() && engine != Some(enif_core::ModelEngine::Onnx);
+    let url = if is_local_whisper {
+        format!("{base}/inference")
+    } else {
+        format!("{base}/v1{}", endpoint.openai_suffix())
+    };
+    (url, is_local_whisper)
+}
+
 async fn try_enif_upload(state: &ServerState, call: &UploadCall, target: &str) -> Attempt {
     let mut failed: Vec<String> = Vec::new();
     loop {
@@ -1487,12 +1506,23 @@ async fn try_enif_upload(state: &ServerState, call: &UploadCall, target: &str) -
                 };
             }
         };
-        let is_local_whisper = upstream.node.is_none() && call.endpoint.is_audio();
-        let url = if is_local_whisper {
-            format!("{}/inference", upstream.base)
+        let local_engine = if upstream.node.is_none() && call.endpoint.is_audio() {
+            state
+                .models
+                .read()
+                .await
+                .iter()
+                .find(|m| m.id == upstream.model_id)
+                .map(|m| m.engine)
         } else {
-            format!("{}/v1{}", upstream.base, call.endpoint.openai_suffix())
+            None
         };
+        let (url, is_local_whisper) = local_upload_target(
+            &upstream.base,
+            call.endpoint,
+            upstream.node.is_some(),
+            local_engine,
+        );
         let mut req = match &call.body {
             UploadBody::Multipart(parts) => state.http.post(url).multipart(build_multipart_form(
                 parts,
@@ -1834,5 +1864,55 @@ mod tests {
         };
         let c = cost(Some(&price), &usage).unwrap();
         assert!((c - (1.5 + 0.15 + 1.5)).abs() < 1e-9, "{c}");
+    }
+
+    #[test]
+    fn audio_upload_routes_onnx_to_v1_and_whisper_to_inference() {
+        let base = "http://127.0.0.1:41234";
+        assert_eq!(
+            local_upload_target(
+                base,
+                Endpoint::AudioTranscriptions,
+                false,
+                Some(enif_core::ModelEngine::Onnx)
+            ),
+            (
+                "http://127.0.0.1:41234/v1/audio/transcriptions".to_string(),
+                false
+            )
+        );
+        assert_eq!(
+            local_upload_target(
+                base,
+                Endpoint::AudioTranslations,
+                false,
+                Some(enif_core::ModelEngine::Onnx)
+            ),
+            (
+                "http://127.0.0.1:41234/v1/audio/translations".to_string(),
+                false
+            )
+        );
+        assert_eq!(
+            local_upload_target(
+                base,
+                Endpoint::AudioTranscriptions,
+                false,
+                Some(enif_core::ModelEngine::WhisperCpp)
+            ),
+            ("http://127.0.0.1:41234/inference".to_string(), true)
+        );
+        assert_eq!(
+            local_upload_target(
+                base,
+                Endpoint::AudioTranscriptions,
+                true,
+                Some(enif_core::ModelEngine::WhisperCpp)
+            ),
+            (
+                "http://127.0.0.1:41234/v1/audio/transcriptions".to_string(),
+                false
+            )
+        );
     }
 }

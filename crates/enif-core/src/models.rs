@@ -8,7 +8,9 @@ use walkdir::WalkDir;
 
 use crate::config::{BackendPreference, LoadPreset, ModelEngine};
 use crate::gguf::{GgufMetadata, infer_quant_from_filename, parse_gguf_file};
-use crate::onnx::{OnnxFamily, OnnxFileKind, OnnxSpeechModel, OnnxTask, classify_onnx_file};
+use crate::onnx::{
+    OnnxFamily, OnnxFileKind, OnnxSpeechModel, OnnxTask, classify_onnx_file, parakeet_quant_label,
+};
 
 /// Companion weights paired automatically with a modular diffusion model (FLUX, SD3.5, Z-Image, …).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -766,40 +768,69 @@ pub fn scan_model_directories(dirs: &[PathBuf]) -> Vec<LocalModel> {
             .and_then(Path::parent)
             .map(|grandparent| grandparent.join(path.file_name().unwrap_or_default()));
         let source_repo = infer_repo_from_relpath(&root, logical_path.as_deref().unwrap_or(&path));
-        let base_name = source_repo
-            .as_deref()
-            .and_then(|r| r.rsplit('/').next())
-            .or_else(|| {
-                let parent = logical_path.as_deref().unwrap_or(&path).parent()?;
-                if parent == root {
-                    None
+        let (id, display_name, quant) = if onnx.family == OnnxFamily::ParakeetTdt {
+            let base_name = source_repo
+                .as_deref()
+                .and_then(|r| r.rsplit('/').next())
+                .or_else(|| {
+                    let parent = path.parent()?;
+                    if parent == root {
+                        None
+                    } else {
+                        parent.file_name().and_then(|n| n.to_str())
+                    }
+                })
+                .unwrap_or(if onnx.multilingual == Some(false) {
+                    "parakeet-tdt-0.6b-v2"
                 } else {
-                    parent.file_name().and_then(|n| n.to_str())
-                }
-            });
-        let variant_tag = infer_onnx_variant_tag(&stem, onnx.family);
-        let stem_lower = stem.to_ascii_lowercase();
-        let (id_name, display_name) = if stem_lower == "model" {
-            let n = base_name.unwrap_or(&stem).to_string();
-            (n.clone(), n)
-        } else if let Some(rest) = stem_lower.strip_prefix("model_") {
-            let suffix = variant_tag
-                .map(str::to_string)
-                .unwrap_or_else(|| rest.to_string());
-            match base_name {
-                Some(base) => (format!("{base}-{suffix}"), format!("{base} ({suffix})")),
-                None => (stem.clone(), stem),
-            }
+                    "parakeet-tdt-0.6b-v3"
+                })
+                .to_string();
+            let quant_label =
+                parakeet_quant_label(&path).unwrap_or_else(|| ONNX_FORMAT_LABEL.to_string());
+            let variant_stem = format!("{base_name}-{quant_label}");
+            let id = match &source_repo {
+                Some(repo) => format!("{repo}/{variant_stem}"),
+                None => variant_stem,
+            };
+            (id, base_name, Some(quant_label))
         } else {
-            (stem.clone(), stem)
+            let base_name = source_repo
+                .as_deref()
+                .and_then(|r| r.rsplit('/').next())
+                .or_else(|| {
+                    let parent = logical_path.as_deref().unwrap_or(&path).parent()?;
+                    if parent == root {
+                        None
+                    } else {
+                        parent.file_name().and_then(|n| n.to_str())
+                    }
+                });
+            let variant_tag = infer_onnx_variant_tag(&stem, onnx.family);
+            let stem_lower = stem.to_ascii_lowercase();
+            let (id_name, display_name) = if stem_lower == "model" {
+                let n = base_name.unwrap_or(&stem).to_string();
+                (n.clone(), n)
+            } else if let Some(rest) = stem_lower.strip_prefix("model_") {
+                let suffix = variant_tag
+                    .map(str::to_string)
+                    .unwrap_or_else(|| rest.to_string());
+                match base_name {
+                    Some(base) => (format!("{base}-{suffix}"), format!("{base} ({suffix})")),
+                    None => (stem.clone(), stem),
+                }
+            } else {
+                (stem.clone(), stem)
+            };
+            let id = match &source_repo {
+                Some(repo) => format!("{repo}/{id_name}"),
+                None => id_name,
+            };
+            let quant = variant_tag
+                .map(str::to_string)
+                .or_else(|| Some(ONNX_FORMAT_LABEL.to_string()));
+            (id, display_name, quant)
         };
-        let id = match &source_repo {
-            Some(repo) => format!("{repo}/{id_name}"),
-            None => id_name,
-        };
-        let quant = variant_tag
-            .map(str::to_string)
-            .or_else(|| Some(ONNX_FORMAT_LABEL.to_string()));
         models.push(LocalModel {
             id,
             display_name,
@@ -1391,5 +1422,75 @@ mod tests {
         assert_eq!(q8.display_name, "Kokoro-82M-v1.0-ONNX (Q8F16)");
         assert_eq!(q8.quant.as_deref(), Some("Q8F16"));
         assert_eq!(q8.onnx.as_ref().unwrap().voices, ["af_heart", "am_michael"]);
+    }
+
+    #[test]
+    fn scans_parakeet_tdt_bundle_with_clean_name_quant_and_hidden_companions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp
+            .path()
+            .join("istupakov")
+            .join("parakeet-tdt-0.6b-v3-onnx");
+        std::fs::create_dir_all(&repo).unwrap();
+        let cfg = r#"{
+            "model_type": "nemo-conformer-tdt",
+            "max_audio_samples": 6399999,
+            "features_size": 128,
+            "subsampling_factor": 8,
+            "encoder_hidden_size": 1024,
+            "decoder_layers": 2,
+            "decoder_hidden_size": 640
+        }"#;
+        let vocab: String = (0..2100).map(|i| format!("tok{i} {i}\n")).collect();
+        std::fs::write(repo.join("config.json"), cfg).unwrap();
+        std::fs::write(repo.join("vocab.txt"), &vocab).unwrap();
+        std::fs::write(repo.join("nemo128.onnx"), b"preproc").unwrap();
+        std::fs::write(repo.join("encoder-model.int8.onnx"), b"enc-int8").unwrap();
+        std::fs::write(repo.join("decoder_joint-model.int8.onnx"), b"dec-int8").unwrap();
+        std::fs::write(repo.join("encoder-model.onnx"), b"enc-fp32").unwrap();
+        std::fs::write(repo.join("encoder-model.onnx.data"), b"external-weights").unwrap();
+        std::fs::write(repo.join("decoder_joint-model.onnx"), b"dec-fp32").unwrap();
+
+        let models = scan_model_directories(&[tmp.path().to_path_buf()]);
+        assert_eq!(
+            models.len(),
+            2,
+            "companions (decoder_joint, nemo128) must never be listed: {:?}",
+            models.iter().map(|m| &m.id).collect::<Vec<_>>()
+        );
+
+        let preset = LoadPreset::default();
+        let int8 = models
+            .iter()
+            .find(|m| m.quant.as_deref() == Some("INT8"))
+            .unwrap();
+        assert_eq!(
+            int8.id,
+            "istupakov/parakeet-tdt-0.6b-v3-onnx/parakeet-tdt-0.6b-v3-onnx-INT8"
+        );
+        assert_eq!(int8.display_name, "parakeet-tdt-0.6b-v3-onnx");
+        assert_eq!(int8.architecture(), "parakeet-tdt");
+        assert_eq!(int8.engine, ModelEngine::Onnx);
+        assert!(int8.is_transcription());
+        assert!(!int8.is_speech());
+        assert_eq!(int8.task(&preset), "audio");
+        assert_eq!(
+            int8.total_bytes,
+            8 + 8 + 7 + vocab.len() as u64 + cfg.len() as u64
+        );
+
+        let fp32 = models
+            .iter()
+            .find(|m| m.quant.as_deref() == Some("FP32"))
+            .unwrap();
+        assert_eq!(
+            fp32.id,
+            "istupakov/parakeet-tdt-0.6b-v3-onnx/parakeet-tdt-0.6b-v3-onnx-FP32"
+        );
+        assert_eq!(fp32.display_name, "parakeet-tdt-0.6b-v3-onnx");
+        assert_eq!(
+            fp32.total_bytes,
+            8 + 16 + 8 + 7 + vocab.len() as u64 + cfg.len() as u64
+        );
     }
 }

@@ -1217,6 +1217,10 @@ mod tests {
                 vocoder_path: None,
                 phonemizer_dir: None,
                 config_path: None,
+                decoder_path: None,
+                preprocessor_path: None,
+                vocab_path: None,
+                multilingual: None,
                 companion_bytes: 0,
             });
             m
