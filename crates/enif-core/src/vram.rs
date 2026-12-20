@@ -238,6 +238,88 @@ impl MoePlan {
     }
 }
 
+fn default_one_u32() -> u32 {
+    1
+}
+
+/// Number of participating nodes for distributed serving (`llama-server --rpc` or `mlx.launch`).
+///
+/// - For [`ModelEngine::LlamaCpp`]: `1 + count of non-empty rpc_servers` (capped at 256) when any
+///   non-empty RPC server is configured, else `1`.
+/// - For [`ModelEngine::Mlx`]: when `mlx_distributed` is enabled, the count of non-empty `hosts`
+///   if non-empty, else non-comment host lines (or JSON array entries) parsed from `hostfile` if
+///   readable, with a minimum of `2` (capped at 256).
+/// - Otherwise `1`.
+pub fn distributed_node_count(engine: ModelEngine, preset: &LoadPreset) -> u32 {
+    match engine {
+        ModelEngine::LlamaCpp => {
+            let extra = preset
+                .rpc_servers
+                .iter()
+                .filter(|s| !s.trim().is_empty())
+                .count();
+            if extra > 0 {
+                (1 + extra).min(256) as u32
+            } else {
+                1
+            }
+        }
+        ModelEngine::Mlx => {
+            let Some(dist) = preset.mlx_distributed.as_ref().filter(|d| d.enabled) else {
+                return 1;
+            };
+            let host_count = dist.hosts.iter().filter(|h| !h.trim().is_empty()).count();
+            let count = if host_count > 0 {
+                host_count
+            } else if let Some(path) = dist.hostfile.as_ref()
+                && let Ok(contents) = std::fs::read_to_string(path)
+            {
+                let trimmed = contents.trim();
+                if trimmed.starts_with('[')
+                    && let Ok(serde_json::Value::Array(items)) =
+                        serde_json::from_str::<serde_json::Value>(trimmed)
+                {
+                    items.len()
+                } else {
+                    contents
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                        .count()
+                }
+            } else {
+                2
+            };
+            count.clamp(2, 256) as u32
+        }
+        _ => 1,
+    }
+}
+
+/// Effective aggregate VRAM pool across all participating nodes.
+///
+/// When `distributed_node_count(engine, preset) > 1`:
+/// - Uses `preset.distributed_vram_mib * MiB` (clamped to at least `local_vram_bytes`) if set.
+/// - Otherwise infers homogeneous scaling (`local_vram_bytes * nodes`).
+///
+/// When running on a single node, returns `local_vram_bytes` unchanged.
+pub fn effective_distributed_vram_bytes(
+    engine: ModelEngine,
+    preset: &LoadPreset,
+    local_vram_bytes: u64,
+) -> u64 {
+    let nodes = distributed_node_count(engine, preset);
+    if nodes > 1 {
+        if let Some(pool_mib) = preset.distributed_vram_mib {
+            pool_mib.saturating_mul(MIB).max(local_vram_bytes)
+        } else {
+            local_vram_bytes.saturating_mul(u64::from(nodes))
+        }
+    } else {
+        local_vram_bytes
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VramEstimate {
     pub weights_bytes: u64,
@@ -251,6 +333,10 @@ pub struct VramEstimate {
     pub total_layers: Option<u32>,
     #[serde(default)]
     pub moe_plan: Option<MoePlan>,
+    #[serde(default = "default_one_u32")]
+    pub distributed_nodes: u32,
+    #[serde(default)]
+    pub local_vram_required_bytes: Option<u64>,
 }
 
 fn compute_kv_and_overhead(
@@ -327,6 +413,8 @@ pub fn resolve_moe_plan(
     available_ram_bytes: u64,
     backend: BackendPreference,
 ) -> MoePlan {
+    let available_vram_bytes =
+        effective_distributed_vram_bytes(ModelEngine::LlamaCpp, preset, available_vram_bytes);
     let weights_bytes = gpu_weight_bytes(weights_bytes, metadata, preset);
     let (_, kv_cache_bytes, compute_overhead_bytes) =
         compute_kv_and_overhead(weights_bytes, metadata, preset);
@@ -553,12 +641,19 @@ pub fn estimate_vram_fit(
         .saturating_add(kv_cache_bytes)
         .saturating_add(compute_overhead_bytes);
 
-    let backend_hint = if available_vram_bytes > 0 {
+    let distributed_nodes = distributed_node_count(ModelEngine::LlamaCpp, preset);
+    let effective_vram_bytes =
+        effective_distributed_vram_bytes(ModelEngine::LlamaCpp, preset, available_vram_bytes);
+    let local_vram_required_bytes = (distributed_nodes > 1)
+        .then(|| total_required_bytes.div_ceil(u64::from(distributed_nodes)));
+
+    let backend_hint = if effective_vram_bytes > 0 {
         BackendPreference::Auto
     } else {
         BackendPreference::Cpu
     };
     let moe_plan = if metadata.is_some_and(GgufMetadata::is_moe) {
+        // Pass local `available_vram_bytes` because `resolve_moe_plan` applies distributed scaling.
         Some(resolve_moe_plan(
             file_bytes,
             metadata,
@@ -572,13 +667,13 @@ pub fn estimate_vram_fit(
     };
 
     // Leave a small 5% safety cushion on GPU VRAM so the desktop compositor doesn't starve.
-    let safe_vram = (available_vram_bytes as f64 * 0.95) as u64;
+    let safe_vram = (effective_vram_bytes as f64 * 0.95) as u64;
     let safe_ram = (available_ram_bytes as f64 * 0.85) as u64;
     let combined = safe_vram.saturating_add(safe_ram);
 
-    let (fit, recommended_gpu_layers) = if available_vram_bytes == 0 && available_ram_bytes == 0 {
+    let (fit, recommended_gpu_layers) = if effective_vram_bytes == 0 && available_ram_bytes == 0 {
         (VramFitLevel::Unknown, None)
-    } else if available_vram_bytes > 0 && total_required_bytes <= safe_vram {
+    } else if effective_vram_bytes > 0 && total_required_bytes <= safe_vram {
         (VramFitLevel::FullGpu, layers)
     } else if let Some(plan) = moe_plan.as_ref().filter(|p| p.action.is_offloading()) {
         // Dense trunk + KV + compute + GPU cache stays in VRAM/RAM; routed experts live in RAM or stream from NVMe.
@@ -594,7 +689,7 @@ pub fn estimate_vram_fit(
             (VramFitLevel::TooLarge, Some(0))
         }
     } else if total_required_bytes <= combined {
-        let rec_layers = if available_vram_bytes > 0 {
+        let rec_layers = if effective_vram_bytes > 0 {
             let total_l = layers.unwrap_or(32);
             let fixed = kv_cache_bytes.saturating_add(compute_overhead_bytes);
             if safe_vram > fixed && weights_bytes > 0 {
@@ -617,12 +712,14 @@ pub fn estimate_vram_fit(
         kv_cache_bytes,
         compute_overhead_bytes,
         total_required_bytes,
-        available_vram_bytes,
+        available_vram_bytes: effective_vram_bytes,
         available_ram_bytes,
         fit,
         recommended_gpu_layers,
         total_layers: layers,
         moe_plan,
+        distributed_nodes,
+        local_vram_required_bytes,
     }
 }
 
@@ -667,6 +764,8 @@ pub fn estimate_model_vram(
                     recommended_gpu_layers: None,
                     total_layers: None,
                     moe_plan: None,
+                    distributed_nodes: 1,
+                    local_vram_required_bytes: None,
                 }
             } else {
                 // GPU-capable ONNX model (Kokoro, Parakeet TDT): weights + activations/arenas
@@ -692,6 +791,8 @@ pub fn estimate_model_vram(
                     recommended_gpu_layers: None,
                     total_layers: None,
                     moe_plan: None,
+                    distributed_nodes: 1,
+                    local_vram_required_bytes: None,
                 }
             }
         }
@@ -729,6 +830,8 @@ pub fn estimate_model_vram(
                 recommended_gpu_layers: None,
                 total_layers: None,
                 moe_plan: None,
+                distributed_nodes: 1,
+                local_vram_required_bytes: None,
             }
         }
         ModelEngine::StableDiffusionCpp => {
@@ -762,6 +865,8 @@ pub fn estimate_model_vram(
                 recommended_gpu_layers: None,
                 total_layers: None,
                 moe_plan: None,
+                distributed_nodes: 1,
+                local_vram_required_bytes: None,
             }
         }
         ModelEngine::Mlx => {
@@ -800,9 +905,14 @@ pub fn estimate_model_vram(
             let total = weights
                 .saturating_add(kv_cache_bytes)
                 .saturating_add(compute_overhead_bytes);
-            let fit = if available_vram_bytes == 0 {
+            let distributed_nodes = distributed_node_count(ModelEngine::Mlx, preset);
+            let effective_vram_bytes =
+                effective_distributed_vram_bytes(ModelEngine::Mlx, preset, available_vram_bytes);
+            let local_vram_required_bytes =
+                (distributed_nodes > 1).then(|| total.div_ceil(u64::from(distributed_nodes)));
+            let fit = if effective_vram_bytes == 0 {
                 VramFitLevel::Unknown
-            } else if total <= (available_vram_bytes as f64 * 0.95) as u64 {
+            } else if total <= (effective_vram_bytes as f64 * 0.95) as u64 {
                 VramFitLevel::FullGpu
             } else {
                 VramFitLevel::TooLarge
@@ -812,12 +922,14 @@ pub fn estimate_model_vram(
                 kv_cache_bytes,
                 compute_overhead_bytes,
                 total_required_bytes: total,
-                available_vram_bytes,
+                available_vram_bytes: effective_vram_bytes,
                 available_ram_bytes,
                 fit,
                 recommended_gpu_layers: None,
                 total_layers,
                 moe_plan: None,
+                distributed_nodes,
+                local_vram_required_bytes,
             }
         }
     }
@@ -1101,5 +1213,245 @@ mod tests {
             BackendPreference::Metal,
         );
         assert_eq!(metal_plan.cpu_share, 0.0);
+    }
+
+    #[test]
+    fn single_node_distributed_helpers_are_unchanged() {
+        let gib = 1024 * 1024 * 1024u64;
+        let mut preset = LoadPreset {
+            rpc_servers: vec!["   ".into(), String::new()],
+            ..Default::default()
+        };
+        assert_eq!(distributed_node_count(ModelEngine::LlamaCpp, &preset), 1);
+        assert_eq!(distributed_node_count(ModelEngine::Mlx, &preset), 1);
+        assert_eq!(distributed_node_count(ModelEngine::WhisperCpp, &preset), 1);
+        assert_eq!(
+            effective_distributed_vram_bytes(ModelEngine::LlamaCpp, &preset, 24 * gib),
+            24 * gib
+        );
+
+        // Even if distributed_vram_mib is set, single-node ignores it.
+        preset.distributed_vram_mib = Some(100 * 1024);
+        assert_eq!(
+            effective_distributed_vram_bytes(ModelEngine::LlamaCpp, &preset, 24 * gib),
+            24 * gib
+        );
+
+        let est = estimate_vram_fit(10 * gib, None, &preset, 24 * gib, 32 * gib);
+        assert_eq!(est.distributed_nodes, 1);
+        assert_eq!(est.local_vram_required_bytes, None);
+        assert_eq!(est.available_vram_bytes, 24 * gib);
+        assert_eq!(est.fit, VramFitLevel::FullGpu);
+    }
+
+    #[test]
+    fn multi_pod_rpc_scales_vram_and_avoids_unneeded_moe_offload() {
+        let gib = 1024 * 1024 * 1024u64;
+        let local_vram = 24 * gib;
+
+        // 40 GiB dense 70B-class model: TooLarge on 1x 24 GiB GPU + 16 GiB RAM, FullGpu on 3 nodes (72 GiB).
+        let single_preset = LoadPreset::default();
+        let single_est = estimate_vram_fit(40 * gib, None, &single_preset, local_vram, 16 * gib);
+        assert_eq!(single_est.fit, VramFitLevel::TooLarge);
+        assert_eq!(single_est.distributed_nodes, 1);
+        assert_eq!(single_est.local_vram_required_bytes, None);
+
+        let rpc_preset = LoadPreset {
+            rpc_servers: vec![
+                "10.0.0.2:50052".into(),
+                "  ".into(),
+                "10.0.0.3:50052".into(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            distributed_node_count(ModelEngine::LlamaCpp, &rpc_preset),
+            3
+        );
+        let rpc_est = estimate_vram_fit(40 * gib, None, &rpc_preset, local_vram, 16 * gib);
+        assert_eq!(rpc_est.fit, VramFitLevel::FullGpu);
+        assert_eq!(rpc_est.distributed_nodes, 3);
+        assert_eq!(rpc_est.available_vram_bytes, 72 * gib);
+        assert_eq!(
+            rpc_est.local_vram_required_bytes,
+            Some(rpc_est.total_required_bytes.div_ceil(3))
+        );
+
+        // MoE model that exceeds 1x 24 GiB but fits in 3x 24 GiB (72 GiB) should stay FullGpu with no offload.
+        let meta = synthetic_moe_meta(48, 256);
+        let single_moe = resolve_moe_plan(
+            40 * gib,
+            Some(&meta),
+            &single_preset,
+            local_vram,
+            64 * gib,
+            BackendPreference::Cuda,
+        );
+        assert!(single_moe.action.is_offloading());
+
+        let rpc_moe_est =
+            estimate_vram_fit(40 * gib, Some(&meta), &rpc_preset, local_vram, 64 * gib);
+        assert_eq!(rpc_moe_est.fit, VramFitLevel::FullGpu);
+        assert_eq!(rpc_moe_est.moe_plan.unwrap().action, MoeOffloadAction::None);
+
+        let rpc_moe_direct = resolve_moe_plan(
+            40 * gib,
+            Some(&meta),
+            &rpc_preset,
+            local_vram,
+            64 * gib,
+            BackendPreference::Cuda,
+        );
+        assert_eq!(rpc_moe_direct.action, MoeOffloadAction::None);
+
+        // Node count is capped at 256.
+        let many_rpc = LoadPreset {
+            rpc_servers: (0..300)
+                .map(|i| format!("10.0.0.1:{}", 50000 + i))
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            distributed_node_count(ModelEngine::LlamaCpp, &many_rpc),
+            256
+        );
+    }
+
+    #[test]
+    fn heterogeneous_distributed_vram_mib_overrides_scaling() {
+        let gib = 1024 * 1024 * 1024u64;
+        let local_vram = 16 * gib;
+
+        // 16 GiB local + 64 GiB remote = 80 GiB explicit pool (homogeneous would only be 32 GiB).
+        let hetero = LoadPreset {
+            rpc_servers: vec!["10.0.0.2:50052".into()],
+            distributed_vram_mib: Some(80 * 1024),
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_distributed_vram_bytes(ModelEngine::LlamaCpp, &hetero, local_vram),
+            80 * gib
+        );
+        let est = estimate_vram_fit(40 * gib, None, &hetero, local_vram, 16 * gib);
+        assert_eq!(est.fit, VramFitLevel::FullGpu);
+        assert_eq!(est.available_vram_bytes, 80 * gib);
+        assert_eq!(est.distributed_nodes, 2);
+        assert_eq!(
+            est.local_vram_required_bytes,
+            Some(est.total_required_bytes.div_ceil(2))
+        );
+
+        // Override smaller than local_vram_bytes clamps up to local_vram_bytes.
+        let tiny_override = LoadPreset {
+            rpc_servers: vec!["10.0.0.2:50052".into()],
+            distributed_vram_mib: Some(1024),
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_distributed_vram_bytes(ModelEngine::LlamaCpp, &tiny_override, local_vram),
+            local_vram
+        );
+    }
+
+    #[test]
+    fn mlx_distributed_counts_hosts_hostfile_and_fits_multi_mac() {
+        let gib = 1024 * 1024 * 1024u64;
+        let model = LocalModel {
+            id: "mlx-70b".into(),
+            display_name: "MLX 70B".into(),
+            path: std::path::PathBuf::from("/models/mlx-70b"),
+            shard_paths: vec![std::path::PathBuf::from("/models/mlx-70b")],
+            total_bytes: 40 * gib,
+            modified_at: None,
+            quant: Some("4bit".into()),
+            metadata: None,
+            mmproj_path: None,
+            source_repo: None,
+            mmproj_bytes: 0,
+            draft_path: None,
+            draft_bytes: 0,
+            variant_of: None,
+            engine: ModelEngine::Mlx,
+            sd_components: None,
+            onnx: None,
+        };
+
+        // Single Mac (disabled): TooLarge on 32 GiB unified memory.
+        let disabled = LoadPreset {
+            mlx_distributed: Some(crate::config::MlxDistributedConfig {
+                enabled: false,
+                hosts: vec!["mac1".into(), "mac2".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(distributed_node_count(ModelEngine::Mlx, &disabled), 1);
+        let single_est = estimate_model_vram(&model, &disabled, 32 * gib, 32 * gib);
+        assert_eq!(single_est.fit, VramFitLevel::TooLarge);
+        assert_eq!(single_est.distributed_nodes, 1);
+        assert_eq!(single_est.local_vram_required_bytes, None);
+
+        // Two Macs via hosts list: 64 GiB pool -> FullGpu.
+        let two_macs = LoadPreset {
+            mlx_distributed: Some(crate::config::MlxDistributedConfig {
+                enabled: true,
+                hosts: vec!["mac1.local".into(), "mac2.local".into(), " ".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(distributed_node_count(ModelEngine::Mlx, &two_macs), 2);
+        let dist_est = estimate_model_vram(&model, &two_macs, 32 * gib, 32 * gib);
+        assert_eq!(dist_est.fit, VramFitLevel::FullGpu);
+        assert_eq!(dist_est.distributed_nodes, 2);
+        assert_eq!(dist_est.available_vram_bytes, 64 * gib);
+        assert_eq!(
+            dist_est.local_vram_required_bytes,
+            Some(dist_est.total_required_bytes.div_ceil(2))
+        );
+
+        // Single host or unreadable hostfile falls back to minimum 2.
+        let one_host = LoadPreset {
+            mlx_distributed: Some(crate::config::MlxDistributedConfig {
+                enabled: true,
+                hosts: vec!["mac1.local".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(distributed_node_count(ModelEngine::Mlx, &one_host), 2);
+
+        // Plain-text hostfile with comments and blank lines.
+        let tmp_dir = std::env::temp_dir().join(format!("enif-hostfile-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let plain_path = tmp_dir.join("hosts.txt");
+        std::fs::write(&plain_path, "# cluster nodes\n\nmac1\nmac2\nmac3\n").unwrap();
+        let from_plain = LoadPreset {
+            mlx_distributed: Some(crate::config::MlxDistributedConfig {
+                enabled: true,
+                hostfile: Some(plain_path),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(distributed_node_count(ModelEngine::Mlx, &from_plain), 3);
+
+        // JSON array hostfile.
+        let json_path = tmp_dir.join("hosts.json");
+        std::fs::write(
+            &json_path,
+            "[\n  {\"ssh\": \"mac1\"},\n  {\"ssh\": \"mac2\"},\n  {\"ssh\": \"mac3\"},\n  {\"ssh\": \"mac4\"}\n]",
+        )
+        .unwrap();
+        let from_json = LoadPreset {
+            mlx_distributed: Some(crate::config::MlxDistributedConfig {
+                enabled: true,
+                hostfile: Some(json_path),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(distributed_node_count(ModelEngine::Mlx, &from_json), 4);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

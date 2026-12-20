@@ -1162,6 +1162,11 @@ const en = {
   'access.expiresHint': '0 = never',
   'access.keyCreated': 'Key “{name}” created',
   'access.copyNow': 'Copy the key now. It is not shown again.',
+  // Distributed VRAM planner
+  'preset.distributedVram': 'Distributed VRAM pool (MiB)',
+  'preset.distributedVramHint': 'Optional total VRAM across all nodes for heterogeneous setups; auto scales local VRAM.',
+  'preset.distributedVramAuto': 'Auto (scale local)',
+  'preset.budgetDistributed': '{nodes} nodes · {local} / node',
 } satisfies Record<string, Message>
 
 export type MessageKey = keyof typeof en

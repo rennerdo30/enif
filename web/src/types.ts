@@ -236,6 +236,7 @@ export interface LoadPreset {
   mlx_cache_limit_mib?: number | null
   mlx_distributed?: MlxDistributedConfig | null
   rpc_servers?: string[]
+  distributed_vram_mib?: number | null
   extra_args: string[]
 }
 
@@ -739,6 +740,8 @@ export interface VramEstimate {
   recommended_gpu_layers: number | null
   total_layers: number | null
   moe_plan: MoePlan | null
+  distributed_nodes?: number
+  local_vram_required_bytes?: number | null
 }
 
 export type ProviderKind = 'open_ai' | 'anthropic' | 'gemini'

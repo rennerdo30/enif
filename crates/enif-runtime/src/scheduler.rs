@@ -103,6 +103,38 @@ fn reserve(total: u64, cfg: &AppConfig) -> u64 {
     (total / 20).max(u64::from(cfg.server.reserve_mib_per_gpu) * 1_048_576)
 }
 
+/// Local-node VRAM reservation for a model load. For distributed serving (`--rpc` or
+/// `mlx_distributed`), uses `local_vram_required_bytes` so admission checks the local GPU's share.
+fn planned_local_vram_bytes(
+    model: &LocalModel,
+    preset: &LoadPreset,
+    backend: enif_core::BackendPreference,
+    available_vram_bytes: u64,
+    available_ram_bytes: u64,
+) -> u64 {
+    if backend == enif_core::BackendPreference::Cpu {
+        return 0;
+    }
+    if enif_core::vram::distributed_node_count(model.engine, preset) > 1 {
+        let estimate = enif_core::estimate_model_vram(
+            model,
+            preset,
+            available_vram_bytes,
+            available_ram_bytes,
+        );
+        return estimate
+            .local_vram_required_bytes
+            .unwrap_or(estimate.total_required_bytes);
+    }
+    estimate_slot_vram_bytes(
+        model,
+        preset,
+        backend,
+        available_vram_bytes,
+        available_ram_bytes,
+    )
+}
+
 impl Limits {
     fn from_config(config: &AppConfig, hw: &HardwareSnapshot) -> Self {
         let total_vram = hw.total_vram_bytes();
@@ -295,7 +327,28 @@ impl LoadRequest {
         if self.vram_bytes <= room {
             return Ok(());
         }
-        if self.model.engine == enif_core::ModelEngine::LlamaCpp
+        let distributed =
+            enif_core::vram::distributed_node_count(self.model.engine, &self.preset) > 1;
+        if distributed {
+            let fit = enif_core::estimate_model_vram(
+                &self.model,
+                &self.preset,
+                room,
+                self.hw.ram_available_bytes,
+            );
+            if self.model.engine == enif_core::ModelEngine::LlamaCpp
+                && self.preset.gpu_layers.is_none()
+                && self.preset.extra_args.is_empty()
+                && self.model.block_count().is_some()
+                && fit.moe_plan.is_none()
+                && fit.fit == enif_core::VramFitLevel::PartialOffload
+            {
+                self.preset.gpu_layers = fit.recommended_gpu_layers;
+            }
+            self.vram_bytes = fit
+                .local_vram_required_bytes
+                .unwrap_or(fit.total_required_bytes);
+        } else if self.model.engine == enif_core::ModelEngine::LlamaCpp
             && self.preset.gpu_layers.is_none()
             && self.preset.extra_args.is_empty()
         {
@@ -525,7 +578,7 @@ impl Scheduler {
             .runtime
             .learned_vram(&model.id, backend, &preset)
             .unwrap_or_else(|| {
-                estimate_slot_vram_bytes(
+                planned_local_vram_bytes(
                     model,
                     &preset,
                     backend,
@@ -1226,9 +1279,17 @@ impl Inner {
                             if slot.estimated_vram_bytes > 0
                                 && slot.backend != enif_core::BackendPreference::Cpu
                             {
-                                entry.vram_bytes = slot
-                                    .estimated_vram_bytes
-                                    .max(entry.placement.profile.peak_bytes);
+                                let nodes = enif_core::vram::distributed_node_count(
+                                    request.model.engine,
+                                    &request.preset,
+                                );
+                                let local_est = if nodes > 1 {
+                                    slot.estimated_vram_bytes.div_ceil(u64::from(nodes))
+                                } else {
+                                    slot.estimated_vram_bytes
+                                };
+                                entry.vram_bytes =
+                                    local_est.max(entry.placement.profile.peak_bytes);
                             }
                             entry.last_used = Instant::now();
                             st.record(&model_id, "Ready");
@@ -1998,5 +2059,60 @@ mod tests {
         );
         assert!(st.models["parakeet-tdt"].cpu_only);
         assert_eq!(st.models.values().filter(|e| !e.cpu_only).count(), 1);
+    }
+
+    #[test]
+    fn distributed_rpc_model_admits_on_local_vram_share_without_evicting_pinned() {
+        let mut t = ticket(1, "big-70b-rpc", 40 * GIB);
+        t.request.model.total_bytes = 32 * GIB;
+        t.request.preset.rpc_servers = vec!["10.0.0.2:50052".into()];
+        let local_share = planned_local_vram_bytes(
+            &t.request.model,
+            &t.request.preset,
+            t.request.backend,
+            24 * GIB,
+            32 * GIB,
+        );
+        let full_est =
+            enif_core::estimate_model_vram(&t.request.model, &t.request.preset, 24 * GIB, 32 * GIB);
+        assert_eq!(full_est.distributed_nodes, 2);
+        assert_eq!(Some(local_share), full_est.local_vram_required_bytes);
+        assert!(local_share < 22 * GIB, "local share={local_share}");
+        assert!(full_est.total_required_bytes > 24 * GIB);
+
+        // Even if the ticket initially carried the full undivided total, adapt() scales it down
+        // to the local share, admits next to pinned Whisper (2 GiB), and sets launch_limit to
+        // remaining local room (22 GiB).
+        let inner = scheduler_with(
+            vec![("whisper", pinned_entry(ModelPhase::Ready, 0, 2 * GIB))],
+            vec![t],
+            limits(2, Some(24 * GIB)),
+        );
+        let mut st = inner.lock();
+        let mut actions = Vec::new();
+        inner.plan_locked(&mut st, &mut actions);
+        assert_eq!(st.models["whisper"].phase, ModelPhase::Ready);
+        let [
+            Action::Load {
+                model_id, request, ..
+            },
+        ] = actions.as_slice()
+        else {
+            panic!("expected distributed load, got {} actions", actions.len());
+        };
+        assert_eq!(model_id, "big-70b-rpc");
+        assert!(request.vram_bytes <= 22 * GIB);
+        assert_eq!(request.launch_limit, Some(22 * GIB));
+    }
+
+    #[test]
+    fn single_node_planned_local_vram_matches_estimate_slot_vram_bytes() {
+        let model = ticket(1, "small-7b", 0).request.model;
+        let preset = LoadPreset::default();
+        let backend = enif_core::BackendPreference::Cuda;
+        assert_eq!(
+            planned_local_vram_bytes(&model, &preset, backend, 24 * GIB, 32 * GIB),
+            estimate_slot_vram_bytes(&model, &preset, backend, 24 * GIB, 32 * GIB)
+        );
     }
 }

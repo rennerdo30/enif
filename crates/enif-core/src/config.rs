@@ -380,6 +380,10 @@ pub struct LoadPreset {
     pub mlx_distributed: Option<MlxDistributedConfig>,
     /// Remote RPC worker addresses for distributed `llama-server --rpc`.
     pub rpc_servers: Vec<String>,
+    /// Optional total VRAM pool override in MiB for heterogeneous multi-pod `--rpc` or
+    /// multi-Mac `mlx_distributed` setups. `None` infers homogeneous scaling across nodes.
+    #[serde(default)]
+    pub distributed_vram_mib: Option<u64>,
     /// Extra verbatim CLI arguments appended to `llama-server`.
     pub extra_args: Vec<String>,
 }
@@ -464,6 +468,7 @@ impl Default for LoadPreset {
             mlx_cache_limit_mib: None,
             mlx_distributed: None,
             rpc_servers: Vec::new(),
+            distributed_vram_mib: None,
             extra_args: Vec::new(),
         }
     }

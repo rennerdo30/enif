@@ -143,6 +143,12 @@ function PresetStudio() {
   const model = snapshot.models.find((m) => m.id === target)
   const engine = model?.engine ?? 'llama_cpp'
   const showMlxExpanded = engine === 'mlx' || mlxOpen
+  const hasDistributed =
+    (engine !== 'mlx' && (preset.rpc_servers ?? []).some((s) => s.trim().length > 0)) ||
+    Boolean(preset.mlx_distributed?.enabled)
+  const localVramMib = Math.round(
+    snapshot.hardware.gpus.reduce((sum, g) => sum + g.vram_total_bytes, 0) / (1024 * 1024),
+  )
   const maxLayers = model?.metadata?.block_count ?? 128
   const physical = snapshot.hardware.cpu_physical_cores
   const gpuCount = snapshot.hardware.gpus.filter((g) => !g.is_integrated).length
@@ -770,10 +776,33 @@ function PresetStudio() {
               </div>
             </>
           )}
+          {hasDistributed && (
+            <div className="col-span-full">
+              <Row label={t('preset.distributedVram')} hint={t('preset.distributedVramHint')}>
+                <Toggle
+                  checked={preset.distributed_vram_mib == null}
+                  onChange={(auto) =>
+                    set('distributed_vram_mib', auto ? null : Math.max(16384, localVramMib * 2))
+                  }
+                  label={t('preset.distributedVramAuto')}
+                />
+                {preset.distributed_vram_mib != null && (
+                  <NumberInput
+                    className="w-32"
+                    ariaLabel={t('preset.distributedVram')}
+                    value={preset.distributed_vram_mib}
+                    min={0}
+                    max={16_777_216}
+                    onChange={(v) => set('distributed_vram_mib', v)}
+                  />
+                )}
+              </Row>
+            </div>
+          )}
         </fieldset>
       </div>
       {tuneForTarget && <TunePanel status={tuneForTarget} canOperate={canOperate} />}
-      {model && engine === 'llama_cpp' && estimate.data && <BudgetBar estimate={estimate.data} />}
+      {model && (engine === 'llama_cpp' || engine === 'mlx') && estimate.data && <BudgetBar estimate={estimate.data} />}
     </Card>
   )
 }
@@ -786,11 +815,18 @@ function BudgetBar({ estimate }: { estimate: VramEstimate }) {
     { label: t('preset.budgetCompute'), bytes: estimate.compute_overhead_bytes, color: 'var(--slot-3)' },
   ]
   const plan = estimate.moe_plan
+  const distNodes = estimate.distributed_nodes ?? 1
+  const localBytes = estimate.local_vram_required_bytes
   return (
     <div className="mt-5 border-t border-line-soft pt-4">
       <div className="flex flex-wrap items-center gap-3">
         <Overline>{t('preset.budget')}</Overline>
         <div className="flex-1" />
+        {distNodes > 1 && localBytes != null && (
+          <span className="tabular text-xs text-text-3">
+            {t('preset.budgetDistributed', { nodes: distNodes, local: formatBytes(localBytes, 2) })}
+          </span>
+        )}
         <span className="tabular text-xs text-text-2">
           {t('preset.budgetTotal', { need: formatBytes(estimate.total_required_bytes, 2), vram: formatBytes(estimate.available_vram_bytes, 2) })}
         </span>
