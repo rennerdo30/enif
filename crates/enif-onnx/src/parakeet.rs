@@ -370,8 +370,20 @@ impl ParakeetWorker {
                 "waveforms" => waveforms,
                 "waveforms_lens" => waveforms_lens,
             ])?;
-            let (f_shape, f_slice) = pre_out["features"].try_extract_tensor::<f32>()?;
-            let (_, fl_slice) = pre_out["features_lens"].try_extract_tensor::<i64>()?;
+            let (f_shape, f_slice) = pre_out
+                .get("features")
+                .ok_or_else(|| {
+                    EngineError::Model("Parakeet preprocessor missing `features` output".into())
+                })?
+                .try_extract_tensor::<f32>()?;
+            let (_, fl_slice) = pre_out
+                .get("features_lens")
+                .ok_or_else(|| {
+                    EngineError::Model(
+                        "Parakeet preprocessor missing `features_lens` output".into(),
+                    )
+                })?
+                .try_extract_tensor::<i64>()?;
             let fl = fl_slice.first().copied().unwrap_or(0);
             (
                 f_shape.iter().copied().collect::<Vec<i64>>(),
@@ -390,15 +402,34 @@ impl ParakeetWorker {
                 "audio_signal" => audio_signal,
                 "length" => length,
             ])?;
-            let (e_shape, e_slice) = enc_out["outputs"].try_extract_tensor::<f32>()?;
-            let (_, el_slice) = enc_out["encoded_lengths"].try_extract_tensor::<i64>()?;
-            if e_shape.len() != 3 {
+            let (e_shape, e_slice) = enc_out
+                .get("outputs")
+                .ok_or_else(|| {
+                    EngineError::Model("Parakeet encoder missing `outputs` tensor".into())
+                })?
+                .try_extract_tensor::<f32>()?;
+            let (_, el_slice) = enc_out
+                .get("encoded_lengths")
+                .ok_or_else(|| {
+                    EngineError::Model("Parakeet encoder missing `encoded_lengths` tensor".into())
+                })?
+                .try_extract_tensor::<i64>()?;
+            if e_shape.len() != 3 || e_shape[0] <= 0 {
                 return Err(EngineError::Model(format!(
-                    "unexpected Parakeet encoder output rank: {e_shape:?}"
+                    "unexpected Parakeet encoder output shape: {e_shape:?}"
                 )));
             }
             let dim = usize::try_from(e_shape[1]).unwrap_or(0);
             let total_t = usize::try_from(e_shape[2]).unwrap_or(0);
+            let required = dim.checked_mul(total_t).ok_or_else(|| {
+                EngineError::Model("Parakeet encoder output size overflow".into())
+            })?;
+            if e_slice.len() < required {
+                return Err(EngineError::Model(format!(
+                    "Parakeet encoder output truncated: got {} elements, expected at least {required}",
+                    e_slice.len()
+                )));
+            }
             let valid_t = usize::try_from(el_slice.first().copied().unwrap_or(0))
                 .unwrap_or(0)
                 .min(total_t);
@@ -410,9 +441,17 @@ impl ParakeetWorker {
 
         let layers = self.shared.config.decoder_layers;
         let hidden = self.shared.config.decoder_hidden_size;
+        let state_len = layers
+            .checked_mul(hidden)
+            .filter(|&n| n > 0 && n <= 16 * 1024 * 1024)
+            .ok_or_else(|| {
+                EngineError::Model(format!(
+                    "invalid Parakeet decoder state dimensions: layers={layers}, hidden={hidden}"
+                ))
+            })?;
         let state_shape = [layers as i64, 1_i64, hidden as i64];
-        let mut state_1 = vec![0.0f32; layers * hidden];
-        let mut state_2 = vec![0.0f32; layers * hidden];
+        let mut state_1 = vec![0.0f32; state_len];
+        let mut state_2 = vec![0.0f32; state_len];
         let vocab_size = self.shared.vocab_size();
         let blank_id = self.shared.blank_id();
         let stride = self.shared.frame_stride_secs();
@@ -441,7 +480,12 @@ impl ParakeetWorker {
                 "input_states_1" => in_s1,
                 "input_states_2" => in_s2,
             ])?;
-            let (_, logits) = dec_out["outputs"].try_extract_tensor::<f32>()?;
+            let (_, logits) = dec_out
+                .get("outputs")
+                .ok_or_else(|| {
+                    EngineError::Model("Parakeet decoder missing `outputs` tensor".into())
+                })?
+                .try_extract_tensor::<f32>()?;
             if logits.len() < vocab_size {
                 return Err(EngineError::Model(format!(
                     "decoder output length {} is smaller than vocab size {vocab_size}",
@@ -473,8 +517,27 @@ impl ParakeetWorker {
                     start_secs,
                     end_secs,
                 });
-                let (_, new_s1) = dec_out["output_states_1"].try_extract_tensor::<f32>()?;
-                let (_, new_s2) = dec_out["output_states_2"].try_extract_tensor::<f32>()?;
+                let (_, new_s1) = dec_out
+                    .get("output_states_1")
+                    .ok_or_else(|| {
+                        EngineError::Model("Parakeet decoder missing `output_states_1`".into())
+                    })?
+                    .try_extract_tensor::<f32>()?;
+                let (_, new_s2) = dec_out
+                    .get("output_states_2")
+                    .ok_or_else(|| {
+                        EngineError::Model("Parakeet decoder missing `output_states_2`".into())
+                    })?
+                    .try_extract_tensor::<f32>()?;
+                if new_s1.len() != state_1.len() || new_s2.len() != state_2.len() {
+                    return Err(EngineError::Model(format!(
+                        "Parakeet decoder state size mismatch: got ({}, {}), expected ({}, {})",
+                        new_s1.len(),
+                        new_s2.len(),
+                        state_1.len(),
+                        state_2.len()
+                    )));
+                }
                 state_1.copy_from_slice(new_s1);
                 state_2.copy_from_slice(new_s2);
                 last_token = tok as i32;
@@ -592,6 +655,12 @@ pub(crate) fn parse_vocab(text: &str) -> Result<(Vec<String>, usize), EngineErro
     }
     if entries.is_empty() {
         return Err(EngineError::Model("vocab.txt is empty or malformed".into()));
+    }
+    const MAX_VOCAB_SIZE: usize = 262_144;
+    if max_id >= MAX_VOCAB_SIZE {
+        return Err(EngineError::Model(format!(
+            "Parakeet vocab token id {max_id} exceeds maximum supported vocab size {MAX_VOCAB_SIZE}"
+        )));
     }
     let mut tokens = vec![String::new(); max_id + 1];
     for (id, piece) in entries {
@@ -789,8 +858,16 @@ pub fn decode_audio_to_16k(
     if bytes.is_empty() {
         return Err(EngineError::BadRequest("audio file is empty".into()));
     }
+    const MAX_DECODED_SAMPLES: usize = (SAMPLE_RATE as usize) * 7_200; // 2 hours @ 16 kHz
     if bytes.len() >= WAV_HEADER_MIN && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
         let (rate, mono) = decode_wav_mono(bytes)?;
+        let expected_out =
+            ((mono.len() as f64) * (f64::from(SAMPLE_RATE) / f64::from(rate))).round() as usize;
+        if expected_out > MAX_DECODED_SAMPLES {
+            return Err(EngineError::BadRequest(
+                "audio duration exceeds the 2-hour maximum".into(),
+            ));
+        }
         return Ok(resample_f32(&mono, rate, SAMPLE_RATE));
     }
     let is_raw_pcm = content_type.is_some_and(|ct| {
@@ -865,10 +942,12 @@ pub(crate) fn decode_wav_mono(bytes: &[u8]) -> Result<(u32, Vec<f32>), EngineErr
                     "WAV data chunk appeared before fmt chunk".into(),
                 ));
             };
-            if rate == 0 || channels == 0 {
-                return Err(EngineError::BadRequest(
-                    "WAV header has zero sample rate or channel count".into(),
-                ));
+            const MIN_WAV_RATE: u32 = 8_000;
+            const MAX_WAV_RATE: u32 = 384_000;
+            if channels == 0 || !(MIN_WAV_RATE..=MAX_WAV_RATE).contains(&rate) {
+                return Err(EngineError::BadRequest(format!(
+                    "unsupported WAV header (channels={channels}, sample_rate={rate}; expected {MIN_WAV_RATE}..={MAX_WAV_RATE} Hz)"
+                )));
             }
             let available = bytes.len() - body;
             let len = if size == STREAMED_SIZE || size == 0 {
@@ -904,7 +983,14 @@ pub(crate) fn decode_wav_mono(bytes: &[u8]) -> Result<(u32, Vec<f32>), EngineErr
                     .as_chunks::<4>()
                     .0
                     .iter()
-                    .map(|b| f32::from_le_bytes(*b).clamp(-1.0, 1.0))
+                    .map(|b| {
+                        let v = f32::from_le_bytes(*b);
+                        if v.is_finite() {
+                            v.clamp(-1.0, 1.0)
+                        } else {
+                            0.0
+                        }
+                    })
                     .collect(),
                 _ => {
                     return Err(EngineError::BadRequest(format!(
@@ -1307,5 +1393,19 @@ mod tests {
                 "expected non-empty German transcript"
             );
         }
+    }
+
+    #[test]
+    fn rejects_extreme_wav_sample_rates_and_huge_vocab_ids() {
+        let mut low_rate = crate::wav::wav(&[0.0; 16], 16_000);
+        // Patch sample rate (offset 24..28) to 1 Hz
+        low_rate[24..28].copy_from_slice(&1u32.to_le_bytes());
+        assert!(decode_wav_mono(&low_rate).is_err());
+
+        let mut high_rate = crate::wav::wav(&[0.0; 16], 16_000);
+        high_rate[24..28].copy_from_slice(&10_000_000u32.to_le_bytes());
+        assert!(decode_wav_mono(&high_rate).is_err());
+
+        assert!(parse_vocab("bad 999999999\n").is_err());
     }
 }

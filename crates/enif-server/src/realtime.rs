@@ -255,19 +255,26 @@ impl Vad {
     }
 
     fn frame(&mut self, frame: &[i16]) -> Option<VadEvent> {
-        if let Some(silero) = self.silero.as_mut() {
-            let prob = match silero.push_pcm16(frame, self.rate) {
+        let silero_prob = if let Some(silero) = self.silero.as_mut() {
+            match silero.push_pcm16(frame, self.rate) {
                 Ok(probs) if !probs.is_empty() => {
                     let p = probs.into_iter().fold(0.0f32, f32::max);
                     self.last_prob = p;
-                    p
+                    Some(p)
                 }
-                Ok(_) => self.last_prob,
+                Ok(_) => Some(self.last_prob),
                 Err(err) => {
-                    tracing::warn!("silero vad inference failed: {err}");
-                    0.0
+                    tracing::warn!(
+                        "silero vad inference failed ({err}); disabling Silero and falling back to RMS energy gate"
+                    );
+                    self.silero = None;
+                    None
                 }
-            };
+            }
+        } else {
+            None
+        };
+        if let Some(prob) = silero_prob {
             return self.step_prob(frame, prob);
         }
 
@@ -760,7 +767,12 @@ async fn handle(
                 s.vad.append_manual(&samples);
                 return;
             }
-            for e in s.vad.push(&samples) {
+            let events = if s.vad.silero.is_some() && samples.len() > 2048 {
+                tokio::task::block_in_place(|| s.vad.push(&samples))
+            } else {
+                s.vad.push(&samples)
+            };
+            for e in events {
                 match e {
                     VadEvent::Started { start_ms } => {
                         let item_id = new_id("item");

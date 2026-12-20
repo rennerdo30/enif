@@ -419,7 +419,7 @@ async fn handle_transcription(
                 file_name = field.file_name().map(ToOwned::to_owned);
                 content_type = field.content_type().map(ToOwned::to_owned);
                 match field.bytes().await {
-                    Ok(b) => file_bytes = Some(b.to_vec()),
+                    Ok(b) => file_bytes = Some(Vec::from(b)),
                     Err(e) => {
                         return error(
                             StatusCode::BAD_REQUEST,
@@ -452,6 +452,13 @@ async fn handle_transcription(
                 let _ = field.bytes().await;
             }
         }
+    }
+
+    if task == "translate" {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Parakeet-TDT supports transcription only, not translation",
+        );
     }
 
     let Some(bytes) = file_bytes.filter(|b| !b.is_empty()) else {
@@ -563,16 +570,18 @@ pub async fn run(args: ServeArgs) -> Result<(), EngineError> {
         "ONNX model loaded"
     );
     let engine = Arc::new(engine);
+    let upload_routes = Router::new()
+        .route("/v1/audio/transcriptions", post(transcriptions))
+        .route("/v1/audio/translations", post(translations))
+        .route("/inference", post(inference))
+        .layer(DefaultBodyLimit::max(MAX_AUDIO_UPLOAD_BYTES));
     let app = Router::new()
         .route(HEALTH_PATH, get(health))
         .route("/v1/models", get(models))
         .route("/props", get(props))
         .route("/v1/audio/speech", post(speech))
         .route("/tts", post(speech))
-        .route("/v1/audio/transcriptions", post(transcriptions))
-        .route("/v1/audio/translations", post(translations))
-        .route("/inference", post(inference))
-        .layer(DefaultBodyLimit::max(MAX_AUDIO_UPLOAD_BYTES))
+        .merge(upload_routes)
         .with_state(engine);
     let addr: SocketAddr = format!("{}:{}", args.host, args.port)
         .parse()

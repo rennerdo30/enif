@@ -1120,6 +1120,9 @@ async fn start_download(
     Json(req): Json<DownloadRequest>,
 ) -> ApiResult<Json<Value>> {
     p.require(Role::Operator)?;
+    req.option
+        .validate()
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
     let id = c.start_download(req.option).await;
     Ok(Json(json!({ "id": id })))
 }

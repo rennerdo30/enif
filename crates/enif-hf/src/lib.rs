@@ -185,15 +185,45 @@ impl HfGgufOption {
         available_ram_bytes: u64,
     ) -> VramEstimate {
         if self.is_onnx() {
-            // Runs on the CPU (built-in ONNX engine): no VRAM.
+            let gpu_capable = self.parts.iter().any(|p| {
+                let lower = p.rfilename.to_ascii_lowercase();
+                lower.starts_with("voices/")
+                    || lower.starts_with("encoder-model")
+                    || lower.starts_with("decoder_joint-model")
+            });
+            if !gpu_capable || preset.gpu_layers == Some(0) {
+                return VramEstimate {
+                    weights_bytes: 0,
+                    kv_cache_bytes: 0,
+                    compute_overhead_bytes: 0,
+                    total_required_bytes: 0,
+                    available_vram_bytes,
+                    available_ram_bytes,
+                    fit: enif_core::VramFitLevel::FullGpu,
+                    recommended_gpu_layers: None,
+                    total_layers: None,
+                    moe_plan: None,
+                };
+            }
+            const ONNX_GPU_OVERHEAD_BYTES: u64 = 256 * 1024 * 1024;
+            let weights_bytes = self.total_bytes;
+            let compute_overhead_bytes = self.total_bytes.saturating_add(ONNX_GPU_OVERHEAD_BYTES);
+            let total_required_bytes = weights_bytes.saturating_add(compute_overhead_bytes);
+            let fit = if available_vram_bytes >= total_required_bytes {
+                enif_core::VramFitLevel::FullGpu
+            } else if available_ram_bytes >= total_required_bytes {
+                enif_core::VramFitLevel::PartialOffload
+            } else {
+                enif_core::VramFitLevel::TooLarge
+            };
             return VramEstimate {
-                weights_bytes: 0,
+                weights_bytes,
                 kv_cache_bytes: 0,
-                compute_overhead_bytes: 0,
-                total_required_bytes: 0,
+                compute_overhead_bytes,
+                total_required_bytes,
                 available_vram_bytes,
                 available_ram_bytes,
-                fit: enif_core::VramFitLevel::FullGpu,
+                fit,
                 recommended_gpu_layers: None,
                 total_layers: None,
                 moe_plan: None,
@@ -208,13 +238,46 @@ impl HfGgufOption {
         )
     }
 
-    /// An ONNX speech or transcription model (with its companion files) for the built-in ONNX engine.
+    /// An ONNX speech or transcription model (with its companion files) for the managed ONNX Runtime engine.
     pub fn is_onnx(&self) -> bool {
         self.quant.as_deref() == Some(ONNX_LABEL)
             || self
                 .parts
                 .iter()
                 .any(|p| p.rfilename.to_ascii_lowercase().ends_with(".onnx"))
+    }
+
+    /// Validates that `repo_id`, all `parts[*].rfilename`, and any `parts[*].source_repo`
+    /// override are safe Hugging Face identifiers and paths (defense against URL/path injection).
+    pub fn validate(&self) -> Result<(), HfError> {
+        if !is_valid_hf_repo_id(&self.repo_id) {
+            return Err(HfError::InvalidPath(format!(
+                "invalid Hugging Face repository id: {}",
+                self.repo_id
+            )));
+        }
+        if self.parts.is_empty() {
+            return Err(HfError::InvalidPath("download option has no files".into()));
+        }
+        for part in &self.parts {
+            if !is_safe_relative_hf_path(&part.rfilename) {
+                return Err(HfError::InvalidPath(part.rfilename.clone()));
+            }
+            if let Some(src) = &part.source_repo
+                && (!is_valid_hf_repo_id(src)
+                    || src != DIZIONE_PHONEMIZER_REPO
+                    || !part
+                        .rfilename
+                        .to_ascii_lowercase()
+                        .starts_with("phonemizer/"))
+            {
+                return Err(HfError::InvalidPath(format!(
+                    "disallowed cross-repo source {src:?} for {}",
+                    part.rfilename
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub fn download_url(&self, part: &HfFilePart) -> String {
@@ -1615,6 +1678,7 @@ pub async fn download_option_blocking<F>(
 where
     F: FnMut(u64, u64, u64),
 {
+    option.validate()?;
     let dest_dir = repo_dest_dir(models_dir, &option.repo_id);
     tokio::fs::create_dir_all(&dest_dir).await?;
 
@@ -1724,6 +1788,7 @@ async fn run_download_job(
     tasks: &Arc<Mutex<HashMap<Uuid, ManagedTask>>>,
     ctrl_rx: watch::Receiver<ControlSignal>,
 ) -> Result<Vec<PathBuf>, HfError> {
+    option.validate()?;
     tokio::fs::create_dir_all(dest_dir).await?;
     set_task_status(tasks, id, DownloadStatus::Downloading);
 
@@ -2516,5 +2581,45 @@ mod tests {
         assert_eq!(v2_opts.len(), 1);
         assert_eq!(v2_opts[0].display_name, "parakeet-tdt-0.6b-v2-onnx-INT8");
         assert_eq!(v2_opts[0].quant.as_deref(), Some("INT8"));
+    }
+
+    #[test]
+    fn download_option_validate_rejects_untrusted_source_repo_and_bad_paths() {
+        let mut ok = HfGgufOption {
+            repo_id: "onnx-community/Kokoro-82M-v1.0-ONNX".into(),
+            display_name: "model_quantized.onnx".into(),
+            quant: Some("INT8".into()),
+            total_bytes: 100,
+            parts: vec![
+                file("onnx/model_quantized.onnx", 50),
+                HfFilePart {
+                    rfilename: "phonemizer/lexicon.tsv".into(),
+                    size: 50,
+                    sha256: None,
+                    source_repo: Some(DIZIONE_PHONEMIZER_REPO.into()),
+                },
+            ],
+            is_mmproj: false,
+            is_draft: false,
+            is_auxiliary: false,
+        };
+        assert!(ok.validate().is_ok());
+
+        // Arbitrary cross-repo override or URL injection must be rejected.
+        ok.parts[1].source_repo = Some("../api/whoami-v2?".into());
+        assert!(ok.validate().is_err());
+
+        ok.parts[1].source_repo = Some("attacker/evil-repo".into());
+        assert!(ok.validate().is_err());
+
+        // Even allowlisted source_repo is restricted to phonemizer/* files.
+        ok.parts[1].source_repo = Some(DIZIONE_PHONEMIZER_REPO.into());
+        ok.parts[1].rfilename = "onnx/model.onnx".into();
+        assert!(ok.validate().is_err());
+
+        // Bad repo_id is rejected.
+        ok.parts[1].rfilename = "phonemizer/lexicon.tsv".into();
+        ok.repo_id = "../evil".into();
+        assert!(ok.validate().is_err());
     }
 }

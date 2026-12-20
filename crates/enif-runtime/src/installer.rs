@@ -346,13 +346,22 @@ async fn ensure_silero_vad_with_client(
         tokio::fs::create_dir_all(parent).await?;
     }
 
-    let resp = http.get(SILERO_VAD_URL).send().await?;
+    let mut resp = http.get(SILERO_VAD_URL).send().await?;
     if !resp.status().is_success() {
         let code = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
         return Err(InstallError::ApiStatus(code, body));
     }
-    let bytes = resp.bytes().await?;
+    const MAX_SILERO_VAD_BYTES: usize = 16 * 1024 * 1024;
+    let mut bytes = Vec::with_capacity(2_500_000);
+    while let Some(chunk) = resp.chunk().await? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_SILERO_VAD_BYTES {
+            return Err(InstallError::Verify(format!(
+                "Silero VAD download exceeded {MAX_SILERO_VAD_BYTES} byte limit"
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
     let actual = sha256_hex(&bytes);
     if actual != SILERO_VAD_SHA256 {
         return Err(InstallError::Verify(format!(
@@ -360,7 +369,7 @@ async fn ensure_silero_vad_with_client(
         )));
     }
 
-    let tmp = dest.with_file_name(format!(".{SILERO_VAD_FILE}.tmp"));
+    let tmp = dest.with_file_name(format!(".{SILERO_VAD_FILE}.{}.tmp", uuid::Uuid::new_v4()));
     tokio::fs::write(&tmp, &bytes).await?;
     #[cfg(windows)]
     if dest.exists() {

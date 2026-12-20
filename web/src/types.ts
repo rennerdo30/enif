@@ -383,7 +383,7 @@ export interface HfOption {
   display_name: string
   quant: string | null
   total_bytes: number
-  parts: { rfilename: string; size: number; sha256: string | null }[]
+  parts: { rfilename: string; size: number; sha256: string | null; source_repo?: string | null }[]
   is_mmproj: boolean
   is_draft: boolean
   is_auxiliary: boolean
