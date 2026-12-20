@@ -267,6 +267,27 @@ These control where mixture-of-experts weights live. The short version:
 
 [Running MoE models larger than GPU memory](moe.md) explains how the automatic plan works and how to tune it.
 
+### Multi-pod VRAM splitting (`rpc_servers`)
+
+When a single model exceeds all GPUs on one machine, list one or more private-network `enif rpc-worker` addresses (`["10.0.0.2:50052", "10.0.0.3:50052"]`) in `rpc_servers`. Enif passes them to `llama-server --rpc` so layers and VRAM span all nodes.
+
+> **Security:** `llama.cpp` RPC has no authentication or encryption. Always bind RPC workers to a private network, VPN, or cluster interface (such as `ens1`), never the public internet. See [Cloud deployment](cloud-deployment.md#combining-multiple-pods-cluster-routing-vs---rpc).
+
+### Apple Silicon MLX & multi-Mac distributed
+
+On Apple Silicon Macs, native MLX directories (`config.json` + MLX-quantized `.safetensors`) run via `mlx_lm.server` with these preset controls:
+
+- **`mlx_kv_bits`**: quantizes the MLX KV cache to cut unified-memory usage on long contexts. Note that enabling `--kv-bits` disables continuous batching inside `mlx_lm.server`, so concurrent requests are served sequentially.
+- **`mlx_cache_limit_mib`**: calls `mx.set_cache_limit(...)` before starting the server so freed Metal buffers cannot grow into memory planned for other `llama.cpp` or ONNX models.
+- **`mlx_distributed`**: launches `mlx.launch` across multiple Macs with `backend` (`auto`, `ring`, `jaccl`, `jaccl_ring`, or `mpi`), `strategy` (`pipeline` or `tensor`), `hosts` (IP addresses required for `ring`), or `hostfile` (required for `jaccl` / `jaccl-ring` RDMA setups).
+
+### ONNX GPU vs CPU scheduling
+
+For managed ONNX Runtime models:
+
+- Tiny speech models (**tiny-voca**, **apptor-tiny-tts**) always run on the CPU with **0 VRAM and 0 GPU slots**, never evicting LLMs.
+- GPU-capable families (**Kokoro-82M**, **Parakeet-TDT 0.6B v2/v3**) use CUDA or CoreML automatically when a GPU-enabled ONNX Runtime is installed (counting toward VRAM and GPU slots). Set GPU layers to `0` to keep them on the CPU with zero VRAM instead.
+
 ### Extra arguments
 
 `extra_args` are passed to `llama-server` verbatim, after everything Enif generates. Each list entry is one argument; the web UI splits what you type at spaces, so you cannot enter a value that contains a space there (use `config.toml` or the API for that).

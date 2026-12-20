@@ -475,11 +475,11 @@ enif --server-url http://127.0.0.1:1234 health
 
 ## enif runtime
 
-Manages the `llama.cpp` (`llama-server`), `whisper.cpp` (`whisper-server`), and `stable-diffusion.cpp` (`sd-server`) binaries that Enif starts for each model. These commands work on this machine's runtime folder (`runtime_dir`) and do not contact the server. See [Installation](installation.md) for choosing a backend.
+Manages the `llama.cpp` (`llama-server`), `whisper.cpp` (`whisper-server`), `stable-diffusion.cpp` (`sd-server`), and managed ONNX Runtime (`microsoft/onnxruntime` + Silero VAD) binaries that Enif starts for each model. (Apple Silicon MLX serving and conversion share the managed `mlx-lm` environment installed via `enif convert install mlx` or configured with `custom_mlx_python_path`.) These commands work on this machine's runtime folder (`runtime_dir`) and do not contact the server. See [Installation](installation.md) for choosing a backend.
 
 ### enif runtime status
 
-Shows the active binaries Enif would use for `llama.cpp`, `whisper.cpp`, and `stable-diffusion.cpp`, checking the configured custom path first, then managed builds in `runtime_dir`, then `PATH`.
+Shows the active binaries Enif would use for `llama.cpp`, `whisper.cpp`, `stable-diffusion.cpp`, and ONNX Runtime, checking the configured custom path first, then managed builds in `runtime_dir`, then `PATH` (or `ORT_DYLIB_PATH` for ONNX Runtime).
 
 ```text
 enif runtime status
@@ -497,17 +497,17 @@ Found llama-server:
 
 ### enif runtime install
 
-Downloads a prebuilt release for `llama.cpp`, `whisper.cpp`, or `stable-diffusion.cpp` matching this OS, CPU architecture, and backend from GitHub and activates it.
+Downloads a prebuilt release for `llama.cpp`, `whisper.cpp`, `stable-diffusion.cpp`, or ONNX Runtime matching this OS, CPU architecture, and backend from GitHub and activates it.
 
 ```text
-enif runtime install [--engine <llama|whisper|sd>]
+enif runtime install [--engine <llama|whisper|sd|onnx>]
                      [--backend <auto|cuda|vulkan|rocm|metal|cpu>]
                      [--channel <official|enif-fork>] [--build <TAG>]
 ```
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--engine <…>` | `llama` | Engine to install: `llama` (`llama.cpp`), `whisper` (`ggml-org/whisper.cpp`), or `sd` (`leejet/stable-diffusion.cpp`). |
+| `--engine <…>` | `llama` | Engine to install: `llama` (`llama.cpp`), `whisper` (`ggml-org/whisper.cpp`), `sd` (`leejet/stable-diffusion.cpp`), or `onnx` (`microsoft/onnxruntime` + Silero VAD v6.3). |
 | `--backend <…>` | `auto` | Backend to install. `auto` follows `backend_preference` from `config.toml`; when that is `auto` too, it uses the backend recommended for the detected hardware (see `enif hw`). |
 | `--channel <…>` | `runtime_channel` from `config.toml` (`official`) | Release repository for `llama`: `official` (`ggml-org/llama.cpp`) or `enif-fork` (`rennerdo30/llama.cpp`, adds hot-expert pinning, expert profiling, and Linux CUDA builds). Saves the channel for future updates. |
 | `--build <TAG>` | `runtime_build` from `config.toml`, else the newest release | Build tag to install, for example `b13171` or `enif-b1`. For `llama`, also saves the tag as `runtime_build` (the pin), like the build field in the web UI. |
@@ -525,20 +525,22 @@ enif runtime install --channel enif-fork
 enif runtime install --backend cuda --build b13171
 enif runtime install --engine whisper
 enif runtime install --engine sd
+enif runtime install --engine onnx
 ```
 
 `--build` pins the build: the command saves it as `runtime_build` in [`config.toml`](configuration.md#top-level-settings) and prints `Pinned build <tag>`. Later installs without `--build`, and the web UI's install button, then install that build until you change or clear the pin. A server that is already running reads the pin only after a restart.
 
 ### enif runtime rollback
 
-Switches the active build of a backend back to the one that was active before the last install, and prints the new active build. Fails if there is no previous build.
+Switches the active build of an engine and backend back to the one that was active before the last install, and prints the new active build. Fails if there is no previous build.
 
 ```text
-enif runtime rollback [--backend <auto|cuda|vulkan|rocm|metal|cpu>]
+enif runtime rollback [--engine <llama|whisper|sd|onnx>] [--backend <auto|cuda|vulkan|rocm|metal|cpu>]
 ```
 
 | Flag | Default | Meaning |
 |---|---|---|
+| `--engine <…>` | `llama` | Engine whose build to roll back (`llama`, `whisper`, `sd`, or `onnx`). |
 | `--backend <…>` | `auto` | Backend whose build to roll back. `auto` follows `backend_preference` from `config.toml`, else the recommended backend for this hardware. |
 
 The command prints `Active <backend> runtime is now <tag>. Models loaded from now on use it; loaded models keep their build until they reload.` Unload and reload loaded models (or restart `enif serve`) to move them to the restored build.

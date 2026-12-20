@@ -77,8 +77,9 @@ The *"API key required"* fact in the Connect panel only reflects this shared key
 ### Models
 
 - **Rescan** re-reads all model folders. **Add folder** picks an existing folder of `.gguf` files and adds it to the additional model folders. **Import GGUF** picks a single file and adds it to the library where it is (the file is not copied).
-- **Library**: installed models (GGUF LLMs/embeddings/rerankers, Whisper GGML `.bin`, and Stable Diffusion `.safetensors`/`.ckpt`/`.gguf`) with name, size on disk and GPU fit (**Fits on GPU**, **Partial offload**, **NVMe stream**, **Too large**), badges for MoE layouts, `STT`, `IMAGE`, `EMBED`, `RERANK`, `PINNED`, `VISION`, and `IN MEMORY`, and **Load** / **Unload** (automatically installing the matching engine runtime if needed).
-- **Discover**: search the Hugging Face Hub by model family or paste an exact `org/repo`; **Popular** chips start common searches. Pick a repository to compare its quantizations with their GPU fit, then **Download**. Gated repositories need a Hugging Face token (`hf_token` in `config.toml`, or the web UI's Settings).
+- **Library**: installed models (GGUF LLMs/embeddings/rerankers, Apple Silicon MLX directories, Whisper GGML `.bin`, ONNX speech/STT models, and Stable Diffusion `.safetensors`/`.ckpt`/`.gguf`) with name, size on disk and GPU fit (**Fits on GPU**, **Partial offload**, **NVMe stream**, **Too large**), badges for MoE layouts, `MLX`, `ONNX`, `STT`, `TTS`, `IMAGE`, `EMBED`, `RERANK`, `PINNED`, `VISION`, and `IN MEMORY`, **Quantize** shortcut for GGUFs, and **Load** / **Unload** (automatically installing the matching engine runtime if needed).
+- **Discover**: search the Hugging Face Hub with a **GGUF** / **Safetensors** toggle, sort & direction controls (trending, downloads, likes, last modified, newest, file size), **Popular** chips, and hardware-aware **Recommendations** ranked by loadability, activity and popularity. Pick a GGUF repository to compare its quantizations with their GPU fit and **Download**, or jump straight to **Convert** for Safetensors repositories. Gated repositories need a Hugging Face token (`hf_token` in `config.toml`, or the web UI's Settings).
+- **Convert**: native subtab for **GGUF quantization** (`Fit server`, `Standard`, `Smart MoE`, `Custom` rules, `llama-imatrix`), **Safetensors → GGUF**, and **Safetensors → MLX** (Apple Silicon macOS), with optional cluster node target selector, HF `revision` pinning, pre-flight disk/fit plan, live progress bar and logs.
 - **Downloads**: the download queue with speed, progress, SHA-256 verification, **Pause**, **Resume**, **Cancel** and **Clear finished**. Finished models appear in the library on their own.
 
 See [Models](models.md) for folders, multi-part files and vision projectors.
@@ -86,7 +87,9 @@ See [Models](models.md) for folders, multi-part files and vision projectors.
 ### Presets
 
 - **Load preset studio**: pick **Global default preset** or a model under **Applies to** to edit engine-specific settings and save:
-  - **llama.cpp models**: GPU offload, context length, flash attention, batch sizes, memory options (`mmap`, `mlock`, `Embed`, `Rerank`), MoE offload, expert cache and hot-expert pinning, KV cache types, CPU threads, RoPE scaling, multi-GPU split, parallel slots, direct I/O, and **Residency** (`Keep loaded (pin)` and `Load on startup`).
+  - **llama.cpp models**: GPU offload, context length, flash attention, batch sizes, memory options (`mmap`, `mlock`, `Embed`, `Rerank`), MoE offload, expert cache and hot-expert pinning, KV cache types, CPU threads, RoPE scaling, multi-GPU split, `RPC servers` (multi-pod VRAM splitting), parallel slots, direct I/O, and **Residency** (`Keep loaded (pin)` and `Load on startup`).
+  - **Apple Silicon MLX models**: **Residency**, MLX KV cache quantization bits (`mlx_kv_bits`), Metal buffer cache limit (`mlx_cache_limit_mib`), and multi-Mac distributed settings (`mlx_distributed`: `ring`/`jaccl`/`jaccl-ring`/`mpi`, `pipeline` or `tensor` parallel, hosts/hostfile).
+  - **ONNX models**: **Residency**, CPU threads, and GPU offload toggle for GPU-capable families (**Kokoro-82M**, **Parakeet-TDT**).
   - **whisper.cpp models**: Residency (`Keep loaded (pin)`, `Load on startup`), GPU acceleration, flash attention, default language, CPU threads, and extra CLI arguments.
   - **stable-diffusion.cpp models**: Residency, CPU offload for text encoders, VAE tiling, diffusion flash attention, default steps, default CFG scale, CPU threads, extra CLI arguments, and paired companion components (`VAE`, `CLIP-L`, `CLIP-G`, `T5-XXL`, `LLM`).
 - A live **VRAM budget** bar shows how weights, KV cache (for LLMs) and compute buffers fit your GPU. [Load presets](presets.md) explains each setting.
@@ -97,7 +100,8 @@ Some advanced LLM preset settings exist only in the web UI's preset studio: spec
 
 - One card per GPU (integrated, discrete or unified memory) and one for the CPU, with live memory use and hover hardware telemetry (clocks, temperature, L2/L3 cache, PCIe link, driver/firmware, SIMD instruction sets).
 - **Inference runtime**: the **Accelerator backend** (**Auto**, **CUDA**, **Vulkan**, **ROCm**, **Metal**, **CPU**), **Release channel** (**Official** or **Enif fork**), the active binary, **Install** or **Update *BACKEND* runtime**, and **Use custom binary…** to point Enif at your own `llama-server`. Installs honour a pinned build (`runtime_build` in `config.toml`, set with `enif runtime install --build` or in the web UI). Runtime build pinning and rollback are in the web UI and the CLI.
-- **Companion engines**: one-click **Install** / **Update** and **Custom binary…** controls for **Speech-to-text (`whisper.cpp`)** and **Image generation (`stable-diffusion.cpp`)**, sharing the same GPU scheduler and backend preference.
+- **Companion engines**: one-click **Install** / **Update** and **Custom binary…** controls for **Speech-to-text (`whisper.cpp`)**, **Image generation (`stable-diffusion.cpp`)**, **Managed ONNX Runtime** (CPU, CUDA or CoreML + Silero neural VAD v6.3), and **Apple Silicon MLX** (`mlx-lm` environment on macOS ARM64), sharing the same GPU scheduler and backend preference.
+- **Conversion & quantization tools**: shows discovered `llama-quantize` and `llama-imatrix` paths and one-click installs for the `uv`-managed **Safetensors → GGUF** and **Safetensors → MLX** converters.
 
 ### Statistics, Routing, Providers and Cluster
 
@@ -106,7 +110,7 @@ Some advanced LLM preset settings exist only in the web UI's preset studio: spec
 - **Statistics** shows request totals, latency, costs, model and client breakdowns and the scheduler history. Pick a time period or refresh manually.
 - **Routing** lets you edit aliases, ordered targets, overrides and conditions. **Test route** previews the draft using a model name and optional JSON body. The simulator makes no inference request. Save to activate the rules.
 - **Providers** manages external endpoints, protocol, credentials, model IDs and prices.
-- **Cluster** manages workers, local serving and live health. Save changes to apply them. Reload discards edits in the current section.
+- **Cluster** manages workers, local serving, **Allow worker self-registration** (`POST /api/cluster/register`), node **Tools** capability chips (installed converter tools), and live health. Save changes to apply them. Reload discards edits in the current section.
 
 In **Presets**, enable **Always ready** on a speech model and save. Enif queues it immediately and pins it across automatic swaps. Leave the language models unpinned for on-demand use.
 

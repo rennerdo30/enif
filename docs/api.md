@@ -14,6 +14,7 @@ All routes are served on one port (default `127.0.0.1:1234`, set by `server.host
 | `/enif/*` | Status, request log, load and unload | `enif` CLI, cluster masters | Viewer for `GET`, Operator for `POST` |
 | `/api/*` | Full management: config, models, users, keys, cluster, providers, statistics, live events | Web UI, automation | Session cookie or management API key; role per route |
 | `/health` | Liveness check | Load balancers, monitors | None |
+| `/ping` | Readiness check (`204` loading, `200` ready, `503` failed; also served on `PORT_HEALTH` / `ENIF_HEALTH_PORT`) | Serverless load balancers | None |
 | everything else | The embedded web UI (single-page app) | Browsers | None for the static files |
 
 The `/api` routes and the web UI are only mounted when `web.enabled` is `true` (the default). With the web UI turned off, `/api/*` answers `404`, which also breaks commands that use it, such as `enif tune`. `/v1`, `/enif` and `/health` are always available.
@@ -162,10 +163,10 @@ Enif's canonical format is the OpenAI chat format. A request arrives as OpenAI o
 | `POST` | `/v1/completions` | OpenAI legacy text completions |
 | `POST` | `/v1/embeddings` | OpenAI embeddings |
 | `POST` | `/v1/rerank` | Reranking (also `/v1/reranking`; llama.cpp `--reranking`, Cohere/Jina-compatible JSON) |
-| `POST` | `/v1/audio/transcriptions` | OpenAI speech-to-text (`multipart/form-data`, routed to local `whisper-server` or OpenAI-compatible provider) |
-| `POST` | `/v1/audio/translations` | OpenAI audio translation to English (`multipart/form-data`, `whisper-server` or OpenAI-compatible provider) |
-| `POST` | `/v1/audio/speech` | OpenAI text-to-speech (JSON in, audio file out; llama.cpp TTS model, ONNX speech model on the CPU or OpenAI-compatible provider) |
-| `GET` | `/v1/realtime` | OpenAI Realtime voice sessions (WebSocket), built from a Whisper model, the client's chat model and a text-to-speech model |
+| `POST` | `/v1/audio/transcriptions` | OpenAI speech-to-text (`multipart/form-data`, routed to local `whisper-server`, managed ONNX Runtime **Parakeet-TDT**, or OpenAI-compatible provider) |
+| `POST` | `/v1/audio/translations` | OpenAI audio translation to English (`multipart/form-data`, `whisper-server`, ONNX Runtime, or OpenAI-compatible provider) |
+| `POST` | `/v1/audio/speech` | OpenAI text-to-speech (JSON in, audio file out; `llama.cpp` TTS model, managed ONNX Runtime **Kokoro-82M** / **tiny-voca**, or OpenAI-compatible provider) |
+| `GET` | `/v1/realtime` | OpenAI Realtime voice sessions (WebSocket) with **Silero neural VAD v6.3** (RMS fallback), STT, chat hand-off and TTS |
 | `POST` | `/v1/images/generations` | OpenAI image generation (JSON, routed to local `sd-server` or OpenAI-compatible provider) |
 | `POST` | `/v1/images/edits` | OpenAI image editing (`multipart/form-data`, `sd-server` or OpenAI-compatible provider) |
 | `POST` | `/v1/responses` | Minimal OpenAI Responses shim (non-streaming) |
@@ -323,7 +324,7 @@ A local target must be a [text-to-speech model](models.md#text-to-speech-models)
 | `response_format` | `wav` (default) and `pcm` pass through. Other formats, including OpenAI's default `mp3`, are answered with WAV. |
 | `stream_format` | Removed: Enif returns complete files. |
 
-**ONNX speech models** (the [built-in CPU engine](models.md#cpu-speech-models-built-in-onnx-engine)) map voices themselves: a voice of the model (`F2`, `M2`, `M2-standard`) is used as sent, an OpenAI voice name picks a voice of the same gender, anything else the model's default. `speed` (0.5 to 2.0) changes the speaking rate, and models with an accent control accept `accent` (0 = standard German, 1 = Austrian, up to 1.6). `response_format` `pcm` returns raw 16-bit mono PCM at 24 kHz, everything else WAV. Input is limited to 20,000 characters.
+**ONNX speech models** (the [managed ONNX Runtime engine](models.md#onnx-speech--audio-models-managed-onnx-runtime)) map voices themselves: a voice of the model (`F2`, `M2`, `M2-standard`, `af_heart`, ...) is used as sent, an OpenAI voice name picks a matching voice, anything else the model's default. `speed` (0.5 to 2.0) changes the speaking rate, and models with an accent control accept `accent` (0 = standard German, 1 = Austrian, up to 1.6). `response_format` `pcm` returns raw 16-bit mono PCM at 24 kHz, everything else WAV. Input is limited to 20,000 characters.
 
 Other `llama-server` TTS options (`seed`, `speaker_ref_b64`, `speaker_ref_text`, `loudness`, ...) pass through unchanged; see llama.cpp's server documentation. Requests to providers and other Enif nodes are forwarded as sent. The request log shows the text as the request and the length of the returned WAV as audio seconds.
 
@@ -339,7 +340,7 @@ An empty `input` returns `400 invalid_request_error`. A model that is not a text
 
 Voice sessions in the format of OpenAI's Realtime API, for voice clients such as [Open WebUI's Realtime call mode](clients.md#realtime-voice-calls). Connect with `GET /v1/realtime?model=<text-to-speech model>` and the usual `Authorization` header. Enif has no speech-to-speech model; it builds the voice model from models it serves:
 
-1. **Listening.** Audio arrives as `input_audio_buffer.append` (base64 PCM16 mono, 24 kHz). Server voice activity detection (an energy gate over the background noise) sends `input_audio_buffer.speech_started`, `speech_stopped` and `committed`. `audio.input.turn_detection` in `session.update` sets `silence_duration_ms` (default 500) and `prefix_padding_ms` (default 300); `null` turns detection off, then `input_audio_buffer.commit` ends a turn. Turns end after 30 s at the latest.
+1. **Listening.** Audio arrives as `input_audio_buffer.append` (base64 PCM16 mono, 24 kHz). Server voice activity detection uses **Silero neural VAD v6.3** (auto-fetched with ONNX Runtime; falls back automatically to the adaptive RMS energy gate when unavailable) and sends `input_audio_buffer.speech_started`, `speech_stopped` and `committed`. `audio.input.turn_detection` in `session.update` sets `threshold`, `silence_duration_ms` (default 500) and `prefix_padding_ms` (default 300); `null` turns detection off, then `input_audio_buffer.commit` ends a turn. Turns end after 30 s at the latest.
 2. **Transcription.** Each turn is resampled to 16 kHz and sent to `/v1/audio/transcriptions` with the session's `audio.input.transcription.model` (and `language`). Enif answers with `conversation.item.input_audio_transcription.completed` (or `.failed`). A turn with less than 250 ms of speech gets an empty transcript and is not transcribed.
 3. **Answering.** Enif does not reply on its own. On `response.create` whose `metadata.input_item_id` names a transcribed turn, it calls the client's `generate_chat_completion` tool with `{"request": "<transcript>"}`, so the client's chat model answers. When the session has no such tool, the response is empty.
 4. **Speaking.** On `response.create` whose `metadata.call_id` names a `function_call_output` with `{"status": "completed", "answer": "..."}`, Enif removes Markdown (code blocks, links, emphasis, tables), splits the answer into sentences and speaks them one by one through `/v1/audio/speech` with the URL's model and the session's `audio.output.voice`. Each sentence arrives as `response.output_audio_transcript.delta` and `response.output_audio.delta` events (PCM16, 24 kHz). `response.cancel` stops after the current sentence.
@@ -960,11 +961,12 @@ Admin only. Deletes all usage statistics, including the files on disk. Returns `
 
 #### GET /api/hf/search
 
-Searches Hugging Face for GGUF repositories. Query: `q`. Returns up to 20 results:
+Searches Hugging Face for GGUF or Safetensors repositories. Query parameters: `q` (required), optional `format` (`gguf` default or `safetensors`), optional `sort` (`trending`, `downloads` default, `likes`, `last_modified`, `created_at` or `size`), and optional `direction` (`asc` or `desc` default). Returns up to 20 results enriched with creation/modification timestamps and primary file-size summaries (plus `files_unavailable` when a repo tree lookup fails):
 
 ```json
 { "results": [{ "id": "org/Qwen3-30B-A3B-GGUF", "author": "org", "downloads": 120000, "likes": 340,
-                "last_modified": "2026-10-01T12:00:00Z", "tags": ["gguf"], "gated": false }] }
+                "created_at": "2026-09-15T10:00:00Z", "last_modified": "2026-10-01T12:00:00Z",
+                "tags": ["gguf"], "gated": false, "smallest_file_bytes": 18556000000 }] }
 ```
 
 #### GET /api/hf/files
@@ -992,37 +994,37 @@ curl -s -H "Authorization: Bearer $KEY" -H 'content-type: application/json' \
 
 #### POST /api/runtime/install
 
-Downloads and installs a `llama-server` build. Body: `{"backend": "cuda", "channel": "enif_fork", "build": "enif-b1"}`. `backend` is `auto`, `cuda`, `vulkan`, `rocm`, `metal` or `cpu`; `auto` follows `backend_preference` from the configuration, and only when that is `auto` too the backend recommended for the hardware. `channel` is optional: `"official"` (`ggml-org/llama.cpp`) or `"enif_fork"` (`rennerdo30/llama.cpp`), defaulting to `runtime_channel` from the configuration. On Linux x86_64, a release without a CUDA build gets its Vulkan build installed under `runtime/vulkan` instead, reported as Vulkan. `build` is optional (default: the pinned build, otherwise the newest). Returns `202 {"accepted": true}`; progress arrives as `runtime_install` events. `409` if an install is already running. See [Installation](installation.md) for how builds are verified and kept.
+Downloads and installs a managed runtime build. Body: `{"engine": "llama_cpp", "backend": "cuda", "channel": "enif_fork", "build": "enif-b1"}`. `engine` is optional (`llama_cpp` default, `whisper_cpp`, `stable_diffusion_cpp`, or `onnx`). `backend` is `auto`, `cuda`, `vulkan`, `rocm`, `metal` or `cpu`; `auto` follows `backend_preference` from the configuration, and only when that is `auto` too the backend recommended for the hardware. `channel` is optional (`"official"` or `"enif_fork"`, `llama_cpp` only). On Linux x86_64, a `llama.cpp` release without a CUDA build gets its Vulkan build installed under `runtime/vulkan` instead, reported as Vulkan. `build` is optional (default: the pinned build, otherwise the newest). Returns `202 {"accepted": true}`; progress arrives as `runtime_install` events. `409` if an install is already running. See [Installation](installation.md) for how builds are verified and kept.
 
 #### POST /api/runtime/rollback
 
-Switches back to the previously installed build for a backend. Body: `{"backend": "cuda"}` (`auto` follows `backend_preference`, like install). Models loaded from then on use that build; loaded models keep theirs until they reload. Returns `{"ok": true, "build": "b13150"}`; `400` with the reason if there is nothing to roll back to.
+Switches back to the previously installed build for an engine and backend. Body: `{"engine": "llama_cpp", "backend": "cuda"}` (`engine` defaults to `llama_cpp`; `auto` follows `backend_preference`, like install). Models loaded from then on use that build; loaded models keep theirs until they reload. Returns `{"ok": true, "build": "b13150"}`; `400` with the reason if there is nothing to roll back to.
 
 ### Model conversion and quantization
 
-Endpoints for quantizing local GGUF models (with optional `llama-imatrix`) and converting Safetensors checkpoints to GGUF or MLX. Only one conversion job runs at a time; live updates arrive as `converter_tools`, `converter_install` and `convert` events.
+Endpoints for quantizing local GGUF models (with optional `llama-imatrix`) and converting Safetensors checkpoints to GGUF or MLX. Only one conversion job runs at a time per node; live updates arrive as `converter_tools`, `converter_install` and `convert` events. All conversion endpoints except `GET /api/convert/hf` accept an optional `?node=<worker>` query parameter to forward the request to an online cluster worker.
 
 #### GET /api/convert/tools
 
-Viewer role. Returns discovered `llama-quantize` and `llama-imatrix` paths alongside managed converter tool status (`gguf_converter` and `mlx_converter`, each with `supported`, `unsupported_reason`, `installed`, `version`, `python_path`, `script_path` and `uv_path`).
+Viewer role. Accepts optional `?node=<worker>`. Returns discovered `llama-quantize` and `llama-imatrix` paths alongside managed converter tool status (`gguf_converter` and `mlx_converter`, each with `supported`, `unsupported_reason`, `installed`, `version`, `python_path`, `script_path` and `uv_path`).
 
 #### POST /api/convert/tools/install
 
-Admin role. Downloads `uv` and creates the isolated Python 3.12 virtual environment for a converter toolchain. Body: `{"kind": "gguf_converter"}` or `{"kind": "mlx_converter"}`. Returns `202 {"accepted": true}`; progress arrives as `converter_install` events. Errors: `409` if an install is already running, `400` if unsupported (for example `mlx_converter` outside Apple Silicon macOS).
+Admin role. Accepts optional `?node=<worker>`. Downloads `uv` and creates the isolated Python 3.12 virtual environment for a converter toolchain. Body: `{"kind": "gguf_converter"}` or `{"kind": "mlx_converter"}`. Returns `202 {"accepted": true}`; progress arrives as `converter_install` events. Errors: `409` if an install is already running, `400` if unsupported (for example `mlx_converter` outside Apple Silicon macOS).
 
 #### GET /api/convert/hf
 
-Operator role. Query: `repo` (Hugging Face repository id). Inspects root-level `.safetensors` weights and companion config/tokenizer files and returns `repo_id`, `files`, `total_bytes`, `safetensors_count`, `has_config` and `has_tokenizer`.
+Operator role. Query: `repo` (Hugging Face repository id) and optional `revision` (branch, tag or commit). Inspects root-level `.safetensors` weights and companion config/tokenizer files and returns `repo_id`, `files`, `total_bytes`, `safetensors_count`, `has_config` and `has_tokenizer`.
 
 #### POST /api/convert/plan
 
-Operator role. Accepts a conversion request body (same shape as `POST /api/convert`) and returns a pre-flight `QuantPlanEstimate`: `recommended_quant`, `recipe`, `estimated_output_bytes`, `estimated_peak_scratch_bytes`, `available_disk_bytes`, `disk_space_ok`, `estimated_fit`, `source_is_lossy`, `warnings` and `tensor_type_rules`.
+Operator role. Accepts optional `?node=<worker>` and a conversion request body (same shape as `POST /api/convert`) and returns a pre-flight `QuantPlanEstimate`: `recommended_quant`, `recipe`, `estimated_output_bytes`, `estimated_peak_scratch_bytes`, `available_disk_bytes`, `disk_space_ok`, `estimated_fit`, `source_is_lossy`, `warnings` and `tensor_type_rules`.
 
 #### GET /api/convert, POST /api/convert, DELETE /api/convert
 
-- `GET /api/convert` (viewer) returns the active or last `ConvertJobStatus`, or `null` if none ran since startup. Progress is `0.0` to `1.0`, phases are `queued`, `downloading`, `converting`, `imatrix`, `quantizing`, `verifying`, `done`, `cancelled` and `failed`, and `logs` holds the latest 100 lines.
-- `POST /api/convert` (operator) starts a conversion job and returns `202` with the initial `ConvertJobStatus`. Fields: `kind` (`quantize_gguf`, `safetensors_to_gguf` or `safetensors_to_mlx`), `model_id` (for `quantize_gguf`), `source` (`{"type":"hugging_face","repo_id":"..."}` or `{"type":"local_dir","path":"..."}`), `out_type` (`q8_0`, `bf16`, `f16` or `f32`), `quantize_after`, `recipe` (`fit_server`, `standard`, `smart_moe_dynamic` or `custom`), `quant`, `tensor_type_rules`, `imatrix`, `mlx` (`bits`, `group_size`, `dtype`), `threads`, `allow_requantize`, `delete_source`, `keep_intermediate`, `keep_source_download` and `output_name`. **Admin is required** whenever `source.type` is `local_dir`, `imatrix.calibration_file` is set, or `delete_source` is `true`. Errors: `409` if a job is already running or the server is busy, `400` for missing tools, invalid parameters or insufficient disk space, `404` if a source model or path is missing.
-- `DELETE /api/convert` (operator) requests cancellation of the active conversion job and cleans up scratch files. Returns `{"ok": true}`.
+- `GET /api/convert` (viewer, optional `?node=<worker>`) returns the active or last `ConvertJobStatus`, or `null` if none ran since startup. Progress is `0.0` to `1.0`, phases are `queued`, `downloading`, `converting`, `imatrix`, `quantizing`, `verifying`, `done`, `cancelled` and `failed`, and `logs` holds the latest 100 lines.
+- `POST /api/convert` (operator, optional `?node=<worker>`) starts a conversion job and returns `202` with the initial `ConvertJobStatus`. Fields: `kind` (`quantize_gguf`, `safetensors_to_gguf` or `safetensors_to_mlx`), `model_id` (for `quantize_gguf`), `source` (`{"type":"hugging_face","repo_id":"...","revision":"..."}` with optional `revision`, or `{"type":"local_dir","path":"..."}`), `out_type` (`q8_0`, `bf16`, `f16` or `f32`), `quantize_after`, `recipe` (`fit_server`, `standard`, `smart_moe_dynamic` or `custom`), `quant`, `tensor_type_rules`, `imatrix`, `mlx` (`bits`, `group_size`, `dtype`), `threads`, `allow_requantize`, `delete_source`, `keep_intermediate`, `keep_source_download` and `output_name`. **Admin is required** whenever `source.type` is `local_dir`, `imatrix.calibration_file` is set, or `delete_source` is `true`. Errors: `409` if a job is already running or the server is busy, `400` for missing tools, invalid parameters or insufficient disk space, `404` if a source model or path is missing.
+- `DELETE /api/convert` (operator, optional `?node=<worker>`) requests cancellation of the active conversion job and cleans up scratch files. Returns `{"ok": true}`.
 
 ### Users
 
@@ -1088,11 +1090,11 @@ How load balancing works is described in [Cluster](cluster.md).
 
 `health` is `online`, `offline`, `unauthorized` (the worker rejected the key), `disabled` or `pending` (not polled yet). `forwarding` counts requests the master is currently sending to the node. Node keys are never returned.
 
-The response also includes `accept_replicas`, `replicate` (worker name to selected IDs) and `transfers` (latest transfer status by worker). Each scheduled model has a `placement` object with the selected device, reason, measured bytes by GPU UUID, learned profile, recovery count and latest inference check.
+The response also includes `accept_replicas`, `allow_worker_registration`, `replicate` (worker name to selected IDs), `transfers` (latest transfer status by worker), and node `converter_tools` capability status. Each scheduled model has a `placement` object with the selected device, reason, measured bytes by GPU UUID, learned profile, recovery count and latest inference check.
 
 #### PUT /api/cluster
 
-Include the optional boolean `accept_replicas` to change this host's import setting.
+Include the optional booleans `accept_replicas` and `allow_worker_registration` to change this host's import or worker self-registration settings.
 
 Body: `{"enabled": true, "serve_locally": false}` (both required). `serve_locally: false` makes this server only route requests. Returns `{"ok": true}`.
 

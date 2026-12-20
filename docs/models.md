@@ -1,6 +1,6 @@
 # Model library
 
-Enif serves GGUF models, the file format llama.cpp uses. This page explains where Enif looks for model files, how it turns files into models with ids, how to download models from Hugging Face or import files you already have, what Enif reads from each file, and how vision projectors, MTP drafts, variants and embedding models work.
+Enif serves GGUF models (`llama.cpp`), native Apple Silicon MLX directories (`mlx_lm.server`), Whisper GGML `.bin` models (`whisper.cpp`), Stable Diffusion checkpoints (`stable-diffusion.cpp`) and supported ONNX speech/transcription models (managed ONNX Runtime). This page explains where Enif looks for model files, how it turns files into models with ids, how to download models from Hugging Face or import files you already have, what Enif reads from each file, and how vision projectors, MTP drafts, variants and embedding models work.
 
 ## Model folders
 
@@ -37,7 +37,7 @@ Enif scans the folders at startup and again when:
 
 ## How files become models
 
-Enif walks every model folder recursively, up to six folders deep, following symbolic links, and collects files ending in `.gguf` (any case), Whisper GGML `.bin` files, Stable Diffusion `.safetensors` / `.ckpt` files and ONNX speech models (`.onnx` with a `.json` description next to it, see [CPU speech models](#cpu-speech-models-built-in-onnx-engine)).
+Enif walks every model folder recursively, up to six folders deep, following symbolic links, and collects files ending in `.gguf` (any case), Apple Silicon MLX model directories (`config.json` + MLX-quantized `.safetensors`, kept distinct from Stable Diffusion checkpoints), Whisper GGML `.bin` files, Stable Diffusion `.safetensors` / `.ckpt` files and ONNX speech/transcription models (`.onnx` with a `.json` description next to it, see [ONNX speech & audio models](#onnx-speech--audio-models-managed-onnx-runtime)).
 
 ### Auxiliary files are not models
 
@@ -124,7 +124,7 @@ Mistral-7B-Instruct-Q4_K_M                   Q4_K_M     7.2B     4.07 GiB   Full
 
 ### Search
 
-**Web UI:** **Models → Discover** (Operator role). Search by name; results are GGUF repositories sorted by downloads, with a *Gated* badge for repositories that need an access grant. Typing an exact `org/repo` looks that repository up directly. Pick a repository to see its files: one row per quantization (shards grouped), with size, quantization and a quick fit estimate. Vision projectors and MTP draft files are listed too, marked *Vision projector* and *MTP draft* (without a fit estimate); importance-matrix and vocabulary files are not.
+**Web UI:** **Models → Discover** (Operator role). Toggle between **GGUF** and **Safetensors** repositories, sort by **Trending**, **Downloads**, **Likes**, **Last modified**, **Newest** or **File size** (ascending or descending), and browse the hardware-aware **Recommendations** strip highlighting hot, loadable models (zero-download repos are excluded). Typing an exact `org/repo` looks that repository up directly. For Safetensors repositories, click **Convert** to jump straight into **Models → Convert**. Pick a GGUF repository to see its files: one row per quantization (shards grouped), with size, quantization and a quick fit estimate. Vision projectors and MTP draft files are listed too, marked *Vision projector* and *MTP draft* (without a fit estimate); importance-matrix and vocabulary files are not.
 
 **CLI:**
 
@@ -229,7 +229,7 @@ Enif can quantize local GGUF models and convert Safetensors checkpoints directly
 
 - **GGUF quantization + imatrix.** Uses `llama-quantize` and `llama-imatrix` shipped alongside your `llama.cpp` runtime (shown under **Hardware & Runtime → Conversion & quantization tools**). Supported recipes are **Fit this server** (sweeps from `Q8_0` down to find the highest quality that fits), **Standard**, **Smart MoE** (keeps embeddings, output, attention and shared experts at `Q6_K` while quantizing routed experts), and **Custom** (`--tensor-type` rules). Requantizing an already lossy GGUF (`< Q8_0`) requires explicit opt-in.
 - **Safetensors → GGUF.** Install the **Safetensors → GGUF Converter** (`uv` + `convert_hf_to_gguf.py`) from **Hardware & Runtime** or with `enif convert install gguf`. Convert a Hugging Face repository (optionally pinned with `--revision`) or an Admin-only local folder on the server to `q8_0` (default, halves scratch space), `bf16`, `f16` or `f32`, and optionally run `llama-quantize` (with optional imatrix) immediately afterward.
-- **Safetensors → MLX (Apple Silicon macOS).** On Apple Silicon Macs, install the **Safetensors → MLX Converter** (`uv` + `mlx-lm`) to convert Safetensors checkpoints (with optional `--revision` for Hub repos) to 2/3/4/6/8-bit MLX directories with configurable group size (32/64/128) and floating-point dtype. On other platforms the tool is marked *Apple Silicon macOS only*. For the MLX serving engine architecture and status, see [Specification](SPEC.md#mlx-engine-on-apple-silicon-status).
+- **Safetensors → MLX (Apple Silicon macOS).** On Apple Silicon Macs, install the **Safetensors → MLX Converter** (`uv` + `mlx-lm`) to convert Safetensors checkpoints (with optional `--revision` for Hub repos) to 2/3/4/6/8-bit MLX directories with configurable group size (32/64/128) and floating-point dtype. On other platforms the tool is marked *Apple Silicon macOS only*. The same managed `mlx-lm` environment powers native MLX serving on Apple Silicon; see [Specification](SPEC.md#mlx-engine-on-apple-silicon-status).
 
 Every job runs inside a temporary scratch directory under `models_dir`, checks available disk space before starting (`POST /api/convert/plan`), verifies outputs before moving them into place, and cleans up temporary files on completion or cancellation. Local folder inputs, calibration file paths, deleting source GGUFs and installing converter tools require the **Admin** role.
 

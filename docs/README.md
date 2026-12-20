@@ -1,6 +1,6 @@
 # Enif documentation
 
-Enif serves models from your own hardware. A shared scheduler manages language models, embeddings, rerankers and text-to-speech (llama.cpp), speech recognition (whisper.cpp) and image generation (stable-diffusion.cpp). Clients use one gateway. You can manage the server from the desktop, a browser or the CLI.
+Enif serves models from your own hardware. A shared scheduler manages language models, embeddings, rerankers and text-to-speech (`llama.cpp`), native Apple Silicon MLX models (`mlx_lm.server`), speech recognition (`whisper.cpp` and ONNX Parakeet-TDT), speech synthesis (ONNX Kokoro-82M and tiny-voca) and image generation (`stable-diffusion.cpp`). Clients use one gateway. You can manage the server from the desktop, a browser or the CLI.
 
 - **First model** — [Install Enif and make a request](getting-started.md), then [connect a client](clients.md).
 - **Shared GPU** — Pin Whisper in [Presets](presets.md) and [let Enif manage the remaining memory](scheduling.md#automatic-scheduling). Inspect placement on the [dashboard](web-ui.md#local-server).
@@ -14,7 +14,7 @@ Enif serves models from your own hardware. A shared scheduler manages language m
 | [Getting started](getting-started.md) | install Enif and get a first answer from a local model |
 | [Concepts](concepts.md) | understand how the pieces fit together and the terms these docs use |
 | [Installation](installation.md) | install, update or remove Enif on Windows, macOS, Linux or Docker, and manage the llama.cpp runtime |
-| [Models](models.md) | download, import and organize GGUF models, use vision models, MTP drafts and variants |
+| [Models](models.md) | discover, download, quantize, convert (GGUF/MLX), import and organize local models, vision projectors, MTP drafts and variants |
 | [Load presets](presets.md) | set context length, KV cache, GPU layers and every other launch option, understand memory planning, and auto-tune |
 | [Large MoE models](moe.md) | run mixture-of-experts models that are larger than your GPU memory |
 | [Scheduling](scheduling.md) | manage placement, recovery, predictive loading, inference checks and queue limits |

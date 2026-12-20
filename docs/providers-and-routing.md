@@ -21,6 +21,11 @@ Providers and presets are managed on the **Providers** and **Routing** pages and
    | Groq | `groq` | OpenAI-compatible | `https://api.groq.com/openai/v1` |
    | Mistral | `mistral` | OpenAI-compatible | `https://api.mistral.ai/v1` |
    | Together | `together` | OpenAI-compatible | `https://api.together.xyz/v1` |
+   | RunPod Serverless | `runpod-serverless` | OpenAI-compatible | `https://api.runpod.ai/v2/<ENDPOINT_ID>/openai/v1` |
+   | RunPod GPU Pod | `runpod-pod` | OpenAI-compatible | `https://<POD_ID>-1234.proxy.runpod.net/v1` |
+   | Vast.ai | `vast-ai` | OpenAI-compatible | `http://<HOST>:<PORT>/v1` |
+   | Modal | `modal` | OpenAI-compatible | `https://<WORKSPACE>--enif-serve.modal.run/v1` |
+   | Lambda Labs | `lambda-labs` | OpenAI-compatible | `http://<HOST>:1234/v1` |
    | Ollama | `ollama` | OpenAI-compatible | `http://localhost:11434/v1` |
    | Other (custom address) | your choice | your choice | your choice |
 

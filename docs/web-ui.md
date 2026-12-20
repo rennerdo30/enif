@@ -240,6 +240,7 @@ Admins can enable **Accept model copies** on the destination and choose which mo
 
 - **Load-balance across nodes**: each request goes to the node where its model is loaded, or where it fits with the least waiting.
 - **Also run models on this server**: turn off when this server only routes and has no suitable GPU (available while load balancing is on). When it is off, the *This server* row is dimmed.
+- **Allow worker self-registration**: opt-in toggle allowing private-network workers (such as RunPod Instant Clusters) to register via `POST /api/cluster/register` with an Operator or Admin API key.
 
 With nodes added but load balancing off, an amber note says requests run on this server only.
 
@@ -255,6 +256,7 @@ The first row is always *This server*, followed by every worker:
 | **GPU memory** | Used / total, with a meter (amber above 90 %) |
 | **Loaded models** | Up to three model badges (amber while not ready) plus a count, and how many models the node offers |
 | **Requests** | Running and queued requests, or *Idle* |
+| **Tools** | Installed conversion and quantization capability chips reported by the node |
 | **Ping** | Round-trip time of the last status poll |
 
 Admins can **Pause** or **Resume** a node (a paused node gets no requests) and remove it with the bin icon.
@@ -295,7 +297,7 @@ Each provider card shows its name, API type (**OpenAI-compatible**, **Anthropic 
 
 Admins can:
 
-- **Add provider**: choose a template (OpenAI, OpenRouter, Anthropic, Google Gemini, DeepSeek, Groq, Mistral, Together, Ollama, or **Other (custom address)** with a selectable API type), adjust the **Name** (models appear as `name/model`) and **API address**, enter the **API key** (stored on the server and never shown again; optional for Ollama and custom addresses), then **Load models** and tick the models to offer.
+- **Add provider**: choose a template (OpenAI, OpenRouter, Anthropic, Google Gemini, DeepSeek, Groq, Mistral, Together, **RunPod Serverless**, **RunPod GPU Pod**, **Vast.ai**, **Modal**, **Lambda Labs**, Ollama, or **Other (custom address)** with a selectable API type), adjust the **Name** (models appear as `name/model`) and **API address**, enter the **API key** (stored on the server and never shown again; optional for Ollama and custom addresses), then **Load models** and tick the models to offer.
 - **Choose models**: reload the provider's model list and change the selection. Models that the provider no longer lists stay selectable.
 - **Pause** / **Resume** a provider, remove single models with the bin icon, and **Remove provider**. Presets that used a removed provider fall back to their other targets.
 
@@ -303,7 +305,7 @@ Requests to providers are counted in [Statistics](#statistics), with cost when p
 
 ## Models
 
-`/models` has three tabs: **Library · N**, **Discover** (operators and admins) and **Downloads** (with the number of active downloads). The model library itself is explained in [Models](models.md).
+`/models` has four tabs: **Library · N**, **Discover** (operators and admins), **Convert** (operators and admins) and **Downloads** (with the number of active downloads). The model library itself is explained in [Models](models.md).
 
 ### Library
 
@@ -311,13 +313,14 @@ The table lists every model Enif can serve from the models folder and the additi
 
 | Column | Shows |
 |---|---|
-| **Model** | Display name, id, and badges: **In memory**, **MoE *experts*×*active*** for mixture-of-experts models, **Vision** (the GGUF header says so, or a projector file was found for the model), **Embedding**, **variant of *model*** |
-| **Architecture**, **Params**, **Quant**, **Size** | From the GGUF metadata and files |
+| **Model** | Display name, id, and badges: **In memory**, **MoE *experts*×*active*** for mixture-of-experts models, **MLX** (Apple Silicon MLX directory), **ONNX**, **Vision** (the GGUF header says so, or a projector file was found for the model), **Text-to-speech**, **Speech-to-text**, **Image**, **Embedding**, **variant of *model*** |
+| **Architecture**, **Params**, **Quant**, **Size** | From the model metadata and files |
 | **Fit** | How the model fits with its current load preset: **Fits in VRAM**, **Partial offload**, **NVMe streaming**, **Too large** or **Unknown** |
 
 Row actions:
 
 - **Edit load preset** (slider icon) opens [Presets](#presets) with the preset studio set to this model.
+- **Quantize** opens the **Convert** tab pre-filled with this local GGUF model.
 - **Load** / **Unload** (operators).
 - **Add a variant of this model** (admins, copy icon): a variant is the same file under its own name with its own load settings, for example a long-context or CPU-expert configuration. Enter the **Model name** clients will use (pre-filled with `<model-id>-variant`) and an optional **Display name**, then **Create variant**. The variant starts as a copy of the model's settings, and the preset studio opens for it.
 - **Remove variant** (admins, bin icon on variants). The model file is kept.
@@ -326,11 +329,15 @@ Above the table: **Filter models**, **Import** (admins) and **Rescan** (operator
 
 ### Discover
 
-Search the Hugging Face Hub for GGUF repositories, for example `Qwen3 Coder`. The result list shows each repository with download and like counts and a **Gated** badge for repositories that need an access token (set **Hugging Face token** under [Settings → Storage](#storage)).
+Search the Hugging Face Hub with a **GGUF** | **Safetensors** toggle, plus sort controls (**Trending**, **Downloads**, **Likes**, **Last modified**, **Newest**, **File size**) and ascending/descending direction. Hardware-aware **Recommendations** sit above the search list, highlighting hot repositories ranked by loadability, recent activity and popularity (zero-download repositories are excluded). Each repository row shows file size, last-modified date, downloads, likes, best estimated fit and a **Gated** badge for repositories that need an access token (set **Hugging Face token** under [Settings → Storage](#storage)).
 
-Click a repository to list its files: each quantization (file name, quant type, size, **N parts** for split files) and the helper files you may want next to it, marked **Vision projector** (`mmproj` files) or **MTP draft** (`mtp-*.gguf` and similar draft files for [speculative decoding](presets.md#speculative-decoding-mtp)). Importance-matrix and vocabulary files are left out.
+For **Safetensors** repositories, click **Convert** to jump straight into the **Convert** tab with that repository pre-filled. For **GGUF** repositories, click a row to list its files: each quantization (file name, quant type, size, **N parts** for split files) and helper files such as **Vision projector** (`mmproj` files) or **MTP draft** (`mtp-*.gguf` and similar draft files for [speculative decoding](presets.md#speculative-decoding-mtp)). Importance-matrix and vocabulary files are left out.
 
 Model files get a quick fit estimate against this server's GPU memory and total RAM: **Fits in VRAM**, **Partial offload** (fits in GPU memory plus RAM), and for files that do not fit in either, **NVMe streaming** when the name looks like a mixture-of-experts model (for example `-A3B`, `MoE`, `Mixtral`, `gpt-oss`) or **Too large** otherwise, because only MoE models can stream experts from disk. The estimate assumes the weights plus about 15 % for KV cache and compute buffers, so treat it as a first guide; the Library's **Fit** column uses the real preset. Projectors and drafts have no fit badge. **Download** starts the download and switches to the Downloads tab.
+
+### Convert
+
+Quantize local GGUF models (**Fit server**, **Standard**, **Smart MoE**, **Custom** tensor rules, optional `llama-imatrix`) or convert Hugging Face / server-local Safetensors checkpoints to **GGUF** or Apple Silicon **MLX** (with optional HF `revision` pinning). When cluster mode is active, a target picker runs the job on any online worker node via `?node=<worker>`. Shows a pre-flight plan (recommended quant, estimated output and scratch disk size, warnings), live progress bar, phase status, log tail and cancel button. Local folder inputs, calibration files and deleting source GGUFs require the **Admin** role.
 
 ### Downloads
 
@@ -359,10 +366,16 @@ Without a runtime, models cannot load. [Installation](installation.md) covers ba
 
 ### Companion engines
 
-Below the `llama.cpp` runtime card, **Companion engines** manages optional `ggml` server binaries that share the same GPU scheduler:
+Below the `llama.cpp` runtime card, **Companion engines** manages four runtimes in a 2×2 grid sharing the same GPU scheduler:
 
 - **Speech-to-text (`whisper.cpp`)**: downloads `whisper-server` to serve `/v1/audio/transcriptions` and `/v1/audio/translations` for GGML Whisper `.bin` models in your models folder.
 - **Image generation (`stable-diffusion.cpp`)**: downloads `sd-server` to serve `/v1/images/generations` and `/v1/images/edits` for `.safetensors`, `.ckpt`, and diffusion `.gguf` models (with automatic pairing of companion VAE, CLIP, T5, and LLM text encoders).
+- **Managed ONNX Runtime**: downloads official CPU, NVIDIA CUDA or Apple Silicon CoreML shared libraries (plus **Silero neural VAD v6.3** for `/v1/realtime` voice calls) to serve **Kokoro-82M**, **tiny-voca** and **Parakeet-TDT 0.6B v2/v3**.
+- **Apple Silicon MLX (`mlx-lm`)**: manages the Python environment used for native MLX serving (`mlx_lm.server`) and Safetensors → MLX conversion on macOS ARM64.
+
+### Conversion & quantization tools
+
+Displays discovered `llama-quantize` and `llama-imatrix` binaries alongside one-click install buttons for the `uv`-managed **Safetensors → GGUF** and **Safetensors → MLX** converters.
 
 ## Presets
 
@@ -394,6 +407,7 @@ Operators can edit the fields and click **Save preset**. **Reset** discards unsa
 | **MoE VRAM cache (MiB)** | **Auto** or an expert cache size on the GPU, plus **CPU miss share** (**Auto** or a percentage) |
 | **MoE hot-expert pin (MiB)** | Permanently pin the busiest offloaded experts in GPU memory (Enif `llama.cpp` fork), optional **Warmup tokens** and **Record expert profile** |
 | **MoE direct I/O** | **Auto**, **Force on**, **Force off** for streaming experts from NVMe |
+| **Multi-pod & MLX** | `rpc_servers` for splitting a single `llama-server` model across private-network `enif rpc-worker` nodes; Apple Silicon MLX KV cache bits (`mlx_kv_bits`), Metal buffer cache limit (`mlx_cache_limit_mib`), and multi-Mac distributed (`mlx.launch` backend, pipeline/tensor strategy, hosts/hostfile); ONNX GPU offload toggle for Kokoro-82M and Parakeet-TDT |
 | **Extra arguments** | Any other `llama-server` flags, for example `--seed 42` |
 
 Every field is explained with guidance on when to change it in [Load presets](presets.md); mixture-of-experts options are covered in [MoE models](moe.md).

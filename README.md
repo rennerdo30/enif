@@ -14,11 +14,12 @@
 
 ## Why Enif
 
-- **One endpoint for every kind of model.** Chat, embeddings, reranking, speech-to-text, text-to-speech and image generation run on llama.cpp, whisper.cpp, stable-diffusion.cpp and a built-in ONNX Runtime engine for small CPU speech models behind OpenAI-compatible `/v1` routes. Coding agents and other Anthropic-style clients use `/v1/messages` on the same server.
-- **A scheduler that shares your GPUs.** Pin Whisper or an embedding model so it is always ready while larger models take turns. Requests wait instead of failing, the oldest request decides the next swap, and busy models finish their answers before they unload.
-- **Models larger than your VRAM.** Mixture-of-experts models keep attention on the GPU and park experts in system RAM. A 45 GiB coding model decodes at 8.44 tok/s on a 16 GiB GPU.
-- **Several servers, one address.** Cluster mode sends each request to the server that already has the model loaded and can copy selected models to trusted workers after checking every SHA-256 digest.
-- **Local first, cloud when needed.** Routing presets give apps a stable model name, try local models first and fall back to OpenAI-compatible, Anthropic or Gemini providers, with streams and tools translated.
+- **One endpoint for every kind of model.** Chat, embeddings, reranking, speech-to-text, text-to-speech, realtime voice and image generation run on `llama.cpp`, `whisper.cpp`, `stable-diffusion.cpp`, a managed ONNX Runtime engine (CPU, CUDA and CoreML) and native Apple Silicon MLX behind OpenAI-compatible `/v1` routes. Coding agents and other Anthropic-style clients use `/v1/messages` on the same server.
+- **A scheduler that shares your GPUs.** Pin Whisper, Parakeet-TDT, Kokoro-82M or an embedding model so it is always ready while larger models take turns. Tiny CPU speech models take zero VRAM and zero GPU slots. Requests wait instead of failing, the oldest request decides the next swap, and busy models finish their answers before they unload.
+- **Models larger than your VRAM — or split across pods.** Mixture-of-experts models keep attention on the GPU and park experts in system RAM (a 45 GiB coding model decodes at 8.44 tok/s on a 16 GiB GPU). When a single machine is not enough, combine VRAM across machines with `llama.cpp` `--rpc` (`enif rpc-worker`) or multi-Mac MLX distributed launches (`mlx.launch`).
+- **Built-in quantization, conversion and smart discovery.** Browse Hugging Face Hub with GGUF and Safetensors filtering, sorting (trending, downloads, likes, last modified, newest, file size) and hardware-aware recommendations. Quantize GGUFs with `Fit server` / `Smart MoE` / `llama-imatrix` or convert Safetensors to GGUF and Apple Silicon MLX right from Enif — even remotely on a cluster worker.
+- **Several servers, one address — or GPU cloud.** Cluster mode sends each request to the server that already has the model loaded, supports opt-in worker self-registration and can copy selected models after checking every SHA-256 digest. Ready-to-deploy images and templates cover RunPod (Pods, Load-Balancing Serverless, Queue-Based Serverless and Instant Clusters), Vast.ai, Modal and Lambda Labs.
+- **Local first, cloud when needed.** Routing presets give apps a stable model name, try local models first and fall back to OpenAI-compatible, Anthropic or Gemini providers (plus cloud quick templates), with streams and tools translated.
 - **Desktop, browser or terminal.** A desktop app for your own PC, a full web UI for servers and teams, and a CLI for scripts, all driving the same server.
 
 ## Install
@@ -29,7 +30,7 @@
 | **macOS** (Apple Silicon) | `curl -fsSL https://raw.githubusercontent.com/rennerdo30/enif/main/install.sh \| sh` or the `macos-aarch64` archive |
 | **Linux desktop** | `curl -fsSL https://raw.githubusercontent.com/rennerdo30/enif/main/install.sh \| sh -s -- --gui` or the `linux-x86_64` archive |
 | **Linux server** | `curl -fsSL https://raw.githubusercontent.com/rennerdo30/enif/main/install.sh \| sudo sh -s -- --system` installs a systemd service with the web UI on port 1234 and the llama.cpp build for your GPU. Drop `sudo` and `--system` for a user install. |
-| **Docker** | `docker run -d --gpus all -p 1234:1234 -v enif-data:/var/lib/enif ghcr.io/rennerdo30/enif:<version>-cuda`. Without an NVIDIA GPU, leave out `--gpus all` and use the `-cpu` tag. The `cuda`, `cpu` and `latest` tags follow stable releases only. |
+| **Docker** | `docker run -d --gpus all -p 1234:1234 -v enif-data:/var/lib/enif ghcr.io/rennerdo30/enif:<version>-cuda`. Also published for AMD (`-rocm`), CPU/ARM64 (`-cpu`) and RunPod Queue-Based Serverless (`-runpod-serverless`). The `cuda`, `rocm`, `cpu`, `runpod-serverless` and `latest` tags follow stable releases only. See [Cloud deployment](docs/cloud-deployment.md). |
 
 Every release ships `SHA256SUMS.txt` for all archives. The Windows and macOS binaries are not signed or notarized; see [Installation](docs/installation.md) for details and the manual install.
 
@@ -67,12 +68,13 @@ Coding agents that speak the Anthropic API point at the server root and use a [r
 
 | Endpoint | Engine | |
 |---|---|---|
-| `/v1/chat/completions`, `/v1/completions` | llama.cpp | Chat with streaming, tools and images |
-| `/v1/embeddings` | llama.cpp | Embeddings |
-| `/v1/rerank` (also `/v1/reranking`) | llama.cpp | Document reranking |
-| `/v1/audio/transcriptions`, `/v1/audio/translations` | whisper.cpp | Speech-to-text |
-| `/v1/audio/speech` | llama.cpp, built-in ONNX Runtime (CPU) | Text-to-speech ([recommended models](docs/models.md#recommended-models), [CPU speech models](docs/models.md#cpu-speech-models-built-in-onnx-engine)) |
-| `/v1/images/generations`, `/v1/images/edits` | stable-diffusion.cpp | Image generation |
+| `/v1/chat/completions`, `/v1/completions` | `llama.cpp`, Apple Silicon MLX | Chat with streaming, tools and images; single-Mac or multi-Mac distributed (`mlx.launch`) |
+| `/v1/embeddings` | `llama.cpp` | Embeddings |
+| `/v1/rerank` (also `/v1/reranking`) | `llama.cpp` | Document reranking |
+| `/v1/audio/transcriptions`, `/v1/audio/translations` | `whisper.cpp`, managed ONNX Runtime | Speech-to-text (including **Parakeet-TDT 0.6B v2/v3** on CUDA, CoreML or CPU) |
+| `/v1/audio/speech` | `llama.cpp`, managed ONNX Runtime | Text-to-speech ([recommended models](docs/models.md#recommended-models), [ONNX speech & audio models](docs/models.md#onnx-speech--audio-models-managed-onnx-runtime): **Kokoro-82M**, **tiny-voca**) |
+| `/v1/realtime` | WebSocket voice pipeline | OpenAI Realtime voice calls with **Silero neural VAD v6.3** (RMS fallback), STT, chat hand-off and TTS |
+| `/v1/images/generations`, `/v1/images/edits` | `stable-diffusion.cpp` | Image generation |
 | `/v1/messages`, `/v1/messages/count_tokens` | every target | Anthropic Messages API for coding agents |
 | `/v1/responses` | every target | Minimal, non-streaming Responses API shim |
 
@@ -113,13 +115,14 @@ The web screenshots use example data. See [Benchmarks](#benchmarks) for measurem
 ## Features
 
 - **Server-first gateway:** One-click OpenAI-compatible HTTP server (`http://127.0.0.1:1234/v1` by default) with live TTFT, completion token/s throughput sparkline, request/response inspector, JIT model loading on incoming API requests, and configurable idle VRAM unload. Works as an OpenAI connection in Open WebUI and any OpenAI SDK.
-- **Unified multi-engine GPU scheduler:** Share one GPU cleanly across LLMs (`llama.cpp`), embeddings & `/v1/rerank`, speech-to-text (`whisper.cpp` on `/v1/audio/transcriptions` & `/translations`), and image generation (`stable-diffusion.cpp` on `/v1/images/generations` & `/edits`). Pin always-hot utility models (`keep_loaded`) and preload them on startup (`load_on_startup`) while larger models swap smoothly on demand.
+- **Unified multi-engine GPU scheduler:** Share one GPU cleanly across LLMs (`llama.cpp` and Apple Silicon MLX via `mlx_lm.server`), embeddings & `/v1/rerank`, speech-to-text (`whisper.cpp` and ONNX **Parakeet-TDT 0.6B v2/v3** on `/v1/audio/transcriptions` & `/translations`), text-to-speech (`llama.cpp` TTS, ONNX **Kokoro-82M**, and CPU-only **tiny-voca** on `/v1/audio/speech`), `/v1/realtime` voice calls with **Silero neural VAD v6.3**, and image generation (`stable-diffusion.cpp` on `/v1/images/generations` & `/edits`). Pin always-hot utility models (`keep_loaded`) and preload them on startup (`load_on_startup`) while larger models swap smoothly on demand.
 - **Smart request queue:** When a requested model doesn't fit next to the loaded ones (slot count and estimated VRAM), requests wait instead of failing. Pinned models stay resident, busy models finish their running requests before they're swapped out, every request waiting for a model runs in the same load, concurrent requests share one load, and the oldest request decides the next swap so no model starves.
-- **Cluster mode** combines model listings, accounts for loaded models and queue depth when routing requests, and skips offline workers. An additional server can handle a busy model if it also has the files. Monitor GPUs, requests and optional transfers from [Cluster](docs/cluster.md).
+- **Cluster mode & cloud deployment:** Combines model listings, accounts for loaded models and queue depth when routing requests, supports opt-in worker self-registration (`POST /api/cluster/register`), skips offline workers, and can copy selected models between trusted nodes. Includes `GET /ping` readiness (`204`/`200`/`503`) + companion `PORT_HEALTH`, `enif rpc-worker` multi-pod VRAM merging, `cuda`/`rocm`/`cpu`/`runpod-serverless` Docker images, and templates for RunPod (4 modes), Vast.ai, Modal and Lambda Labs ([Cloud deployment](docs/cloud-deployment.md)).
+- **Sortable discovery, recommendations & conversion:** Search Hugging Face Hub across **GGUF** and **Safetensors** repositories, sort by trending, downloads, likes, last modified, newest or file size, and inspect hardware-aware recommendations. Quantize local GGUFs (`Fit server`, `Smart MoE`, custom tensor rules, `llama-imatrix`) and convert Safetensors checkpoints to GGUF or Apple Silicon MLX with `uv`-managed isolated Python virtual environments, optional HF `revision` pinning and remote cluster node forwarding.
 - **Providers and routing presets:** Use OpenAI-compatible, Anthropic and Gemini APIs next to your local models, and define model names such as `coder` that try local models first and fall back to the cloud, with rules for long prompts, tools, images and reasoning effort levels plus per-preset/per-rule `reasoning_effort`, `temperature`, `top_p`, and `max_tokens` settings. Streams, tools and usage are translated between protocols, and `/v1/messages` serves coding agents that speak the Anthropic API ([guide](docs/providers-and-routing.md)).
 - **Usage & GPU statistics:** Requests, tokens, prompt cache hits, latency percentiles, generation and prefill speed, failures and cost over up to 90 days—by model, client, server and preset—plus continuous per-GPU utilization, VRAM, temperature and power history over time.
 - **Web UI and multi-user access:** Manage a headless server from the browser: dashboard, cluster nodes, models, Hugging Face downloads, runtime & companion engine installs, load presets, playground, settings. Local accounts, OpenID Connect single sign-on (GitLab, Keycloak, Authentik, Entra ID, Google) with group-to-role mapping, reverse-proxy authentication, viewer/operator/admin roles and scoped API keys.
-- **Hardware-native runtimes:** Auto-detects discrete & integrated GPUs (live load, VRAM, temperature, power, clocks, PCIe link, driver and VBIOS/firmware) and rich CPU/host telemetry (clocks, temp, L2/L3 cache, topology, SIMD instruction sets), installs matching prebuilt `llama.cpp` (Official or `rennerdo30/llama.cpp` `enif` fork), `whisper.cpp`, and `stable-diffusion.cpp` binaries in one click, or points to custom builds.
+- **Hardware-native runtimes:** Auto-detects discrete & integrated GPUs (live load, VRAM, temperature, power, clocks, PCIe link, driver and VBIOS/firmware) and rich CPU/host telemetry (clocks, temp, L2/L3 cache, topology, SIMD instruction sets), installs matching prebuilt `llama.cpp` (Official or `rennerdo30/llama.cpp` `enif` fork), `whisper.cpp`, `stable-diffusion.cpp`, and managed ONNX Runtime (CPU, CUDA, CoreML + Silero VAD) binaries in one click, manages Apple Silicon MLX environments (`mlx-lm`), or points to custom builds.
 - **Oversized MoE hosting & auto-tune:** Parses GGUF Mixture-of-Experts metadata (`expert_count`, `expert_used_count`, `expert_feed_forward_length`, `leading_dense_block_count`, `attention.{key,value}_length`) to automatically configure `-ncmoe` / `-cmoe`, `--moe-cache-mib`, `--moe-cache-cpu-share`, `--moe-pin-mib` / `--moe-expert-stats` hot-expert pinning, `--no-repack` on Apple Silicon/ARM64, and `LLAMA_MOE_CACHE_DIRECT_IO` NVMe streaming—plus `enif tune` to benchmark and apply the fastest settings per model.
 - **Zero lock-in GGUF library:** Link any existing folder of `.gguf` files, import individual files, or pull straight from Hugging Face Hub with pre-download VRAM fit estimates and SHA-256 verification.
 - **CLI:** Run headless servers, inspect hardware, search/pull models, manage loaded slots, accounts, API keys and the background service (systemd or launchd) from any terminal with `enif`.
@@ -127,7 +130,7 @@ The web screenshots use example data. See [Benchmarks](#benchmarks) for measurem
 
 ## Documentation
 
-The full documentation is in [`docs/`](docs/README.md): [getting started](docs/getting-started.md), [concepts](docs/concepts.md), guides for [models](docs/models.md), [load presets and auto-tune](docs/presets.md), [large MoE models](docs/moe.md), [scheduling](docs/scheduling.md), [clients](docs/clients.md), [providers and routing](docs/providers-and-routing.md), [cluster](docs/cluster.md), [security](docs/security.md) and [operations](docs/operations.md), plus references for the [CLI](docs/cli.md), [`config.toml`](docs/configuration.md) and the [HTTP API](docs/api.md).
+The full documentation is in [`docs/`](docs/README.md): [getting started](docs/getting-started.md), [concepts](docs/concepts.md), guides for [models](docs/models.md), [load presets and auto-tune](docs/presets.md), [large MoE models](docs/moe.md), [scheduling](docs/scheduling.md), [clients](docs/clients.md), [providers and routing](docs/providers-and-routing.md), [cluster](docs/cluster.md), [cloud deployment](docs/cloud-deployment.md), [security](docs/security.md) and [operations](docs/operations.md), plus references for the [CLI](docs/cli.md), [`config.toml`](docs/configuration.md) and the [HTTP API](docs/api.md).
 
 ## CLI Quick Reference
 
@@ -135,12 +138,19 @@ The full documentation is in [`docs/`](docs/README.md): [getting started](docs/g
 # Inspect GPUs, VRAM, RAM and recommended backend
 enif hw
 
-# Install or check the managed runtimes (llama.cpp, whisper.cpp, stable-diffusion.cpp)
+# Install or check managed runtimes (llama.cpp, whisper.cpp, stable-diffusion.cpp, ONNX Runtime)
 enif runtime install
 enif runtime install --channel enif-fork
 enif runtime install --engine whisper
 enif runtime install --engine sd
+enif runtime install --engine onnx
 enif runtime status
+
+# Quantize local GGUFs and convert Safetensors to GGUF or Apple Silicon MLX
+enif quantize qwen3-30b-a3b-Q8_0 --recipe smart-moe-dynamic --imatrix
+enif convert install gguf
+enif convert gguf Qwen/Qwen2.5-7B-Instruct --quant Q4_K_M --imatrix
+enif convert mlx Qwen/Qwen2.5-7B-Instruct --bits 4 --group-size 64
 
 # Search and download GGUF models from Hugging Face Hub
 enif search "Qwen3-Coder"
@@ -149,8 +159,9 @@ enif pull bartowski/Qwen2.5-Coder-14B-Instruct-GGUF --quant Q4_K_M
 # List local GGUFs with parsed parameter counts and GPU fit
 enif ls
 
-# Start the OpenAI-compatible HTTP server
+# Start the OpenAI-compatible HTTP server (or a private-network RPC VRAM worker)
 enif serve --host 127.0.0.1 --port 1234
+enif rpc-worker --host 10.0.0.2 --port 50052
 
 # Load / unload models against a running Enif server (with optional MoE flags)
 enif load unsloth/Qwen4-35B-A3B-UD-IQ1_S --ctx 16384 --moe-offload auto

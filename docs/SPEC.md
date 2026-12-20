@@ -96,12 +96,12 @@ An ONNX file contains only the network. Its tokenizer/text front end, input and 
 - **Kokoro languages:** Built-in phonemization currently covers American English (via `dizione` → Misaki IPA); non-English Kokoro voices still need permissive phonemizers for their languages.
 
 ### MLX engine on Apple Silicon (status)
-On macOS, GGUF models use llama.cpp's Metal backend, and `enif convert mlx` converts Safetensors checkpoints into quantized MLX directories (`config.json` + MLX-quantized `.safetensors`). Native MLX serving via a supervised child process (`mlx_lm.server` proxied behind `/v1`) follows the same engine pattern as `llama-server`, `whisper-server`, and `sd-server`:
+**Implemented.** On Apple Silicon macOS, Enif runs native MLX model directories (`config.json` + MLX-quantized `.safetensors`, distinguished from Stable Diffusion checkpoints in the scanner) via `ModelEngine::Mlx` and `MlxServerBackend`:
 
-- **Child process, proxied by the gateway:** `mlx_lm.server` already exposes an OpenAI-compatible API. Enif would launch one process per loaded model on a loopback port, health-check it, capture its logs and forward `/v1` requests to it, exactly as with `llama-server`, `whisper-server` and `sd-server`.
-- **New pieces:** a `ModelEngine` variant, MLX folder detection in the scanner and Hugging Face downloads, launch-argument mapping from `LoadPreset` (context, KV size, port), and a managed Python environment for the MLX package (the main packaging cost, since it is not a single binary).
-- **Coexistence with llama.cpp:** both engines share unified memory through Metal, so the scheduler would plan them against one shared memory budget. MLX memory would be estimated from weight size plus KV cache, and the MLX process must be started with cache/memory limits, because MLX keeps freed buffers cached and could otherwise grow into other models' budget. Concurrent requests to both engines share the same GPU and slow each other down.
-- **Before building:** benchmark the same model under llama.cpp (Metal) and MLX on Apple Silicon to confirm the decode-speed gain justifies the Python dependency and the less complete server.
+- **Shared managed environment:** Uses the `uv`-managed Python environment (`mlx-lm`) installed via `enif convert install mlx` (or `custom_mlx_python_path`), shared with `Safetensors → MLX` conversion.
+- **Supervised child process:** Launches one `mlx_lm.server` process per loaded model on a loopback port with `HF_HUB_OFFLINE=1` (preventing unintended Hub fetches), health-checks `GET /health`, captures logs, and proxies `/v1` requests while rewriting the outgoing model field to `"default_model"` so symlinked paths and client IDs never trigger accidental reloads.
+- **Shared unified-memory discipline:** Calls `mx.set_cache_limit(...)` when `mlx_cache_limit_mib` is configured (avoiding the deprecated `mx.metal.set_cache_limit`), plans memory against the shared Metal budget alongside `llama.cpp` and ONNX models, and passes `--kv-bits` when `mlx_kv_bits` is set (note: `--kv-bits` disables continuous batching in `mlx_lm.server`).
+- **Multi-Mac distributed execution:** When `mlx_distributed.enabled` is set, launches `mlx.launch` across multiple Apple Silicon Macs with backend `ring`, `jaccl`, `jaccl-ring`, or `mpi` (`hosts` IP list or RDMA `hostfile`) and either `pipeline` (`--pipeline`) or `tensor` parallelism.
 
 ---
 
@@ -135,7 +135,7 @@ The `axum` server is the single entry point for all local/LAN clients (`http://1
 ## 5. Desktop UI Choice & Structure (`enif-gui`)
 
 ### UI Framework Rationale
-Enif uses **`eframe` / `egui` (0.37)** with `default-features = false` (loading native OS fonts + system monospace font):
+Enif uses **`eframe` / `egui` (0.38)** with `default-features = false` (loading native OS fonts + system monospace font):
 - Single fast-compiling native Rust binary across Windows, Linux, and macOS with zero WebView/Electron memory overhead (critical when users want maximum RAM/VRAM free for local LLMs).
 - Proven across sibling repos (`ferrow`) with fast incremental builds via `sccache` and deterministic offscreen screenshot testing via `egui_kittest`.
 - Immediate-mode rendering excels at live telemetry gauges (VRAM/RAM bars, tok/s stream, live request log table) with crisp custom dark-mode styling.
@@ -161,7 +161,9 @@ The browser UI mirrors the desktop views (Server with request queue, Models with
 - `enif unload <model|--all>` — unload a model slot and release VRAM.
 - `enif pull <org/repo> [--quant Q4_K_M]` — search/download a GGUF file from Hugging Face Hub with progress and SHA256 verification.
 - `enif hw` — display detected GPUs, VRAM, system RAM, and recommended inference backend.
-- `enif runtime status | install [--backend auto|cuda|vulkan|rocm|metal|cpu]` — inspect or install managed `llama-server` binaries.
+- `enif runtime status | install [--engine llama|whisper|sd|onnx] [--backend auto|cuda|vulkan|rocm|metal|cpu]` — inspect or install managed runtime binaries.
+- `enif quantize <model> ...` / `enif convert <gguf|mlx|status|stop|tools|install>` — quantize GGUFs, convert Safetensors checkpoints to GGUF or Apple Silicon MLX, and manage converter toolchains.
+- `enif rpc-worker [--host HOST] [--port PORT] [--mem-mib MIB]` — run a private-network `llama.cpp` RPC worker to merge VRAM across machines.
 - `enif user list|add|passwd|role|disable|remove`, `enif apikey list|create|revoke` — manage accounts and API keys offline (a running server picks up changes within seconds).
 - `enif service install|uninstall|status [--user]` — systemd service on Linux.
 - `enif health` — liveness probe for containers; control commands accept `--api-key` / `ENIF_API_KEY`.

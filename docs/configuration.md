@@ -93,6 +93,7 @@ These keys stand at the top of the file, before any `[section]`.
 | `custom_whisper_server_path` | path | none | Use this `whisper-server` binary instead of the managed `whisper.cpp` build. |
 | `custom_sd_server_path` | path | none | Use this `sd-server` binary instead of the managed `stable-diffusion.cpp` build. |
 | `custom_onnx_runtime_path` | path | none | Use this ONNX Runtime shared library (`onnxruntime.dll`, `libonnxruntime.so`, `libonnxruntime.dylib`) instead of the managed ONNX Runtime install. |
+| `custom_mlx_python_path` | path | none | Use this Python executable (with `mlx-lm` installed) for Apple Silicon MLX serving and conversion instead of the managed virtual environment. |
 | `runtime_channel` | `"official"` or `"enif_fork"` | `"official"` | Release repository for `enif runtime install` and the web UI: `"official"` (`ggml-org/llama.cpp`) or `"enif_fork"` (`rennerdo30/llama.cpp`, adds hot-expert pinning, expert profiling, and Linux CUDA builds). |
 | `runtime_build` | string | none | llama.cpp build to install, for example `"b13171"` or `"enif-b1"`. Used by `enif runtime install` and the web UI's install button when no build is given. None means the newest release. |
 | `backend_preference` | `"auto"`, `"cuda"`, `"vulkan"`, `"rocm"`, `"metal"`, `"cpu"` | `"auto"` | Which installed llama.cpp backend to run. `auto` picks the one recommended for the detected GPUs. |
@@ -269,6 +270,10 @@ The full explanation of each field, with advice on when to change it, is in [Loa
 | `moe_pin_mib` | integer | none (off) | `--moe-pin-mib` | GPU memory in MiB for permanently pinned hot MoE experts (Enif `llama.cpp` fork; ignored on official builds). |
 | `moe_pin_warmup` | integer | none (`256`) | `--moe-pin-warmup` | Tokens observed before locking online-learned pinned experts when no saved profile exists yet. |
 | `moe_expert_stats` | bool | `false` | `--moe-expert-stats` | Record per-layer MoE expert usage counts under `<data dir>/moe-stats/` (enabled automatically when `moe_pin_mib > 0`). |
+| `rpc_servers` | list of strings | `[]` | `--rpc` | Private-network `host:port` addresses of `enif rpc-worker` nodes for splitting one model's VRAM across machines. Never expose RPC publicly. |
+| `mlx_kv_bits` | integer | none | `--kv-bits` | Apple Silicon MLX KV cache quantization bits (note: enabling this disables continuous batching inside `mlx_lm.server`). |
+| `mlx_cache_limit_mib` | integer | none | `mx.set_cache_limit` | Metal freed-buffer cache limit in MiB for `mlx_lm.server` so cached buffers do not crowd out other models. |
+| `mlx_distributed` | table | none | `mlx.launch` | Multi-Mac MLX distributed config: `enabled` (`bool`), `backend` (`"auto"`, `"ring"`, `"jaccl"`, `"jaccl_ring"`, `"mpi"`), `strategy` (`"pipeline"`, `"tensor"`), `hosts` (list of IPs), and `hostfile` (optional path). |
 | `extra_args` | list of strings | `[]` | appended verbatim | Extra `llama-server` arguments, for example `["--override-tensor", "exps=CPU"]`. Only admins may change them. |
 
 ## [[model_variants]]
@@ -367,6 +372,7 @@ Master mode: this server load-balances `/v1` requests across itself and other En
 |---|---|---|---|
 | `enabled` | bool | `false` | Route requests across the nodes below. |
 | `accept_replicas` | bool | `false` | Allow Operator and Admin API keys to import model bundles. |
+| `allow_worker_registration` | bool | `false` | Allow private-network workers to self-register via `POST /api/cluster/register` with an Operator or Admin key. |
 | `serve_locally` | bool | `true` | Also run models on this server's own GPUs. With `false` the master only routes. |
 | `nodes` | list of tables | `[]` | Worker servers (see below). |
 
@@ -392,10 +398,24 @@ Use HTTPS or a private network between master and workers; the worker keys trave
 | `RUST_LOG` | Log filter. Default `enif=info,enif_server=info,enif_runtime=info,warn`. |
 | `XDG_CONFIG_HOME`, `XDG_DATA_HOME` | Linux base folders for the default locations. |
 | `ENIF_AUTO_RUNTIME` | Docker images only: llama.cpp backend to install on first start (`cuda`, `vulkan`, `rocm`, `cpu`) or `off`. |
+| `ORT_DYLIB_PATH` | Fallback path to an ONNX Runtime shared library when neither `custom_onnx_runtime_path` nor a managed install is present. |
+| `ENIF_HOST`, `PORT` | Override bind host and port for `enif serve` (used by container and RunPod modes). |
+| `PORT_HEALTH`, `ENIF_HEALTH_PORT` | Companion port serving unauthenticated `GET /ping` readiness checks for serverless load balancers (`ENIF_HEALTH_PORT` takes precedence). |
+| `ENIF_MODE` | Docker entrypoint mode: `serve` (default), `runpod-lb`, `runpod-serverless`, or `rpc-worker`. |
+| `ENIF_INTERNAL_PORT` | Loopback port for `enif serve` in `runpod-serverless` mode (default `1234`). |
+| `ENIF_SERVERLESS_CONCURRENCY` | Concurrent jobs per worker in `runpod-serverless` mode (default `1`). |
+| `ENIF_RPC_HOST`, `ENIF_RPC_PORT`, `ENIF_RPC_MEM_MIB` | Bind address, port (default `50052`) and optional VRAM cap in MiB for `rpc-worker` mode in Docker. |
+| `ENIF_RPC_SERVERS` | Comma-separated `host:port` list of RPC workers injected into the server's default preset at startup. |
+| `ENIF_BOOTSTRAP_ADMIN_USER`, `ENIF_BOOTSTRAP_ADMIN_PASSWORD` | Create the initial admin account on first start when `auth.json` does not exist yet. |
+| `ENIF_BOOTSTRAP_API_KEY` | Optional API key protecting `/v1` and authenticating serverless handlers on bootstrap. |
+| `ENIF_BOOTSTRAP_MODELS` | Comma-separated models to download during container startup. |
+| `ENIF_PRELOAD_MODEL` | Model ID to preload at startup before `GET /ping` switches from `204` to `200`. |
+| `ENIF_CLUSTER_ENABLED`, `ENIF_CLUSTER_SERVE_LOCALLY`, `ENIF_CLUSTER_ALLOW_REGISTER` | Boolean overrides for `[cluster]` fields at startup. |
+| `ENIF_CLUSTER_PEERS`, `ENIF_CLUSTER_MASTER_URL`, `ENIF_CLUSTER_API_KEY`, `ENIF_NODE_NAME`, `ENIF_ADVERTISE_URL`, `ENIF_INSTANT_CLUSTER_MODE` | Instant Cluster and worker self-registration settings (see [Cloud deployment](cloud-deployment.md)). |
 | `ENIF_UPDATE_CHANNEL` | Desktop app only: update channel, `stable` or `beta` (default: the channel of the running version). |
 | `ENIF_NO_UPDATE` | Desktop app only: set to any value to turn off update checks. |
 
-No other setting can be given through the environment. In particular there is no environment variable for `hf_token`, provider keys or cluster keys; they live only in the file.
+There is no environment variable for `hf_token` in `enif serve` itself (though the Docker bootstrap entrypoint reads `HF_TOKEN`), provider keys, or per-node cluster keys in `config.toml`; store secrets in the file with `0600` permissions or in platform secret stores. See [Cloud deployment](cloud-deployment.md) for all container bootstrap combinations.
 
 ## Complete annotated example
 

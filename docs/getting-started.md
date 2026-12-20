@@ -14,7 +14,7 @@ Enif chooses the right llama.cpp build for your hardware itself. Run `enif hw` a
 
 1. **Install.** Download the package for your system from the GitHub releases page and install it: `enif-<version>-setup.exe` on Windows, the `macos-aarch64` archive on macOS, the `linux-x86_64` archive on Linux desktops. See [Installation](installation.md) if you want to know exactly what goes where.
 2. **Start Enif.** On first start the app offers to install the llama.cpp runtime. Accept it; it downloads the build for your GPU (a few hundred MB) and checks that it starts.
-3. **Get a model.** Open **Models → Discover**, search for a model (for example `Qwen3 8B` or `Llama 3.2 3B`), and download a quantization. The fit badge tells you whether it fits in your GPU memory; `Q4_K_M` is a good default.
+3. **Get a model.** Open **Models → Discover**, browse the hardware-aware recommendations or sort GGUF/Safetensors repositories by trending, downloads, likes, last modified, newest or file size, and download a quantization. The fit badge tells you whether it fits in your GPU memory; `Q4_K_M` is a good default. You can also quantize local GGUFs or convert Safetensors checkpoints to GGUF or Apple Silicon MLX in **Models → Convert**.
 4. **Load and chat.** Select the model and load it, then try it in the **Playground**.
 
 The app also serves the web UI and the API on `http://127.0.0.1:1234`, so other tools on the same PC can use your models right away (see [Connect a client](#connect-a-client)). More about the app: [Desktop app](desktop.md).
@@ -84,5 +84,6 @@ Once a model works, these are the usual next steps:
 ## Where to go next
 
 - [Concepts](concepts.md): how Enif fits together, in one page.
+- [Cloud deployment](cloud-deployment.md): RunPod, Vast.ai, Modal, Lambda Labs and multi-pod clusters.
 - [Web UI](web-ui.md): a tour of every page.
 - [Troubleshooting](troubleshooting.md): when something does not work.
