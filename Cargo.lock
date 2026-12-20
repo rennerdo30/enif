@@ -1402,7 +1402,6 @@ dependencies = [
  "enif-core",
  "enif-hf",
  "enif-hw",
- "enif-onnx",
  "enif-runtime",
  "enif-server",
  "enif-update",

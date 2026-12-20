@@ -19,7 +19,6 @@ egui_kittest = { workspace = true, optional = true }
 enif-core.workspace = true
 enif-hf.workspace = true
 enif-hw.workspace = true
-enif-onnx.workspace = true
 enif-runtime.workspace = true
 enif-server.workspace = true
 enif-update.workspace = true

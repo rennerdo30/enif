@@ -635,6 +635,8 @@ fn draw_companion_engines(app: &mut EnifApp, ui: &mut Ui) {
                             pal.accent,
                             pal.accent_soft,
                         );
+                    } else if engine.is_built_in() {
+                        tag(ui, "CLI MISSING", pal.amber, pal.amber_soft);
                     } else {
                         tag(ui, "NOT INSTALLED", pal.amber, pal.amber_soft);
                     }
@@ -642,7 +644,11 @@ fn draw_companion_engines(app: &mut EnifApp, ui: &mut Ui) {
             });
             ui.add_space(4.0);
             let detail = if engine.is_built_in() {
-                format!("Built into Enif · {sub} · {routes}")
+                if installed.is_some() {
+                    format!("Built into Enif · {sub} · {routes}")
+                } else {
+                    "Place enif beside enif-gui or on PATH".to_string()
+                }
             } else {
                 installed
                     .as_ref()

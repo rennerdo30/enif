@@ -31,14 +31,6 @@ fn load_window_icon() -> Option<egui::IconData> {
 }
 
 fn main() -> eframe::Result<()> {
-    // Started by the embedded server's scheduler as an ONNX model server: serve, then exit with its code.
-    if let Some(code) = enif_onnx::run_child_if_requested() {
-        std::process::exit(if code == std::process::ExitCode::SUCCESS {
-            0
-        } else {
-            1
-        });
-    }
     if std::env::args()
         .skip(1)
         .any(|a| a == "--version" || a == "-V")

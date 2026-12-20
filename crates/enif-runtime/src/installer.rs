@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -45,7 +46,7 @@ pub enum RuntimeSource {
     Custom,
     Managed,
     SystemPath,
-    /// Part of Enif itself (the ONNX engine runs in a child process of Enif's own executable).
+    /// Part of the Enif CLI (the ONNX engine runs as `enif onnx-serve`).
     BuiltIn,
 }
 
@@ -189,10 +190,10 @@ fn engine_runtime_root(runtime_dir: &Path, engine: ModelEngine) -> PathBuf {
     }
 }
 
-/// The built-in ONNX engine: Enif's own executable, which serves ONNX models when started as
-/// `<enif> onnx-serve`. `None` when the executable's path cannot be read.
+/// The CLI hosts the built-in ONNX engine for both desktop and headless sessions.
 fn built_in_onnx_runtime() -> Option<RuntimeBinary> {
-    let path = std::env::current_exe().ok()?;
+    let current = std::env::current_exe().ok()?;
+    let path = resolve_built_in_onnx_path(&current, std::env::var_os("PATH").as_deref())?;
     Some(RuntimeBinary {
         engine: ModelEngine::Onnx,
         path,
@@ -204,7 +205,24 @@ fn built_in_onnx_runtime() -> Option<RuntimeBinary> {
     })
 }
 
-/// Discovers the best available server binary for `engine`:
+fn resolve_built_in_onnx_path(current_exe: &Path, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    if !current_exe
+        .file_stem()
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("enif-gui"))
+    {
+        return Some(current_exe.to_owned());
+    }
+
+    // Prefer the matching CLI shipped in the desktop package. The GUI cannot serve ONNX.
+    let cli = if cfg!(windows) { "enif.exe" } else { "enif" };
+    let sibling = current_exe.with_file_name(cli);
+    if sibling.is_file() {
+        return Some(sibling);
+    }
+    find_on_path(cli, path_env)
+}
+
+/// Resolves the CLI for ONNX. For external engines, searches in this order:
 /// 1. Explicit custom path in `AppConfig`
 /// 2. Managed binary inside `<engine_root>/<resolved_backend>/`
 /// 3. Any other managed backend inside `<engine_root>/`
@@ -263,7 +281,8 @@ pub fn discover_runtime_for(
         }
     }
 
-    if let Some(path_bin) = find_on_path(engine.binary_name()) {
+    if let Some(path_bin) = find_on_path(engine.binary_name(), std::env::var_os("PATH").as_deref())
+    {
         return Some(RuntimeBinary {
             engine,
             capabilities: if engine == ModelEngine::LlamaCpp {
@@ -346,9 +365,8 @@ fn find_binary_recursive(dir: &Path, target_name: &str, depth: usize) -> Option<
     None
 }
 
-fn find_on_path(bin_name: &str) -> Option<PathBuf> {
-    let paths = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&paths) {
+fn find_on_path(bin_name: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path_env?) {
         let candidate = dir.join(bin_name);
         if candidate.is_file() {
             return Some(candidate);
@@ -651,7 +669,7 @@ where
 }
 
 /// Installs the requested engine (`llama.cpp`, `whisper.cpp`, or `stable-diffusion.cpp`). The built-in
-/// ONNX engine needs no install and is returned as it is.
+/// ONNX engine needs only the Enif CLI.
 pub async fn install_engine_runtime<F>(
     engine: ModelEngine,
     backend: BackendPreference,
@@ -666,7 +684,7 @@ where
     match engine {
         ModelEngine::Onnx => built_in_onnx_runtime().ok_or_else(|| {
             InstallError::Io(std::io::Error::other(
-                "the path of the running Enif executable cannot be read",
+                "ONNX requires the Enif CLI. Place enif beside enif-gui or on PATH.",
             ))
         }),
         ModelEngine::LlamaCpp => {
@@ -1684,6 +1702,41 @@ fn extract_archive(archive_path: &Path, dest_dir: &Path) -> Result<(), InstallEr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn onnx_cli_and_test_binaries_use_themselves() {
+        for name in ["enif", "enif.exe", "enif-gui-test"] {
+            let exe = Path::new("bin").join(name);
+            assert_eq!(resolve_built_in_onnx_path(&exe, None), Some(exe));
+        }
+    }
+
+    #[test]
+    fn onnx_gui_prefers_sibling_then_path_and_never_itself() {
+        let root = std::env::temp_dir().join(format!("enif-onnx-{}", uuid_like()));
+        let bin = root.join("other bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let gui = root.join(format!("Enif-GUI{}", std::env::consts::EXE_SUFFIX));
+        let cli = format!("enif{}", std::env::consts::EXE_SUFFIX);
+        let sibling = root.join(&cli);
+        let fallback = bin.join(&cli);
+        let paths = std::env::join_paths([root.join("empty"), bin]).unwrap();
+        std::fs::write(&gui, []).unwrap();
+        assert_eq!(resolve_built_in_onnx_path(&gui, None), None);
+        assert_eq!(resolve_built_in_onnx_path(&gui, Some(&paths)), None);
+
+        std::fs::write(&fallback, []).unwrap();
+        assert_eq!(
+            resolve_built_in_onnx_path(&gui, Some(&paths)),
+            Some(fallback)
+        );
+        std::fs::write(&sibling, []).unwrap();
+        assert_eq!(
+            resolve_built_in_onnx_path(&gui, Some(&paths)),
+            Some(sibling)
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     /// Archive shaped like the llama.cpp Linux releases: versioned shared libraries behind
     /// symlink chains, plus a hard link and a link that tries to escape.

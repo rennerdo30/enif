@@ -20,7 +20,7 @@ RUN npm ci --no-audit --no-fund
 COPY web/ ./
 RUN npm run build
 
-FROM rust:1.99.1-bookworm AS build
+FROM rust:1.99.1-trixie AS build
 WORKDIR /src
 COPY . .
 COPY --from=web /src/web/dist web/dist
@@ -36,7 +36,7 @@ FROM ${ENIF_BIN} AS bin
 
 FROM nvidia/cuda:12.9.2-runtime-ubuntu24.04 AS cuda
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates libgomp1 libvulkan1 \
+    && apt-get install -y --no-install-recommends ca-certificates libgomp1 libstdc++6 libvulkan1 \
     && rm -rf /var/lib/apt/lists/* \
     && (userdel -r ubuntu 2>/dev/null || true) \
     && useradd --uid 1000 --create-home --home-dir /var/lib/enif --shell /usr/sbin/nologin enif
@@ -56,7 +56,7 @@ CMD ["serve", "--host", "0.0.0.0", "--port", "1234"]
 
 FROM debian:trixie-slim AS cpu
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates libgomp1 \
+    && apt-get install -y --no-install-recommends ca-certificates libgomp1 libstdc++6 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --uid 1000 --create-home --home-dir /var/lib/enif --shell /usr/sbin/nologin enif
 COPY --from=bin /usr/local/bin/enif /usr/local/bin/enif
