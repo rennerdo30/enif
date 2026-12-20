@@ -352,16 +352,20 @@ Enif has an ONNX Runtime engine built in for small text-to-speech models that ru
 
 These models need **no VRAM and take no GPU model slot**: they load next to your GPU models even when every slot (`max_loaded_models`) is in use, and they are never unloaded to make room for one. Idle unloading and **Always ready** work as for other models.
 
-Supported family:
+Supported families:
 
 | Model | Language | Voices | Notes |
 |---|---|---|---|
+| **tiny-voca** (`n4ze3m/tiny-voca`) | English | `F2`, `M2` | About 27 MB with its `dizione` phonemizer files (lexicon, homograph classifier, neural G2P). Reads English numbers, dates, times, prices, units, abbreviations and homographs. |
 | **apptor-tiny-tts** (`apptor/apptor-tiny-tts`) | German | `F2`, `M2` | 4.5M parameters, about 50 MB with its companions. Reads German numbers, dates, times, prices and formulas. |
 | **apptor-tiny-tts-at** (`apptor/apptor-tiny-tts-at`) | German with Austrian accent | `F2`, `M2` (Austrian), `F2-standard`, `M2-standard` (standard German) | Same voices with an accent control: send `"accent": 0` (standard German) up to `1.6` (strong Austrian accent). |
 
-Both are Apache-2.0 (the optional Vocos vocoder is MIT). They are German only: English words are read with German pronunciation, apart from a list of common loan words (Meeting, Download, GitHub, ...). For other languages keep a llama.cpp model such as ZONOS3 Mini.
+All three are Apache-2.0 (the optional German Vocos vocoder is MIT). Each model reads its own language; for multilingual speech keep a llama.cpp model such as ZONOS3 Mini.
 
-**Download.** Enter the repository id (for example `apptor/apptor-tiny-tts`) in **Models → Discover**, or run `enif pull apptor/apptor-tiny-tts`. Enif downloads the speech model together with its companions into one folder:
+**Download.** Enter the repository id (for example `n4ze3m/tiny-voca` or `apptor/apptor-tiny-tts`) in **Models → Discover**, or run `enif pull n4ze3m/tiny-voca` / `enif pull apptor/apptor-tiny-tts`. Enif downloads only the required ONNX and companion files:
+
+- **English (`n4ze3m/tiny-voca`)** — keeps the repository layout (`onnx/model.onnx`, `config.json`, `phonemizer/{lexicon.tsv, align.json, g2p.json, g2p.npz, homographs.json}`), skipping PyTorch checkpoints, samples and custom JS GGUFs. A flat layout (`model.onnx` + `config.json` + `phonemizer/` in one folder) is also recognised.
+- **German (`apptor/apptor-tiny-tts*`)** — downloads into one folder:
 
 | File | Role |
 |---|---|
@@ -369,7 +373,7 @@ Both are Apache-2.0 (the optional Vocos vocoder is MIT). They are German only: E
 | `apptor-g2p-de.onnx` + `.json` | letter-to-sound model, **required** |
 | `apptor-vocos-de.int8.onnx` | vocoder, optional (without it the voice sounds buzzy) |
 
-A model whose letter-to-sound model is missing is not listed (the log says what is missing); the letter-to-sound model and the vocoder are never listed as models of their own.
+A model whose required phonemizer or letter-to-sound companion is missing is not listed (the log says what is missing); companion files are never listed as models of their own.
 
 **Speed.** On a desktop CPU a sentence takes a few tens of milliseconds (about 40x faster than real time with 4 threads), so voice calls start speaking almost at once. The preset sets the CPU threads per request (default 4) and how many requests run at once (default 2; each one holds its own copy of the model in RAM).
 

@@ -467,8 +467,10 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
         voices: vec!["F2".into(), "M2".into()],
         sample_rate: 24_000,
         accent: true,
-        g2p_path: onnx_dir.join("apptor-g2p-de.onnx"),
+        g2p_path: Some(onnx_dir.join("apptor-g2p-de.onnx")),
         vocoder_path: Some(onnx_dir.join("apptor-vocos-de.int8.onnx")),
+        phonemizer_dir: None,
+        config_path: Some(onnx_dir.join("apptor-tiny-tts-at.json")),
         companion_bytes: 29_000_000,
     });
     local_models.push(onnx);

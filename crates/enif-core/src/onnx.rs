@@ -21,6 +21,22 @@ const GERMAN_FRONTENDS: [&str; 2] = ["espeak", "own"];
 const GERMAN_MARKER_PHONE: &str = "ç";
 /// Name fragment of the optional Vocos vocoder that cleans up the generator's output.
 const VOCODER_MARKER: &str = "vocos";
+/// Name of the model description file used by English tiny-voca (`n4ze3m/tiny-voca`).
+const CONFIG_JSON: &str = "config.json";
+/// Subfolder containing the `onnx/model.onnx` weight file in the upstream HF layout.
+const ONNX_SUBDIR: &str = "onnx";
+/// Subfolder containing the `dizione` English phonemizer data files.
+const PHONEMIZER_DIR: &str = "phonemizer";
+/// Phonemizer name in `config.json` for English tiny-voca.
+const DIZIONE_PHONEMIZER: &str = "dizione";
+/// Required data files inside `phonemizer/` for English tiny-voca (`dizione`).
+const DIZIONE_REQUIRED_FILES: [&str; 5] = [
+    "lexicon.tsv",
+    "align.json",
+    "g2p.json",
+    "g2p.npz",
+    "homographs.json",
+];
 const ONNX_EXTENSION: &str = "onnx";
 const JSON_EXTENSION: &str = "json";
 
@@ -31,12 +47,16 @@ pub enum OnnxFamily {
     /// tiny-voca architecture with a German front end (`apptor-tiny-tts`, `apptor-tiny-tts-at`): German number
     /// reading, a letter-to-sound model and the eSpeak-style German phoneme inventory.
     TinyVocaGerman,
+    /// tiny-voca architecture with an English `dizione` front end (`n4ze3m/tiny-voca`): English text
+    /// normalization, CMUdict-derived lexicon, homograph classifier and neural G2P.
+    TinyVocaEnglish,
 }
 
 impl OnnxFamily {
     pub fn label(self) -> &'static str {
         match self {
             Self::TinyVocaGerman => "tiny-voca (German)",
+            Self::TinyVocaEnglish => "tiny-voca (English)",
         }
     }
 
@@ -44,6 +64,7 @@ impl OnnxFamily {
     pub fn languages(self) -> &'static [&'static str] {
         match self {
             Self::TinyVocaGerman => &["de"],
+            Self::TinyVocaEnglish => &["en"],
         }
     }
 }
@@ -58,11 +79,18 @@ pub struct OnnxSpeechModel {
     /// The model has an `accent` input (0 = standard German, 1 = Austrian).
     #[serde(default)]
     pub accent: bool,
-    /// Letter-to-sound model (`*.onnx` with its `.json`), required.
-    pub g2p_path: PathBuf,
-    /// Vocos vocoder, optional (without it the voice sounds buzzy).
-    #[serde(default)]
+    /// Letter-to-sound model (`*.onnx` with its `.json`), required for German tiny-voca.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub g2p_path: Option<PathBuf>,
+    /// Vocos vocoder, optional (without it German voices sound buzzy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vocoder_path: Option<PathBuf>,
+    /// Phonemizer data directory (`phonemizer/` with `dizione` files), required for English tiny-voca.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phonemizer_dir: Option<PathBuf>,
+    /// Model configuration JSON (`config.json` or `<model>.json`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<PathBuf>,
     /// Combined size of the companion files.
     #[serde(default)]
     pub companion_bytes: u64,
@@ -220,15 +248,27 @@ pub fn classify_onnx_file(path: &Path) -> OnnxFileKind {
     if name.contains(VOCODER_MARKER) {
         return OnnxFileKind::Companion;
     }
-    let Some(meta) = read_json(&sidecar_path(path)) else {
-        return OnnxFileKind::Unknown;
-    };
-    if has_keys(&meta, &G2P_KEYS) {
-        return OnnxFileKind::Companion;
+    let sidecar = sidecar_path(path);
+    if let Some(meta) = read_json(&sidecar) {
+        if has_keys(&meta, &G2P_KEYS) {
+            return OnnxFileKind::Companion;
+        }
+        if let Some(family) = family_of(&meta) {
+            return classify_german_tiny_voca(path, &sidecar, &meta, family);
+        }
     }
-    let Some(family) = family_of(&meta) else {
-        return OnnxFileKind::Unknown;
-    };
+    if let Some(kind) = classify_english_tiny_voca(path) {
+        return kind;
+    }
+    OnnxFileKind::Unknown
+}
+
+fn classify_german_tiny_voca(
+    path: &Path,
+    sidecar: &Path,
+    meta: &Value,
+    family: OnnxFamily,
+) -> OnnxFileKind {
     let dir = path.parent().unwrap_or(Path::new("."));
     let Some(g2p_path) = find_g2p(dir) else {
         return OnnxFileKind::Incomplete(
@@ -260,11 +300,109 @@ pub fn classify_onnx_file(path: &Path) -> OnnxFileKind {
             .as_u64()
             .and_then(|r| u32::try_from(r).ok())
             .unwrap_or_default(),
-        accent: inputs(&meta).any(|i| i == "accent"),
-        g2p_path,
+        accent: inputs(meta).any(|i| i == "accent"),
+        g2p_path: Some(g2p_path),
         vocoder_path,
+        phonemizer_dir: None,
+        config_path: Some(sidecar.to_path_buf()),
         companion_bytes,
     }))
+}
+
+fn classify_english_tiny_voca(path: &Path) -> Option<OnnxFileKind> {
+    let dir = path.parent()?;
+    // Support both flat layout (`<root>/model.onnx` + `<root>/config.json` + `<root>/phonemizer/`)
+    // and upstream HF layout (`<root>/onnx/model.onnx` + `<root>/config.json` + `<root>/phonemizer/`).
+    let mut candidate_roots = vec![dir];
+    if dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(ONNX_SUBDIR))
+        && let Some(parent) = dir.parent()
+    {
+        candidate_roots.push(parent);
+    }
+
+    for root in candidate_roots {
+        let config_path = root.join(CONFIG_JSON);
+        let Some(meta) = read_json(&config_path) else {
+            continue;
+        };
+        if !is_english_tiny_voca_config(&meta) {
+            continue;
+        }
+        if let Some(configured_file) = meta["onnx"]["file"].as_str() {
+            let expected_path = root.join(configured_file);
+            let expected_name = Path::new(configured_file).file_name();
+            let same_path = expected_path == path;
+            let flat_same_name = root == dir && expected_name == path.file_name();
+            if !same_path && !flat_same_name {
+                continue;
+            }
+        }
+        let voices: Vec<String> = meta["voices"]
+            .as_array()
+            .map(|v| {
+                v.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if voices.is_empty() {
+            return Some(OnnxFileKind::Unknown);
+        }
+        let phonemizer_dir = root.join(PHONEMIZER_DIR);
+        let has_phonemizer = DIZIONE_REQUIRED_FILES
+            .iter()
+            .all(|name| phonemizer_dir.join(name).is_file());
+        if !has_phonemizer {
+            return Some(OnnxFileKind::Incomplete(
+                "dizione phonemizer files (phonemizer/lexicon.tsv, align.json, g2p.json, g2p.npz, homographs.json)",
+            ));
+        }
+        let file_len = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+        let phonemizer_bytes: u64 = std::fs::read_dir(&phonemizer_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.metadata().ok())
+            .filter(|m| m.is_file())
+            .map(|m| m.len())
+            .sum();
+        let companion_bytes = file_len(&config_path) + phonemizer_bytes;
+        let sample_rate = meta["sample_rate"]
+            .as_u64()
+            .or_else(|| meta["model"]["sample_rate"].as_u64())
+            .and_then(|r| u32::try_from(r).ok())
+            .unwrap_or_default();
+        return Some(OnnxFileKind::Speech(Box::new(OnnxSpeechModel {
+            family: OnnxFamily::TinyVocaEnglish,
+            voices,
+            sample_rate,
+            accent: false,
+            g2p_path: None,
+            vocoder_path: None,
+            phonemizer_dir: Some(phonemizer_dir),
+            config_path: Some(config_path),
+            companion_bytes,
+        })));
+    }
+    None
+}
+
+fn is_english_tiny_voca_config(meta: &Value) -> bool {
+    if meta["phonemizer"]["name"].as_str() != Some(DIZIONE_PHONEMIZER) {
+        return false;
+    }
+    let Some(onnx_inputs) = meta["onnx"]["inputs"].as_array() else {
+        return false;
+    };
+    let has_inputs = TINY_VOCA_INPUTS
+        .iter()
+        .all(|wanted| onnx_inputs.iter().any(|i| i.as_str() == Some(*wanted)));
+    let has_rate = meta["sample_rate"].is_u64() || meta["model"]["sample_rate"].is_u64();
+    has_inputs && has_rate && meta["vocab"].is_object()
 }
 
 fn inputs(meta: &Value) -> impl Iterator<Item = &str> {
@@ -333,10 +471,33 @@ mod tests {
         "inputs":["tokens","stress","voice","speed","pitch_shift","pitch_range","accent"]}"#;
     const G2P_JSON: &str = r#"{"chars":["<pad>"],"units":["a"],"up":3,"max_len":40,"blank":1}"#;
 
+    const ENGLISH_CONFIG_JSON: &str = r#"{
+        "sample_rate": 24000,
+        "voices": ["F2", "M2"],
+        "phonemizer": {"name": "dizione", "version": 4},
+        "onnx": {
+            "file": "onnx/model.onnx",
+            "inputs": ["tokens", "stress", "voice", "speed", "pitch_shift", "pitch_range"],
+            "outputs": ["audio", "durations"]
+        },
+        "vocab": {"<pad>": 0, "<bos>": 1, "<eos>": 2}
+    }"#;
+
     fn write(dir: &Path, name: &str, body: &str) -> PathBuf {
         let p = dir.join(name);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
         std::fs::write(&p, body).unwrap();
         p
+    }
+
+    fn write_dizione_phonemizer(root: &Path) -> PathBuf {
+        let dir = root.join("phonemizer");
+        for name in DIZIONE_REQUIRED_FILES {
+            write(&dir, name, "data");
+        }
+        dir
     }
 
     #[test]
@@ -352,13 +513,89 @@ mod tests {
             panic!("not recognised as a speech model");
         };
         assert_eq!(m.family, OnnxFamily::TinyVocaGerman);
+        assert_eq!(m.family.label(), "tiny-voca (German)");
+        assert_eq!(m.languages(), ["de"]);
         assert_eq!(m.voices, ["F2", "M2"], "the accent style is not a speaker");
         assert_eq!(m.sample_rate, 24_000);
         assert!(m.accent);
-        assert_eq!(m.g2p_path, g2p);
+        assert_eq!(m.g2p_path.as_deref(), Some(g2p.as_path()));
         assert_eq!(m.vocoder_path.as_deref(), Some(vocos.as_path()));
+        assert!(m.phonemizer_dir.is_none());
         assert_eq!(classify_onnx_file(&g2p), OnnxFileKind::Companion);
         assert_eq!(classify_onnx_file(&vocos), OnnxFileKind::Companion);
+    }
+
+    #[test]
+    fn detects_english_tiny_voca_in_hf_and_flat_layouts() {
+        // Upstream HF layout: <root>/onnx/model.onnx + <root>/config.json + <root>/phonemizer/*
+        let hf = tempfile::tempdir().unwrap();
+        let model = write(hf.path(), "onnx/model.onnx", "weights");
+        let cfg = write(hf.path(), "config.json", ENGLISH_CONFIG_JSON);
+        let phon = write_dizione_phonemizer(hf.path());
+
+        let OnnxFileKind::Speech(m) = classify_onnx_file(&model) else {
+            panic!("HF layout not recognised as English tiny-voca");
+        };
+        assert_eq!(m.family, OnnxFamily::TinyVocaEnglish);
+        assert_eq!(m.family.label(), "tiny-voca (English)");
+        assert_eq!(m.languages(), ["en"]);
+        assert_eq!(m.voices, ["F2", "M2"]);
+        assert_eq!(m.sample_rate, 24_000);
+        assert!(!m.accent);
+        assert!(m.g2p_path.is_none());
+        assert!(m.vocoder_path.is_none());
+        assert_eq!(m.phonemizer_dir.as_deref(), Some(phon.as_path()));
+        assert_eq!(m.config_path.as_deref(), Some(cfg.as_path()));
+        assert_eq!(
+            m.companion_bytes,
+            ENGLISH_CONFIG_JSON.len() as u64 + 4 * DIZIONE_REQUIRED_FILES.len() as u64
+        );
+
+        // Unrelated .onnx inside onnx/ should not be misclassified.
+        let other = write(hf.path(), "onnx/unrelated.onnx", "other");
+        assert_eq!(classify_onnx_file(&other), OnnxFileKind::Unknown);
+
+        // Flat layout: <root>/model.onnx + <root>/config.json + <root>/phonemizer/*
+        let flat = tempfile::tempdir().unwrap();
+        let flat_model = write(flat.path(), "model.onnx", "weights");
+        write(flat.path(), "config.json", ENGLISH_CONFIG_JSON);
+        write_dizione_phonemizer(flat.path());
+        let OnnxFileKind::Speech(fm) = classify_onnx_file(&flat_model) else {
+            panic!("flat layout not recognised as English tiny-voca");
+        };
+        assert_eq!(fm.family, OnnxFamily::TinyVocaEnglish);
+        assert_eq!(fm.voices, ["F2", "M2"]);
+
+        // Missing phonemizer files -> Incomplete
+        let incomplete = tempfile::tempdir().unwrap();
+        let inc_model = write(incomplete.path(), "onnx/model.onnx", "weights");
+        write(incomplete.path(), "config.json", ENGLISH_CONFIG_JSON);
+        write(incomplete.path(), "phonemizer/lexicon.tsv", "data");
+        assert!(matches!(
+            classify_onnx_file(&inc_model),
+            OnnxFileKind::Incomplete(_)
+        ));
+    }
+
+    #[test]
+    fn deserializes_legacy_german_onnx_speech_model_json() {
+        let legacy = r#"{
+            "family": "tiny_voca_german",
+            "voices": ["F2", "M2"],
+            "sample_rate": 24000,
+            "accent": true,
+            "g2p_path": "/tmp/apptor-g2p-de.onnx",
+            "vocoder_path": "/tmp/apptor-vocos-de.int8.onnx",
+            "companion_bytes": 1234
+        }"#;
+        let parsed: OnnxSpeechModel = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.family, OnnxFamily::TinyVocaGerman);
+        assert_eq!(
+            parsed.g2p_path.as_deref(),
+            Some(Path::new("/tmp/apptor-g2p-de.onnx"))
+        );
+        assert!(parsed.phonemizer_dir.is_none());
+        assert!(parsed.config_path.is_none());
     }
 
     #[test]

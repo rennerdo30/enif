@@ -1463,6 +1463,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unicode-normalization",
+ "zip",
 ]
 
 [[package]]

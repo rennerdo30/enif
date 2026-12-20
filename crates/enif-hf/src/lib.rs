@@ -234,23 +234,25 @@ impl HfClient {
                 sha256: e.lfs.as_ref().and_then(|l| l.oid.clone()),
             })
             .collect();
-        let onnx_options = onnx_speech_options(repo_id, &files);
+        let (onnx_options, skip_gguf) = onnx_speech_options(repo_id, &files);
 
-        for e in entries {
-            if e.entry_type != "file" {
-                continue;
+        if !skip_gguf {
+            for e in entries {
+                if e.entry_type != "file" {
+                    continue;
+                }
+                if !e.path.to_ascii_lowercase().ends_with(".gguf") {
+                    continue;
+                }
+                let size = e.lfs.as_ref().map_or(e.size, |l| l.size);
+                let sha256 = e.lfs.and_then(|l| l.oid);
+                let key = group_key_for_hf_path(&e.path);
+                grouped.entry(key).or_default().push(HfFilePart {
+                    rfilename: e.path,
+                    size,
+                    sha256,
+                });
             }
-            if !e.path.to_ascii_lowercase().ends_with(".gguf") {
-                continue;
-            }
-            let size = e.lfs.as_ref().map_or(e.size, |l| l.size);
-            let sha256 = e.lfs.and_then(|l| l.oid);
-            let key = group_key_for_hf_path(&e.path);
-            grouped.entry(key).or_default().push(HfFilePart {
-                rfilename: e.path,
-                size,
-                sha256,
-            });
         }
 
         let mut options = Vec::with_capacity(grouped.len());
@@ -286,15 +288,31 @@ impl HfClient {
 
 /// Format label of ONNX download options.
 const ONNX_LABEL: &str = "ONNX";
-/// Name fragments of the companion models an ONNX speech model needs next to it.
+/// Name fragments of the companion models a German ONNX speech model needs next to it.
 const ONNX_COMPANION_MARKERS: [&str; 2] = ["g2p", "vocos"];
 /// The companion that is required (letter-to-sound); the vocoder is optional.
 const ONNX_REQUIRED_COMPANION: &str = "g2p";
+/// Required files inside `phonemizer/` for English `tiny-voca` (`dizione`).
+const DIZIONE_REQUIRED: [&str; 5] = [
+    "phonemizer/lexicon.tsv",
+    "phonemizer/align.json",
+    "phonemizer/g2p.json",
+    "phonemizer/g2p.npz",
+    "phonemizer/homographs.json",
+];
 
-/// ONNX speech models of a repository (for Enif's built-in ONNX engine): each `.onnx` with its `.json`
-/// description at the repository root, downloaded together with the root's letter-to-sound model and
-/// vocoder so they land in one folder. Repositories without a letter-to-sound model offer none.
-fn onnx_speech_options(repo_id: &str, files: &[HfFilePart]) -> Vec<HfGgufOption> {
+/// ONNX speech models of a repository (for Enif's built-in ONNX engine):
+/// - German `tiny-voca` (`apptor/apptor-tiny-tts*`): each root `.onnx` with its `.json` description,
+///   downloaded together with the root's letter-to-sound model and optional vocoder.
+/// - English `tiny-voca` (`n4ze3m/tiny-voca`): `onnx/model.onnx` + `config.json` + `phonemizer/*`,
+///   preserving relative paths and skipping `.pt`, `gguf/*`, `samples/*` and images.
+///
+/// The second tuple element is `true` when the repo is an English `tiny-voca` ONNX bundle whose
+/// `gguf/*` files are custom non-llama.cpp bundles and should not be offered alongside the ONNX option.
+fn onnx_speech_options(repo_id: &str, files: &[HfFilePart]) -> (Vec<HfGgufOption>, bool) {
+    if let Some(en) = english_tiny_voca_option(repo_id, files) {
+        return (vec![en], true);
+    }
     let root: Vec<&HfFilePart> = files
         .iter()
         .filter(|f| !f.rfilename.contains('/'))
@@ -314,7 +332,7 @@ fn onnx_speech_options(repo_id: &str, files: &[HfFilePart]) -> Vec<HfGgufOption>
         .iter()
         .any(|f| lower(f).contains(ONNX_REQUIRED_COMPANION) && lower(f).ends_with(".onnx"))
     {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let mut options = Vec::new();
     for model in root
@@ -340,7 +358,90 @@ fn onnx_speech_options(repo_id: &str, files: &[HfFilePart]) -> Vec<HfGgufOption>
             is_auxiliary: false,
         });
     }
-    options
+    (options, false)
+}
+
+fn english_tiny_voca_option(repo_id: &str, files: &[HfFilePart]) -> Option<HfGgufOption> {
+    let find = |path: &str| {
+        files
+            .iter()
+            .find(|f| f.rfilename.eq_ignore_ascii_case(path))
+    };
+    let config = find("config.json")?;
+    let model = find("onnx/model.onnx").or_else(|| {
+        files.iter().find(|f| {
+            let lower = f.rfilename.to_ascii_lowercase();
+            lower.starts_with("onnx/")
+                && !lower["onnx/".len()..].contains('/')
+                && lower.ends_with(".onnx")
+        })
+    })?;
+    if !DIZIONE_REQUIRED.iter().all(|req| find(req).is_some()) {
+        return None;
+    }
+    let mut phonemizer_parts: Vec<HfFilePart> = files
+        .iter()
+        .filter(|f| {
+            let lower = f.rfilename.to_ascii_lowercase();
+            lower.starts_with("phonemizer/") && !lower["phonemizer/".len()..].contains('/')
+        })
+        .cloned()
+        .collect();
+    phonemizer_parts.sort_by(|a, b| a.rfilename.cmp(&b.rfilename));
+
+    let mut parts = Vec::with_capacity(2 + phonemizer_parts.len());
+    parts.push(model.clone());
+    parts.push(config.clone());
+    parts.extend(phonemizer_parts);
+    Some(HfGgufOption {
+        repo_id: repo_id.to_string(),
+        display_name: model.rfilename.clone(),
+        quant: Some(ONNX_LABEL.to_string()),
+        total_bytes: parts.iter().map(|p| p.size).sum(),
+        parts,
+        is_mmproj: false,
+        is_auxiliary: false,
+    })
+}
+
+/// Destination path for a downloaded part under `dest_dir`.
+/// ONNX speech bundles with subdirectories (`onnx/model.onnx`, `phonemizer/...`) keep their relative layout
+/// so the local scanner finds their companions automatically; GGUF shards stay flat in `dest_dir`.
+fn part_dest_path(dest_dir: &Path, option: &HfGgufOption, part: &HfFilePart) -> PathBuf {
+    if option.is_onnx() && part.rfilename.contains('/') {
+        let mut path = dest_dir.to_path_buf();
+        for segment in part.rfilename.split('/') {
+            if segment.is_empty() || segment == "." || segment == ".." {
+                continue;
+            }
+            let safe: String = segment
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            if !safe.is_empty() && safe != "." && safe != ".." {
+                path.push(safe);
+            }
+        }
+        if path != dest_dir {
+            return path;
+        }
+    }
+    let file_name = part.rfilename.rsplit('/').next().unwrap_or(&part.rfilename);
+    dest_dir.join(file_name)
+}
+
+fn part_temp_path(final_path: &Path) -> PathBuf {
+    let file_name = final_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("download");
+    final_path.with_file_name(format!("{file_name}.part"))
 }
 
 fn group_key_for_hf_path(rfilename: &str) -> String {
@@ -658,8 +759,11 @@ where
 
     for part in &option.parts {
         let file_name = part.rfilename.rsplit('/').next().unwrap_or(&part.rfilename);
-        let final_path = dest_dir.join(file_name);
-        let part_path = dest_dir.join(format!("{file_name}.part"));
+        let final_path = part_dest_path(&dest_dir, option, part);
+        if let Some(parent) = final_path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let part_path = part_temp_path(&final_path);
 
         if final_path.exists()
             && tokio::fs::metadata(&final_path)
@@ -763,8 +867,11 @@ async fn run_download_job(
         check_ctrl(&ctrl_rx)?;
 
         let file_name = part.rfilename.rsplit('/').next().unwrap_or(&part.rfilename);
-        let final_path = dest_dir.join(file_name);
-        let part_path = dest_dir.join(format!("{file_name}.part"));
+        let final_path = part_dest_path(dest_dir, option, part);
+        if let Some(parent) = final_path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let part_path = part_temp_path(&final_path);
 
         if final_path.exists()
             && tokio::fs::metadata(&final_path)
@@ -972,7 +1079,8 @@ mod tests {
             file("web/models/apptor-tiny-tts-at2.onnx", 100),
             file("web/models/apptor-tiny-tts-at2.json", 1),
         ];
-        let options = onnx_speech_options("apptor/apptor-tiny-tts-at", &files);
+        let (options, skip_gguf) = onnx_speech_options("apptor/apptor-tiny-tts-at", &files);
+        assert!(!skip_gguf);
         assert_eq!(options.len(), 1);
         let o = &options[0];
         assert_eq!(o.display_name, "apptor-tiny-tts-at.onnx");
@@ -991,7 +1099,78 @@ mod tests {
         assert_eq!(o.total_bytes, 222);
         // without a letter-to-sound model nothing can be run
         let bare = [file("model.onnx", 1), file("model.json", 1)];
-        assert!(onnx_speech_options("x/y", &bare).is_empty());
+        assert!(onnx_speech_options("x/y", &bare).0.is_empty());
+    }
+
+    #[test]
+    fn english_tiny_voca_downloads_only_onnx_and_phonemizer_and_preserves_layout() {
+        let files = [
+            file("README.md", 10),
+            file("cost.png", 50),
+            file("tiny-voca.pt", 18_000),
+            file("gguf/tiny-voca-q8_0.gguf", 10_000),
+            file("samples/F2-1.wav", 200),
+            file("config.json", 2),
+            file("onnx/model.onnx", 21_000),
+            file("phonemizer/align.json", 30),
+            file("phonemizer/g2p.json", 1),
+            file("phonemizer/g2p.npz", 1_800),
+            file("phonemizer/homographs.json", 50),
+            file("phonemizer/lexicon.json", 1),
+            file("phonemizer/lexicon.tsv", 3_400),
+            file("phonemizer/LICENSE.cmudict", 2),
+        ];
+        let (options, skip_gguf) = onnx_speech_options("n4ze3m/tiny-voca", &files);
+        assert!(skip_gguf, "custom tiny-voca GGUFs must not be offered");
+        assert_eq!(options.len(), 1);
+        let o = &options[0];
+        assert_eq!(o.display_name, "onnx/model.onnx");
+        assert_eq!(o.quant.as_deref(), Some("ONNX"));
+        let names: Vec<&str> = o.parts.iter().map(|p| p.rfilename.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "onnx/model.onnx",
+                "config.json",
+                "phonemizer/LICENSE.cmudict",
+                "phonemizer/align.json",
+                "phonemizer/g2p.json",
+                "phonemizer/g2p.npz",
+                "phonemizer/homographs.json",
+                "phonemizer/lexicon.json",
+                "phonemizer/lexicon.tsv",
+            ]
+        );
+        assert_eq!(
+            o.total_bytes,
+            21_000 + 2 + 30 + 1 + 1_800 + 50 + 1 + 3_400 + 2
+        );
+
+        let dest = Path::new("/models/n4ze3m/tiny-voca");
+        assert_eq!(
+            part_dest_path(dest, o, &o.parts[0]),
+            dest.join("onnx").join("model.onnx")
+        );
+        assert_eq!(
+            part_dest_path(dest, o, &o.parts[1]),
+            dest.join("config.json")
+        );
+        assert_eq!(
+            part_dest_path(dest, o, &o.parts[8]),
+            dest.join("phonemizer").join("lexicon.tsv")
+        );
+
+        // Missing required phonemizer file -> rejected.
+        let incomplete = [
+            file("config.json", 2),
+            file("onnx/model.onnx", 21_000),
+            file("phonemizer/lexicon.tsv", 3_400),
+        ];
+        assert!(
+            onnx_speech_options("n4ze3m/tiny-voca", &incomplete)
+                .0
+                .is_empty()
+        );
     }
 
     #[test]

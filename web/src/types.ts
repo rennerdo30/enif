@@ -158,8 +158,10 @@ export interface OnnxSpeechModel {
   voices: string[]
   sample_rate: number
   accent: boolean
-  g2p_path: string
-  vocoder_path: string | null
+  g2p_path?: string | null
+  vocoder_path?: string | null
+  phonemizer_dir?: string | null
+  config_path?: string | null
 }
 
 export interface LoadPreset {

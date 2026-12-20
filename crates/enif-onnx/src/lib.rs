@@ -7,7 +7,10 @@
 //! An ONNX file holds only the network; each model family needs its own front end. Supported families:
 //! - tiny-voca German (`apptor-tiny-tts`, `apptor-tiny-tts-at`): German text normalization (numbers, dates,
 //!   times, money, formulas), a letter-to-sound model, the speech model and an optional Vocos vocoder.
+//! - tiny-voca English (`n4ze3m/tiny-voca`): pure-Rust port of the `dizione` English phonemizer (text
+//!   normalization, CMUdict-derived lexicon, homograph disambiguator, neural G2P) and the speech model.
 
+pub mod english;
 pub mod german;
 mod server;
 pub mod tiny_voca;

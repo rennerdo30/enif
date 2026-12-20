@@ -1,5 +1,7 @@
-//! Speech synthesis with tiny-voca German models (apptor-tiny-tts, apptor-tiny-tts-at): German front end,
-//! speech model, optional Vocos vocoder, then the reference's tail trim and peak limit.
+//! Speech synthesis with tiny-voca models:
+//! - German (`apptor-tiny-tts`, `apptor-tiny-tts-at`): German front end, speech model, optional Vocos
+//!   vocoder, tail trim and peak limit.
+//! - English (`n4ze3m/tiny-voca`): pure-Rust `dizione` front end, speech model, and reference peak limit.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -7,23 +9,28 @@ use std::f64::consts::PI;
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
-use enif_core::OnnxSpeechModel;
+use enif_core::{OnnxFamily, OnnxSpeechModel};
 use fancy_regex::Regex;
 use ort::session::{Session, SessionInputValue};
 use ort::value::Tensor;
 use serde::Deserialize;
 
+use crate::english::Phonemizer as EnglishPhonemizer;
 use crate::german::g2p::{G2p, G2pShared};
-use crate::german::phonemize;
+use crate::german::phonemize as phonemize_german;
 use crate::german::tokens::Tokens;
 use crate::{EngineError, SessionFactory};
 
 /// FFT size of the Vocos model's fixed STFT kernels.
 const VOCOS_FFT: usize = 1024;
-/// Silence between sentences, in seconds (the reference's `gap`).
+/// Silence between sentences for German tiny-voca, in seconds (the reference's `gap`).
 const SENTENCE_GAP_SECONDS: f32 = 0.12;
-/// Peak level the audio is limited to.
+/// Peak level German tiny-voca audio is limited to.
 const PEAK_LIMIT: f32 = 0.95;
+/// Peak level English tiny-voca audio is limited to (matches `tiny_voca.infer.PEAK`).
+const ENGLISH_PEAK_LIMIT: f32 = 0.99;
+/// Safety margin below `max_tokens` when chunking English sentences (matches `tiny_voca.infer`).
+const ENGLISH_TOKEN_MARGIN: usize = 12;
 /// Tail trim: keep up to the last 10 ms frame within this many dB of the loudest frame ...
 const TAIL_FLOOR_DB: f64 = -30.0;
 /// ... then fade out over this many milliseconds.
@@ -39,12 +46,31 @@ pub const ACCENT_RANGE: (f32, f32) = (0.0, 1.6);
 /// Speaking rate range accepted from requests (1 = the model's natural rate).
 pub const SPEED_RANGE: (f32, f32) = (0.5, 2.0);
 
-/// The speech model's description (`apptor-tiny-tts-de.json`).
+/// The German speech model's description (`apptor-tiny-tts-de.json`).
 #[derive(Debug, Deserialize)]
-struct SpeechMeta {
+struct GermanSpeechMeta {
     sample_rate: u32,
     voices: Vec<String>,
     symbols: Vec<String>,
+    #[serde(default)]
+    max_tokens: Option<usize>,
+}
+
+/// The English speech model's description (`config.json`).
+#[derive(Debug, Deserialize)]
+struct EnglishConfig {
+    #[serde(default)]
+    sample_rate: Option<u32>,
+    voices: Vec<String>,
+    vocab: HashMap<String, i64>,
+    #[serde(default)]
+    model: EnglishModelConfig,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct EnglishModelConfig {
+    #[serde(default)]
+    sample_rate: Option<u32>,
     #[serde(default)]
     max_tokens: Option<usize>,
 }
@@ -59,45 +85,90 @@ pub struct SpeakOptions {
     pub accent: f32,
 }
 
-/// What every worker shares: the model description and the letter-to-sound cache.
+enum SharedFrontend {
+    German(Arc<G2pShared>),
+    English(Arc<EnglishPhonemizer>),
+}
+
+/// What every worker shares: the model description and the front end / cache.
 pub struct Shared {
-    meta: SpeechMeta,
+    family: OnnxFamily,
+    sample_rate: u32,
+    voices: Vec<String>,
     symbol_ids: HashMap<String, i64>,
-    g2p: Arc<G2pShared>,
+    frontend: SharedFrontend,
     max_tokens: usize,
 }
 
 impl Shared {
     pub fn load(model: &Path, info: &OnnxSpeechModel) -> Result<Arc<Self>, EngineError> {
-        let json = model.with_extension("json");
-        let meta: SpeechMeta = serde_json::from_slice(
-            &std::fs::read(&json)
-                .map_err(|e| EngineError::Model(format!("reading {}: {e}", json.display())))?,
-        )
-        .map_err(|e| EngineError::Model(format!("{}: {e}", json.display())))?;
-        let symbol_ids = meta
-            .symbols
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| Some((s.clone(), i64::try_from(i).ok()?)))
-            .collect();
-        let max_tokens = meta.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
-        Ok(Arc::new(Self {
-            symbol_ids,
-            g2p: G2pShared::load(&info.g2p_path)?,
-            max_tokens,
-            meta,
-        }))
+        match info.family {
+            OnnxFamily::TinyVocaGerman => {
+                let json = info
+                    .config_path
+                    .clone()
+                    .unwrap_or_else(|| model.with_extension("json"));
+                let meta: GermanSpeechMeta =
+                    serde_json::from_slice(&std::fs::read(&json).map_err(|e| {
+                        EngineError::Model(format!("reading {}: {e}", json.display()))
+                    })?)
+                    .map_err(|e| EngineError::Model(format!("{}: {e}", json.display())))?;
+                let g2p_path = info.g2p_path.as_deref().ok_or_else(|| {
+                    EngineError::Model("German tiny-voca model is missing g2p_path".into())
+                })?;
+                let symbol_ids = meta
+                    .symbols
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| Some((s.clone(), i64::try_from(i).ok()?)))
+                    .collect();
+                let max_tokens = meta.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
+                Ok(Arc::new(Self {
+                    family: OnnxFamily::TinyVocaGerman,
+                    sample_rate: meta.sample_rate,
+                    voices: meta.voices,
+                    symbol_ids,
+                    frontend: SharedFrontend::German(G2pShared::load(g2p_path)?),
+                    max_tokens,
+                }))
+            }
+            OnnxFamily::TinyVocaEnglish => {
+                let config_path = info.config_path.clone().ok_or_else(|| {
+                    EngineError::Model("English tiny-voca is missing config.json".into())
+                })?;
+                let phonemizer_dir = info.phonemizer_dir.as_deref().ok_or_else(|| {
+                    EngineError::Model("English tiny-voca is missing phonemizer directory".into())
+                })?;
+                let cfg: EnglishConfig =
+                    serde_json::from_slice(&std::fs::read(&config_path).map_err(|e| {
+                        EngineError::Model(format!("reading {}: {e}", config_path.display()))
+                    })?)
+                    .map_err(|e| EngineError::Model(format!("{}: {e}", config_path.display())))?;
+                let sample_rate = cfg
+                    .sample_rate
+                    .or(cfg.model.sample_rate)
+                    .unwrap_or(info.sample_rate);
+                let max_tokens = cfg.model.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
+                let phonemizer = Arc::new(EnglishPhonemizer::load(phonemizer_dir)?);
+                Ok(Arc::new(Self {
+                    family: OnnxFamily::TinyVocaEnglish,
+                    sample_rate,
+                    voices: cfg.voices,
+                    symbol_ids: cfg.vocab,
+                    frontend: SharedFrontend::English(phonemizer),
+                    max_tokens,
+                }))
+            }
+        }
     }
 
     pub fn sample_rate(&self) -> u32 {
-        self.meta.sample_rate
+        self.sample_rate
     }
 
     /// Index of a voice in the model's voice list.
     pub fn voice_index(&self, name: &str) -> Option<i64> {
-        self.meta
-            .voices
+        self.voices
             .iter()
             .position(|v| v == name)
             .and_then(|i| i64::try_from(i).ok())
@@ -107,7 +178,7 @@ impl Shared {
 /// One worker: its own ONNX sessions (ONNX Runtime sessions are not run concurrently).
 pub struct Worker {
     shared: Arc<Shared>,
-    g2p: G2p,
+    g2p: Option<G2p>,
     tts: Session,
     tts_inputs: Vec<String>,
     vocos: Option<(Session, VocosKernels)>,
@@ -161,10 +232,18 @@ impl Worker {
     ) -> Result<Self, EngineError> {
         let tts = sessions.open(model)?;
         let tts_inputs = tts.inputs().iter().map(|i| i.name().to_string()).collect();
-        let g2p = G2p::new(
-            Arc::clone(&shared.g2p),
-            sessions.open_single_thread(&info.g2p_path)?,
-        );
+        let g2p = match &shared.frontend {
+            SharedFrontend::German(g2p_shared) => {
+                let g2p_path = info.g2p_path.as_deref().ok_or_else(|| {
+                    EngineError::Model("German tiny-voca model is missing g2p_path".into())
+                })?;
+                Some(G2p::new(
+                    Arc::clone(g2p_shared),
+                    sessions.open_single_thread(g2p_path)?,
+                ))
+            }
+            SharedFrontend::English(_) => None,
+        };
         let vocos = match (&info.vocoder_path, use_vocoder) {
             (Some(path), true) => Some((sessions.open(path)?, VocosKernels::new()?)),
             _ => None,
@@ -184,11 +263,18 @@ impl Worker {
 
     /// `text` as mono float audio at the model's sample rate.
     pub fn speak(&mut self, text: &str, options: SpeakOptions) -> Result<Vec<f32>, EngineError> {
+        match self.shared.family {
+            OnnxFamily::TinyVocaGerman => self.speak_german(text, options),
+            OnnxFamily::TinyVocaEnglish => self.speak_english(text, options),
+        }
+    }
+
+    fn speak_german(&mut self, text: &str, options: SpeakOptions) -> Result<Vec<f32>, EngineError> {
         let has_accent = self.has_input("accent");
         let austrian = has_accent && options.accent >= AUSTRIAN_READINGS_FROM;
         let mut pieces = Vec::new();
         for sentence in split_sentences(text) {
-            self.pieces(&sentence, austrian, &mut pieces)?;
+            self.german_pieces(&sentence, austrian, &mut pieces)?;
         }
         if pieces.is_empty() {
             return Err(EngineError::BadRequest(
@@ -201,11 +287,7 @@ impl Worker {
         for tokens in pieces {
             let mut audio = self.synthesize(&tokens, options, has_accent)?;
             audio = trim_tail(audio, rate);
-            let peak = audio.iter().fold(0f32, |m, v| m.max(v.abs()));
-            if peak > PEAK_LIMIT {
-                let gain = PEAK_LIMIT / peak;
-                audio.iter_mut().for_each(|v| *v *= gain);
-            }
+            limit_peak(&mut audio, PEAK_LIMIT);
             if !out.is_empty() {
                 out.extend(std::iter::repeat_n(0f32, gap));
             }
@@ -214,15 +296,68 @@ impl Worker {
         Ok(out)
     }
 
-    /// Tokens of a sentence, split at clauses (then in halves) until each piece fits the model.
-    fn pieces(
+    fn speak_english(
+        &mut self,
+        text: &str,
+        options: SpeakOptions,
+    ) -> Result<Vec<f32>, EngineError> {
+        let mut pieces = Vec::new();
+        let finished = crate::english::finished(text);
+        for sentence in crate::english::sentences(&finished) {
+            self.english_pieces(&sentence, &mut pieces);
+        }
+        if pieces.is_empty() {
+            return Err(EngineError::BadRequest(
+                "the text has nothing to pronounce".into(),
+            ));
+        }
+        let mut out = Vec::new();
+        for tokens in pieces {
+            let audio = self.synthesize(&tokens, options, false)?;
+            out.extend(audio);
+        }
+        limit_peak(&mut out, ENGLISH_PEAK_LIMIT);
+        Ok(out)
+    }
+
+    fn english_pieces(&self, sentence: &str, out: &mut Vec<Tokens>) {
+        let SharedFrontend::English(phonemizer) = &self.shared.frontend else {
+            return;
+        };
+        let Some(tokens) = crate::english::phonemize(phonemizer, &self.shared.symbol_ids, sentence)
+        else {
+            return;
+        };
+        let limit = self.shared.max_tokens.saturating_sub(ENGLISH_TOKEN_MARGIN);
+        if tokens.len() <= limit {
+            out.push(tokens);
+            return;
+        }
+        let parts = crate::english::shorter(sentence);
+        if parts.is_empty() {
+            let mut tokens = tokens;
+            truncate_tokens(&mut tokens, self.shared.max_tokens);
+            out.push(tokens);
+            return;
+        }
+        for part in parts {
+            self.english_pieces(&part, out);
+        }
+    }
+
+    /// Tokens of a German sentence, split at clauses (then in halves) until each piece fits the model.
+    fn german_pieces(
         &mut self,
         sentence: &str,
         austrian: bool,
         out: &mut Vec<Tokens>,
     ) -> Result<(), EngineError> {
         static CLAUSE: LazyLock<Regex> = LazyLock::new(|| crate::german::re::re(r"(?<=[,;:—])\s+"));
-        let Some(tokens) = phonemize(&mut self.g2p, &self.shared.symbol_ids, sentence, austrian)?
+        let g2p = self
+            .g2p
+            .as_mut()
+            .ok_or_else(|| EngineError::Model("German G2P session not loaded".into()))?;
+        let Some(tokens) = phonemize_german(g2p, &self.shared.symbol_ids, sentence, austrian)?
         else {
             return Ok(());
         };
@@ -244,7 +379,7 @@ impl Worker {
             parts = vec![words[..half].join(" "), words[half..].join(" ")];
         }
         for part in parts {
-            self.pieces(&part, austrian, out)?;
+            self.german_pieces(&part, austrian, out)?;
         }
         Ok(())
     }
@@ -299,6 +434,14 @@ impl Worker {
         ])?;
         let (_, data) = outputs[0].try_extract_tensor::<f32>()?;
         Ok(data[..data.len().min(len)].to_vec())
+    }
+}
+
+fn limit_peak(audio: &mut [f32], limit: f32) {
+    let peak = audio.iter().fold(0f32, |m, v| m.max(v.abs()));
+    if peak > limit {
+        let gain = limit / peak;
+        audio.iter_mut().for_each(|v| *v *= gain);
     }
 }
 
@@ -411,6 +554,67 @@ mod tests {
         if let Ok(out) = std::env::var("ENIF_ONNX_TEST_OUT") {
             std::fs::write(out, crate::wav::wav(&audio, shared.sample_rate())).unwrap();
         }
+    }
+
+    #[test]
+    fn speaks_english_like_the_reference() {
+        let Ok(dir) = std::env::var("ENIF_ONNX_TEST_MODELS_EN") else {
+            eprintln!("ENIF_ONNX_TEST_MODELS_EN not set; skipped");
+            return;
+        };
+        let model = std::path::PathBuf::from(dir)
+            .join("onnx")
+            .join("model.onnx");
+        let enif_core::OnnxFileKind::Speech(info) = enif_core::classify_onnx_file(&model) else {
+            panic!("English tiny-voca model files incomplete");
+        };
+        assert_eq!(info.family, OnnxFamily::TinyVocaEnglish);
+        assert_eq!(info.languages(), ["en"]);
+        assert_eq!(info.voices, ["F2", "M2"]);
+        let shared = Shared::load(&model, &info).unwrap();
+        let sessions = SessionFactory::new(4).unwrap();
+        let mut worker =
+            Worker::load(Arc::clone(&shared), &model, &info, &sessions, false).unwrap();
+        let options = SpeakOptions {
+            voice: shared.voice_index("F2").unwrap(),
+            speed: 1.0,
+            accent: 0.0,
+        };
+        let text = "Hello! Did you really pay $42.50 for that on March 3rd, 2024?";
+        let started = std::time::Instant::now();
+        let audio = worker.speak(text, options).unwrap();
+        let elapsed = started.elapsed();
+        let duration_s = audio.len() as f64 / f64::from(shared.sample_rate());
+        let rms =
+            (audio.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / audio.len() as f64).sqrt();
+        eprintln!(
+            "EN F2: {} samples ({duration_s:.2} s audio) in {elapsed:?}, rms={rms:.4} (reference 0.1397)",
+            audio.len()
+        );
+        assert!(audio.iter().all(|v| v.is_finite()));
+        assert_eq!(audio.len(), 140_544);
+        assert!((rms - 0.1397).abs() < 0.02, "rms {rms}");
+        if let Ok(out) = std::env::var("ENIF_ONNX_TEST_OUT_EN") {
+            std::fs::write(out, crate::wav::wav(&audio, shared.sample_rate())).unwrap();
+        }
+
+        // Verify M2 voice and speed control on a homograph sentence.
+        let m2_audio = worker
+            .speak(
+                "I read that book yesterday, and I will read another one tomorrow.",
+                SpeakOptions {
+                    voice: shared.voice_index("M2").unwrap(),
+                    speed: 1.15,
+                    accent: 0.0,
+                },
+            )
+            .unwrap();
+        assert!(m2_audio.iter().all(|v| v.is_finite()));
+        assert!(
+            m2_audio.len() > 24_000,
+            "M2 audio too short: {}",
+            m2_audio.len()
+        );
     }
 
     #[test]

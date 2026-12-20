@@ -605,7 +605,7 @@ const en = {
   'runtime.engine.stable_diffusion_cpp': 'Image generation (stable-diffusion.cpp)',
   'runtime.engine.stable_diffusion_cpp.hint': 'Serves /v1/images/generations and /v1/images/edits (FLUX, SDXL, Z-Image) using the same VRAM scheduler.',
   'runtime.engine.onnx': 'Text-to-speech (ONNX Runtime)',
-  'runtime.engine.onnx.hint': 'Built into Enif, runs on the CPU. Serves small ONNX speech models (German apptor-tiny-tts, Austrian accent) on /v1/audio/speech and in voice calls. Takes no VRAM and no GPU model slot.',
+  'runtime.engine.onnx.hint': 'Built into Enif, runs on the CPU. Serves small ONNX speech models (English tiny-voca, German apptor-tiny-tts, Austrian accent) on /v1/audio/speech and in voice calls. Takes no VRAM and no GPU model slot.',
   'runtime.engineInstall': 'Install {engine}',
   'runtime.engineUpdate': 'Update {engine}',
   'runtime.engineMissing': 'Not installed yet. Install to run models on this engine, or place the binary on PATH.',

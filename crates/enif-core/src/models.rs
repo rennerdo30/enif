@@ -92,7 +92,7 @@ impl LocalModel {
     pub fn architecture(&self) -> &str {
         if let Some(onnx) = &self.onnx {
             return match onnx.family {
-                OnnxFamily::TinyVocaGerman => "tiny-voca",
+                OnnxFamily::TinyVocaGerman | OnnxFamily::TinyVocaEnglish => "tiny-voca",
             };
         }
         self.metadata
@@ -714,7 +714,7 @@ pub fn scan_model_directories(dirs: &[PathBuf]) -> Vec<LocalModel> {
         });
     }
 
-    // ONNX speech models (paired with their letter-to-sound model and vocoder).
+    // ONNX speech models (paired with their companions).
     for (root, path, onnx) in onnx_files {
         let stem = path
             .file_stem()
@@ -727,13 +727,39 @@ pub fn scan_model_directories(dirs: &[PathBuf]) -> Vec<LocalModel> {
             .and_then(|m| m.modified().ok())
             .map(DateTime::<Utc>::from);
         let source_repo = infer_repo_from_relpath(&root, &path);
+        let name = if stem.eq_ignore_ascii_case("model") {
+            source_repo
+                .as_deref()
+                .and_then(|r| r.rsplit('/').next())
+                .or_else(|| {
+                    let parent = path.parent()?;
+                    let dir = if parent
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case("onnx"))
+                    {
+                        parent.parent()?
+                    } else {
+                        parent
+                    };
+                    if dir == root {
+                        None
+                    } else {
+                        dir.file_name().and_then(|n| n.to_str())
+                    }
+                })
+                .unwrap_or(&stem)
+                .to_string()
+        } else {
+            stem
+        };
         let id = match &source_repo {
-            Some(repo) => format!("{repo}/{stem}"),
-            None => stem.clone(),
+            Some(repo) => format!("{repo}/{name}"),
+            None => name.clone(),
         };
         models.push(LocalModel {
             id,
-            display_name: stem,
+            display_name: name,
             path: path.clone(),
             shard_paths: vec![path],
             total_bytes,
@@ -1157,5 +1183,45 @@ mod tests {
         let sdxl = models.iter().find(|m| m.id.contains("sdxl-base")).unwrap();
         assert_eq!(sdxl.engine, ModelEngine::StableDiffusionCpp);
         assert!(sdxl.sd_components.is_none());
+    }
+
+    #[test]
+    fn scans_english_tiny_voca_onnx_bundle_once_with_companion_size() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("n4ze3m").join("tiny-voca");
+        std::fs::create_dir_all(repo.join("onnx")).unwrap();
+        std::fs::create_dir_all(repo.join("phonemizer")).unwrap();
+        let cfg = r#"{
+            "sample_rate": 24000,
+            "voices": ["F2", "M2"],
+            "phonemizer": {"name": "dizione", "version": 4},
+            "onnx": {"file": "onnx/model.onnx", "inputs": ["tokens", "stress", "voice", "speed", "pitch_shift", "pitch_range"]},
+            "vocab": {"<pad>": 0, "<bos>": 1, "<eos>": 2}
+        }"#;
+        std::fs::write(repo.join("config.json"), cfg).unwrap();
+        std::fs::write(repo.join("onnx").join("model.onnx"), b"model-weights").unwrap();
+        for name in [
+            "lexicon.tsv",
+            "align.json",
+            "g2p.json",
+            "g2p.npz",
+            "homographs.json",
+        ] {
+            std::fs::write(repo.join("phonemizer").join(name), b"comp").unwrap();
+        }
+
+        let models = scan_model_directories(&[tmp.path().to_path_buf()]);
+        assert_eq!(models.len(), 1);
+        let m = &models[0];
+        assert_eq!(m.id, "n4ze3m/tiny-voca/tiny-voca");
+        assert_eq!(m.display_name, "tiny-voca");
+        assert_eq!(m.source_repo.as_deref(), Some("n4ze3m/tiny-voca"));
+        assert_eq!(m.engine, ModelEngine::Onnx);
+        assert_eq!(m.architecture(), "tiny-voca");
+        assert!(m.is_speech());
+        assert_eq!(m.total_bytes, 13 + cfg.len() as u64 + 5 * 4);
+        let onnx = m.onnx.as_ref().unwrap();
+        assert_eq!(onnx.family, OnnxFamily::TinyVocaEnglish);
+        assert_eq!(onnx.languages(), ["en"]);
     }
 }

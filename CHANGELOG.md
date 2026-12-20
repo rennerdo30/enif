@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **German text-to-speech on the CPU.** A new ONNX Runtime engine is built into Enif and runs small speech models without a GPU, starting with the German **apptor-tiny-tts** and its Austrian-accent variant. They read German numbers, dates, times, prices and formulas, speak a sentence in a few tens of milliseconds and work in `/v1/audio/speech`, the Playground and Realtime voice calls. They need no VRAM and take no GPU model slot, so they load next to your GPU models without evicting anything. Download them with `enif pull apptor/apptor-tiny-tts` or from **Models → Discover**. See [Models](docs/models.md#cpu-speech-models-built-in-onnx-engine).
+- **German and English text-to-speech on the CPU.** A new ONNX Runtime engine is built into Enif and runs small speech models without a GPU, supporting English **tiny-voca** (`n4ze3m/tiny-voca`, with a pure-Rust port of its Apache-2.0 `dizione` phonemizer) and German **apptor-tiny-tts** (plus its Austrian-accent variant). They read numbers, dates, times, prices, units, abbreviations and homographs, speak a sentence in a few tens of milliseconds and work in `/v1/audio/speech`, the Playground and Realtime voice calls. They need no VRAM and take no GPU model slot, so they load next to your GPU models without evicting anything. Download them with `enif pull n4ze3m/tiny-voca`, `enif pull apptor/apptor-tiny-tts` or from **Models → Discover**. See [Models](docs/models.md#cpu-speech-models-built-in-onnx-engine).
 - **Playground voice choice** for ONNX speech models in the web UI.
 
 ## 0.1.0-beta.12
