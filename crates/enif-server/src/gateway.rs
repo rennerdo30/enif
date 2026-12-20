@@ -26,9 +26,12 @@ use serde_json::{Value, json};
 use tokio::sync::{RwLock, broadcast};
 use uuid::Uuid;
 
-use crate::auth::{AuthError, AuthService, AuthSource, ClientInfo, Principal};
+use crate::auth::{
+    ApiKeyPolicy, AuthError, AuthService, AuthSource, ClientInfo, Principal, RateLimiter,
+};
 use crate::cluster::{self, Candidate, ClusterManager, NodeModel, Route};
 use crate::forward::{self, Endpoint, InferenceCall, MultipartPart, UploadBody, UploadCall};
+use crate::metrics::RequestCounters;
 use crate::responses::ResponsesStore;
 use crate::usage::UsageStore;
 
@@ -104,6 +107,10 @@ pub struct RequestClient(pub Option<String>);
 #[derive(Debug, Clone, Default)]
 pub struct ResponseOwner(pub Option<String>);
 
+/// Rate-limit and model-ACL policy attached to `/v1` requests authenticated with an API key.
+#[derive(Debug, Clone, Default)]
+pub struct KeyPolicy(pub Option<ApiKeyPolicy>);
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnifStatusResponse {
     pub running: bool,
@@ -178,6 +185,8 @@ pub struct ServerState {
     pub cluster: ClusterManager,
     pub usage: UsageStore,
     pub responses: ResponsesStore,
+    pub metrics: RequestCounters,
+    pub rate_limiter: RateLimiter,
 }
 
 impl ServerState {
@@ -212,6 +221,8 @@ impl ServerState {
             cluster: ClusterManager::new(),
             usage: UsageStore::in_memory(),
             responses: ResponsesStore::new(),
+            metrics: RequestCounters::default(),
+            rate_limiter: RateLimiter::new(),
         }
     }
 
@@ -251,6 +262,7 @@ impl ServerState {
                 entry.tokens_per_sec,
             );
         }
+        self.metrics.record(&entry);
         self.usage.record(&entry);
         if let Ok(mut guard) = self.logs.lock() {
             if guard.len() >= MAX_REQUEST_LOGS {
@@ -362,6 +374,7 @@ pub fn inference_routes(state: ServerState) -> Router {
 /// Health check and the `/enif/*` control routes used by the CLI (never CORS-enabled).
 pub fn control_routes(state: ServerState) -> Router {
     Router::new()
+        .route("/metrics", get(crate::metrics::handle_metrics))
         .route("/enif/status", get(handle_status))
         .route("/enif/logs", get(handle_logs))
         .route("/enif/models", get(handle_models))
@@ -422,11 +435,19 @@ async fn inference_auth_middleware(
             ResponseOwner(Some(scope))
         };
         match principal {
-            Ok(Some(p)) if p.may_infer() => Ok((label(Some(&p)), owner(Some(&p)))),
+            Ok(Some(p)) if p.may_infer() => Ok((
+                label(Some(&p)),
+                owner(Some(&p)),
+                KeyPolicy(p.key_policy.clone()),
+            )),
             // An open /v1 serves everyone: clients that must send some key (placeholder values),
             // unknown keys and viewer sessions are served like anonymous requests.
-            Ok(Some(p)) if !required => Ok((label(Some(&p)), owner(Some(&p)))),
-            _ if !required => Ok((label(None), owner(None))),
+            Ok(Some(p)) if !required => Ok((
+                label(Some(&p)),
+                owner(Some(&p)),
+                KeyPolicy(p.key_policy.clone()),
+            )),
+            _ if !required => Ok((label(None), owner(None), KeyPolicy(None))),
             Ok(Some(_)) => Err((StatusCode::FORBIDDEN, "This API key may not run inference")),
             Ok(None) => Err((StatusCode::UNAUTHORIZED, "Invalid or missing API key")),
             Err(AuthError::Csrf) => Err((StatusCode::FORBIDDEN, "Missing or invalid CSRF token")),
@@ -434,9 +455,28 @@ async fn inference_auth_middleware(
         }
     };
     match decision {
-        Ok((client, owner)) => {
+        Ok((client, owner, key_policy)) => {
+            if req.method() == axum::http::Method::POST
+                && let Some(policy) = &key_policy.0
+                && let Err(retry_after) = state.rate_limiter.check_and_record_request(
+                    policy.id,
+                    policy.rate_limit_rpm,
+                    policy.rate_limit_tpm,
+                )
+            {
+                let mut resp = openai_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Rate limit exceeded; retry later",
+                    "rate_limit_error",
+                );
+                if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+                    resp.headers_mut().insert(header::RETRY_AFTER, val);
+                }
+                return resp;
+            }
             req.extensions_mut().insert(client);
             req.extensions_mut().insert(owner);
+            req.extensions_mut().insert(key_policy);
             next.run(req).await
         }
         Err((status, msg)) => openai_error(status, msg, "authentication_error"),
@@ -691,42 +731,51 @@ async fn handle_list_models(State(state): State<ServerState>) -> Json<Value> {
 async fn handle_chat_completions(
     State(state): State<ServerState>,
     Extension(client): Extension<RequestClient>,
+    Extension(key_policy): Extension<KeyPolicy>,
     Json(payload): Json<Value>,
 ) -> Response {
-    let call = InferenceCall::openai("/v1/chat/completions", Endpoint::Chat, payload, client.0);
+    let call = InferenceCall::openai("/v1/chat/completions", Endpoint::Chat, payload, client.0)
+        .with_key_policy(key_policy.0);
     forward::run(&state, call).await
 }
 
 async fn handle_completions(
     State(state): State<ServerState>,
     Extension(client): Extension<RequestClient>,
+    Extension(key_policy): Extension<KeyPolicy>,
     Json(payload): Json<Value>,
 ) -> Response {
-    let call = InferenceCall::openai("/v1/completions", Endpoint::Completions, payload, client.0);
+    let call = InferenceCall::openai("/v1/completions", Endpoint::Completions, payload, client.0)
+        .with_key_policy(key_policy.0);
     forward::run(&state, call).await
 }
 
 async fn handle_embeddings(
     State(state): State<ServerState>,
     Extension(client): Extension<RequestClient>,
+    Extension(key_policy): Extension<KeyPolicy>,
     Json(payload): Json<Value>,
 ) -> Response {
-    let call = InferenceCall::openai("/v1/embeddings", Endpoint::Embeddings, payload, client.0);
+    let call = InferenceCall::openai("/v1/embeddings", Endpoint::Embeddings, payload, client.0)
+        .with_key_policy(key_policy.0);
     forward::run(&state, call).await
 }
 
 async fn handle_rerank(
     State(state): State<ServerState>,
     Extension(client): Extension<RequestClient>,
+    Extension(key_policy): Extension<KeyPolicy>,
     Json(payload): Json<Value>,
 ) -> Response {
-    let call = InferenceCall::openai("/v1/rerank", Endpoint::Rerank, payload, client.0);
+    let call = InferenceCall::openai("/v1/rerank", Endpoint::Rerank, payload, client.0)
+        .with_key_policy(key_policy.0);
     forward::run(&state, call).await
 }
 
 async fn handle_images_generations(
     State(state): State<ServerState>,
     Extension(client): Extension<RequestClient>,
+    Extension(key_policy): Extension<KeyPolicy>,
     Json(payload): Json<Value>,
 ) -> Response {
     let call = InferenceCall::openai(
@@ -734,7 +783,8 @@ async fn handle_images_generations(
         Endpoint::ImagesGenerations,
         payload,
         client.0,
-    );
+    )
+    .with_key_policy(key_policy.0);
     forward::run(&state, call).await
 }
 
@@ -791,13 +841,14 @@ async fn parse_multipart(
 async fn handle_audio_transcriptions(
     State(state): State<ServerState>,
     Extension(client): Extension<RequestClient>,
+    Extension(key_policy): Extension<KeyPolicy>,
     multipart: Multipart,
 ) -> Response {
     let (model, preview, parts) = match parse_multipart(multipart).await {
         Ok(parsed) => parsed,
         Err(resp) => return resp,
     };
-    forward::run_upload(
+    forward::run_upload_with_policy(
         &state,
         UploadCall {
             path: "/v1/audio/transcriptions",
@@ -807,6 +858,7 @@ async fn handle_audio_transcriptions(
             body: UploadBody::Multipart(parts),
             client: client.0,
         },
+        key_policy.0,
     )
     .await
 }
@@ -814,13 +866,14 @@ async fn handle_audio_transcriptions(
 async fn handle_audio_translations(
     State(state): State<ServerState>,
     Extension(client): Extension<RequestClient>,
+    Extension(key_policy): Extension<KeyPolicy>,
     multipart: Multipart,
 ) -> Response {
     let (model, preview, parts) = match parse_multipart(multipart).await {
         Ok(parsed) => parsed,
         Err(resp) => return resp,
     };
-    forward::run_upload(
+    forward::run_upload_with_policy(
         &state,
         UploadCall {
             path: "/v1/audio/translations",
@@ -830,6 +883,7 @@ async fn handle_audio_translations(
             body: UploadBody::Multipart(parts),
             client: client.0,
         },
+        key_policy.0,
     )
     .await
 }
@@ -837,13 +891,14 @@ async fn handle_audio_translations(
 async fn handle_images_edits(
     State(state): State<ServerState>,
     Extension(client): Extension<RequestClient>,
+    Extension(key_policy): Extension<KeyPolicy>,
     multipart: Multipart,
 ) -> Response {
     let (model, preview, parts) = match parse_multipart(multipart).await {
         Ok(parsed) => parsed,
         Err(resp) => return resp,
     };
-    forward::run_upload(
+    forward::run_upload_with_policy(
         &state,
         UploadCall {
             path: "/v1/images/edits",
@@ -853,6 +908,7 @@ async fn handle_images_edits(
             body: UploadBody::Multipart(parts),
             client: client.0,
         },
+        key_policy.0,
     )
     .await
 }
@@ -861,6 +917,7 @@ async fn handle_images_edits(
 async fn handle_audio_speech(
     State(state): State<ServerState>,
     Extension(client): Extension<RequestClient>,
+    Extension(key_policy): Extension<KeyPolicy>,
     Json(payload): Json<Value>,
 ) -> Response {
     let input = payload
@@ -880,7 +937,7 @@ async fn handle_audio_speech(
         .unwrap_or_default()
         .to_string();
     let preview = truncate_preview(input, SPEECH_PREVIEW_CHARS);
-    forward::run_upload(
+    forward::run_upload_with_policy(
         &state,
         UploadCall {
             path: "/v1/audio/speech",
@@ -890,6 +947,7 @@ async fn handle_audio_speech(
             body: UploadBody::Json(payload),
             client: client.0,
         },
+        key_policy.0,
     )
     .await
 }
@@ -898,9 +956,14 @@ async fn handle_audio_speech(
 async fn handle_anthropic_messages(
     State(state): State<ServerState>,
     Extension(client): Extension<RequestClient>,
+    Extension(key_policy): Extension<KeyPolicy>,
     Json(payload): Json<Value>,
 ) -> Response {
-    forward::run(&state, InferenceCall::anthropic(payload, client.0)).await
+    forward::run(
+        &state,
+        InferenceCall::anthropic(payload, client.0).with_key_policy(key_policy.0),
+    )
+    .await
 }
 
 /// Anthropic `count_tokens`: an estimate (clients use it to decide when to compact context).
@@ -953,11 +1016,12 @@ pub(crate) async fn resolve_upstream(
                 api_key,
                 model_id,
             }) => {
+                let forwarding = state.cluster.begin_forwarding(&name, &model_id);
                 return Ok(Upstream {
                     base: url,
                     model_id,
                     bearer: api_key,
-                    _forwarding: Some(state.cluster.begin_forwarding(&name)),
+                    _forwarding: Some(forwarding),
                     node: Some(name),
                     queue_ms: None,
                     _lease: None,

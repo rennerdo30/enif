@@ -23,6 +23,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
 use crate::audio_encode::{self, SSE_AUDIO_CHUNK_BYTES, StreamFormat};
+use crate::auth::ApiKeyPolicy;
 use crate::cluster;
 use crate::gateway::{
     RequestLogEntry, ServerState, Upstream, elapsed_ms, preview_request, resolve_upstream,
@@ -137,9 +138,15 @@ pub struct InferenceCall {
     pub model: String,
     pub stream: bool,
     pub client: Option<String>,
+    pub key_policy: Option<ApiKeyPolicy>,
 }
 
 impl InferenceCall {
+    pub fn with_key_policy(mut self, policy: Option<ApiKeyPolicy>) -> Self {
+        self.key_policy = policy;
+        self
+    }
+
     /// An OpenAI-format call (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`).
     pub fn openai(
         path: &'static str,
@@ -162,6 +169,7 @@ impl InferenceCall {
             model,
             stream,
             client,
+            key_policy: None,
         }
     }
 
@@ -182,6 +190,7 @@ impl InferenceCall {
             model,
             stream,
             client,
+            key_policy: None,
         }
     }
 }
@@ -671,15 +680,34 @@ async fn try_provider(
     }
 }
 
+fn is_node_overloaded(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+    )
+}
+
+fn parse_audio_duration_header(headers: &HeaderMap) -> Option<f64> {
+    headers
+        .get("x-audio-duration")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|s| *s > 0.0 && s.is_finite())
+}
+
 /// This server or a cluster node, with node failover.
 async fn try_enif(state: &ServerState, call: &InferenceCall, target: &str) -> Attempt {
     let mut failed: Vec<String> = Vec::new();
+    let mut last_busy: Option<Box<Sent>> = None;
     let conversation = cluster::conversation_key(target, &call.openai_body);
     loop {
         let upstream =
             match resolve_upstream(state, call.endpoint, target, &failed, conversation).await {
                 Ok(u) => u,
                 Err(resp) => {
+                    if let Some(prev) = last_busy {
+                        return Attempt::Sent(prev);
+                    }
                     let status = resp.status();
                     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
                         .await
@@ -712,6 +740,28 @@ async fn try_enif(state: &ServerState, call: &InferenceCall, target: &str) -> At
         }
         match req.send().await {
             Ok(response) => {
+                let status = response.status();
+                if let Some(node) = upstream.node.clone()
+                    && failed.len() < MAX_NODE_FAILOVERS
+                    && is_node_overloaded(status)
+                {
+                    tracing::warn!(
+                        "Cluster node '{node}' returned HTTP {status}; trying another candidate"
+                    );
+                    failed.push(node);
+                    last_busy = Some(Box::new(Sent {
+                        response,
+                        protocol: Protocol::OpenAi,
+                        model: upstream.model_id.clone(),
+                        node: upstream.node.clone(),
+                        provider: None,
+                        price: None,
+                        queue_ms: upstream.queue_ms,
+                        guard: None,
+                    }));
+                    drop(upstream);
+                    continue;
+                }
                 return Attempt::Sent(Box::new(Sent {
                     response,
                     protocol: Protocol::OpenAi,
@@ -789,6 +839,42 @@ pub async fn run(state: &ServerState, mut call: InferenceCall) -> Response {
     let started = Instant::now();
     let cfg = state.config.read().await.clone();
     let req_preview = preview_request(&call.openai_body);
+    let tpm_key_id = call
+        .key_policy
+        .as_ref()
+        .filter(|p| p.rate_limit_tpm.is_some())
+        .map(|p| p.id);
+    if let Some(policy) = &call.key_policy
+        && !policy.allows_model(&call.model)
+    {
+        let log = RequestLogEntry {
+            id: Uuid::new_v4(),
+            timestamp: Utc::now(),
+            method: "POST".into(),
+            path: call.path.into(),
+            model: if call.model.trim().is_empty() {
+                "(none)".into()
+            } else {
+                call.model.clone()
+            },
+            streaming: call.stream,
+            request_preview: req_preview,
+            client: call.client.clone(),
+            ..Default::default()
+        };
+        let msg = format!(
+            "This API key is not allowed to use model '{}'",
+            call.model.trim()
+        );
+        return finish_error(
+            state,
+            log,
+            started,
+            call.protocol,
+            StatusCode::FORBIDDEN,
+            &msg,
+        );
+    }
     let route = plan(&cfg, &call.model, &call.openai_body);
     apply_route_settings(
         &mut call,
@@ -936,6 +1022,7 @@ pub async fn run(state: &ServerState, mut call: InferenceCall) -> Response {
             guard,
             client_model,
             price,
+            tpm_key_id,
         );
     }
 
@@ -992,6 +1079,13 @@ pub async fn run(state: &ServerState, mut call: InferenceCall) -> Response {
             .and_then(|c| (secs > 0.0).then_some(c as f64 / secs))
     });
     log.cost_usd = cost(price.as_ref(), &usage);
+    if let Some(key_id) = tpm_key_id {
+        let total = usage
+            .prompt_tokens
+            .unwrap_or(0)
+            .saturating_add(usage.completion_tokens.unwrap_or(0));
+        state.rate_limiter.record_tokens(key_id, total);
+    }
     log_finish(state, log, started, status, None, preview);
 
     let body: Bytes = match (upstream == call.protocol, call.protocol, canonical) {
@@ -1106,6 +1200,7 @@ fn stream_response(
     guard: Option<Upstream>,
     client_model: String,
     price: Option<ProviderModel>,
+    tpm_key_id: Option<Uuid>,
 ) -> Response {
     let status = response.status();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(STREAM_CHANNEL);
@@ -1162,7 +1257,16 @@ fn stream_response(
                 out.iter().flat_map(SseEvent::to_bytes).collect()
             };
 
-        while let Some(item) = stream.next().await {
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = tx.closed() => {
+                    stream_err = Some("Client disconnected".into());
+                    break;
+                }
+                item = stream.next() => item,
+            };
+            let Some(item) = next else { break };
             match item {
                 Ok(chunk) => {
                     let events = parser.feed(&chunk);
@@ -1181,18 +1285,28 @@ fn stream_response(
                 }
             }
         }
-        let tail = process(parser.finish(), true, &mut stats);
-        if !tail.is_empty() {
-            let _ = tx.send(Ok(Bytes::from(tail))).await;
-        }
-        if let Some(err) = &stream_err
-            && err != "Client disconnected"
-        {
-            let _ = tx.send(Err(std::io::Error::other(err.clone()))).await;
+        drop(stream);
+        drop(_guard);
+        if stream_err.as_deref() != Some("Client disconnected") {
+            let tail = process(parser.finish(), true, &mut stats);
+            if !tail.is_empty() {
+                let _ = tx.send(Ok(Bytes::from(tail))).await;
+            }
+            if let Some(err) = &stream_err {
+                let _ = tx.send(Err(std::io::Error::other(err.clone()))).await;
+            }
         }
 
         let duration = elapsed_ms(started);
         let completion = stats.usage.completion_tokens;
+        if let Some(key_id) = tpm_key_id {
+            let total = stats
+                .usage
+                .prompt_tokens
+                .unwrap_or(0)
+                .saturating_add(completion.unwrap_or(0));
+            state.rate_limiter.record_tokens(key_id, total);
+        }
         let gen_ms = duration.saturating_sub(stats.ttft_ms.unwrap_or(0)).max(1);
         log.ttft_ms = stats.ttft_ms;
         log.prompt_tokens = stats.usage.prompt_tokens;
@@ -1276,7 +1390,47 @@ fn build_multipart_form(
 /// `/v1/images/edits`, `/v1/audio/speech`) through routing presets, scheduler leases, and
 /// cluster/provider failover. The response body passes through with its content type.
 pub async fn run_upload(state: &ServerState, call: UploadCall) -> Response {
+    run_upload_with_policy(state, call, None).await
+}
+
+/// Like [`run_upload`], also enforcing an API key's model ACL policy.
+pub async fn run_upload_with_policy(
+    state: &ServerState,
+    call: UploadCall,
+    key_policy: Option<ApiKeyPolicy>,
+) -> Response {
     let started = Instant::now();
+    if let Some(policy) = &key_policy
+        && !policy.allows_model(&call.model)
+    {
+        let log = RequestLogEntry {
+            id: Uuid::new_v4(),
+            timestamp: Utc::now(),
+            method: "POST".into(),
+            path: call.path.into(),
+            model: if call.model.trim().is_empty() {
+                "(none)".into()
+            } else {
+                call.model.clone()
+            },
+            streaming: false,
+            request_preview: call.preview.clone(),
+            client: call.client.clone(),
+            ..Default::default()
+        };
+        let msg = format!(
+            "This API key is not allowed to use model '{}'",
+            call.model.trim()
+        );
+        return finish_error(
+            state,
+            log,
+            started,
+            Protocol::OpenAi,
+            StatusCode::FORBIDDEN,
+            &msg,
+        );
+    }
     let client_speech = match (&call.endpoint, &call.body) {
         (Endpoint::AudioSpeech, UploadBody::Json(body)) => {
             Some(speech::extract_client_options(body))
@@ -1483,6 +1637,7 @@ pub async fn run_upload(state: &ServerState, call: UploadCall) -> Response {
         return (status, headers, Body::from_stream(stream)).into_response();
     }
 
+    let header_audio_seconds = parse_audio_duration_header(response.headers());
     let bytes = match response.bytes().await {
         Ok(b) => b,
         Err(err) => {
@@ -1509,8 +1664,11 @@ pub async fn run_upload(state: &ServerState, call: UploadCall) -> Response {
             log.audio_seconds = result["duration"]
                 .as_f64()
                 .or_else(|| result.pointer("/usage/seconds").and_then(Value::as_f64))
-                .filter(|s| *s > 0. && s.is_finite());
+                .filter(|s| *s > 0. && s.is_finite())
+                .or(header_audio_seconds);
         }
+    } else if status.is_success() && call.endpoint.task() == "audio" {
+        log.audio_seconds = header_audio_seconds;
     }
     if status.is_success() && call.endpoint == Endpoint::AudioSpeech {
         log.audio_seconds = speech::wav_seconds(&bytes);
@@ -1608,10 +1766,14 @@ fn local_upload_target(
 
 async fn try_enif_upload(state: &ServerState, call: &UploadCall, target: &str) -> Attempt {
     let mut failed: Vec<String> = Vec::new();
+    let mut last_busy: Option<Box<Sent>> = None;
     loop {
         let upstream = match resolve_upstream(state, call.endpoint, target, &failed, None).await {
             Ok(u) => u,
             Err(resp) => {
+                if let Some(prev) = last_busy {
+                    return Attempt::Sent(prev);
+                }
                 let status = resp.status();
                 let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
                     .await
@@ -1666,6 +1828,28 @@ async fn try_enif_upload(state: &ServerState, call: &UploadCall, target: &str) -
         }
         match req.send().await {
             Ok(response) => {
+                let status = response.status();
+                if let Some(node) = upstream.node.clone()
+                    && failed.len() < MAX_NODE_FAILOVERS
+                    && is_node_overloaded(status)
+                {
+                    tracing::warn!(
+                        "Cluster node '{node}' returned HTTP {status}; trying another candidate"
+                    );
+                    failed.push(node);
+                    last_busy = Some(Box::new(Sent {
+                        response,
+                        protocol: Protocol::OpenAi,
+                        model: upstream.model_id.clone(),
+                        node: upstream.node.clone(),
+                        provider: None,
+                        price: None,
+                        queue_ms: upstream.queue_ms,
+                        guard: None,
+                    }));
+                    drop(upstream);
+                    continue;
+                }
                 return Attempt::Sent(Box::new(Sent {
                     response,
                     protocol: Protocol::OpenAi,
@@ -2059,5 +2243,222 @@ mod tests {
                 false
             )
         );
+    }
+
+    #[test]
+    fn parses_x_audio_duration_header_safely() {
+        let mut h = HeaderMap::new();
+        assert_eq!(parse_audio_duration_header(&h), None);
+        h.insert("x-audio-duration", HeaderValue::from_static(" 12.34 "));
+        assert_eq!(parse_audio_duration_header(&h), Some(12.34));
+        for bad in ["0", "-3.5", "NaN", "inf", "abc", ""] {
+            h.insert("x-audio-duration", HeaderValue::from_static(bad));
+            assert_eq!(
+                parse_audio_duration_header(&h),
+                None,
+                "expected None for {bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cluster_429_and_503_fail_over_to_another_worker() {
+        use axum::routing::{get, post};
+        use tokio::net::TcpListener;
+
+        async fn spawn_mock_node(chat_status: StatusCode, body: &'static str) -> String {
+            let app = axum::Router::new()
+                .route(
+                    "/enif/status",
+                    get(|| async {
+                        axum::Json(json!({
+                            "running": true,
+                            "host": "127.0.0.1",
+                            "port": 0,
+                            "cors_enabled": false,
+                            "auth_enabled": false,
+                            "jit_load": true,
+                            "idle_ttl_secs": 300,
+                            "local_models_count": 1,
+                            "runtime": null,
+                            "hardware": {
+                                "os": "linux",
+                                "arch": "x86_64",
+                                "cpu_brand": "mock",
+                                "cpu_physical_cores": 4,
+                                "cpu_logical_cores": 8,
+                                "cpu_usage_percent": 0.0,
+                                "ram_total_bytes": 16_000_000_000u64,
+                                "ram_used_bytes": 1_000_000_000u64,
+                                "ram_available_bytes": 15_000_000_000u64,
+                                "gpus": [],
+                                "recommended_backend": "cpu"
+                            },
+                            "slots": [],
+                            "scheduler": {
+                                "models": [{
+                                    "model_id": "m1",
+                                    "phase": "ready",
+                                    "in_flight": 0,
+                                    "vram_bytes": 100
+                                }],
+                                "queue": [],
+                                "vram_budget_bytes": null,
+                                "max_loaded_models": 2
+                            }
+                        }))
+                    }),
+                )
+                .route(
+                    "/enif/models",
+                    get(|| async {
+                        axum::Json(json!([{
+                            "id": "m1",
+                            "display_name": "m1",
+                            "total_bytes": 100,
+                            "estimated_vram_bytes": 100
+                        }]))
+                    }),
+                )
+                .route(
+                    "/v1/chat/completions",
+                    post(move || async move {
+                        (
+                            chat_status,
+                            [(header::CONTENT_TYPE, "application/json")],
+                            body,
+                        )
+                    }),
+                );
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            format!("http://{addr}")
+        }
+
+        let w1 = spawn_mock_node(
+            StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":{"message":"busy"}}"#,
+        )
+        .await;
+        let w2 = spawn_mock_node(
+            StatusCode::OK,
+            r#"{"id":"ok","choices":[{"message":{"role":"assistant","content":"from-w2"}}]}"#,
+        )
+        .await;
+
+        let mut cfg = AppConfig::default();
+        cfg.cluster.enabled = true;
+        cfg.cluster.serve_locally = false;
+        cfg.cluster.nodes = vec![
+            enif_core::ClusterNode {
+                name: "w1".into(),
+                url: w1,
+                api_key: None,
+                enabled: true,
+                replicate: vec![],
+            },
+            enif_core::ClusterNode {
+                name: "w2".into(),
+                url: w2,
+                api_key: None,
+                enabled: true,
+                replicate: vec![],
+            },
+        ];
+        let dir = std::env::temp_dir().join(format!("enif-failover-{}", Uuid::new_v4()));
+        let auth =
+            std::sync::Arc::new(crate::auth::AuthService::open(dir.join("auth.json")).unwrap());
+        let state = ServerState::new(
+            cfg.clone(),
+            vec![],
+            enif_hw::detect_hardware(),
+            enif_runtime::RuntimeManager::new(),
+            auth,
+        );
+        // Trigger a direct poll by using node_target-less poller loop or spawning briefly.
+        let handle = state
+            .cluster
+            .spawn_poller(std::sync::Arc::clone(&state.config));
+        for _ in 0..40 {
+            let view = state.cluster.view(&cfg).await;
+            if view
+                .nodes
+                .iter()
+                .filter(|n| n.health == cluster::NodeHealth::Online)
+                .count()
+                == 2
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        handle.abort();
+
+        let call = InferenceCall::openai(
+            "/v1/chat/completions",
+            Endpoint::Chat,
+            json!({"model":"m1","messages":[{"role":"user","content":"hi"}]}),
+            None,
+        );
+        let resp = run(&state, call).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let val: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(val["choices"][0]["message"]["content"], "from-w2");
+
+        // All overloaded: original 429 is returned when no other node can serve it.
+        let w1_only_503 = spawn_mock_node(
+            StatusCode::SERVICE_UNAVAILABLE,
+            r#"{"error":{"message":"overloaded"}}"#,
+        )
+        .await;
+        let mut cfg2 = AppConfig::default();
+        cfg2.cluster.enabled = true;
+        cfg2.cluster.serve_locally = false;
+        cfg2.cluster.nodes = vec![enif_core::ClusterNode {
+            name: "only".into(),
+            url: w1_only_503,
+            api_key: None,
+            enabled: true,
+            replicate: vec![],
+        }];
+        let state2 = ServerState::new(
+            cfg2.clone(),
+            vec![],
+            enif_hw::detect_hardware(),
+            enif_runtime::RuntimeManager::new(),
+            std::sync::Arc::new(crate::auth::AuthService::open(dir.join("auth2.json")).unwrap()),
+        );
+        let h2 = state2
+            .cluster
+            .spawn_poller(std::sync::Arc::clone(&state2.config));
+        for _ in 0..40 {
+            if state2
+                .cluster
+                .view(&cfg2)
+                .await
+                .nodes
+                .iter()
+                .any(|n| n.health == cluster::NodeHealth::Online)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        h2.abort();
+        let call2 = InferenceCall::openai(
+            "/v1/chat/completions",
+            Endpoint::Chat,
+            json!({"model":"m1","messages":[{"role":"user","content":"hi"}]}),
+            None,
+        );
+        let resp2 = run(&state2, call2).await;
+        assert_eq!(resp2.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

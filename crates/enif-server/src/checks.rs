@@ -51,7 +51,20 @@ fn valid_speech(data: &[u8]) -> bool {
     crate::speech::wav_seconds(data).is_some_and(|s| s > 0.0)
 }
 
-async fn check(client: &Client, lease: &Lease) -> Result<(), (&'static str, bool)> {
+fn completions_check_body(model: &str, engine: Option<enif_core::ModelEngine>) -> Value {
+    let wire_model = if engine == Some(enif_core::ModelEngine::Mlx) {
+        "default_model"
+    } else {
+        model
+    };
+    json!({"model": wire_model, "prompt": "Hello", "max_tokens": 1, "stream": false})
+}
+
+async fn check(
+    client: &Client,
+    lease: &Lease,
+    engine: Option<enif_core::ModelEngine>,
+) -> Result<(), (&'static str, bool)> {
     let base = lease.upstream_base_url();
     let model = lease.model_id();
     let task = lease.task();
@@ -61,7 +74,7 @@ async fn check(client: &Client, lease: &Lease) -> Result<(), (&'static str, bool
         "images"=>client.post(format!("{base}/v1/images/generations")).json(&json!({"model":model,"prompt":"white square","size":"256x256","n":1,"steps":1,"response_format":"b64_json"})),
         "embeddings"=>client.post(format!("{base}/v1/embeddings")).json(&json!({"model":model,"input":"test"})),
         "rerank"=>client.post(format!("{base}/v1/rerank")).json(&json!({"model":model,"query":"test","documents":["test"]})),
-        _=>client.post(format!("{base}/v1/completions")).json(&json!({"model":model,"prompt":"Hello","max_tokens":1,"stream":false})),
+        _=>client.post(format!("{base}/v1/completions")).json(&completions_check_body(model, engine)),
     };
     let mut response = request.send().await.map_err(|e| {
         (
@@ -99,9 +112,9 @@ async fn check(client: &Client, lease: &Lease) -> Result<(), (&'static str, bool
     Ok(())
 }
 
-async fn probe(client: &Client, lease: Lease) {
+async fn probe(client: &Client, lease: Lease, engine: Option<enif_core::ModelEngine>) {
     let start = Instant::now();
-    let result = check(client, &lease);
+    let result = check(client, &lease, engine);
     tokio::pin!(result);
     loop {
         tokio::select! {
@@ -158,7 +171,12 @@ pub(crate) async fn run(controller: Controller) {
             if cfg.server.automatic_health_checks
                 && let Some(lease) = scheduler.probe(id)
             {
-                probe(&client, lease).await;
+                let engine = state
+                    .runtime
+                    .get_slot(lease.model_id())
+                    .await
+                    .map(|s| s.engine);
+                probe(&client, lease, engine).await;
             }
             scheduler.release_checks();
             pending = None;
@@ -185,8 +203,13 @@ pub(crate) async fn run(controller: Controller) {
             if !checked.contains_key(&m.model_id)
                 && let Some(lease) = scheduler.probe(&m.model_id)
             {
+                let engine = state
+                    .runtime
+                    .get_slot(lease.model_id())
+                    .await
+                    .map(|s| s.engine);
                 checked.insert(m.model_id.clone(), Instant::now());
-                probe(&client, lease).await;
+                probe(&client, lease, engine).await;
                 ran = true;
                 break;
             }
@@ -231,4 +254,17 @@ fn checks_validate_task_specific_inference() {
     assert!(!valid_speech(
         br#"{"error":"this server does not support audio generation"}"#
     ));
+}
+
+#[test]
+fn mlx_health_check_uses_default_model() {
+    let mlx = completions_check_body(
+        "mlx-community/Qwen3-8B-4bit",
+        Some(enif_core::ModelEngine::Mlx),
+    );
+    assert_eq!(mlx["model"], "default_model");
+    let llama = completions_check_body("demo/model-Q4", Some(enif_core::ModelEngine::LlamaCpp));
+    assert_eq!(llama["model"], "demo/model-Q4");
+    let unknown = completions_check_body("demo/model", None);
+    assert_eq!(unknown["model"], "demo/model");
 }

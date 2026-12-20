@@ -215,7 +215,8 @@ pub fn candidate_facts(
             .filter(|t| *t > 0)
             .map(|t| t / PERCENT * VRAM_BUDGET_PERCENT)
     });
-    let slots_free = scheduler.models.len() < scheduler.max_loaded_models.max(1);
+    let active_slots = scheduler.models.iter().filter(|m| !m.cpu_only).count();
+    let slots_free = active_slots < scheduler.max_loaded_models.max(1);
     let fits = slots_free && budget.is_none_or(|b| used.saturating_add(model_vram) <= b);
     (
         entry.map(|m| m.phase),
@@ -231,10 +232,11 @@ struct NodeState {
     api_key: Option<String>,
 }
 
-/// Counts a request the master is forwarding to a node until dropped.
+/// Counts a request the master is forwarding to a node (and model) until dropped.
 pub struct Forwarding {
     manager: Arc<ClusterInner>,
     node: String,
+    model: String,
 }
 
 impl Drop for Forwarding {
@@ -243,6 +245,18 @@ impl Drop for Forwarding {
             && let Some(n) = map.get_mut(&self.node)
         {
             *n = n.saturating_sub(1);
+            if *n == 0 {
+                map.remove(&self.node);
+            }
+        }
+        if let Ok(mut map) = self.manager.forwarding_by_model.lock() {
+            let key = (self.node.clone(), self.model.clone());
+            if let Some(n) = map.get_mut(&key) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    map.remove(&key);
+                }
+            }
         }
     }
 }
@@ -251,6 +265,7 @@ struct ClusterInner {
     http: reqwest::Client,
     nodes: RwLock<HashMap<String, NodeState>>,
     forwarding: Mutex<HashMap<String, usize>>,
+    forwarding_by_model: Mutex<HashMap<(String, String), usize>>,
     /// Conversation key → node that last served it (`None` = this server) and when.
     affinity: Mutex<HashMap<u64, (Option<String>, Instant)>>,
 }
@@ -280,6 +295,7 @@ impl ClusterManager {
                     .unwrap_or_else(|_| reqwest::Client::new()),
                 nodes: RwLock::new(HashMap::new()),
                 forwarding: Mutex::new(HashMap::new()),
+                forwarding_by_model: Mutex::new(HashMap::new()),
                 affinity: Mutex::new(HashMap::new()),
             }),
         }
@@ -475,6 +491,12 @@ impl ClusterManager {
             .lock()
             .map(|m| m.clone())
             .unwrap_or_default();
+        let forwarding_by_model = self
+            .inner
+            .forwarding_by_model
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default();
         let nodes = self.inner.nodes.read().await;
         nodes
             .values()
@@ -493,6 +515,11 @@ impl ClusterManager {
                     &found.id,
                     found.estimated_vram_bytes,
                 );
+                let fwd_node = forwarding.get(&s.view.name).copied().unwrap_or(0);
+                let fwd_model = forwarding_by_model
+                    .get(&(s.view.name.clone(), found.id.clone()))
+                    .copied()
+                    .unwrap_or(0);
                 Some(Candidate {
                     route: Route::Node {
                         name: s.view.name.clone(),
@@ -500,12 +527,11 @@ impl ClusterManager {
                         api_key: s.api_key.clone(),
                         model_id: found.id.clone(),
                     },
-                    phase,
-                    running_on_model,
                     // The worker's own count includes our forwards once its next poll arrives;
                     // our count covers the ones sent since. Adding both would count them twice.
-                    running_total: running_total
-                        .max(forwarding.get(&s.view.name).copied().unwrap_or(0)),
+                    phase,
+                    running_on_model: running_on_model.max(fwd_model),
+                    running_total: running_total.max(fwd_node),
                     queued,
                     fits,
                     latency_ms: s.view.latency_ms.unwrap_or(u64::MAX),
@@ -533,13 +559,18 @@ impl ClusterManager {
         map.into_iter().collect()
     }
 
-    pub fn begin_forwarding(&self, node: &str) -> Forwarding {
+    pub fn begin_forwarding(&self, node: &str, model: &str) -> Forwarding {
         if let Ok(mut map) = self.inner.forwarding.lock() {
             *map.entry(node.to_string()).or_insert(0) += 1;
+        }
+        if let Ok(mut map) = self.inner.forwarding_by_model.lock() {
+            *map.entry((node.to_string(), model.to_string()))
+                .or_insert(0) += 1;
         }
         Forwarding {
             manager: Arc::clone(&self.inner),
             node: node.to_string(),
+            model: model.to_string(),
         }
     }
 
@@ -774,5 +805,121 @@ mod tests {
             "b",
             "no bonus once the model is gone"
         );
+    }
+
+    #[test]
+    fn cpu_only_models_do_not_consume_cluster_slots() {
+        let snapshot = SchedulerSnapshot {
+            models: vec![ScheduledModel {
+                placement: Default::default(),
+                model_id: "tts-cpu".into(),
+                phase: ModelPhase::Ready,
+                in_flight: 0,
+                vram_bytes: 0,
+                pinned: false,
+                cpu_only: true,
+            }],
+            queue: Vec::new(),
+            vram_budget_bytes: Some(24 * GIB),
+            max_loaded_models: 1,
+        };
+        let (_, _, _, _, fits) = candidate_facts(&snapshot, None, "llm-a", 8 * GIB);
+        assert!(
+            fits,
+            "cpu_only model must not count against max_loaded_models"
+        );
+    }
+
+    #[tokio::test]
+    async fn burst_forwarding_tracks_per_node_and_model() {
+        let manager = ClusterManager::new();
+        {
+            let mut nodes = manager.inner.nodes.write().await;
+            for name in ["w1", "w2"] {
+                nodes.insert(
+                    name.into(),
+                    NodeState {
+                        view: NodeView {
+                            name: name.into(),
+                            url: format!("http://{name}"),
+                            enabled: true,
+                            health: NodeHealth::Online,
+                            error: None,
+                            latency_ms: Some(5),
+                            last_seen: Some(Utc::now()),
+                            hardware: None,
+                            slots: Vec::new(),
+                            scheduler: SchedulerSnapshot {
+                                models: vec![ScheduledModel {
+                                    placement: Default::default(),
+                                    model_id: "llama".into(),
+                                    phase: ModelPhase::Ready,
+                                    in_flight: 0,
+                                    vram_bytes: 8 * GIB,
+                                    pinned: false,
+                                    cpu_only: false,
+                                }],
+                                queue: Vec::new(),
+                                vram_budget_bytes: Some(24 * GIB),
+                                max_loaded_models: 2,
+                            },
+                            models: vec![
+                                NodeModel {
+                                    id: "llama".into(),
+                                    display_name: "llama".into(),
+                                    total_bytes: 4 * GIB,
+                                    estimated_vram_bytes: 4 * GIB,
+                                },
+                                NodeModel {
+                                    id: "embed".into(),
+                                    display_name: "embed".into(),
+                                    total_bytes: GIB,
+                                    estimated_vram_bytes: GIB,
+                                },
+                            ],
+                            forwarding: 0,
+                            converter_tools: None,
+                        },
+                        api_key: None,
+                    },
+                );
+            }
+        }
+        let guards: Vec<_> = (0..4)
+            .map(|_| manager.begin_forwarding("w1", "llama"))
+            .collect();
+        let llama_cands = manager.node_candidates("llama", &[]).await;
+        let w1_llama = llama_cands
+            .iter()
+            .find(|c| route_node(&c.route) == Some("w1"))
+            .unwrap();
+        assert_eq!(w1_llama.running_on_model, 4);
+        assert_eq!(w1_llama.running_total, 4);
+        assert_eq!(
+            name(choose(&llama_cands)),
+            "w2",
+            "burst steers llama away from busy w1"
+        );
+
+        let embed_cands = manager.node_candidates("embed", &[]).await;
+        let w1_embed = embed_cands
+            .iter()
+            .find(|c| route_node(&c.route) == Some("w1"))
+            .unwrap();
+        assert_eq!(
+            w1_embed.running_on_model, 0,
+            "per-model count stays isolated"
+        );
+        assert_eq!(w1_embed.running_total, 4);
+
+        drop(guards);
+        let after = manager.node_candidates("llama", &[]).await;
+        let w1_after = after
+            .iter()
+            .find(|c| route_node(&c.route) == Some("w1"))
+            .unwrap();
+        assert_eq!(w1_after.running_on_model, 0);
+        assert_eq!(w1_after.running_total, 0);
+        assert!(manager.inner.forwarding_by_model.lock().unwrap().is_empty());
     }
 }

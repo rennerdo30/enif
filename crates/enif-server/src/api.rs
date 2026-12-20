@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::auth::store::{ApiKey, KeyScope, StoreError};
+use crate::auth::store::{ApiKey, KeyScope, StoreError, normalize_allowed_models};
 use crate::auth::{
     AuthError, ClientInfo, NewSession, OIDC_STATE_COOKIE, Principal, PublicUser, SESSION_COOKIE,
     cookie_value, set_cookie,
@@ -96,7 +96,7 @@ pub fn routes(controller: Controller) -> Router {
         .route("/api/users", get(list_users).post(create_user))
         .route("/api/users/{id}", patch(update_user).delete(delete_user))
         .route("/api/keys", get(list_keys).post(create_key))
-        .route("/api/keys/{id}", delete(revoke_key))
+        .route("/api/keys/{id}", patch(update_key).delete(revoke_key))
         .route("/api/cluster", get(cluster_view).put(cluster_settings))
         .route("/api/providers", get(list_providers).post(add_provider))
         .route("/api/providers/discover", post(discover_provider_models))
@@ -174,9 +174,10 @@ impl From<StoreErrorRef<'_>> for ApiError {
         let status = match err {
             StoreError::UserExists(_) => StatusCode::CONFLICT,
             StoreError::UserNotFound | StoreError::KeyNotFound => StatusCode::NOT_FOUND,
-            StoreError::InvalidUsername | StoreError::WeakPassword | StoreError::LastAdmin => {
-                StatusCode::BAD_REQUEST
-            }
+            StoreError::InvalidUsername
+            | StoreError::WeakPassword
+            | StoreError::LastAdmin
+            | StoreError::InvalidModelPattern => StatusCode::BAD_REQUEST,
             StoreError::Locked => StatusCode::SERVICE_UNAVAILABLE,
             StoreError::Io(_) | StoreError::Parse(_) | StoreError::Hash => {
                 tracing::error!("Auth store error: {err}");
@@ -1518,6 +1519,10 @@ struct PublicKey {
     created_by: Option<String>,
     created_at: chrono::DateTime<Utc>,
     expires_at: Option<chrono::DateTime<Utc>>,
+    last_used_at: Option<chrono::DateTime<Utc>>,
+    rate_limit_rpm: Option<u32>,
+    rate_limit_tpm: Option<u64>,
+    allowed_models: Vec<String>,
 }
 
 fn public_key(c: &Controller, k: &ApiKey) -> PublicKey {
@@ -1531,6 +1536,10 @@ fn public_key(c: &Controller, k: &ApiKey) -> PublicKey {
             .and_then(|id| c.auth().read(|d| d.user(id).map(|u| u.username.clone()))),
         created_at: k.created_at,
         expires_at: k.expires_at,
+        last_used_at: k.last_used_at,
+        rate_limit_rpm: k.rate_limit_rpm,
+        rate_limit_tpm: k.rate_limit_tpm,
+        allowed_models: k.allowed_models.clone(),
     }
 }
 
@@ -1547,6 +1556,32 @@ struct CreateKeyRequest {
     scope: KeyScope,
     #[serde(default)]
     expires_in_days: Option<i64>,
+    #[serde(default)]
+    rate_limit_rpm: Option<u32>,
+    #[serde(default)]
+    rate_limit_tpm: Option<u64>,
+    #[serde(default)]
+    allowed_models: Vec<String>,
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+struct UpdateKeyRequest {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    rate_limit_rpm: Option<Option<u32>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    rate_limit_tpm: Option<Option<u64>>,
+    #[serde(default)]
+    allowed_models: Option<Vec<String>>,
 }
 
 async fn create_key(
@@ -1558,17 +1593,49 @@ async fn create_key(
     if req.name.trim().is_empty() {
         return Err(ApiError::bad_request("Give the key a name"));
     }
+    let allowed_models = normalize_allowed_models(&req.allowed_models)?;
     let expires_at = req
         .expires_in_days
         .filter(|d| *d > 0)
         .map(|d| Utc::now() + ChronoDuration::days(d.min(MAX_KEY_EXPIRY_DAYS)));
-    let (key, secret) = c
-        .auth()
-        .write(|d| Ok(d.create_api_key(&req.name, req.scope, p.user_id, expires_at)))?;
+    let (key, secret) = c.auth().write(|d| {
+        Ok(d.create_api_key_with_policy(
+            &req.name,
+            req.scope,
+            p.user_id,
+            expires_at,
+            req.rate_limit_rpm,
+            req.rate_limit_tpm,
+            allowed_models,
+        ))
+    })?;
     tracing::info!("'{}' created API key '{}'", p.username, key.name);
     Ok(Json(
         json!({ "key": public_key(&c, &key), "secret": secret }),
     ))
+}
+
+async fn update_key(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Path(id): Path<Uuid>,
+    Json(req): Json<UpdateKeyRequest>,
+) -> ApiResult<Json<PublicKey>> {
+    p.require(Role::Admin)?;
+    if req.name.as_deref().is_some_and(|n| n.trim().is_empty()) {
+        return Err(ApiError::bad_request("Key name must not be empty"));
+    }
+    let key = c.auth().write(|d| {
+        d.update_api_key(
+            id,
+            req.name,
+            req.rate_limit_rpm,
+            req.rate_limit_tpm,
+            req.allowed_models,
+        )
+    })?;
+    tracing::info!("'{}' updated API key '{}'", p.username, key.name);
+    Ok(Json(public_key(&c, &key)))
 }
 
 async fn revoke_key(

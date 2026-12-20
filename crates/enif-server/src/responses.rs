@@ -8,6 +8,7 @@
 //!   role, `text.format` -> `response_format`, `top_p`, `tool_choice`).
 
 use std::collections::HashMap;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,12 +21,13 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use chrono::Utc;
 use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
 use crate::forward::{self, Endpoint, InferenceCall};
-use crate::gateway::{RequestClient, ResponseOwner, ServerState};
+use crate::gateway::{KeyPolicy, RequestClient, ResponseOwner, ServerState};
 use crate::translate::{SseEvent, SseParser, UsageInfo, error_message, openai_error_body};
 
 const MAX_STORED_RESPONSES: usize = 512;
@@ -45,6 +47,7 @@ const STREAM_CHANNEL: usize = 32;
 #[derive(Clone)]
 pub struct ResponsesStore {
     inner: Arc<Mutex<StoreInner>>,
+    save_lock: Arc<Mutex<()>>,
     max_entries: usize,
     max_bytes: usize,
     max_client_entries: usize,
@@ -56,6 +59,7 @@ struct StoreInner {
     entries: HashMap<String, StoredResponse>,
     total_bytes: usize,
     next_seq: u64,
+    persist_path: Option<PathBuf>,
 }
 
 struct StoredResponse {
@@ -64,7 +68,56 @@ struct StoredResponse {
     response: Value,
     size_bytes: usize,
     created_at: Instant,
+    created_at_unix_ms: i64,
     last_used_seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedResponse {
+    id: String,
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    messages: Vec<Value>,
+    response: Value,
+    created_at_unix_ms: i64,
+    #[serde(default)]
+    last_used_seq: u64,
+}
+
+fn write_persisted(path: &FsPath, entries: &[PersistedResponse]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let payload = serde_json::to_vec(entries)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("responses-store.json");
+    let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", Uuid::new_v4().simple()));
+    let write_res = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(&payload)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_res
 }
 
 impl Default for ResponsesStore {
@@ -160,12 +213,113 @@ impl ResponsesStore {
                 entries: HashMap::new(),
                 total_bytes: 0,
                 next_seq: 1,
+                persist_path: None,
             })),
+            save_lock: Arc::new(Mutex::new(())),
             max_entries: max_entries.max(1),
             max_bytes: max_bytes.max(1),
             max_client_entries: max_client_entries.max(1),
             max_client_bytes: max_client_bytes.max(1),
             ttl,
+        }
+    }
+
+    /// Enables disk persistence at `path` and reloads any non-expired entries while enforcing
+    /// global and per-client entry and byte budgets.
+    pub fn set_store_path(&self, path: PathBuf) {
+        let loaded: Vec<PersistedResponse> = match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(list) => list,
+                Err(err) => {
+                    tracing::warn!(
+                        "Ignoring unreadable /v1/responses store {}: {err}",
+                        path.display()
+                    );
+                    Vec::new()
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(err) => {
+                tracing::warn!(
+                    "Failed to read /v1/responses store {}: {err}",
+                    path.display()
+                );
+                Vec::new()
+            }
+        };
+
+        let now_instant = Instant::now();
+        let now_unix_ms = Utc::now().timestamp_millis();
+        let mut sorted = loaded;
+        sorted.sort_by_key(|e| e.last_used_seq);
+
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.persist_path = Some(path);
+            for item in sorted {
+                let age_ms = now_unix_ms.saturating_sub(item.created_at_unix_ms).max(0) as u64;
+                let age = Duration::from_millis(age_ms);
+                if age >= self.ttl {
+                    continue;
+                }
+                let created_at = now_instant.checked_sub(age).unwrap_or(now_instant);
+                self.insert_locked(
+                    &mut inner,
+                    item.id,
+                    item.client_id,
+                    item.messages,
+                    item.response,
+                    created_at,
+                    item.created_at_unix_ms,
+                    now_instant,
+                );
+            }
+        }
+    }
+
+    fn schedule_save(&self) {
+        let Some(path) = self.inner.lock().ok().and_then(|i| i.persist_path.clone()) else {
+            return;
+        };
+        let inner = Arc::clone(&self.inner);
+        let save_lock = Arc::clone(&self.save_lock);
+        let ttl = self.ttl;
+        let save_fn = move || {
+            let _guard = save_lock.lock().unwrap_or_else(|p| p.into_inner());
+            let entries: Vec<PersistedResponse> = {
+                let mut st = inner.lock().unwrap_or_else(|p| p.into_inner());
+                let now = Instant::now();
+                let mut removed = 0usize;
+                st.entries.retain(|_, e| {
+                    let keep = now.saturating_duration_since(e.created_at) < ttl;
+                    if !keep {
+                        removed = removed.saturating_add(e.size_bytes);
+                    }
+                    keep
+                });
+                st.total_bytes = st.total_bytes.saturating_sub(removed);
+                st.entries
+                    .iter()
+                    .map(|(id, e)| PersistedResponse {
+                        id: id.clone(),
+                        client_id: e.client_id.clone(),
+                        messages: e.messages.clone(),
+                        response: e.response.clone(),
+                        created_at_unix_ms: e.created_at_unix_ms,
+                        last_used_seq: e.last_used_seq,
+                    })
+                    .collect()
+            };
+            if let Err(err) = write_persisted(&path, &entries) {
+                tracing::warn!(
+                    "Failed to persist /v1/responses store {}: {err}",
+                    path.display()
+                );
+            }
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(save_fn);
+        } else {
+            save_fn();
         }
     }
 
@@ -198,6 +352,40 @@ impl ResponsesStore {
         messages: Vec<Value>,
         response: Value,
     ) {
+        let now = Instant::now();
+        let created_at_unix_ms = Utc::now().timestamp_millis();
+        let stored = {
+            let Ok(mut inner) = self.inner.lock() else {
+                return;
+            };
+            self.insert_locked(
+                &mut inner,
+                id,
+                client_id,
+                messages,
+                response,
+                now,
+                created_at_unix_ms,
+                now,
+            )
+        };
+        if stored {
+            self.schedule_save();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_locked(
+        &self,
+        inner: &mut StoreInner,
+        id: String,
+        client_id: Option<String>,
+        messages: Vec<Value>,
+        response: Value,
+        created_at: Instant,
+        created_at_unix_ms: i64,
+        now: Instant,
+    ) -> bool {
         let sanitized_messages = strip_large_data_urls(&messages);
         let size_bytes = sanitized_messages
             .iter()
@@ -209,15 +397,11 @@ impl ResponsesStore {
                 size_bytes,
                 "skipping /v1/responses storage: entry exceeds byte budget"
             );
-            return;
+            return false;
         }
 
-        let now = Instant::now();
-        let Ok(mut inner) = self.inner.lock() else {
-            return;
-        };
-        self.purge_expired(&mut inner, now);
-        Self::remove_entry(&mut inner, &id);
+        self.purge_expired(inner, now);
+        Self::remove_entry(inner, &id);
 
         // Enforce per-client entry and byte quotas first so one client cannot crowd out others.
         loop {
@@ -241,7 +425,7 @@ impl ResponsesStore {
                 break;
             }
             if let Some((_, key)) = client_lru {
-                Self::remove_entry(&mut inner, &key);
+                Self::remove_entry(inner, &key);
             } else {
                 break;
             }
@@ -257,7 +441,7 @@ impl ResponsesStore {
                 .min_by_key(|(_, entry)| entry.last_used_seq)
                 .map(|(k, _)| k.clone());
             if let Some(key) = lru_key {
-                Self::remove_entry(&mut inner, &key);
+                Self::remove_entry(inner, &key);
             } else {
                 break;
             }
@@ -273,10 +457,12 @@ impl ResponsesStore {
                 messages: sanitized_messages,
                 response,
                 size_bytes,
-                created_at: now,
+                created_at,
+                created_at_unix_ms,
                 last_used_seq: seq,
             },
         );
+        true
     }
 
     /// Returns the stored response JSON if it exists, has not expired, and belongs to `client_id`.
@@ -315,20 +501,26 @@ impl ResponsesStore {
     /// or owned by another client.
     pub fn delete(&self, id: &str, client_id: Option<&str>) -> bool {
         let now = Instant::now();
-        let Ok(mut inner) = self.inner.lock() else {
-            return false;
+        let removed = {
+            let Ok(mut inner) = self.inner.lock() else {
+                return false;
+            };
+            self.purge_expired(&mut inner, now);
+            let matches = inner
+                .entries
+                .get(id)
+                .is_some_and(|entry| entry.client_id.as_deref() == client_id);
+            if matches {
+                Self::remove_entry(&mut inner, id);
+                true
+            } else {
+                false
+            }
         };
-        self.purge_expired(&mut inner, now);
-        let matches = inner
-            .entries
-            .get(id)
-            .is_some_and(|entry| entry.client_id.as_deref() == client_id);
-        if matches {
-            Self::remove_entry(&mut inner, id);
-            true
-        } else {
-            false
+        if removed {
+            self.schedule_save();
         }
+        removed
     }
 
     #[cfg(test)]
@@ -396,6 +588,7 @@ pub async fn handle_create(
     State(state): State<ServerState>,
     Extension(client): Extension<RequestClient>,
     Extension(owner): Extension<ResponseOwner>,
+    Extension(key_policy): Extension<KeyPolicy>,
     Json(payload): Json<Value>,
 ) -> Response {
     let model = payload
@@ -455,7 +648,8 @@ pub async fn handle_create(
     let response_id = format!("resp_{}", Uuid::new_v4().simple());
     let created_at = Utc::now().timestamp();
 
-    let call = InferenceCall::openai("/v1/responses", Endpoint::Chat, chat_body, client.0.clone());
+    let call = InferenceCall::openai("/v1/responses", Endpoint::Chat, chat_body, client.0.clone())
+        .with_key_policy(key_policy.0.clone());
     let resp = forward::run(&state, call).await;
     if !resp.status().is_success() {
         return resp;
@@ -887,7 +1081,16 @@ fn stream_responses(
         let mut transport_err: Option<String> = None;
         let mut client_gone = false;
 
-        while let Some(chunk) = body_stream.next().await {
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = tx.closed() => {
+                    client_gone = true;
+                    break;
+                }
+                chunk = body_stream.next() => chunk,
+            };
+            let Some(chunk) = next else { break };
             match chunk {
                 Ok(bytes) => {
                     let events = parser.feed(&bytes);
@@ -914,6 +1117,7 @@ fn stream_responses(
                 }
             }
         }
+        drop(body_stream);
 
         if !client_gone {
             if !translator.has_failed() {
@@ -1708,5 +1912,92 @@ mod tests {
             ..UsageInfo::default()
         };
         assert_eq!(build_usage_json(&usage)["total_tokens"], u64::MAX);
+    }
+
+    #[test]
+    fn persistent_store_reloads_non_expired_and_enforces_budgets() {
+        let dir = std::env::temp_dir().join(format!("enif-resp-store-{}", Uuid::new_v4()));
+        let path = dir.join("responses-store.json");
+
+        let store = ResponsesStore::with_budgets(2, 4096, 2, 4096, Duration::from_secs(60));
+        store.set_store_path(path.clone());
+        store.insert(
+            "r1".into(),
+            Some("user:alice".into()),
+            vec![json!({"role":"user","content":"hello"})],
+            json!({"id":"r1","output_text":"world"}),
+        );
+        store.insert(
+            "r2".into(),
+            Some("user:bob".into()),
+            vec![json!({"role":"user","content":"hi"})],
+            json!({"id":"r2","output_text":"there"}),
+        );
+        assert!(path.exists(), "store file should be written");
+
+        // Reload into a new store instance.
+        let reloaded = ResponsesStore::with_budgets(2, 4096, 2, 4096, Duration::from_secs(60));
+        reloaded.set_store_path(path.clone());
+        assert_eq!(
+            reloaded.get("r1", Some("user:alice")).unwrap()["output_text"],
+            "world"
+        );
+        assert_eq!(
+            reloaded.get("r2", Some("user:bob")).unwrap()["output_text"],
+            "there"
+        );
+
+        // Delete persists removal.
+        assert!(reloaded.delete("r1", Some("user:alice")));
+        let after_delete = ResponsesStore::with_budgets(2, 4096, 2, 4096, Duration::from_secs(60));
+        after_delete.set_store_path(path.clone());
+        assert!(after_delete.get("r1", Some("user:alice")).is_none());
+        assert!(after_delete.get("r2", Some("user:bob")).is_some());
+
+        // Write file with an expired entry + 3 fresh entries; reload with max_entries=2 drops expired and oldest.
+        let now_ms = Utc::now().timestamp_millis();
+        let seeded = vec![
+            PersistedResponse {
+                id: "expired".into(),
+                client_id: Some("user:alice".into()),
+                messages: vec![],
+                response: json!({"id":"expired"}),
+                created_at_unix_ms: now_ms - 120_000,
+                last_used_seq: 1,
+            },
+            PersistedResponse {
+                id: "old".into(),
+                client_id: Some("user:alice".into()),
+                messages: vec![],
+                response: json!({"id":"old"}),
+                created_at_unix_ms: now_ms - 10_000,
+                last_used_seq: 2,
+            },
+            PersistedResponse {
+                id: "mid".into(),
+                client_id: Some("user:alice".into()),
+                messages: vec![],
+                response: json!({"id":"mid"}),
+                created_at_unix_ms: now_ms - 5_000,
+                last_used_seq: 3,
+            },
+            PersistedResponse {
+                id: "new".into(),
+                client_id: Some("user:alice".into()),
+                messages: vec![],
+                response: json!({"id":"new"}),
+                created_at_unix_ms: now_ms - 1_000,
+                last_used_seq: 4,
+            },
+        ];
+        write_persisted(&path, &seeded).unwrap();
+        let bounded = ResponsesStore::with_budgets(2, 4096, 2, 4096, Duration::from_secs(60));
+        bounded.set_store_path(path.clone());
+        assert!(bounded.get("expired", Some("user:alice")).is_none());
+        assert!(bounded.get("old", Some("user:alice")).is_none());
+        assert!(bounded.get("mid", Some("user:alice")).is_some());
+        assert!(bounded.get("new", Some("user:alice")).is_some());
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

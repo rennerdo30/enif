@@ -257,6 +257,9 @@ impl Controller {
             state
                 .runtime
                 .set_learned_vram_store(enif_core::default_data_dir().join(LEARNED_VRAM_FILE));
+            state
+                .responses
+                .set_store_path(enif_core::default_data_dir().join("responses-store.json"));
             if let Err(err) = state.auth.issue_local_token(&enif_core::default_data_dir()) {
                 tracing::warn!("Cannot write the local admin token: {err}");
             }
@@ -460,14 +463,14 @@ impl Controller {
             })
             .collect();
         to_load.sort_by_key(|(m, p)| (!p.keep_loaded, m.total_bytes));
-        for (model, preset) in to_load {
+        let tasks = to_load.into_iter().filter_map(|(model, preset)| {
             if discover_runtime_for(model.engine, &cfg, &hw).is_none() {
                 tracing::warn!(
                     "Skipping startup load of '{}': {} binary is not installed",
                     model.id,
                     model.engine.binary_name()
                 );
-                continue;
+                return None;
             }
             tracing::info!(
                 "Loading startup model '{}' (engine={}, pinned={})",
@@ -475,10 +478,15 @@ impl Controller {
                 model.engine.short_name(),
                 preset.keep_loaded
             );
-            if let Err(err) = self.load_model(&model.id, Some(preset)).await {
-                tracing::warn!("Startup load of '{}' failed: {err}", model.id);
-            }
-        }
+            let this = self.clone();
+            let model_id = model.id;
+            Some(async move {
+                if let Err(err) = this.load_model(&model_id, Some(preset)).await {
+                    tracing::warn!("Startup load of '{}' failed: {err}", model_id);
+                }
+            })
+        });
+        futures_util::future::join_all(tasks).await;
     }
 
     async fn telemetry_loop(self) {

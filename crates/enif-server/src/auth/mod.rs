@@ -12,10 +12,10 @@ mod oidc;
 pub mod store;
 pub mod token;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use axum::http::{HeaderMap, Method, header};
@@ -26,6 +26,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub use oidc::OidcError;
+pub use store::{ApiKeyPolicy, model_pattern_matches, normalize_allowed_models};
 use store::{AuthData, KeyScope, Session, StoreError, User};
 use token::{constant_time_eq, random_token, sha256_hex};
 
@@ -38,6 +39,12 @@ const LOGIN_FAILURE_LIMIT: u32 = 10;
 const LOGIN_FAILURE_WINDOW: Duration = Duration::from_secs(15 * 60);
 /// Upper bound on tracked client addresses for rate limiting.
 const MAX_TRACKED_CLIENTS: usize = 10_000;
+/// Sliding window for per-key RPM/TPM rate limiting.
+const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+/// Upper bound on tracked API keys in the in-memory rate limiter.
+const MAX_RATE_LIMIT_KEYS: usize = 10_000;
+/// Minimum interval between disk updates to `ApiKey.last_used_at`.
+const LAST_USED_UPDATE_INTERVAL: Duration = Duration::from_secs(60);
 const SECONDS_PER_HOUR: i64 = 3600;
 
 #[derive(Debug, Error)]
@@ -89,6 +96,8 @@ pub struct Principal {
     pub source: AuthSource,
     #[serde(skip)]
     pub csrf_token: Option<String>,
+    #[serde(skip)]
+    pub key_policy: Option<ApiKeyPolicy>,
 }
 
 impl Principal {
@@ -257,12 +266,160 @@ struct FileStamp {
     checked_at: Instant,
 }
 
+/// In-memory 60-second sliding-window RPM/TPM rate limiter keyed by API key id.
+#[derive(Clone, Default)]
+pub struct RateLimiter {
+    inner: Arc<Mutex<HashMap<Uuid, KeyWindow>>>,
+}
+
+#[derive(Default)]
+struct KeyWindow {
+    requests: VecDeque<Instant>,
+    tokens: VecDeque<(Instant, u64)>,
+    total_tokens: u64,
+}
+
+impl KeyWindow {
+    fn prune(&mut self, now: Instant, window: Duration) {
+        while self
+            .requests
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= window)
+        {
+            self.requests.pop_front();
+        }
+        while let Some((t, count)) = self.tokens.front().copied() {
+            if now.saturating_duration_since(t) >= window {
+                self.tokens.pop_front();
+                self.total_tokens = self.total_tokens.saturating_sub(count);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.requests.is_empty() && self.tokens.is_empty()
+    }
+}
+
+fn retry_after_from(oldest: Option<Instant>, now: Instant, window: Duration) -> u64 {
+    let Some(oldest) = oldest else {
+        return window.as_secs().max(1);
+    };
+    let elapsed = now.saturating_duration_since(oldest);
+    let remaining = window.saturating_sub(elapsed);
+    remaining
+        .as_secs()
+        .saturating_add(u64::from(remaining.subsec_nanos() > 0))
+        .max(1)
+}
+
+impl RateLimiter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Checks RPM and TPM limits for `key_id` and records the request when allowed.
+    /// Returns `Err(retry_after_secs)` when limited.
+    pub fn check_and_record_request(
+        &self,
+        key_id: Uuid,
+        rpm: Option<u32>,
+        tpm: Option<u64>,
+    ) -> Result<(), u64> {
+        self.check_and_record_at(key_id, rpm, tpm, Instant::now())
+    }
+
+    fn check_and_record_at(
+        &self,
+        key_id: Uuid,
+        rpm: Option<u32>,
+        tpm: Option<u64>,
+        now: Instant,
+    ) -> Result<(), u64> {
+        if rpm.is_none() && tpm.is_none() {
+            return Ok(());
+        }
+        let mut map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if map.len() >= MAX_RATE_LIMIT_KEYS && !map.contains_key(&key_id) {
+            for w in map.values_mut() {
+                w.prune(now, RATE_LIMIT_WINDOW);
+            }
+            map.retain(|_, w| !w.is_empty());
+            if map.len() >= MAX_RATE_LIMIT_KEYS
+                && let Some(evict) = map
+                    .iter()
+                    .min_by_key(|(_, w)| {
+                        w.requests
+                            .back()
+                            .copied()
+                            .or_else(|| w.tokens.back().map(|(t, _)| *t))
+                    })
+                    .map(|(id, _)| *id)
+            {
+                map.remove(&evict);
+            }
+        }
+        let window = map.entry(key_id).or_default();
+        window.prune(now, RATE_LIMIT_WINDOW);
+        if let Some(limit) = rpm
+            && window.requests.len() >= limit as usize
+        {
+            return Err(retry_after_from(
+                window.requests.front().copied(),
+                now,
+                RATE_LIMIT_WINDOW,
+            ));
+        }
+        if let Some(limit) = tpm
+            && window.total_tokens >= limit
+        {
+            return Err(retry_after_from(
+                window.tokens.front().map(|(t, _)| *t),
+                now,
+                RATE_LIMIT_WINDOW,
+            ));
+        }
+        if rpm.is_some() {
+            window.requests.push_back(now);
+        }
+        Ok(())
+    }
+
+    /// Records actual prompt + completion tokens used by `key_id`.
+    pub fn record_tokens(&self, key_id: Uuid, tokens: u64) {
+        self.record_tokens_at(key_id, tokens, Instant::now());
+    }
+
+    fn record_tokens_at(&self, key_id: Uuid, tokens: u64, now: Instant) {
+        if tokens == 0 {
+            return;
+        }
+        let mut map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if map.len() >= MAX_RATE_LIMIT_KEYS && !map.contains_key(&key_id) {
+            for w in map.values_mut() {
+                w.prune(now, RATE_LIMIT_WINDOW);
+            }
+            map.retain(|_, w| !w.is_empty());
+            if map.len() >= MAX_RATE_LIMIT_KEYS {
+                return;
+            }
+        }
+        let window = map.entry(key_id).or_default();
+        window.prune(now, RATE_LIMIT_WINDOW);
+        window.tokens.push_back((now, tokens));
+        window.total_tokens = window.total_tokens.saturating_add(tokens);
+    }
+}
+
 pub struct AuthService {
     path: PathBuf,
     data: RwLock<AuthData>,
     stamp: Mutex<FileStamp>,
     setup_token: Mutex<Option<String>>,
     login_failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
+    last_used_flush: Mutex<HashMap<Uuid, Instant>>,
     oidc: oidc::OidcClient,
     /// Set when the store file could not be read: nothing is written (so accounts on disk are
     /// never overwritten), first-run setup and loopback trust are disabled.
@@ -310,6 +467,7 @@ impl AuthService {
             data: RwLock::new(data),
             setup_token: Mutex::new(setup_token),
             login_failures: Mutex::new(HashMap::new()),
+            last_used_flush: Mutex::new(HashMap::new()),
             local_token: Mutex::new(None),
             oidc: oidc::OidcClient::new(),
             locked: false,
@@ -334,6 +492,7 @@ impl AuthService {
                 data: RwLock::new(AuthData::default()),
                 setup_token: Mutex::new(None),
                 login_failures: Mutex::new(HashMap::new()),
+                last_used_flush: Mutex::new(HashMap::new()),
                 local_token: Mutex::new(None),
                 oidc: oidc::OidcClient::new(),
                 locked: true,
@@ -443,6 +602,7 @@ impl AuthService {
                     role: Some(Role::Admin),
                     source: AuthSource::LocalToken,
                     csrf_token: None,
+                    key_policy: None,
                 }));
             }
             return self.authenticate_key(&secret, cfg).map(Some);
@@ -482,6 +642,7 @@ impl AuthService {
                 role: Some(Role::Admin),
                 source: AuthSource::LocalTrust,
                 csrf_token: None,
+                key_policy: None,
             }));
         }
         Ok(None)
@@ -497,6 +658,7 @@ impl AuthService {
                 role: Some(Role::Operator),
                 source: AuthSource::LegacyKey,
                 csrf_token: None,
+                key_policy: None,
             });
         }
         let (key, creator) = self
@@ -515,13 +677,52 @@ impl AuthService {
             }
             Some(_) => return Err(AuthError::InvalidApiKey),
         };
+        let policy = key.policy();
+        self.touch_api_key_last_used(key.id);
         Ok(Principal {
             user_id: key.created_by,
             username: format!("key:{}", key.name),
             role,
             source: AuthSource::ApiKey,
             csrf_token: None,
+            key_policy: Some(policy),
         })
+    }
+
+    /// Updates `ApiKey.last_used_at` at most once per 60 seconds per key to avoid write storms.
+    fn touch_api_key_last_used(&self, key_id: Uuid) {
+        if self.locked {
+            return;
+        }
+        let should_write = {
+            let mut map = self
+                .last_used_flush
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if map.len() >= MAX_TRACKED_CLIENTS {
+                map.retain(|_, at| at.elapsed() < LAST_USED_UPDATE_INTERVAL);
+            }
+            match map.get_mut(&key_id) {
+                Some(last) if last.elapsed() < LAST_USED_UPDATE_INTERVAL => false,
+                Some(last) => {
+                    *last = Instant::now();
+                    true
+                }
+                None => {
+                    map.insert(key_id, Instant::now());
+                    true
+                }
+            }
+        };
+        if should_write {
+            let now = Utc::now();
+            let _ = self.write(|d| {
+                if let Some(k) = d.api_keys.iter_mut().find(|k| k.id == key_id) {
+                    k.last_used_at = Some(now);
+                }
+                Ok(())
+            });
+        }
     }
 
     fn session_principal(&self, cookie: &str) -> Option<Principal> {
@@ -539,6 +740,7 @@ impl AuthService {
                 role: Some(user.role),
                 source: AuthSource::Session,
                 csrf_token: Some(session.csrf_token.clone()),
+                key_policy: None,
             })
         })
     }
@@ -577,6 +779,7 @@ impl AuthService {
                 role: Some(u.role),
                 source: AuthSource::Proxy,
                 csrf_token: None,
+                key_policy: None,
             })
         };
         // Fast path without a disk write: known user whose role and email are unchanged.
@@ -1225,6 +1428,128 @@ mod tests {
             auth.login_password("admin", "password123", &client(false), &cfg),
             Err(AuthError::RateLimited)
         ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rate_limiter_enforces_sliding_rpm_and_tpm_windows() {
+        let limiter = RateLimiter::new();
+        let key_id = Uuid::new_v4();
+        let t0 = Instant::now();
+
+        assert!(
+            limiter
+                .check_and_record_at(key_id, Some(2), None, t0)
+                .is_ok()
+        );
+        assert!(
+            limiter
+                .check_and_record_at(key_id, Some(2), None, t0 + Duration::from_secs(10))
+                .is_ok()
+        );
+        let retry = limiter
+            .check_and_record_at(key_id, Some(2), None, t0 + Duration::from_secs(20))
+            .expect_err("3rd request in 60s should be limited");
+        assert_eq!(retry, 40);
+
+        // Once the first request slides past 60s, a new request is allowed.
+        assert!(
+            limiter
+                .check_and_record_at(key_id, Some(2), None, t0 + Duration::from_secs(60))
+                .is_ok()
+        );
+
+        // TPM pre-check blocks once cumulative tokens in the last 60s reach limit.
+        let tpm_key = Uuid::new_v4();
+        assert!(
+            limiter
+                .check_and_record_at(tpm_key, None, Some(100), t0)
+                .is_ok()
+        );
+        limiter.record_tokens_at(tpm_key, 60, t0);
+        assert!(
+            limiter
+                .check_and_record_at(tpm_key, None, Some(100), t0 + Duration::from_secs(5))
+                .is_ok()
+        );
+        limiter.record_tokens_at(tpm_key, 40, t0 + Duration::from_secs(5));
+        let retry_tpm = limiter
+            .check_and_record_at(tpm_key, None, Some(100), t0 + Duration::from_secs(15))
+            .expect_err("100 tokens used >= limit 100");
+        assert_eq!(retry_tpm, 45);
+        assert!(
+            limiter
+                .check_and_record_at(tpm_key, None, Some(100), t0 + Duration::from_secs(60))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn model_acl_globs_match_exact_and_trailing_wildcard_case_insensitively() {
+        assert!(model_pattern_matches("llama-3-8b", "Llama-3-8B"));
+        assert!(!model_pattern_matches("llama-3-8b", "llama-3-8b-instruct"));
+        assert!(model_pattern_matches("qwen-*", "Qwen-2.5-Coder"));
+        assert!(model_pattern_matches("qwen-*", "qwen-"));
+        assert!(!model_pattern_matches("qwen-*", "mistral-7b"));
+        assert!(model_pattern_matches("*", "anything"));
+
+        let policy = ApiKeyPolicy {
+            id: Uuid::new_v4(),
+            rate_limit_rpm: None,
+            rate_limit_tpm: None,
+            allowed_models: vec!["qwen-*".into(), "embedding-v1".into()],
+        };
+        assert!(policy.allows_model("QWEN-3-8B"));
+        assert!(policy.allows_model("embedding-v1"));
+        assert!(!policy.allows_model("llama-3-70b"));
+        assert!(!policy.allows_model(""));
+
+        let open = ApiKeyPolicy {
+            id: Uuid::new_v4(),
+            rate_limit_rpm: None,
+            rate_limit_tpm: None,
+            allowed_models: Vec::new(),
+        };
+        assert!(open.allows_model("anything"));
+    }
+
+    #[test]
+    fn api_key_last_used_at_is_throttled() {
+        let (auth, dir) = service();
+        let cfg = AppConfig::default();
+        let (key, secret) = auth
+            .write(|d| Ok(d.create_api_key("app", KeyScope::Inference, None, None)))
+            .expect("key");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {secret}")).expect("hdr"),
+        );
+        auth.authenticate(&Method::POST, &headers, &client(false), &cfg)
+            .expect("first auth");
+        let first = auth
+            .read(|d| {
+                d.api_keys
+                    .iter()
+                    .find(|k| k.id == key.id)
+                    .and_then(|k| k.last_used_at)
+            })
+            .expect("last_used_at populated");
+        std::thread::sleep(Duration::from_millis(15));
+        auth.authenticate(&Method::POST, &headers, &client(false), &cfg)
+            .expect("second auth");
+        let second = auth
+            .read(|d| {
+                d.api_keys
+                    .iter()
+                    .find(|k| k.id == key.id)
+                    .and_then(|k| k.last_used_at)
+            })
+            .expect("last_used_at still populated");
+        assert_eq!(
+            first, second,
+            "second auth within 60s must not rewrite auth.json"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -11,6 +11,7 @@ pub mod cluster;
 pub mod control;
 pub mod converter;
 mod forward;
+pub mod metrics;
 mod realtime;
 mod replication;
 mod responses;

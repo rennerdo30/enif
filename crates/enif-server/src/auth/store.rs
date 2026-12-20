@@ -39,6 +39,8 @@ pub enum StoreError {
     WeakPassword,
     #[error("At least one enabled admin must remain")]
     LastAdmin,
+    #[error("Model patterns must not be empty")]
+    InvalidModelPattern,
     #[error("The auth store could not be read at startup; fix or remove it and restart Enif")]
     Locked,
 }
@@ -122,6 +124,67 @@ pub struct ApiKey {
     pub expires_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub last_used_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub rate_limit_rpm: Option<u32>,
+    #[serde(default)]
+    pub rate_limit_tpm: Option<u64>,
+    #[serde(default)]
+    pub allowed_models: Vec<String>,
+}
+
+/// Rate-limit and model-ACL policy copied from an [`ApiKey`] onto authenticated requests.
+#[derive(Debug, Clone)]
+pub struct ApiKeyPolicy {
+    pub id: Uuid,
+    pub rate_limit_rpm: Option<u32>,
+    pub rate_limit_tpm: Option<u64>,
+    pub allowed_models: Vec<String>,
+}
+
+impl ApiKeyPolicy {
+    pub fn allows_model(&self, model: &str) -> bool {
+        self.allowed_models.is_empty()
+            || self
+                .allowed_models
+                .iter()
+                .any(|pattern| model_pattern_matches(pattern, model))
+    }
+}
+
+impl ApiKey {
+    pub fn policy(&self) -> ApiKeyPolicy {
+        ApiKeyPolicy {
+            id: self.id,
+            rate_limit_rpm: self.rate_limit_rpm,
+            rate_limit_tpm: self.rate_limit_tpm,
+            allowed_models: self.allowed_models.clone(),
+        }
+    }
+}
+
+/// Trims and validates model ACL patterns (each must be non-empty).
+pub fn normalize_allowed_models(patterns: &[String]) -> Result<Vec<String>, StoreError> {
+    let mut out = Vec::with_capacity(patterns.len());
+    for raw in patterns {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(StoreError::InvalidModelPattern);
+        }
+        out.push(trimmed.to_string());
+    }
+    Ok(out)
+}
+
+/// Case-insensitive exact match or trailing `*` prefix glob.
+pub fn model_pattern_matches(pattern: &str, model: &str) -> bool {
+    let p = pattern.trim();
+    let m = model.trim();
+    if let Some(prefix) = p.strip_suffix('*') {
+        m.to_ascii_lowercase()
+            .starts_with(&prefix.to_ascii_lowercase())
+    } else {
+        m.eq_ignore_ascii_case(p)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -328,6 +391,21 @@ impl AuthData {
         created_by: Option<Uuid>,
         expires_at: Option<DateTime<Utc>>,
     ) -> (ApiKey, String) {
+        self.create_api_key_with_policy(name, scope, created_by, expires_at, None, None, Vec::new())
+    }
+
+    /// Creates a key with optional rate limits and model ACL patterns.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_api_key_with_policy(
+        &mut self,
+        name: &str,
+        scope: KeyScope,
+        created_by: Option<Uuid>,
+        expires_at: Option<DateTime<Utc>>,
+        rate_limit_rpm: Option<u32>,
+        rate_limit_tpm: Option<u64>,
+        allowed_models: Vec<String>,
+    ) -> (ApiKey, String) {
         let secret = format!("{API_KEY_PREFIX}{}", random_token());
         let key = ApiKey {
             id: Uuid::new_v4(),
@@ -339,9 +417,45 @@ impl AuthData {
             created_at: Utc::now(),
             expires_at,
             last_used_at: None,
+            rate_limit_rpm,
+            rate_limit_tpm,
+            allowed_models,
         };
         self.api_keys.push(key.clone());
         (key, secret)
+    }
+
+    /// Updates mutable policy fields on an existing API key.
+    pub fn update_api_key(
+        &mut self,
+        id: Uuid,
+        name: Option<String>,
+        rate_limit_rpm: Option<Option<u32>>,
+        rate_limit_tpm: Option<Option<u64>>,
+        allowed_models: Option<Vec<String>>,
+    ) -> Result<ApiKey, StoreError> {
+        let validated_models = allowed_models
+            .as_deref()
+            .map(normalize_allowed_models)
+            .transpose()?;
+        let key = self
+            .api_keys
+            .iter_mut()
+            .find(|k| k.id == id)
+            .ok_or(StoreError::KeyNotFound)?;
+        if let Some(n) = name {
+            key.name = n.trim().to_string();
+        }
+        if let Some(rpm) = rate_limit_rpm {
+            key.rate_limit_rpm = rpm;
+        }
+        if let Some(tpm) = rate_limit_tpm {
+            key.rate_limit_tpm = tpm;
+        }
+        if let Some(models) = validated_models {
+            key.allowed_models = models;
+        }
+        Ok(key.clone())
     }
 
     /// Ensures an API key with `name` matches `secret` (rotating its hash if `name` exists with a
@@ -380,6 +494,9 @@ impl AuthData {
             created_at: Utc::now(),
             expires_at: None,
             last_used_at: None,
+            rate_limit_rpm: None,
+            rate_limit_tpm: None,
+            allowed_models: Vec::new(),
         });
         true
     }
