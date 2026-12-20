@@ -180,9 +180,17 @@ struct LoadRequest {
 }
 
 impl LoadRequest {
+    /// True when this request runs strictly on CPU and occupies neither VRAM nor a GPU slot
+    /// (CPU-only ONNX families such as tiny-voca, or GPU-capable ONNX models forced to CPU or
+    /// running on a CPU-only ONNX Runtime).
+    fn is_cpu_only(&self) -> bool {
+        self.model.engine == enif_core::ModelEngine::Onnx
+            && !self.model.onnx_uses_gpu(&self.preset, self.backend)
+    }
+
     // Recompute against non-evictable memory. Never mutate the saved preset.
     fn adapt(&mut self, st: &State) -> Result<(), String> {
-        if self.model.engine.is_cpu_only() {
+        if self.is_cpu_only() {
             // Runs on the CPU: no GPU placement, no VRAM, whatever GPU the preset names.
             self.preset.cuda_device = None;
             self.vram_bytes = 0;
@@ -924,7 +932,7 @@ impl Inner {
                 continue;
             }
             // CPU-only models neither take nor free a GPU model slot.
-            let cpu_only = request.model.engine.is_cpu_only();
+            let cpu_only = request.is_cpu_only();
             let active = st.models.values().filter(|e| !e.cpu_only).count();
             let pinned_count = st
                 .models
@@ -1871,10 +1879,23 @@ mod tests {
 
     #[test]
     fn cpu_only_models_take_no_gpu_slot() {
-        // One GPU slot, taken by an LLM. A CPU speech model still loads next to it, nothing is evicted,
-        // and it does not block the next GPU model either.
+        // One GPU slot, taken by an LLM. A CPU-only ONNX speech model (tiny-voca) still loads
+        // next to it even on a CUDA host, nothing is evicted, and it does not take a GPU slot.
         let mut speech = ticket(1, "tts-onnx", 0);
+        speech.request.backend = enif_core::BackendPreference::Cuda;
         speech.request.model.engine = enif_core::ModelEngine::Onnx;
+        speech.request.model.onnx = Some(enif_core::OnnxSpeechModel {
+            family: enif_core::OnnxFamily::TinyVocaGerman,
+            task: enif_core::OnnxTask::Speech,
+            voices: vec!["F2".into()],
+            sample_rate: 24_000,
+            accent: false,
+            g2p_path: None,
+            vocoder_path: None,
+            phonemizer_dir: None,
+            config_path: None,
+            companion_bytes: 0,
+        });
         speech.request.preset.cuda_device = Some("GPU-ignored".into());
         let inner = scheduler_with(
             vec![("llm-a", entry(ModelPhase::Ready, 0, 16 * GIB))],
@@ -1899,5 +1920,75 @@ mod tests {
             1,
             "only the LLM counts against the slot limit"
         );
+    }
+
+    #[test]
+    fn gpu_capable_onnx_models_use_gpu_slot_and_fall_back_to_cpu_when_forced() {
+        let make_parakeet = |vram_bytes: u64, gpu_layers: Option<u32>| {
+            let mut t = ticket(1, "parakeet-tdt", vram_bytes);
+            t.request.backend = enif_core::BackendPreference::Cuda;
+            t.request.model.engine = enif_core::ModelEngine::Onnx;
+            t.request.model.total_bytes = 600 * 1024 * 1024;
+            t.request.model.onnx = Some(enif_core::OnnxSpeechModel {
+                family: enif_core::OnnxFamily::ParakeetTdt,
+                task: enif_core::OnnxTask::Transcription,
+                voices: Vec::new(),
+                sample_rate: 16_000,
+                accent: false,
+                g2p_path: None,
+                vocoder_path: None,
+                phonemizer_dir: None,
+                config_path: None,
+                companion_bytes: 0,
+            });
+            t.request.preset.gpu_layers = gpu_layers;
+            t
+        };
+
+        // 1. On GPU (default preset, CUDA backend): takes a GPU slot and counts toward VRAM,
+        //    so with 1 GPU slot occupied by an idle LLM it triggers eviction of the LLM.
+        let est = estimate_slot_vram_bytes(
+            &make_parakeet(0, None).request.model,
+            &LoadPreset::default(),
+            enif_core::BackendPreference::Cuda,
+            24 * GIB,
+            64 * GIB,
+        );
+        assert!(
+            est > 1_000_000_000,
+            "expected ~1.45 GiB VRAM estimate, got {est}"
+        );
+        let inner = scheduler_with(
+            vec![("llm-a", entry(ModelPhase::Ready, 0, 16 * GIB))],
+            vec![make_parakeet(est, None)],
+            limits(1, Some(24 * GIB)),
+        );
+        let mut actions = Vec::new();
+        let mut st = inner.lock();
+        inner.plan_locked(&mut st, &mut actions);
+        assert_eq!(
+            st.models["llm-a"].phase,
+            ModelPhase::Unloading,
+            "GPU-capable ONNX model uses a GPU slot and evicts idle LLM when slot limit is 1"
+        );
+        assert!(matches!(&actions[..], [Action::Unload { model_id, .. }] if model_id == "llm-a"));
+        drop(st);
+
+        // 2. Forced to CPU (`gpu_layers == Some(0)`): takes 0 VRAM and 0 GPU slots, loads next to LLM.
+        let inner_cpu = scheduler_with(
+            vec![("llm-a", entry(ModelPhase::Ready, 0, 16 * GIB))],
+            vec![make_parakeet(est, Some(0))],
+            limits(1, Some(24 * GIB)),
+        );
+        let mut actions = Vec::new();
+        let mut st = inner_cpu.lock();
+        inner_cpu.plan_locked(&mut st, &mut actions);
+        assert_eq!(st.models["llm-a"].phase, ModelPhase::Ready);
+        assert!(
+            matches!(&actions[..], [Action::Load { model_id, request, .. }]
+            if model_id == "parakeet-tdt" && request.vram_bytes == 0)
+        );
+        assert!(st.models["parakeet-tdt"].cpu_only);
+        assert_eq!(st.models.values().filter(|e| !e.cpu_only).count(), 1);
     }
 }

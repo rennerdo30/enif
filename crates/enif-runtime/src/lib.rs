@@ -11,7 +11,8 @@ pub use backend::{
 pub use installer::{
     InstallError, RuntimeBinary, RuntimeCapabilities, RuntimeSource, discover_all_runtimes,
     discover_runtime, discover_runtime_for, install_engine_runtime, install_llama_cpp,
-    probe_capabilities, rollback_runtime, server_binary_name,
+    install_onnx_runtime, onnx_library_name, probe_capabilities, resolve_onnx_cli_path,
+    rollback_engine_runtime, rollback_runtime, server_binary_name,
 };
 pub use manager::{
     LoadedSlotInfo, RuntimeError, RuntimeManager, SlotStatus, VramBreakdown,

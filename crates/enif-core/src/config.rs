@@ -1028,7 +1028,7 @@ pub enum ModelEngine {
     WhisperCpp,
     /// `sd-server` (stable-diffusion.cpp): image generation and editing.
     StableDiffusionCpp,
-    /// Enif's built-in ONNX Runtime engine: small CPU speech models (no separate install).
+    /// Managed ONNX Runtime engine (`enif onnx-serve --ort-lib <lib>`): speech and transcription models.
     Onnx,
 }
 
@@ -1058,14 +1058,17 @@ impl ModelEngine {
         }
     }
 
-    /// Ships inside Enif itself: nothing to download, and its child process is Enif's own executable.
+    /// Ships inside Enif itself without a separate managed runtime download.
+    /// All inference engines now use managed downloadable runtimes.
     pub fn is_built_in(self) -> bool {
-        self == Self::Onnx
+        false
     }
 
-    /// Runs on the CPU only: needs no VRAM and does not take one of the GPU model slots.
+    /// Runs on the CPU only for every model of this engine.
+    /// ONNX Runtime supports both CPU-only families (`tiny-voca`) and GPU-accelerated families
+    /// (`Kokoro`, `Parakeet TDT`), so GPU usage is determined per model and preset.
     pub fn is_cpu_only(self) -> bool {
-        self == Self::Onnx
+        false
     }
 
     pub fn binary_name(self) -> &'static str {
@@ -1140,6 +1143,8 @@ pub struct AppConfig {
     pub custom_llama_server_path: Option<PathBuf>,
     pub custom_whisper_server_path: Option<PathBuf>,
     pub custom_sd_server_path: Option<PathBuf>,
+    #[serde(default)]
+    pub custom_onnx_runtime_path: Option<PathBuf>,
     /// llama.cpp release channel (`official` or `enif_fork`).
     pub runtime_channel: RuntimeChannel,
     /// llama.cpp build to install (e.g. `b13171` or `enif-b1`); `None` installs the newest one.
@@ -1169,6 +1174,7 @@ impl Default for AppConfig {
             custom_llama_server_path: None,
             custom_whisper_server_path: None,
             custom_sd_server_path: None,
+            custom_onnx_runtime_path: None,
             runtime_channel: RuntimeChannel::Official,
             runtime_build: None,
             backend_preference: BackendPreference::Auto,

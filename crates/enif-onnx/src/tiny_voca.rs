@@ -159,6 +159,10 @@ impl Shared {
                     max_tokens,
                 }))
             }
+            other => Err(EngineError::Model(format!(
+                "{} is not a tiny-voca model",
+                other.label()
+            ))),
         }
     }
 
@@ -266,6 +270,10 @@ impl Worker {
         match self.shared.family {
             OnnxFamily::TinyVocaGerman => self.speak_german(text, options),
             OnnxFamily::TinyVocaEnglish => self.speak_english(text, options),
+            other => Err(EngineError::Model(format!(
+                "{} is not handled by tiny-voca",
+                other.label()
+            ))),
         }
     }
 
@@ -517,12 +525,17 @@ mod tests {
         assert!(trimmed.last().unwrap().abs() < 1e-6, "ends faded out");
     }
 
-    /// Needs the model files (`ENIF_ONNX_TEST_MODELS`): the reference writes 124,224 samples for this text
-    /// with voice F2 and the vocoder. `ENIF_ONNX_TEST_OUT` keeps the WAV for listening.
+    /// Needs the model files (`ENIF_ONNX_TEST_MODELS`) and ONNX Runtime dylib (`ENIF_ORT_LIB`):
+    /// the reference writes 124,224 samples for this text with voice F2 and the vocoder.
+    /// `ENIF_ONNX_TEST_OUT` keeps the WAV for listening.
     #[test]
     fn speaks_like_the_reference() {
         let Ok(dir) = std::env::var("ENIF_ONNX_TEST_MODELS") else {
             eprintln!("ENIF_ONNX_TEST_MODELS not set; skipped");
+            return;
+        };
+        let Ok(ort_lib) = std::env::var("ENIF_ORT_LIB") else {
+            eprintln!("ENIF_ORT_LIB not set; skipped");
             return;
         };
         let model = std::path::PathBuf::from(dir).join("apptor-tiny-tts-de.onnx");
@@ -530,7 +543,8 @@ mod tests {
             panic!("model files incomplete");
         };
         let shared = Shared::load(&model, &info).unwrap();
-        let sessions = SessionFactory::new(4).unwrap();
+        let env = crate::init_ort(Path::new(&ort_lib)).unwrap();
+        let sessions = SessionFactory::new(env, 4, crate::OnnxDevice::Cpu);
         let mut worker = Worker::load(Arc::clone(&shared), &model, &info, &sessions, true).unwrap();
         let options = SpeakOptions {
             voice: shared.voice_index("F2").unwrap(),
@@ -562,6 +576,10 @@ mod tests {
             eprintln!("ENIF_ONNX_TEST_MODELS_EN not set; skipped");
             return;
         };
+        let Ok(ort_lib) = std::env::var("ENIF_ORT_LIB") else {
+            eprintln!("ENIF_ORT_LIB not set; skipped");
+            return;
+        };
         let model = std::path::PathBuf::from(dir)
             .join("onnx")
             .join("model.onnx");
@@ -572,7 +590,8 @@ mod tests {
         assert_eq!(info.languages(), ["en"]);
         assert_eq!(info.voices, ["F2", "M2"]);
         let shared = Shared::load(&model, &info).unwrap();
-        let sessions = SessionFactory::new(4).unwrap();
+        let env = crate::init_ort(Path::new(&ort_lib)).unwrap();
+        let sessions = SessionFactory::new(env, 4, crate::OnnxDevice::Cpu);
         let mut worker =
             Worker::load(Arc::clone(&shared), &model, &info, &sessions, false).unwrap();
         let options = SpeakOptions {

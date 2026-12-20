@@ -10,7 +10,7 @@ This page is for people who build Enif from source or change it: toolchain and b
 |---|---|---|
 | Rust | pinned in `rust-toolchain.toml` (currently `1.99.1`, with `clippy` and `rustfmt`) | `rustup` installs it automatically the first time you run `cargo` in the repository. The minimum supported version is `rust-version = "1.99"` in `Cargo.toml`. |
 | Node.js | 26 (as used by CI) | Only needed to build the web UI. |
-| Linux CLI and server | `build-essential pkg-config` on Ubuntu 24.04, Debian 13 or newer | Linking the prebuilt ONNX Runtime requires glibc 2.38 or newer. |
+| Linux CLI and server | `build-essential pkg-config` on Ubuntu 22.04, Debian 12 or newer | ONNX Runtime is loaded dynamically at run time (not linked into the binary). |
 | Linux desktop build | `build-essential pkg-config libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev` (Debian/Ubuntu names) | Only `enif-gui` needs the desktop libraries. |
 | Windows | the MSVC Rust toolchain | `enif-gui` embeds its icon through a Windows resource file at build time. |
 
@@ -235,11 +235,11 @@ Releases are built by `.github/workflows/release.yml` from a version tag. The re
    |---|---|
    | `enif-<v>-setup.exe`, `enif-<v>-windows-x64.zip` | Windows; packaged with NSIS 3.13 by `scripts/package.ps1`, then installed, updated and uninstalled by `scripts/test-installer.ps1` |
    | `enif-<v>-macos-aarch64.tar.gz` | macOS (desktop app and CLI) |
-   | `enif-<v>-linux-x86_64.tar.gz` | Ubuntu 24.04 container (glibc 2.39), desktop app and CLI |
-   | `enif-<v>-linux-x86_64-server.tar.gz`, `enif-<v>-linux-aarch64-server.tar.gz` | Ubuntu 24.04 containers (glibc 2.39), `enif` only |
+   | `enif-<v>-linux-x86_64.tar.gz` | Ubuntu 22.04 container (glibc 2.35), desktop app and CLI |
+   | `enif-<v>-linux-x86_64-server.tar.gz`, `enif-<v>-linux-aarch64-server.tar.gz` | Ubuntu 22.04 containers (glibc 2.35), `enif` only |
    | `SHA256SUMS.txt` | Checksums of every archive and the setup |
 
-   Native Linux releases target glibc 2.39 or newer (Ubuntu 24.04+, Debian 13+). Older distributions can run the server using [Docker](installation.md#docker).
+   Native Linux releases target glibc 2.35 or newer (Ubuntu 22.04+, Debian 12+). Older distributions can run the server using [Docker](installation.md#docker).
 
    Every package contains the licence and `THIRD-PARTY-NOTICES.txt`, and the web UI is built and embedded in each.
 5. **Container images.** The `docker` job builds images from the native Linux server binaries (`ENIF_BIN=prebuilt`) and pushes them to GitHub Container Registry as soon as they are built: `ghcr.io/<owner>/enif:<v>-cuda` (amd64) and `:<v>-cpu` (amd64 and arm64). Stable releases also move the `:cuda`, `:cpu` and `:latest` tags.

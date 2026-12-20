@@ -9,11 +9,11 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand, ValueEnum};
 use enif_core::{
     AppConfig, BackendPreference, KvCacheQuant, ModelEngine, MoeDirectIoMode, MoeOffloadMode,
-    RuntimeChannel, estimate_vram_fit, format_bytes, format_params, scan_model_directories,
+    RuntimeChannel, estimate_model_vram, format_bytes, format_params, scan_model_directories,
 };
 use enif_hf::{HfClient, download_option_blocking};
 use enif_hw::detect_hardware;
-use enif_runtime::{discover_all_runtimes, install_engine_runtime, rollback_runtime};
+use enif_runtime::{discover_all_runtimes, install_engine_runtime, rollback_engine_runtime};
 use enif_server::auth::AuthService;
 use enif_server::{Controller, ControllerOptions, EnifStatusResponse};
 use tracing_subscriber::Layer as _;
@@ -181,6 +181,7 @@ enum CliEngine {
     Llama,
     Whisper,
     Sd,
+    Onnx,
 }
 
 impl From<CliEngine> for ModelEngine {
@@ -189,17 +190,18 @@ impl From<CliEngine> for ModelEngine {
             CliEngine::Llama => Self::LlamaCpp,
             CliEngine::Whisper => Self::WhisperCpp,
             CliEngine::Sd => Self::StableDiffusionCpp,
+            CliEngine::Onnx => Self::Onnx,
         }
     }
 }
 
 #[derive(Debug, Subcommand)]
 enum RuntimeAction {
-    /// Inspect discovered runtime server binaries (llama.cpp, whisper.cpp, stable-diffusion.cpp).
+    /// Inspect discovered runtime binaries (llama.cpp, whisper.cpp, stable-diffusion.cpp, ONNX Runtime).
     Status,
     /// Download and install a prebuilt runtime engine for this OS & GPU.
     Install {
-        /// Inference engine to install (`llama`, `whisper`, or `sd`).
+        /// Inference engine to install (`llama`, `whisper`, `sd`, or `onnx`).
         #[arg(long, value_enum, default_value_t = CliEngine::Llama)]
         engine: CliEngine,
         #[arg(long, value_enum, default_value_t = CliBackend::Auto)]
@@ -207,12 +209,15 @@ enum RuntimeAction {
         /// Release channel for llama.cpp (`official` = ggml-org/llama.cpp, `enif-fork` = rennerdo30/llama.cpp).
         #[arg(long, value_enum)]
         channel: Option<CliRuntimeChannel>,
-        /// Build tag to install (e.g. b13171 or enif-b1); default: the pinned build, else the newest.
+        /// Build tag to install (e.g. b13171, enif-b1, or v1.32.0); default: pinned build, else newest.
         #[arg(long)]
         build: Option<String>,
     },
     /// Switch back to the build that was active before the last install.
     Rollback {
+        /// Inference engine to roll back (`llama`, `whisper`, `sd`, or `onnx`).
+        #[arg(long, value_enum, default_value_t = CliEngine::Llama)]
+        engine: CliEngine,
         #[arg(long, value_enum, default_value_t = CliBackend::Auto)]
         backend: CliBackend,
     },
@@ -661,13 +666,8 @@ Shutting down Enif server..."
             println!("{}", "-".repeat(92));
             for m in models {
                 let preset = config.preset_for(&m.id);
-                let est = estimate_vram_fit(
-                    m.total_bytes,
-                    m.metadata.as_ref(),
-                    &preset,
-                    hw.total_vram_bytes(),
-                    hw.ram_total_bytes,
-                );
+                let est =
+                    estimate_model_vram(&m, &preset, hw.total_vram_bytes(), hw.ram_total_bytes);
                 let params = m
                     .parameter_count()
                     .map(format_params)
@@ -678,7 +678,7 @@ Shutting down Enif server..."
                     m.quant_display(),
                     params,
                     format_bytes(m.total_bytes),
-                    if m.engine.is_cpu_only() {
+                    if m.is_cpu_only() {
                         CPU_FIT_LABEL
                     } else {
                         est.fit.label()
@@ -1010,13 +1010,19 @@ Shutting down Enif server..."
                     for engine in ModelEngine::ALL {
                         match runtimes.get(&engine) {
                             Some(bin) => {
-                                if engine.is_built_in() {
-                                    println!("{} (built in):", engine.label());
-                                } else {
-                                    println!("{} ({}):", engine.label(), engine.binary_name());
-                                }
+                                println!("{} ({}):", engine.label(), engine.binary_name());
                                 println!("  Path    : {}", bin.path.display());
-                                println!("  Backend : {}", bin.backend.label());
+                                if let Some(lib) = &bin.library_path {
+                                    println!("  Library : {}", lib.display());
+                                }
+                                let backend_lbl = if engine == ModelEngine::Onnx
+                                    && bin.backend == BackendPreference::Metal
+                                {
+                                    "Apple CoreML"
+                                } else {
+                                    bin.backend.label()
+                                };
+                                println!("  Backend : {backend_lbl}");
                                 println!("  Source  : {:?}", bin.source);
                                 if let Some(v) = &bin.version {
                                     println!("  Release : {v}");
@@ -1034,11 +1040,13 @@ Shutting down Enif server..."
                     }
                     Ok(())
                 }
-                RuntimeAction::Rollback { backend } => {
+                RuntimeAction::Rollback { engine, backend } => {
+                    let engine: ModelEngine = engine.into();
                     let pref = hw.resolve_backend(configured_backend(backend, &config));
-                    let tag = rollback_runtime(&config.runtime_dir, pref)?;
+                    let tag = rollback_engine_runtime(engine, &config.runtime_dir, pref)?;
                     println!(
-                        "Active {} runtime is now {tag}. Models loaded from now on use it; loaded models keep their build until they reload.",
+                        "Active {} ({}) runtime is now {tag}. Models loaded from now on use it; loaded models keep their build until they reload.",
+                        engine.label(),
                         pref.label()
                     );
                     Ok(())
@@ -1091,9 +1099,11 @@ Shutting down Enif server..."
                         },
                     )
                     .await?;
+                    let installed_target =
+                        bin.library_path.as_deref().unwrap_or(bin.path.as_path());
                     println!(
                         "\nInstalled {} ({})",
-                        bin.path.display(),
+                        installed_target.display(),
                         bin.version.as_deref().unwrap_or("latest")
                     );
                     let mut dirty = false;

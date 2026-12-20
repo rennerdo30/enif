@@ -412,6 +412,12 @@ function CompanionEnginesCard({ backend }: { backend: Backend }) {
           const bin = snapshot.runtimes?.[engine]
           const installingThis = install.active && install.engine === engine
           const errorThis = !install.active && install.engine === engine ? install.error : null
+          const backendLabel = bin
+            ? engine === 'onnx' && bin.backend === 'metal'
+              ? 'APPLE COREML'
+              : bin.backend.toUpperCase()
+            : null
+          const displayPath = bin?.library_path ?? bin?.path
           return (
             <div key={engine} className="flex min-w-0 flex-col gap-3 rounded-md border border-line-soft bg-raised/30 p-4">
               <div className="flex items-center justify-between gap-2">
@@ -422,13 +428,13 @@ function CompanionEnginesCard({ backend }: { backend: Backend }) {
               {bin ? (
                 <>
                   <div className="flex flex-wrap items-center gap-2">
-                    <Badge tone="accent">{bin.backend.toUpperCase()}</Badge>
+                    {backendLabel && <Badge tone="accent">{backendLabel}</Badge>}
                     {bin.version && <Badge>{bin.version}</Badge>}
                     <Badge>{t(`runtime.source_${bin.source}`)}</Badge>
                   </div>
-                  {bin.source !== 'built_in' && (
-                    <code className="truncate font-mono text-xs text-text-2" title={bin.path}>
-                      {bin.path}
+                  {displayPath && (
+                    <code className="truncate font-mono text-xs text-text-2" title={displayPath}>
+                      {displayPath}
                     </code>
                   )}
                 </>
@@ -445,8 +451,8 @@ function CompanionEnginesCard({ backend }: { backend: Backend }) {
                 </div>
               )}
               {errorThis && <ErrorNote>{errorThis}</ErrorNote>}
-              {isAdmin && engine !== 'onnx' && bin?.source !== 'built_in' && (
-                <div className="mt-auto pt-1">
+              {isAdmin && (
+                <div className="mt-auto flex flex-wrap gap-2 pt-1">
                   <Button
                     size="sm"
                     variant={bin ? 'secondary' : 'primary'}
@@ -457,6 +463,24 @@ function CompanionEnginesCard({ backend }: { backend: Backend }) {
                   >
                     {bin ? t('runtime.engineUpdate', { engine: short }) : t('runtime.engineInstall', { engine: short })}
                   </Button>
+                  {bin?.source === 'managed' && (
+                    <Button
+                      size="sm"
+                      icon={<Undo2 className="size-3.5" />}
+                      disabled={install.active}
+                      onClick={() =>
+                        run(async () => {
+                          const res = await api.post<{ build: string }>('/api/runtime/rollback', {
+                            engine,
+                            backend: bin.backend,
+                          })
+                          toast(t('runtime.rolledBack', { build: res.build }))
+                        })
+                      }
+                    >
+                      {t('runtime.rollback')}
+                    </Button>
+                  )}
                 </div>
               )}
             </div>

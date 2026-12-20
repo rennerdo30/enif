@@ -1,8 +1,9 @@
-//! Enif's built-in ONNX Runtime engine.
+//! Enif's ONNX Runtime engine.
 //!
-//! Small CPU speech models run in a child process of Enif's own executable (`<enif> onnx-serve ...`), so the
+//! ONNX models run in a child process of Enif's CLI (`<enif> onnx-serve --ort-lib <lib> ...`), so the
 //! scheduler loads, health-checks, logs and stops them exactly like `whisper-server` or `sd-server`. The
-//! child serves an OpenAI-style `/v1/audio/speech` on loopback. ONNX Runtime is linked statically.
+//! ONNX Runtime shared library (`onnxruntime.dll` / `libonnxruntime.so` / `libonnxruntime.dylib`) is loaded
+//! dynamically at startup, with optional GPU execution providers (CUDA, CoreML, DirectML).
 //!
 //! An ONNX file holds only the network; each model family needs its own front end. Supported families:
 //! - tiny-voca German (`apptor-tiny-tts`, `apptor-tiny-tts-at`): German text normalization (numbers, dates,
@@ -17,10 +18,14 @@ pub mod tiny_voca;
 mod voices;
 pub mod wav;
 
+use std::borrow::Cow;
+use std::fmt;
 use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use fancy_regex::Regex;
 use ort::environment::Environment;
+use ort::ep;
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
 
@@ -38,42 +43,158 @@ pub enum EngineError {
     BadRequest(String),
 }
 
-/// Opens ONNX Runtime sessions with the engine's thread settings.
+/// Execution device for ONNX Runtime sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OnnxDevice {
+    #[default]
+    Cpu,
+    Cuda(i32),
+    CoreMl,
+    DirectMl,
+}
+
+impl OnnxDevice {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        let trimmed = value.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.is_empty() || lower == "cpu" {
+            return Ok(Self::Cpu);
+        }
+        if lower == "cuda" {
+            return Ok(Self::Cuda(0));
+        }
+        if let Some(rest) = lower.strip_prefix("cuda:") {
+            let id: i32 = rest
+                .parse()
+                .map_err(|_| format!("invalid CUDA device id '{rest}' in '{trimmed}'"))?;
+            if id < 0 {
+                return Err(format!("CUDA device id must be non-negative: '{trimmed}'"));
+            }
+            return Ok(Self::Cuda(id));
+        }
+        if lower == "coreml" {
+            return Ok(Self::CoreMl);
+        }
+        if lower == "directml" {
+            return Ok(Self::DirectMl);
+        }
+        Err(format!(
+            "unknown ONNX device '{trimmed}' (expected cpu, cuda[:id], coreml, or directml)"
+        ))
+    }
+
+    pub fn as_str(&self) -> Cow<'static, str> {
+        match self {
+            Self::Cpu => Cow::Borrowed("cpu"),
+            Self::Cuda(0) => Cow::Borrowed("cuda"),
+            Self::Cuda(id) => Cow::Owned(format!("cuda:{id}")),
+            Self::CoreMl => Cow::Borrowed("coreml"),
+            Self::DirectMl => Cow::Borrowed("directml"),
+        }
+    }
+}
+
+impl fmt::Display for OnnxDevice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.as_str())
+    }
+}
+
+static ORT_ENV: OnceLock<Arc<Environment>> = OnceLock::new();
+static ORT_INIT_LOCK: Mutex<()> = Mutex::new(());
+
+/// Dynamically loads ONNX Runtime from `lib_path` and initializes the process-wide environment.
+/// Safe and idempotent to call multiple times in the same process.
+pub fn init_ort(lib_path: &Path) -> Result<Arc<Environment>, EngineError> {
+    if let Some(env) = ORT_ENV.get() {
+        return Ok(Arc::clone(env));
+    }
+    let _guard = ORT_INIT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(env) = ORT_ENV.get() {
+        return Ok(Arc::clone(env));
+    }
+    let env = ort::init_from(lib_path)
+        .map_err(|e| {
+            EngineError::Model(format!(
+                "loading ONNX Runtime from {}: {e}",
+                lib_path.display()
+            ))
+        })?
+        .with_name("enif-onnx")
+        .build()?;
+    let env = Arc::new(env);
+    let _ = ORT_ENV.set(Arc::clone(&env));
+    Ok(env)
+}
+
+/// Opens ONNX Runtime sessions with the engine's thread and execution-provider settings.
 pub struct SessionFactory {
-    env: Environment,
+    env: Arc<Environment>,
     threads: usize,
+    device: OnnxDevice,
 }
 
 impl SessionFactory {
-    pub fn new(threads: usize) -> Result<Self, EngineError> {
-        let env = ort::init().with_name("enif-onnx").build()?;
-        Ok(Self {
+    pub fn new(env: Arc<Environment>, threads: usize, device: OnnxDevice) -> Self {
+        Self {
             env,
             threads: threads.max(1),
-        })
+            device,
+        }
     }
 
-    fn open_with(&self, path: &Path, threads: usize) -> Result<Session, EngineError> {
-        let session = Session::builder(&self.env)?
+    pub fn device(&self) -> OnnxDevice {
+        self.device
+    }
+
+    fn open_with(
+        &self,
+        path: &Path,
+        threads: usize,
+        device: OnnxDevice,
+    ) -> Result<Session, EngineError> {
+        let mut builder = Session::builder(&self.env)?
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(ort::Error::from)?
             .with_intra_threads(threads)
             .map_err(ort::Error::from)?
             .with_inter_threads(1)
-            .map_err(ort::Error::from)?
+            .map_err(ort::Error::from)?;
+
+        let ep = match device {
+            OnnxDevice::Cpu => None,
+            OnnxDevice::Cuda(id) => Some(ep::CUDA::default().with_device_id(id).build()),
+            OnnxDevice::CoreMl => Some(ep::CoreML::default().build()),
+            OnnxDevice::DirectMl => Some(ep::DirectML::default().build()),
+        };
+        if let Some(ep) = ep
+            && let Err(err) = ep.register(&mut builder)
+        {
+            tracing::warn!(
+                device = %device,
+                ep = ep.name(),
+                model = %path.display(),
+                "ONNX execution provider unavailable ({err}); falling back to CPU"
+            );
+        }
+
+        let session = builder
             .commit_from_file(path)
             .map_err(|e| EngineError::Model(format!("loading {}: {e}", path.display())))?;
         Ok(session)
     }
 
-    /// A session with the engine's CPU threads (speech model, vocoder).
+    /// A session using the factory's configured device and CPU threads (speech model, vocoder, ASR).
     pub fn open(&self, path: &Path) -> Result<Session, EngineError> {
-        self.open_with(path, self.threads)
+        self.open_with(path, self.threads, self.device)
     }
 
-    /// A single-threaded session (letter-to-sound runs on short words, where threads only add overhead).
+    /// A single-threaded CPU session (tiny letter-to-sound models run on short words, where GPU
+    /// transfers and extra threads only add overhead).
     pub fn open_single_thread(&self, path: &Path) -> Result<Session, EngineError> {
-        self.open_with(path, 1)
+        self.open_with(path, 1, OnnxDevice::Cpu)
     }
 }
 
@@ -99,4 +220,31 @@ pub fn run_child_if_requested() -> Option<std::process::ExitCode> {
         return None;
     }
     Some(server::main(args.collect()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_and_formats_onnx_devices() {
+        assert_eq!(OnnxDevice::parse("cpu"), Ok(OnnxDevice::Cpu));
+        assert_eq!(OnnxDevice::parse("CPU"), Ok(OnnxDevice::Cpu));
+        assert_eq!(OnnxDevice::parse(""), Ok(OnnxDevice::Cpu));
+        assert_eq!(OnnxDevice::parse("cuda"), Ok(OnnxDevice::Cuda(0)));
+        assert_eq!(OnnxDevice::parse("cuda:0"), Ok(OnnxDevice::Cuda(0)));
+        assert_eq!(OnnxDevice::parse("cuda:2"), Ok(OnnxDevice::Cuda(2)));
+        assert_eq!(OnnxDevice::parse("coreml"), Ok(OnnxDevice::CoreMl));
+        assert_eq!(OnnxDevice::parse("CoreML"), Ok(OnnxDevice::CoreMl));
+        assert_eq!(OnnxDevice::parse("directml"), Ok(OnnxDevice::DirectMl));
+        assert!(OnnxDevice::parse("cuda:-1").is_err());
+        assert!(OnnxDevice::parse("cuda:abc").is_err());
+        assert!(OnnxDevice::parse("vulkan").is_err());
+
+        assert_eq!(OnnxDevice::Cpu.as_str(), "cpu");
+        assert_eq!(OnnxDevice::Cuda(0).as_str(), "cuda");
+        assert_eq!(OnnxDevice::Cuda(2).as_str(), "cuda:2");
+        assert_eq!(OnnxDevice::CoreMl.as_str(), "coreml");
+        assert_eq!(OnnxDevice::DirectMl.as_str(), "directml");
+    }
 }

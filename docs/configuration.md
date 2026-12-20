@@ -92,6 +92,7 @@ These keys stand at the top of the file, before any `[section]`.
 | `custom_llama_server_path` | path | none | Use this `llama-server` binary instead of the managed builds, for example one you compiled yourself. Ignored if the file does not exist. |
 | `custom_whisper_server_path` | path | none | Use this `whisper-server` binary instead of the managed `whisper.cpp` build. |
 | `custom_sd_server_path` | path | none | Use this `sd-server` binary instead of the managed `stable-diffusion.cpp` build. |
+| `custom_onnx_runtime_path` | path | none | Use this ONNX Runtime shared library (`onnxruntime.dll`, `libonnxruntime.so`, `libonnxruntime.dylib`) instead of the managed ONNX Runtime install. |
 | `runtime_channel` | `"official"` or `"enif_fork"` | `"official"` | Release repository for `enif runtime install` and the web UI: `"official"` (`ggml-org/llama.cpp`) or `"enif_fork"` (`rennerdo30/llama.cpp`, adds hot-expert pinning, expert profiling, and Linux CUDA builds). |
 | `runtime_build` | string | none | llama.cpp build to install, for example `"b13171"` or `"enif-b1"`. Used by `enif runtime install` and the web UI's install button when no build is given. None means the newest release. |
 | `backend_preference` | `"auto"`, `"cuda"`, `"vulkan"`, `"rocm"`, `"metal"`, `"cpu"` | `"auto"` | Which installed llama.cpp backend to run. `auto` picks the one recommended for the detected GPUs. |

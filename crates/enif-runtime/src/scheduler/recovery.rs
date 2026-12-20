@@ -32,6 +32,11 @@ impl LoadRequest {
                     Some(self.model.block_count().unwrap_or(0).saturating_mul(3) / 4)
             }
             WhisperCpp if self.preset.gpu_layers.is_none() => self.preset.gpu_layers = Some(0),
+            Onnx if self.model.onnx_uses_gpu(&self.preset, self.backend)
+                && self.preset.gpu_layers.is_none() =>
+            {
+                self.preset.gpu_layers = Some(0)
+            }
             _ => return false,
         }
         true

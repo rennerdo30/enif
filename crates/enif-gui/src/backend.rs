@@ -102,6 +102,10 @@ pub enum BackendCommand {
         engine: ModelEngine,
         backend: BackendPreference,
     },
+    RollbackRuntime {
+        engine: ModelEngine,
+        backend: BackendPreference,
+    },
     CheckAppUpdate {
         force: bool,
     },
@@ -369,6 +373,26 @@ async fn handle_command(
             controller
                 .install_engine_runtime(engine, backend, None, None)
                 .await;
+        }
+        BackendCommand::RollbackRuntime { engine, backend } => {
+            let controller = controller.clone();
+            let event_tx = event_tx.clone();
+            tokio::spawn(async move {
+                match controller.rollback_engine_runtime(engine, backend).await {
+                    Ok(tag) => {
+                        let _ = event_tx.send(BackendEvent::Toast {
+                            message: format!("Rolled {} back to {tag}", engine.label()),
+                            is_error: false,
+                        });
+                    }
+                    Err(err) => {
+                        let _ = event_tx.send(BackendEvent::Toast {
+                            message: err,
+                            is_error: true,
+                        });
+                    }
+                }
+            });
         }
         BackendCommand::CheckAppUpdate { force } => {
             let event_tx = event_tx.clone();

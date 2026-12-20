@@ -1,8 +1,8 @@
-//! ONNX speech models for Enif's built-in ONNX Runtime engine.
+//! ONNX speech and transcription models for Enif's managed ONNX Runtime engine.
 //!
-//! An ONNX file holds only the network; how text becomes its inputs depends on the model family. A family is
-//! recognised from the JSON file next to the model (same name, `.json`), and its companion models are paired
-//! from the same folder. Detection reads JSON only, so the scanner stays fast and needs no ONNX Runtime.
+//! An ONNX file holds only the network; how text or audio becomes its inputs depends on the model family.
+//! A family is recognised from the JSON files next to the model, and its companion models are paired from
+//! the same folder. Detection reads JSON only, so the scanner stays fast and needs no ONNX Runtime.
 
 use std::path::{Path, PathBuf};
 
@@ -40,7 +40,18 @@ const DIZIONE_REQUIRED_FILES: [&str; 5] = [
 const ONNX_EXTENSION: &str = "onnx";
 const JSON_EXTENSION: &str = "json";
 
-/// How the engine turns text into model inputs.
+/// Inference task served by an ONNX model family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnnxTask {
+    /// Text-to-speech (`/v1/audio/speech`).
+    #[default]
+    Speech,
+    /// Speech-to-text (`/v1/audio/transcriptions`).
+    Transcription,
+}
+
+/// How the engine turns inputs into model tensors and decodes outputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OnnxFamily {
@@ -50,29 +61,59 @@ pub enum OnnxFamily {
     /// tiny-voca architecture with an English `dizione` front end (`n4ze3m/tiny-voca`): English text
     /// normalization, CMUdict-derived lexicon, homograph classifier and neural G2P.
     TinyVocaEnglish,
+    /// Kokoro-82M neural TTS (multi-voice, GPU-capable).
+    Kokoro,
+    /// NVIDIA Parakeet TDT speech-to-text transducer (GPU-capable).
+    ParakeetTdt,
 }
 
 impl OnnxFamily {
+    pub fn task(self) -> OnnxTask {
+        match self {
+            Self::TinyVocaGerman | Self::TinyVocaEnglish | Self::Kokoro => OnnxTask::Speech,
+            Self::ParakeetTdt => OnnxTask::Transcription,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::TinyVocaGerman => "tiny-voca (German)",
             Self::TinyVocaEnglish => "tiny-voca (English)",
+            Self::Kokoro => "Kokoro",
+            Self::ParakeetTdt => "Parakeet TDT",
         }
     }
 
-    /// Languages (primary subtags) the family's front end reads.
+    /// Languages (primary subtags) the family's front end handles.
     pub fn languages(self) -> &'static [&'static str] {
         match self {
             Self::TinyVocaGerman => &["de"],
             Self::TinyVocaEnglish => &["en"],
+            Self::Kokoro => &["en", "es", "fr", "hi", "it", "ja", "pt", "zh"],
+            Self::ParakeetTdt => &[
+                "en", "bg", "hr", "cs", "da", "nl", "et", "fi", "fr", "de", "el", "hu", "it", "lv",
+                "lt", "mt", "pl", "pt", "ro", "sk", "sl", "es", "sv", "ru", "uk",
+            ],
+        }
+    }
+
+    /// Whether this family benefits from GPU acceleration (CUDA / CoreML / DirectML).
+    /// Tiny speech models stay on CPU so they never take a GPU slot or evict LLMs.
+    pub fn prefers_gpu(self) -> bool {
+        match self {
+            Self::TinyVocaGerman | Self::TinyVocaEnglish => false,
+            Self::Kokoro | Self::ParakeetTdt => true,
         }
     }
 }
 
-/// A text-to-speech model the ONNX engine can serve, with the companion files it needs.
+/// An ONNX speech or transcription model the ONNX engine can serve, with the companion files it needs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OnnxSpeechModel {
     pub family: OnnxFamily,
+    /// Inference task served by this model (defaults to `Speech` for backwards compatibility).
+    #[serde(default)]
+    pub task: OnnxTask,
     /// Speaker voices in model order (speaking styles such as the Austrian accent are not listed).
     pub voices: Vec<String>,
     pub sample_rate: u32,
@@ -100,15 +141,20 @@ impl OnnxSpeechModel {
     pub fn languages(&self) -> &'static [&'static str] {
         self.family.languages()
     }
+
+    pub fn prefers_gpu(&self) -> bool {
+        self.family.prefers_gpu()
+    }
 }
 
 /// Hidden first argument that turns an Enif executable into an ONNX model server (`<enif> onnx-serve ...`).
 pub const CHILD_COMMAND: &str = "onnx-serve";
 /// Path a running ONNX model server answers health probes on.
 pub const HEALTH_PATH: &str = "/health";
-/// Version of the ONNX Runtime linked into Enif (the built-in engine's runtime version).
+/// Minimum ONNX Runtime API version supported by the dynamically loaded library.
 pub const ONNX_RUNTIME_VERSION: &str = "1.31";
 const DEFAULT_HOST: &str = "127.0.0.1";
+const DEFAULT_DEVICE: &str = "cpu";
 
 /// Command line of the ONNX model server child (after [`CHILD_COMMAND`]).
 #[derive(Debug, Clone, PartialEq)]
@@ -124,10 +170,24 @@ pub struct OnnxServeArgs {
     pub parallel: usize,
     /// Run the optional vocoder (on by default; off is faster and buzzier).
     pub vocoder: bool,
+    /// Path to the dynamically loaded ONNX Runtime shared library (`onnxruntime.dll` / `libonnxruntime.so` / `libonnxruntime.dylib`).
+    pub ort_lib: PathBuf,
+    /// Requested execution device (`cpu`, `cuda`, `cuda:<id>`, `coreml`, `directml`).
+    pub device: String,
+    /// Verify that `--ort-lib` loads cleanly and exit without starting an HTTP server.
+    pub check: bool,
 }
 
 impl OnnxServeArgs {
-    pub fn new(model: PathBuf, id: String, port: u16, threads: usize, parallel: usize) -> Self {
+    pub fn new(
+        model: PathBuf,
+        id: String,
+        port: u16,
+        threads: usize,
+        parallel: usize,
+        ort_lib: PathBuf,
+        device: String,
+    ) -> Self {
         Self {
             model,
             id,
@@ -136,6 +196,29 @@ impl OnnxServeArgs {
             threads: threads.max(1),
             parallel: parallel.max(1),
             vocoder: true,
+            ort_lib,
+            device: if device.trim().is_empty() {
+                DEFAULT_DEVICE.into()
+            } else {
+                device
+            },
+            check: false,
+        }
+    }
+
+    /// Arguments for `--check` mode: verifies that `ort_lib` loads cleanly and exits.
+    pub fn check(ort_lib: PathBuf) -> Self {
+        Self {
+            model: PathBuf::new(),
+            id: String::new(),
+            host: DEFAULT_HOST.into(),
+            port: 0,
+            threads: 1,
+            parallel: 1,
+            vocoder: true,
+            ort_lib,
+            device: DEFAULT_DEVICE.into(),
+            check: true,
         }
     }
 
@@ -148,6 +231,9 @@ impl OnnxServeArgs {
         let mut threads = 1;
         let mut parallel = 1;
         let mut vocoder = true;
+        let mut ort_lib = None;
+        let mut device = DEFAULT_DEVICE.to_string();
+        let mut check = false;
         let mut it = args.iter();
         while let Some(flag) = it.next() {
             let mut value = || {
@@ -167,8 +253,26 @@ impl OnnxServeArgs {
                     parallel = value()?.parse().map_err(|e| format!("--parallel: {e}"))?;
                 }
                 "--no-vocoder" => vocoder = false,
+                "--ort-lib" => ort_lib = Some(PathBuf::from(value()?)),
+                "--device" => device = value()?,
+                "--check" => check = true,
                 other => return Err(format!("unknown argument {other}")),
             }
+        }
+        let ort_lib = ort_lib.ok_or("--ort-lib is required")?;
+        if check {
+            return Ok(Self {
+                model: model.unwrap_or_default(),
+                id: id.unwrap_or_default(),
+                host,
+                port: port.unwrap_or(0),
+                threads: threads.max(1),
+                parallel: parallel.max(1),
+                vocoder,
+                ort_lib,
+                device,
+                check: true,
+            });
         }
         let model: PathBuf = model.ok_or("--model is required")?;
         let id = id.unwrap_or_else(|| {
@@ -186,11 +290,21 @@ impl OnnxServeArgs {
             threads: threads.max(1),
             parallel: parallel.max(1),
             vocoder,
+            ort_lib,
+            device,
+            check: false,
         })
     }
 
     /// The arguments after [`CHILD_COMMAND`].
     pub fn to_args(&self) -> Vec<String> {
+        if self.check {
+            return vec![
+                "--ort-lib".into(),
+                self.ort_lib.display().to_string(),
+                "--check".into(),
+            ];
+        }
         let mut args = vec![
             "--model".into(),
             self.model.display().to_string(),
@@ -204,6 +318,10 @@ impl OnnxServeArgs {
             self.threads.to_string(),
             "--parallel".into(),
             self.parallel.to_string(),
+            "--ort-lib".into(),
+            self.ort_lib.display().to_string(),
+            "--device".into(),
+            self.device.clone(),
         ];
         if !self.vocoder {
             args.push("--no-vocoder".into());
@@ -295,6 +413,7 @@ fn classify_german_tiny_voca(
         + vocoder_path.as_deref().map_or(0, file_len);
     OnnxFileKind::Speech(Box::new(OnnxSpeechModel {
         family,
+        task: family.task(),
         voices,
         sample_rate: meta["sample_rate"]
             .as_u64()
@@ -378,6 +497,7 @@ fn classify_english_tiny_voca(path: &Path) -> Option<OnnxFileKind> {
             .unwrap_or_default();
         return Some(OnnxFileKind::Speech(Box::new(OnnxSpeechModel {
             family: OnnxFamily::TinyVocaEnglish,
+            task: OnnxFamily::TinyVocaEnglish.task(),
             voices,
             sample_rate,
             accent: false,
@@ -590,12 +710,26 @@ mod tests {
         }"#;
         let parsed: OnnxSpeechModel = serde_json::from_str(legacy).unwrap();
         assert_eq!(parsed.family, OnnxFamily::TinyVocaGerman);
+        assert_eq!(parsed.task, OnnxTask::Speech);
+        assert!(!parsed.prefers_gpu());
         assert_eq!(
             parsed.g2p_path.as_deref(),
             Some(Path::new("/tmp/apptor-g2p-de.onnx"))
         );
         assert!(parsed.phonemizer_dir.is_none());
         assert!(parsed.config_path.is_none());
+    }
+
+    #[test]
+    fn onnx_family_metadata_matches_task_and_gpu_preference() {
+        assert_eq!(OnnxFamily::TinyVocaGerman.task(), OnnxTask::Speech);
+        assert!(!OnnxFamily::TinyVocaGerman.prefers_gpu());
+        assert_eq!(OnnxFamily::TinyVocaEnglish.task(), OnnxTask::Speech);
+        assert!(!OnnxFamily::TinyVocaEnglish.prefers_gpu());
+        assert_eq!(OnnxFamily::Kokoro.task(), OnnxTask::Speech);
+        assert!(OnnxFamily::Kokoro.prefers_gpu());
+        assert_eq!(OnnxFamily::ParakeetTdt.task(), OnnxTask::Transcription);
+        assert!(OnnxFamily::ParakeetTdt.prefers_gpu());
     }
 
     #[test]
@@ -606,13 +740,36 @@ mod tests {
             41_234,
             4,
             2,
+            PathBuf::from("runtime/onnx/cpu/v1.32.0/lib/onnxruntime.dll"),
+            "cpu".into(),
         );
         assert_eq!(OnnxServeArgs::parse(&args.to_args()), Ok(args.clone()));
         args.vocoder = false;
+        args.device = "cuda:1".into();
         assert_eq!(OnnxServeArgs::parse(&args.to_args()), Ok(args));
+
+        let check = OnnxServeArgs::check(PathBuf::from("/opt/ort/libonnxruntime.so"));
+        assert_eq!(OnnxServeArgs::parse(&check.to_args()), Ok(check));
+
         assert!(OnnxServeArgs::parse(&["--model".into()]).is_err());
         assert!(
-            OnnxServeArgs::parse(&["--model".into(), "x.onnx".into()]).is_err(),
+            OnnxServeArgs::parse(&[
+                "--model".into(),
+                "x.onnx".into(),
+                "--port".into(),
+                "8080".into()
+            ])
+            .is_err(),
+            "ort-lib required"
+        );
+        assert!(
+            OnnxServeArgs::parse(&[
+                "--model".into(),
+                "x.onnx".into(),
+                "--ort-lib".into(),
+                "ort.dll".into()
+            ])
+            .is_err(),
             "port required"
         );
     }

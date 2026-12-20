@@ -25,7 +25,7 @@ export function PlaygroundView() {
   const local = snapshot.models.find(m=>m.id===chosen)
   const preset=active?.preset ?? config.config.model_presets[chosen] ?? config.config.default_preset
   const engine=active?.engine ?? local?.engine
-  const task=engine==='whisper_cpp'?'audio/transcriptions':engine==='stable_diffusion_cpp'?'images/generations':
+  const task=engine==='whisper_cpp' || local?.onnx?.task==='transcription'?'audio/transcriptions':engine==='stable_diffusion_cpp'?'images/generations':
     engine==='onnx' || local?.metadata?.generates_audio?'audio/speech':
     preset.reranking || local?.metadata?.is_rerank_model || /rerank/i.test(chosen)?'rerank':
     preset.embeddings || local?.metadata?.is_embedding_model?'embeddings':'chat/completions'
@@ -146,7 +146,7 @@ export function PlaygroundView() {
         </div>
         <code className="text-xs text-text-2">/v1/{task}</code>
       </div>
-      <ModelCheck key={chosen+task} model={chosen} task={task} voices={onnxVoices(local)} german={local?.engine==='onnx'} disabled={!canInfer||busy||!chosen} setChecking={setChecking}/>
+      <ModelCheck key={chosen+task} model={chosen} task={task} voices={onnxVoices(local)} german={local?.onnx?.family==='tiny_voca_german'} disabled={!canInfer||busy||!chosen} setChecking={setChecking}/>
       {task==='chat/completions' && <div className="grid min-h-0 flex-1 grid-cols-1 gap-[0.875rem] lg:grid-cols-[minmax(0,1fr)_22rem]">
         <Card
           className="min-h-[26.25rem]"

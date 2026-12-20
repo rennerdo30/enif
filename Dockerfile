@@ -20,12 +20,7 @@ RUN npm ci --no-audit --no-fund
 COPY web/ ./
 RUN npm run build
 
-FROM ubuntu:24.04 AS build
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends build-essential ca-certificates curl pkg-config \
-    && rm -rf /var/lib/apt/lists/* \
-    && curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
-ENV PATH="/root/.cargo/bin:${PATH}"
+FROM rust:1.99.1-bookworm AS build
 WORKDIR /src
 COPY . .
 COPY --from=web /src/web/dist web/dist

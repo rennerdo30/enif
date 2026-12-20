@@ -318,10 +318,10 @@ fn draw_models_panel(app: &mut EnifApp, ui: &mut Ui) {
     panel_header(
         ui,
         "Models in memory",
-        // CPU-only (ONNX) models take no GPU model slot.
+        // CPU-only ONNX slots take no GPU model slot.
         Some(&format!(
             "{} of {max_slots} slots",
-            app.slots.iter().filter(|s| !s.engine.is_cpu_only()).count()
+            app.slots.iter().filter(|s| !s.is_cpu_only()).count()
         )),
         |ui| {
             if has_slots && button_sm(ui, Btn::Ghost, Some(IconKind::Eject), "Unload all").clicked()
@@ -741,8 +741,12 @@ fn preset_pills(
             return v;
         }
         enif_core::ModelEngine::Onnx => {
-            v.push("TTS".into());
-            v.push("CPU".into());
+            v.push("ONNX".into());
+            v.push(if preset.gpu_layers == Some(0) {
+                "CPU".into()
+            } else {
+                "Auto".into()
+            });
             return v;
         }
         enif_core::ModelEngine::LlamaCpp => {}

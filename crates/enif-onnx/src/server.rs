@@ -23,7 +23,7 @@ use tokio::sync::Semaphore;
 use crate::tiny_voca::{ACCENT_RANGE, SPEED_RANGE, Shared, SpeakOptions, Worker};
 use crate::voices::VoiceCatalog;
 use crate::wav::{pcm16, wav};
-use crate::{EngineError, SessionFactory};
+use crate::{EngineError, OnnxDevice, SessionFactory, init_ort};
 
 /// Longest input accepted in one request, in characters.
 const MAX_INPUT_CHARS: usize = 20_000;
@@ -44,6 +44,13 @@ struct Engine {
 
 impl Engine {
     fn load(args: &ServeArgs) -> Result<Self, EngineError> {
+        let device = OnnxDevice::parse(&args.device).map_err(EngineError::Model)?;
+        let env = init_ort(&args.ort_lib)?;
+        tracing::info!(
+            ort_lib = %args.ort_lib.display(),
+            device = %device,
+            "loaded ONNX Runtime dynamic library"
+        );
         let info = match classify_onnx_file(&args.model) {
             OnnxFileKind::Speech(info) => *info,
             OnnxFileKind::Incomplete(missing) => {
@@ -60,7 +67,7 @@ impl Engine {
             }
         };
         let shared = Shared::load(&args.model, &info)?;
-        let sessions = SessionFactory::new(args.threads)?;
+        let sessions = SessionFactory::new(env, args.threads, device);
         let workers = (0..args.parallel)
             .map(|_| {
                 Worker::load(
@@ -245,6 +252,7 @@ pub async fn run(args: ServeArgs) -> Result<(), EngineError> {
     tracing::info!(
         model = %args.model.display(),
         family = engine.info.family.label(),
+        device = %args.device,
         voices = engine.voices.all().len(),
         vocoder = args.vocoder && engine.info.vocoder_path.is_some(),
         threads = args.threads,
@@ -282,6 +290,22 @@ pub fn main(args: Vec<String>) -> ExitCode {
             return ExitCode::from(EXIT_USAGE);
         }
     };
+    if args.check {
+        return match init_ort(&args.ort_lib) {
+            Ok(_env) => {
+                println!("onnxruntime ok ({})", ort::info());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("onnx-serve: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if let Err(e) = OnnxDevice::parse(&args.device) {
+        eprintln!("onnx-serve: {e}");
+        return ExitCode::from(EXIT_USAGE);
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(HTTP_THREADS)
         .enable_all()

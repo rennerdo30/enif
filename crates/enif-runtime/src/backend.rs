@@ -574,21 +574,53 @@ impl InferenceBackend for WhisperServerBackend {
     }
 }
 
-/// Enif's built-in ONNX engine: the Enif executable itself, started as `<enif> onnx-serve ...` (CPU only).
-pub struct OnnxBackend;
+/// Managed ONNX Runtime engine: runs as `<enif> onnx-serve --ort-lib <lib> --device <dev> ...`.
+pub struct OnnxBackend {
+    pub backend: BackendPreference,
+    pub library_path: PathBuf,
+    pub cuda_device_index: Option<i32>,
+}
 
 impl OnnxBackend {
+    pub fn new(backend: BackendPreference, library_path: PathBuf) -> Self {
+        Self {
+            backend,
+            library_path,
+            cuda_device_index: None,
+        }
+    }
+
+    pub fn with_cuda_device_index(mut self, index: Option<i32>) -> Self {
+        self.cuda_device_index = index;
+        self
+    }
+
     fn cpu_threads() -> u32 {
         std::thread::available_parallelism()
             .ok()
             .and_then(|n| u32::try_from(n.get()).ok())
             .unwrap_or(1)
     }
+
+    /// Resolves the `--device` value (`cpu`, `cuda`, `cuda:<idx>`, `coreml`) for `model` and `preset`.
+    pub fn resolved_device(&self, model: &LocalModel, preset: &LoadPreset) -> String {
+        if !model.onnx_uses_gpu(preset, self.backend) {
+            return "cpu".to_string();
+        }
+        match self.backend {
+            BackendPreference::Cuda => match self.cuda_device_index {
+                Some(idx) if idx > 0 => format!("cuda:{idx}"),
+                _ => "cuda".to_string(),
+            },
+            BackendPreference::Metal => "coreml".to_string(),
+            _ => "cpu".to_string(),
+        }
+    }
 }
 
 impl InferenceBackend for OnnxBackend {
     fn kind(&self) -> BackendPreference {
-        BackendPreference::Cpu
+        self.backend
     }
 
     fn build_server_args(&self, model: &LocalModel, preset: &LoadPreset, port: u16) -> Vec<String> {
@@ -603,17 +635,42 @@ impl InferenceBackend for OnnxBackend {
         _available_vram_bytes: u64,
         _available_ram_bytes: u64,
     ) -> LaunchSpec {
+        let device = self.resolved_device(model, preset);
         let serve = enif_core::onnx::OnnxServeArgs::new(
             model.path.clone(),
             model.id.clone(),
             port,
             preset.onnx_threads(Self::cpu_threads()) as usize,
             preset.onnx_parallel() as usize,
+            self.library_path.clone(),
+            device,
         );
         let mut args = vec![enif_core::onnx::CHILD_COMMAND.to_string()];
         args.extend(serve.to_args());
+        #[cfg(unix)]
+        let env = {
+            let mut env = Vec::new();
+            if let Some(lib_dir) = self.library_path.parent() {
+                let var = if cfg!(target_os = "macos") {
+                    "DYLD_LIBRARY_PATH"
+                } else {
+                    "LD_LIBRARY_PATH"
+                };
+                let mut paths = vec![lib_dir.to_path_buf()];
+                if let Some(existing) = std::env::var_os(var) {
+                    paths.extend(std::env::split_paths(&existing));
+                }
+                if let Ok(joined) = std::env::join_paths(paths) {
+                    env.push((var.to_string(), joined.to_string_lossy().into_owned()));
+                }
+            }
+            env
+        };
+        #[cfg(not(unix))]
+        let env = Vec::new();
         LaunchSpec {
             args,
+            env,
             health_path: enif_core::onnx::HEALTH_PATH,
             ..LaunchSpec::default()
         }
@@ -1140,5 +1197,104 @@ mod tests {
         assert!(sd_spec.args.iter().any(|a| a == "--offload-to-cpu"));
         assert!(sd_spec.args.iter().any(|a| a == "--vae-tiling"));
         assert!(sd_spec.args.windows(2).any(|w| w == ["--steps", "4"]));
+    }
+
+    #[test]
+    fn builds_onnx_launch_args_for_cpu_and_gpu_families() {
+        let lib = PathBuf::from("runtime/onnx/cuda/v1.32.0/lib/onnxruntime.dll");
+        let make_onnx = |family: enif_core::OnnxFamily| {
+            let mut m = moe_model();
+            m.id = format!("test/{}", family.label());
+            m.path = PathBuf::from("models/model.onnx");
+            m.engine = enif_core::ModelEngine::Onnx;
+            m.onnx = Some(enif_core::OnnxSpeechModel {
+                family,
+                task: family.task(),
+                voices: vec!["F2".into()],
+                sample_rate: 24_000,
+                accent: false,
+                g2p_path: None,
+                vocoder_path: None,
+                phonemizer_dir: None,
+                config_path: None,
+                companion_bytes: 0,
+            });
+            m
+        };
+
+        let preset = LoadPreset::default();
+        // TinyVoca always stays on CPU even on a CUDA runtime.
+        let tiny = make_onnx(enif_core::OnnxFamily::TinyVocaEnglish);
+        let tiny_spec = OnnxBackend::new(BackendPreference::Cuda, lib.clone()).build_launch_spec(
+            &tiny,
+            &preset,
+            49155,
+            16 * GIB,
+            32 * GIB,
+        );
+        assert!(tiny_spec.args.windows(2).any(|w| w == ["--device", "cpu"]));
+        assert!(
+            tiny_spec
+                .args
+                .windows(2)
+                .any(|w| w == ["--ort-lib", lib.to_str().unwrap()])
+        );
+
+        // Kokoro uses CUDA on a CUDA runtime and CoreML on Metal, unless preset forces CPU.
+        let kokoro = make_onnx(enif_core::OnnxFamily::Kokoro);
+        let cuda_spec = OnnxBackend::new(BackendPreference::Cuda, lib.clone()).build_launch_spec(
+            &kokoro,
+            &preset,
+            49156,
+            16 * GIB,
+            32 * GIB,
+        );
+        assert!(cuda_spec.args.windows(2).any(|w| w == ["--device", "cuda"]));
+
+        let metal_spec = OnnxBackend::new(BackendPreference::Metal, lib.clone()).build_launch_spec(
+            &kokoro,
+            &preset,
+            49157,
+            16 * GIB,
+            32 * GIB,
+        );
+        assert!(
+            metal_spec
+                .args
+                .windows(2)
+                .any(|w| w == ["--device", "coreml"])
+        );
+
+        let cpu_forced = LoadPreset {
+            gpu_layers: Some(0),
+            ..LoadPreset::default()
+        };
+        let forced_spec = OnnxBackend::new(BackendPreference::Cuda, lib.clone()).build_launch_spec(
+            &kokoro,
+            &cpu_forced,
+            49158,
+            16 * GIB,
+            32 * GIB,
+        );
+        assert!(
+            forced_spec
+                .args
+                .windows(2)
+                .any(|w| w == ["--device", "cpu"])
+        );
+
+        let cpu_rt_spec = OnnxBackend::new(BackendPreference::Cpu, lib).build_launch_spec(
+            &kokoro,
+            &preset,
+            49159,
+            16 * GIB,
+            32 * GIB,
+        );
+        assert!(
+            cpu_rt_spec
+                .args
+                .windows(2)
+                .any(|w| w == ["--device", "cpu"])
+        );
     }
 }
