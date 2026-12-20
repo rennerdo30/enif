@@ -572,7 +572,7 @@ fn draw_fit_gauge(
     let painter = ui.painter();
     let col = fit_color(fit);
     let top = left_center.y - 12.0;
-    let label = format!("{} VRAM", format_bytes(required));
+    let label = format_bytes(required);
     painter.text(
         pos2(left_center.x, top),
         Align2::LEFT_CENTER,

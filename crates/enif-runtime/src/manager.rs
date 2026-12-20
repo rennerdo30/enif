@@ -115,6 +115,9 @@ pub struct LoadedSlotInfo {
     #[serde(default)]
     pub launch_notes: Vec<LaunchNote>,
     pub estimated_vram_bytes: u64,
+    /// Per-node local VRAM estimate when known (avoids dividing measured local VRAM by node count).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_estimated_vram_bytes: Option<u64>,
     /// What the planned GPU memory consists of.
     #[serde(default)]
     pub vram_breakdown: Option<VramBreakdown>,
@@ -508,9 +511,15 @@ impl RuntimeManager {
             available_vram,
             hw.ram_available_bytes,
         );
-        let estimated_vram_bytes = self
-            .learned_vram(&model.id, slot_backend, &preset)
-            .unwrap_or(planned_vram_bytes);
+        let learned = self.learned_vram(&model.id, slot_backend, &preset);
+        let estimated_vram_bytes = learned.unwrap_or(planned_vram_bytes);
+        let dist_nodes = enif_core::vram::distributed_node_count(engine, &preset);
+        let local_estimated_vram_bytes = match learned {
+            // Measured process VRAM is already local to this machine; never divide by node count.
+            Some(local) => Some(local),
+            None if dist_nodes > 1 => Some(planned_vram_bytes.div_ceil(u64::from(dist_nodes))),
+            None => Some(planned_vram_bytes),
+        };
 
         let now = Utc::now();
         let info = LoadedSlotInfo {
@@ -526,6 +535,7 @@ impl RuntimeManager {
             moe_plan: spec.moe_plan,
             launch_notes: spec.notes,
             estimated_vram_bytes,
+            local_estimated_vram_bytes,
             vram_breakdown: Some(vram_breakdown),
             measured_vram_bytes: None,
             status: SlotStatus::Loading,

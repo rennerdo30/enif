@@ -540,6 +540,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             moe_plan: None,
             launch_notes: Vec::new(),
             estimated_vram_bytes: 9_920_000_000,
+            local_estimated_vram_bytes: None,
             vram_breakdown: Some(enif_runtime::VramBreakdown {
                 weights_bytes: 8_980_000_000,
                 kv_cache_bytes: 540_000_000,
@@ -565,6 +566,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             moe_plan: None,
             launch_notes: Vec::new(),
             estimated_vram_bytes: 1_240_000_000,
+            local_estimated_vram_bytes: None,
             vram_breakdown: Some(enif_runtime::VramBreakdown {
                 weights_bytes: 150_000_000,
                 kv_cache_bytes: 690_000_000,
@@ -590,6 +592,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             moe_plan: None,
             launch_notes: Vec::new(),
             estimated_vram_bytes: 1_940_000_000,
+            local_estimated_vram_bytes: None,
             vram_breakdown: Some(enif_runtime::VramBreakdown {
                 weights_bytes: 1_620_000_000,
                 kv_cache_bytes: 0,

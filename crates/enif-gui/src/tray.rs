@@ -33,9 +33,27 @@ pub fn save_prefs(prefs: &GuiPrefs) -> Result<(), String> {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let json = serde_json::to_string_pretty(prefs).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    let tmp = path.with_file_name(format!(
+        "{PREFS_FILE}.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| e.to_string())?;
+    if let Err(err) = std::io::Write::write_all(&mut file, json.as_bytes()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
+    drop(file);
+    if let Err(err) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -46,7 +64,7 @@ mod platform {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::UI::Shell::{
         DefSubclassProc, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
-        SetWindowSubclass, Shell_NotifyIconW,
+        RemoveWindowSubclass, SetWindowSubclass, Shell_NotifyIconW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, DestroyIcon, DestroyMenu,
@@ -66,6 +84,7 @@ mod platform {
 
     static HWND_RAW: AtomicIsize = AtomicIsize::new(0);
     static HICON_RAW: AtomicIsize = AtomicIsize::new(0);
+    static ICON_OWNED: AtomicBool = AtomicBool::new(false);
     static INSTALLED: AtomicBool = AtomicBool::new(false);
     static ENABLED: AtomicBool = AtomicBool::new(false);
     static ICON_ADDED: AtomicBool = AtomicBool::new(false);
@@ -83,7 +102,7 @@ mod platform {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    fn make_icon() -> HICON {
+    fn make_icon() -> (HICON, bool) {
         unsafe {
             // Vista+ accepts raw PNG bytes directly via CreateIconFromResourceEx.
             let icon = CreateIconFromResourceEx(
@@ -96,9 +115,10 @@ mod platform {
                 LR_DEFAULTCOLOR,
             );
             if !icon.is_null() {
-                return icon;
+                return (icon, true);
             }
-            LoadIconW(std::ptr::null_mut(), IDI_APPLICATION)
+            // Shared system icon must never be passed to DestroyIcon.
+            (LoadIconW(std::ptr::null_mut(), IDI_APPLICATION), false)
         }
     }
 
@@ -129,8 +149,9 @@ mod platform {
         }
         let mut raw_icon = HICON_RAW.load(Ordering::Relaxed);
         if raw_icon == 0 {
-            let icon = make_icon();
+            let (icon, owned) = make_icon();
             raw_icon = icon as isize;
+            ICON_OWNED.store(owned, Ordering::Relaxed);
             HICON_RAW.store(raw_icon, Ordering::Relaxed);
         }
         let nid = notify_data(raw_hwnd as HWND, raw_icon as HICON);
@@ -160,8 +181,9 @@ mod platform {
     }
 
     fn destroy_owned_icon() {
+        let owned = ICON_OWNED.swap(false, Ordering::Relaxed);
         let raw_icon = HICON_RAW.swap(0, Ordering::Relaxed);
-        if raw_icon != 0 {
+        if owned && raw_icon != 0 {
             unsafe {
                 DestroyIcon(raw_icon as HICON);
             }
@@ -309,6 +331,9 @@ mod platform {
                 WM_DESTROY => {
                     remove_icon();
                     destroy_owned_icon();
+                    INSTALLED.store(false, Ordering::Relaxed);
+                    HWND_RAW.store(0, Ordering::Relaxed);
+                    RemoveWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID);
                     DefSubclassProc(hwnd, msg, wparam, lparam)
                 }
                 _ => DefSubclassProc(hwnd, msg, wparam, lparam),

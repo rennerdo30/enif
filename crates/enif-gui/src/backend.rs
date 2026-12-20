@@ -783,36 +783,29 @@ async fn playground_checks_use_inference_endpoints() {
 
 use enif_server::silent_wav;
 
-/// Returns true only when `url` targets a loopback host (`127.0.0.1`, `localhost`, `::1`, or
-/// `0.0.0.0`). Used to guard sending the local-admin token so it can never leak off-box.
+/// Returns true only when `url` targets a loopback host (`127.0.0.0/8`, `localhost`, or `::1`).
+/// Parses with `reqwest::Url` (WHATWG rules) so backslash/userinfo tricks can never leak the
+/// local-admin token off-box.
 pub(crate) fn is_loopback_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    let Some((scheme, rest)) = trimmed.split_once("://") else {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
         return false;
     };
-    if !matches!(
-        scheme.to_ascii_lowercase().as_str(),
-        "http" | "https" | "ws" | "wss"
-    ) {
+    if !matches!(parsed.scheme(), "http" | "https" | "ws" | "wss") {
         return false;
     }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host_port = authority.rsplit('@').next().unwrap_or("");
-    let host = if let Some(after_open) = host_port.strip_prefix('[') {
-        let Some((ipv6, tail)) = after_open.split_once(']') else {
-            return false;
-        };
-        if !tail.is_empty() && !tail.starts_with(':') {
-            return false;
-        }
-        ipv6
-    } else {
-        host_port.split(':').next().unwrap_or("")
+    let Some(host) = parsed.host_str() else {
+        return false;
     };
-    matches!(
-        host.to_ascii_lowercase().as_str(),
-        "127.0.0.1" | "localhost" | "::1" | "0.0.0.0"
-    )
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let ip_str = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    ip_str
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
 }
 
 fn read_local_admin_token() -> Option<String> {
@@ -844,7 +837,6 @@ fn playground_loopback_detection() {
         "http://LOCALHOST:8080/v1",
         "http://[::1]:1234/v1",
         "http://[::1]/v1",
-        "http://0.0.0.0:1234/v1",
         "ws://127.0.0.1:1234/v1/realtime",
         "http://user:pass@localhost:1234/v1",
     ] {
@@ -854,6 +846,9 @@ fn playground_loopback_detection() {
         "http://192.168.1.5:1234/v1",
         "http://10.0.0.1:1234/v1",
         "https://api.example.com/v1",
+        "http://0.0.0.0:1234/v1",
+        "http://evil.com\\@127.0.0.1/v1",
+        "http://user@evil.com\\@127.0.0.1:1234/v1",
         "http://127.0.0.1.evil.com:1234/v1",
         "http://localhost.evil.com/v1",
         "http://notlocalhost/v1",

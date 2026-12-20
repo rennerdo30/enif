@@ -583,7 +583,13 @@ mod windows_task {
             uuid::Uuid::new_v4()
         ));
         let _guard = TempFileGuard(temp_path.clone());
-        std::fs::write(&temp_path, encoded)?;
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)?;
+            std::io::Write::write_all(&mut file, &encoded)?;
+        }
 
         let create_out = Command::new("schtasks")
             .args(["/Create", "/F", "/TN", TASK_NAME, "/XML"])
@@ -621,24 +627,39 @@ mod windows_task {
     }
 
     fn is_task_running_locale_independent() -> Option<bool> {
-        let out = Command::new("powershell")
+        let mut child = Command::new("powershell")
             .args([
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
                 &format!("(Get-ScheduledTask -TaskName '{TASK_NAME}' -ErrorAction Stop).State"),
             ])
-            .output()
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
             .ok()?;
-        if !out.status.success() {
-            return None;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match child.try_wait().ok()? {
+                Some(status) => {
+                    if !status.success() {
+                        return None;
+                    }
+                    let mut out = String::new();
+                    if let Some(mut stdout) = child.stdout.take() {
+                        std::io::Read::read_to_string(&mut stdout, &mut out).ok()?;
+                    }
+                    let state = out.trim();
+                    return (!state.is_empty()).then(|| state.eq_ignore_ascii_case("Running"));
+                }
+                None if std::time::Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                None => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
         }
-        let state = String::from_utf8_lossy(&out.stdout);
-        let state = state.trim();
-        if state.is_empty() {
-            return None;
-        }
-        Some(state.eq_ignore_ascii_case("Running"))
     }
 
     fn status() -> CliResult {

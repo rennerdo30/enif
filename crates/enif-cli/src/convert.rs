@@ -513,7 +513,7 @@ async fn install_tool(
             tool.label()
         );
         println!("Install request accepted on node '{n}'.");
-        println!("Check progress with: enif convert tools --node {n}");
+        println!("Check progress with: enif convert tools --node '{n}'");
         return Ok(());
     }
 

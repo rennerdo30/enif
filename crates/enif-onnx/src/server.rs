@@ -300,7 +300,13 @@ impl Engine {
                             return;
                         }
                     }
-                    if matches!(stream_format, SpeechStreamFormat::Sse) {
+                    if total_samples == 0 {
+                        tracing::error!(voice = %voice_id, "all streaming speech chunks failed");
+                        if matches!(stream_format, SpeechStreamFormat::Sse) {
+                            let err = "event: error\ndata: {\"error\":{\"message\":\"speech synthesis failed for all chunks\"}}\n\n";
+                            let _ = tx.blocking_send(Ok(axum::body::Bytes::from(err)));
+                        }
+                    } else if matches!(stream_format, SpeechStreamFormat::Sse) {
                         let done = format_sse_done(chars, total_samples);
                         let _ = tx.blocking_send(Ok(axum::body::Bytes::from(done)));
                     }
@@ -317,7 +323,14 @@ impl Engine {
             EngineBackend::Kokoro {
                 shared, workers, ..
             } => {
-                let chunks = shared.plan_chunks(&text, &voice.speaker);
+                let shared_clone = shared.clone();
+                let plan_text = text.clone();
+                let plan_speaker = voice.speaker.clone();
+                let chunks = tokio::task::spawn_blocking(move || {
+                    shared_clone.plan_chunks(&plan_text, &plan_speaker)
+                })
+                .await
+                .map_err(|e| EngineError::Model(format!("phonemization stopped: {e}")))?;
                 if chunks.is_empty() {
                     return Err(EngineError::BadRequest(
                         "the text has nothing to pronounce".into(),
@@ -354,7 +367,13 @@ impl Engine {
                             return;
                         }
                     }
-                    if matches!(stream_format, SpeechStreamFormat::Sse) {
+                    if total_samples == 0 {
+                        tracing::error!(voice = %voice_id, "all streaming speech chunks failed");
+                        if matches!(stream_format, SpeechStreamFormat::Sse) {
+                            let err = "event: error\ndata: {\"error\":{\"message\":\"speech synthesis failed for all chunks\"}}\n\n";
+                            let _ = tx.blocking_send(Ok(axum::body::Bytes::from(err)));
+                        }
+                    } else if matches!(stream_format, SpeechStreamFormat::Sse) {
                         let done = format_sse_done(chars, total_samples);
                         let _ = tx.blocking_send(Ok(axum::body::Bytes::from(done)));
                     }

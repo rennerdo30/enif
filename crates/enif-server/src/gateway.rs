@@ -99,6 +99,11 @@ pub struct RequestLogEntry {
 #[derive(Debug, Clone, Default)]
 pub struct RequestClient(pub Option<String>);
 
+/// Collision-free owner scope for stateful `/v1/responses` records (separate from display labels
+/// in [`RequestClient`] so user accounts cannot collide with API key names or IP addresses).
+#[derive(Debug, Clone, Default)]
+pub struct ResponseOwner(pub Option<String>);
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnifStatusResponse {
     pub running: bool,
@@ -403,12 +408,25 @@ async fn inference_auth_middleware(
                 p.map_or_else(|| client.ip.to_string(), |p| p.username.clone()),
             ))
         };
+        let owner = |p: Option<&Principal>| {
+            let scope = match p {
+                Some(p) => match p.source {
+                    AuthSource::Session | AuthSource::Proxy => format!("user:{}", p.username),
+                    AuthSource::ApiKey => format!("apikey:{}", p.username),
+                    AuthSource::LegacyKey => "legacy:api-key".to_string(),
+                    AuthSource::LocalToken => "local-token:admin".to_string(),
+                    AuthSource::LocalTrust => "local-trust:local".to_string(),
+                },
+                None => format!("ip:{}", client.ip),
+            };
+            ResponseOwner(Some(scope))
+        };
         match principal {
-            Ok(Some(p)) if p.may_infer() => Ok(label(Some(&p))),
+            Ok(Some(p)) if p.may_infer() => Ok((label(Some(&p)), owner(Some(&p)))),
             // An open /v1 serves everyone: clients that must send some key (placeholder values),
             // unknown keys and viewer sessions are served like anonymous requests.
-            Ok(Some(p)) if !required => Ok(label(Some(&p))),
-            _ if !required => Ok(label(None)),
+            Ok(Some(p)) if !required => Ok((label(Some(&p)), owner(Some(&p)))),
+            _ if !required => Ok((label(None), owner(None))),
             Ok(Some(_)) => Err((StatusCode::FORBIDDEN, "This API key may not run inference")),
             Ok(None) => Err((StatusCode::UNAUTHORIZED, "Invalid or missing API key")),
             Err(AuthError::Csrf) => Err((StatusCode::FORBIDDEN, "Missing or invalid CSRF token")),
@@ -416,8 +434,9 @@ async fn inference_auth_middleware(
         }
     };
     match decision {
-        Ok(client) => {
+        Ok((client, owner)) => {
             req.extensions_mut().insert(client);
+            req.extensions_mut().insert(owner);
             next.run(req).await
         }
         Err((status, msg)) => openai_error(status, msg, "authentication_error"),

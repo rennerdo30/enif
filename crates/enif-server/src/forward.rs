@@ -1529,12 +1529,25 @@ pub async fn run_upload(state: &ServerState, call: UploadCall) -> Response {
         };
         if opts.stream_format == Some(StreamFormat::Sse) {
             log.streaming = true;
-            let sse_bytes =
-                audio_encode::audio_to_sse_bytes(&encoded, SSE_AUDIO_CHUNK_BYTES, opts.input_chars);
-            (sse_bytes, HeaderValue::from_static("text/event-stream"))
-        } else {
-            (encoded, final_ct)
+            log_finish(
+                state,
+                log,
+                started,
+                status,
+                None,
+                "streaming speech SSE".into(),
+            );
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/event-stream"),
+            );
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            let sse_stream =
+                audio_encode::audio_to_sse_stream(encoded, SSE_AUDIO_CHUNK_BYTES, opts.input_chars);
+            return (status, headers, Body::from_stream(sse_stream)).into_response();
         }
+        (encoded, final_ct)
     } else {
         (bytes, content_type)
     };

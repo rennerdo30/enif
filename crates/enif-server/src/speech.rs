@@ -205,7 +205,19 @@ fn finish_format(obj: &mut serde_json::Map<String, Value>) {
 }
 
 /// Keeps native WAV/PCM formats and valid `stream_format` values supported by `enif-onnx`.
+/// When a non-native `response_format` (`mp3`, `flac`, `opus`, `aac`) is requested, strips
+/// `stream_format` so `enif-onnx` returns a complete WAV buffer that `forward.rs` transcodes
+/// instead of silently streaming raw WAV under a compressed format request.
 fn finish_format_for_onnx(obj: &mut serde_json::Map<String, Value>) {
+    let requested_non_native = obj
+        .get("response_format")
+        .and_then(Value::as_str)
+        .is_some_and(|f| !NATIVE_FORMATS.contains(&f));
+    if requested_non_native {
+        obj.remove("response_format");
+        obj.remove("stream_format");
+        return;
+    }
     let format_ok = obj
         .get("response_format")
         .and_then(Value::as_str)
@@ -474,7 +486,18 @@ mod tests {
             .clone();
         finish_format_for_onnx(&mut onnx_obj);
         assert!(onnx_obj.get("response_format").is_none());
-        assert_eq!(onnx_obj["stream_format"], "audio");
+        assert!(
+            onnx_obj.get("stream_format").is_none(),
+            "non-native format must disable raw WAV passthrough streaming"
+        );
+
+        let mut native_stream = json!({"response_format": "wav", "stream_format": "audio"})
+            .as_object()
+            .unwrap()
+            .clone();
+        finish_format_for_onnx(&mut native_stream);
+        assert_eq!(native_stream["response_format"], "wav");
+        assert_eq!(native_stream["stream_format"], "audio");
     }
 
     #[test]

@@ -272,20 +272,31 @@ pub fn distributed_node_count(engine: ModelEngine, preset: &LoadPreset) -> u32 {
             let count = if host_count > 0 {
                 host_count
             } else if let Some(path) = dist.hostfile.as_ref()
-                && let Ok(contents) = std::fs::read_to_string(path)
+                && let Ok(file) = std::fs::File::open(path)
+                && let Ok(meta) = file.metadata()
+                && meta.is_file()
             {
-                let trimmed = contents.trim();
-                if trimmed.starts_with('[')
-                    && let Ok(serde_json::Value::Array(items)) =
-                        serde_json::from_str::<serde_json::Value>(trimmed)
+                const MAX_HOSTFILE_BYTES: u64 = 1024 * 1024;
+                let mut contents = String::new();
+                let mut limited = std::io::Read::take(file, MAX_HOSTFILE_BYTES + 1);
+                if std::io::Read::read_to_string(&mut limited, &mut contents).is_ok()
+                    && (contents.len() as u64) <= MAX_HOSTFILE_BYTES
                 {
-                    items.len()
+                    let trimmed = contents.trim();
+                    if trimmed.starts_with('[')
+                        && let Ok(serde_json::Value::Array(items)) =
+                            serde_json::from_str::<serde_json::Value>(trimmed)
+                    {
+                        items.len()
+                    } else {
+                        contents
+                            .lines()
+                            .map(str::trim)
+                            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                            .count()
+                    }
                 } else {
-                    contents
-                        .lines()
-                        .map(str::trim)
-                        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-                        .count()
+                    2
                 }
             } else {
                 2

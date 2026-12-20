@@ -25,26 +25,36 @@ use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
 use crate::forward::{self, Endpoint, InferenceCall};
-use crate::gateway::{RequestClient, ServerState};
+use crate::gateway::{RequestClient, ResponseOwner, ServerState};
 use crate::translate::{SseEvent, SseParser, UsageInfo, error_message, openai_error_body};
 
 const MAX_STORED_RESPONSES: usize = 512;
+const MAX_STORED_RESPONSES_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CLIENT_RESPONSES: usize = 64;
+const MAX_CLIENT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_STORED_DATA_URL_BYTES: usize = 4 * 1024;
 const RESPONSE_TTL: Duration = Duration::from_secs(60 * 60);
 const STREAM_CHANNEL: usize = 32;
 
 /// Bounded, TTL-expiring, LRU-evicting in-memory store for `/v1/responses` state.
 ///
-/// Every entry is scoped to the `client_id` attached by the auth middleware so clients can
-/// only chain, read, or delete their own responses.
+/// Every entry is scoped to the owner key attached by the auth middleware so clients can
+/// only chain, read, or delete their own responses, and per-client + global byte caps prevent
+/// cross-tenant eviction or memory exhaustion.
 #[derive(Clone)]
 pub struct ResponsesStore {
     inner: Arc<Mutex<StoreInner>>,
     max_entries: usize,
+    max_bytes: usize,
+    max_client_entries: usize,
+    max_client_bytes: usize,
     ttl: Duration,
 }
 
 struct StoreInner {
     entries: HashMap<String, StoredResponse>,
+    total_bytes: usize,
     next_seq: u64,
 }
 
@@ -52,6 +62,7 @@ struct StoredResponse {
     client_id: Option<String>,
     messages: Vec<Value>,
     response: Value,
+    size_bytes: usize,
     created_at: Instant,
     last_used_seq: u64,
 }
@@ -62,30 +73,124 @@ impl Default for ResponsesStore {
     }
 }
 
+fn estimate_json_bytes(value: &Value) -> usize {
+    match value {
+        Value::Null => 4,
+        Value::Bool(_) => 5,
+        Value::Number(_) => 16,
+        Value::String(s) => s.len().saturating_add(2),
+        Value::Array(items) => items.iter().fold(2usize, |acc, v| {
+            acc.saturating_add(estimate_json_bytes(v)).saturating_add(1)
+        }),
+        Value::Object(map) => map.iter().fold(2usize, |acc, (k, v)| {
+            acc.saturating_add(k.len())
+                .saturating_add(estimate_json_bytes(v))
+                .saturating_add(4)
+        }),
+    }
+}
+
+fn strip_large_data_urls(messages: &[Value]) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|msg| {
+            let Some(Value::Array(parts)) = msg.get("content") else {
+                return msg.clone();
+            };
+            let mut changed = false;
+            let cleaned: Vec<Value> = parts
+                .iter()
+                .map(|part| {
+                    let url = part
+                        .pointer("/image_url/url")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if url.starts_with("data:") && url.len() > MAX_STORED_DATA_URL_BYTES {
+                        changed = true;
+                        json!({
+                            "type": "text",
+                            "text": "[inline image omitted from stored response history]"
+                        })
+                    } else {
+                        part.clone()
+                    }
+                })
+                .collect();
+            if changed {
+                let mut cloned = msg.clone();
+                cloned["content"] = Value::Array(cleaned);
+                cloned
+            } else {
+                msg.clone()
+            }
+        })
+        .collect()
+}
+
 impl ResponsesStore {
     pub fn new() -> Self {
-        Self::with_limits(MAX_STORED_RESPONSES, RESPONSE_TTL)
+        Self::with_budgets(
+            MAX_STORED_RESPONSES,
+            MAX_STORED_RESPONSES_BYTES,
+            MAX_CLIENT_RESPONSES,
+            MAX_CLIENT_BYTES,
+            RESPONSE_TTL,
+        )
     }
 
     pub fn with_limits(max_entries: usize, ttl: Duration) -> Self {
+        Self::with_budgets(
+            max_entries,
+            MAX_STORED_RESPONSES_BYTES,
+            MAX_CLIENT_RESPONSES,
+            MAX_CLIENT_BYTES,
+            ttl,
+        )
+    }
+
+    pub fn with_budgets(
+        max_entries: usize,
+        max_bytes: usize,
+        max_client_entries: usize,
+        max_client_bytes: usize,
+        ttl: Duration,
+    ) -> Self {
         Self {
             inner: Arc::new(Mutex::new(StoreInner {
                 entries: HashMap::new(),
+                total_bytes: 0,
                 next_seq: 1,
             })),
             max_entries: max_entries.max(1),
+            max_bytes: max_bytes.max(1),
+            max_client_entries: max_client_entries.max(1),
+            max_client_bytes: max_client_bytes.max(1),
             ttl,
         }
     }
 
     fn purge_expired(&self, inner: &mut StoreInner, now: Instant) {
         let ttl = self.ttl;
-        inner
-            .entries
-            .retain(|_, entry| now.saturating_duration_since(entry.created_at) < ttl);
+        let mut removed_bytes = 0usize;
+        inner.entries.retain(|_, entry| {
+            let keep = now.saturating_duration_since(entry.created_at) < ttl;
+            if !keep {
+                removed_bytes = removed_bytes.saturating_add(entry.size_bytes);
+            }
+            keep
+        });
+        inner.total_bytes = inner.total_bytes.saturating_sub(removed_bytes);
+    }
+
+    fn remove_entry(inner: &mut StoreInner, key: &str) {
+        if let Some(removed) = inner.entries.remove(key) {
+            inner.total_bytes = inner.total_bytes.saturating_sub(removed.size_bytes);
+        }
     }
 
     /// Saves a completed response and its normalized chat message history.
+    /// Oversized inline `data:` image URLs are stripped from stored history, and entries that
+    /// still exceed the per-client or global byte cap are skipped instead of evicting peers.
     pub fn insert(
         &self,
         id: String,
@@ -93,31 +198,81 @@ impl ResponsesStore {
         messages: Vec<Value>,
         response: Value,
     ) {
+        let sanitized_messages = strip_large_data_urls(&messages);
+        let size_bytes = sanitized_messages
+            .iter()
+            .fold(0usize, |acc, m| acc.saturating_add(estimate_json_bytes(m)))
+            .saturating_add(estimate_json_bytes(&response));
+        if size_bytes > self.max_client_bytes || size_bytes > self.max_bytes {
+            tracing::debug!(
+                response_id = %id,
+                size_bytes,
+                "skipping /v1/responses storage: entry exceeds byte budget"
+            );
+            return;
+        }
+
         let now = Instant::now();
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
         self.purge_expired(&mut inner, now);
-        while inner.entries.len() >= self.max_entries && !inner.entries.contains_key(&id) {
+        Self::remove_entry(&mut inner, &id);
+
+        // Enforce per-client entry and byte quotas first so one client cannot crowd out others.
+        loop {
+            let (client_count, client_bytes, client_lru) = inner
+                .entries
+                .iter()
+                .filter(|(_, entry)| entry.client_id.as_deref() == client_id.as_deref())
+                .fold(
+                    (0usize, 0usize, None::<(u64, String)>),
+                    |(cnt, bytes, lru), (k, entry)| {
+                        let next_lru = match lru {
+                            Some((seq, _)) if seq <= entry.last_used_seq => lru,
+                            _ => Some((entry.last_used_seq, k.clone())),
+                        };
+                        (cnt + 1, bytes.saturating_add(entry.size_bytes), next_lru)
+                    },
+                );
+            if client_count < self.max_client_entries
+                && client_bytes.saturating_add(size_bytes) <= self.max_client_bytes
+            {
+                break;
+            }
+            if let Some((_, key)) = client_lru {
+                Self::remove_entry(&mut inner, &key);
+            } else {
+                break;
+            }
+        }
+
+        // Enforce global entry and byte budgets by evicting globally least-recently-used entries.
+        while inner.entries.len() >= self.max_entries
+            || inner.total_bytes.saturating_add(size_bytes) > self.max_bytes
+        {
             let lru_key = inner
                 .entries
                 .iter()
                 .min_by_key(|(_, entry)| entry.last_used_seq)
                 .map(|(k, _)| k.clone());
             if let Some(key) = lru_key {
-                inner.entries.remove(&key);
+                Self::remove_entry(&mut inner, &key);
             } else {
                 break;
             }
         }
+
         let seq = inner.next_seq;
         inner.next_seq = inner.next_seq.wrapping_add(1);
+        inner.total_bytes = inner.total_bytes.saturating_add(size_bytes);
         inner.entries.insert(
             id,
             StoredResponse {
                 client_id,
-                messages,
+                messages: sanitized_messages,
                 response,
+                size_bytes,
                 created_at: now,
                 last_used_seq: seq,
             },
@@ -169,7 +324,7 @@ impl ResponsesStore {
             .get(id)
             .is_some_and(|entry| entry.client_id.as_deref() == client_id);
         if matches {
-            inner.entries.remove(id);
+            Self::remove_entry(&mut inner, id);
             true
         } else {
             false
@@ -179,6 +334,11 @@ impl ResponsesStore {
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.inner.lock().map(|i| i.entries.len()).unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.inner.lock().map(|i| i.total_bytes).unwrap_or(0)
     }
 }
 
@@ -193,10 +353,10 @@ fn error_response(status: StatusCode, message: &str, err_type: &str) -> Response
 /// `GET /v1/responses/{id}`
 pub async fn handle_get(
     State(state): State<ServerState>,
-    Extension(client): Extension<RequestClient>,
+    Extension(owner): Extension<ResponseOwner>,
     Path(id): Path<String>,
 ) -> Response {
-    match state.responses.get(&id, client.0.as_deref()) {
+    match state.responses.get(&id, owner.0.as_deref()) {
         Some(resp) => (StatusCode::OK, Json(resp)).into_response(),
         None => error_response(
             StatusCode::NOT_FOUND,
@@ -209,10 +369,10 @@ pub async fn handle_get(
 /// `DELETE /v1/responses/{id}`
 pub async fn handle_delete(
     State(state): State<ServerState>,
-    Extension(client): Extension<RequestClient>,
+    Extension(owner): Extension<ResponseOwner>,
     Path(id): Path<String>,
 ) -> Response {
-    if state.responses.delete(&id, client.0.as_deref()) {
+    if state.responses.delete(&id, owner.0.as_deref()) {
         (
             StatusCode::OK,
             Json(json!({
@@ -235,6 +395,7 @@ pub async fn handle_delete(
 pub async fn handle_create(
     State(state): State<ServerState>,
     Extension(client): Extension<RequestClient>,
+    Extension(owner): Extension<ResponseOwner>,
     Json(payload): Json<Value>,
 ) -> Response {
     let model = payload
@@ -258,7 +419,7 @@ pub async fn handle_create(
 
     let mut messages = Vec::new();
     if let Some(prev_id) = &previous_response_id {
-        let Some(prev_messages) = state.responses.get_messages(prev_id, client.0.as_deref()) else {
+        let Some(prev_messages) = state.responses.get_messages(prev_id, owner.0.as_deref()) else {
             return error_response(
                 StatusCode::NOT_FOUND,
                 &format!("Previous response '{prev_id}' not found."),
@@ -309,15 +470,22 @@ pub async fn handle_create(
             created_at,
             previous_response_id,
             messages,
-            client.0,
+            owner.0,
             store,
         );
     }
 
     let status = resp.status();
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap_or_default();
+    let bytes = match axum::body::to_bytes(resp.into_body(), MAX_RESPONSE_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(err) => {
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                &format!("Upstream response body exceeded limit or failed to read: {err}"),
+                "server_error",
+            );
+        }
+    };
     let body: Value = serde_json::from_slice(&bytes).unwrap_or_default();
     let response_model = body
         .get("model")
@@ -337,7 +505,7 @@ pub async fn handle_create(
         messages.push(assistant_message);
         state
             .responses
-            .insert(response_id, client.0, messages, out.clone());
+            .insert(response_id, owner.0, messages, out.clone());
     }
 
     (status, Json(out)).into_response()
@@ -544,7 +712,7 @@ fn build_usage_json(usage: &UsageInfo) -> Value {
     let mut obj = json!({
         "input_tokens": input,
         "output_tokens": output,
-        "total_tokens": input + output,
+        "total_tokens": input.saturating_add(output),
     });
     if let Some(cached) = usage.cached_tokens
         && cached > 0
@@ -1459,5 +1627,86 @@ mod tests {
             obj_chat["response_format"],
             json!({ "type": "json_object" })
         );
+    }
+
+    #[test]
+    fn store_enforces_per_client_and_byte_budgets_and_strips_large_data_urls() {
+        let store = ResponsesStore::with_budgets(10, 4096, 2, 2048, Duration::from_secs(60));
+        store.insert(
+            "a1".into(),
+            Some("user:alice".into()),
+            vec![json!({"role":"user","content":"one"})],
+            json!({"id":"a1"}),
+        );
+        store.insert(
+            "a2".into(),
+            Some("user:alice".into()),
+            vec![json!({"role":"user","content":"two"})],
+            json!({"id":"a2"}),
+        );
+        // Bob inserting 2 entries must not evict Alice because per-client quota is 2 and global is 10.
+        store.insert(
+            "b1".into(),
+            Some("user:bob".into()),
+            vec![json!({"role":"user","content":"b1"})],
+            json!({"id":"b1"}),
+        );
+        store.insert(
+            "b2".into(),
+            Some("user:bob".into()),
+            vec![json!({"role":"user","content":"b2"})],
+            json!({"id":"b2"}),
+        );
+        assert!(store.get("a1", Some("user:alice")).is_some());
+        assert!(store.get("a2", Some("user:alice")).is_some());
+        // Bob inserting a 3rd entry evicts Bob's own LRU entry, leaving Alice untouched.
+        store.insert(
+            "b3".into(),
+            Some("user:bob".into()),
+            vec![json!({"role":"user","content":"b3"})],
+            json!({"id":"b3"}),
+        );
+        assert!(store.get("b1", Some("user:bob")).is_none());
+        assert!(store.get("b2", Some("user:bob")).is_some());
+        assert!(store.get("b3", Some("user:bob")).is_some());
+        assert!(store.get("a1", Some("user:alice")).is_some());
+
+        // Oversized single entry is skipped instead of evicting peers.
+        let before = store.total_bytes();
+        store.insert(
+            "huge".into(),
+            Some("user:bob".into()),
+            vec![json!({"role":"user","content":"x".repeat(3000)})],
+            json!({"id":"huge"}),
+        );
+        assert!(store.get("huge", Some("user:bob")).is_none());
+        assert_eq!(store.total_bytes(), before);
+
+        // Large inline data URLs are stripped from stored message history.
+        let data_url = format!(
+            "data:image/png;base64,{}",
+            "A".repeat(MAX_STORED_DATA_URL_BYTES + 16)
+        );
+        store.insert(
+            "img1".into(),
+            Some("user:carol".into()),
+            vec![json!({
+                "role": "user",
+                "content": [{ "type": "image_url", "image_url": { "url": data_url } }]
+            })],
+            json!({"id":"img1"}),
+        );
+        let msgs = store.get_messages("img1", Some("user:carol")).unwrap();
+        assert_eq!(msgs[0]["content"][0]["type"], "text");
+    }
+
+    #[test]
+    fn usage_total_tokens_saturates() {
+        let usage = UsageInfo {
+            prompt_tokens: Some(u64::MAX),
+            completion_tokens: Some(10),
+            ..UsageInfo::default()
+        };
+        assert_eq!(build_usage_json(&usage)["total_tokens"], u64::MAX);
     }
 }

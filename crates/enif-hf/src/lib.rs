@@ -659,16 +659,31 @@ impl HfClient {
         if !resp.status().is_success() {
             return Ok(None);
         }
+        const MAX_CONFIG_JSON_BYTES: usize = 2 * 1024 * 1024;
+        let mut resp = resp;
         if resp
             .content_length()
-            .is_some_and(|len| len > 2 * 1024 * 1024)
+            .is_some_and(|len| len > MAX_CONFIG_JSON_BYTES as u64)
         {
             return Ok(None);
         }
-        let parsed = tokio::time::timeout(Duration::from_secs(5), resp.json()).await;
-        match parsed {
-            Ok(Ok(val)) => Ok(Some(val)),
-            _ => Ok(None),
+        let body = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut buf = Vec::new();
+            while let Ok(Some(chunk)) = resp.chunk().await {
+                if buf.len().saturating_add(chunk.len()) > MAX_CONFIG_JSON_BYTES {
+                    return None;
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Some(buf)
+        })
+        .await;
+        let Ok(Some(bytes)) = body else {
+            return Ok(None);
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(val) => Ok(Some(val)),
+            Err(_) => Ok(None),
         }
     }
 

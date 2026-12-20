@@ -577,20 +577,13 @@ fn draw_runtime(app: &mut EnifApp, ui: &mut Ui) {
                         });
                     }
                 });
-                if button(ui, Btn::Ghost, Some(IconKind::Folder), "Use custom binary…").clicked()
-                    && let Some(path) = rfd::FileDialog::new().pick_file()
-                {
-                    app.config.custom_llama_server_path = Some(path);
-                    app.save_config();
-                    app.push_toast("Using custom llama-server binary", false);
-                }
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let busy = app.runtime_install_progress.is_some();
                 ui.label(regular("Build pin", type_scale::LABEL, pal.text_2));
-                let input_w = (ui.available_width() - 188.0).clamp(110.0, 240.0);
+                let input_w = (ui.available_width() - 320.0).clamp(110.0, 200.0);
                 let resp = text_field(
                     ui,
                     &mut app.runtime_build_draft,
@@ -625,6 +618,13 @@ fn draw_runtime(app: &mut EnifApp, ui: &mut Ui) {
                         app.start_auto_install_runtime();
                     }
                 });
+                if button(ui, Btn::Ghost, Some(IconKind::Folder), "Custom binary…").clicked()
+                    && let Some(path) = rfd::FileDialog::new().pick_file()
+                {
+                    app.config.custom_llama_server_path = Some(path);
+                    app.save_config();
+                    app.push_toast("Using custom llama-server binary", false);
+                }
             });
         }
     });

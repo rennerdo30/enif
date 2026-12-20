@@ -264,9 +264,9 @@ data: [DONE]</code></pre>
                   <pre id="code-tts"><code>curl http://127.0.0.1:1234/v1/audio/speech \
   -H "Content-Type: application/json" \
   -d '{"model": "kokoro-82m", "voice": "af_heart",
-       "response_format": "mp3", "stream_format": "audio",
+       "response_format": "mp3",
        "input": "Ready when you are."}' --output reply.mp3</code></pre>
-                  <pre class="code-out"><code># Multi-format audio (wav/mp3/pcm) &amp; streaming · tiny-voca uses 0 VRAM on CPU</code></pre>
+                  <pre class="code-out"><code># Multi-format audio (wav/pcm/flac/mp3/opus/aac) &amp; streaming · tiny-voca uses 0 VRAM on CPU</code></pre>
                 </div>
               </div>
               <div class="explorer-panel" role="tabpanel" id="ep-realtime" aria-labelledby="ep-tab-realtime">

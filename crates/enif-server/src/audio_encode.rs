@@ -24,11 +24,15 @@ use flacenc::source::MemSource;
 use ogg::{PacketWriteEndInfo, PacketWriter};
 use rusty_opus::{Application, OpusEncoder};
 use serde_json::json;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 /// Maximum time allowed for an optional `ffmpeg` transcode before killing the child process.
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(30);
+/// Hard cap on input audio bytes accepted by `transcode_speech` and `ffmpeg` pipes.
+const MAX_TRANSCODE_INPUT_BYTES: usize = 64 * 1024 * 1024;
+/// Hard cap on stdout bytes read from an `ffmpeg` transcode child process.
+const MAX_FFMPEG_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 /// Default sample rate assumed if an upstream returns headerless raw PCM without rate metadata.
 pub(crate) const DEFAULT_PCM_SAMPLE_RATE: u32 = 24_000;
 /// Opus internal clock and Ogg Opus granule rate (RFC 7845).
@@ -370,8 +374,18 @@ pub(crate) fn encode_opus_ogg(audio: &DecodedAudio) -> Result<Vec<u8>, EncodeErr
     }
     let (channels, normalized) = normalize_channels(audio);
     let ch = usize::from(channels);
+    if audio.samples.len() < ch {
+        return Err(EncodeError::InvalidInput(
+            "audio buffer shorter than one frame",
+        ));
+    }
     let pcm_48k = resample_i16(&normalized, channels, audio.sample_rate, OPUS_SAMPLE_RATE);
     let total_frames_48k = pcm_48k.len() / ch;
+    if total_frames_48k == 0 {
+        return Err(EncodeError::InvalidInput(
+            "audio buffer shorter than one frame",
+        ));
+    }
     let pcm_f32: Vec<f32> = pcm_48k
         .iter()
         .map(|&s| f32::from(s) / f32::from(i16::MAX))
@@ -454,6 +468,9 @@ pub(crate) async fn encode_aac_with_ffmpeg(
     wav_bytes: &[u8],
     ffmpeg_bin: &str,
 ) -> Result<Vec<u8>, EncodeError> {
+    if wav_bytes.len() > MAX_TRANSCODE_INPUT_BYTES {
+        return Err(EncodeError::Ffmpeg("input exceeds transcode limit".into()));
+    }
     let mut cmd = Command::new(ffmpeg_bin);
     cmd.args([
         "-hide_banner",
@@ -483,31 +500,49 @@ pub(crate) async fn encode_aac_with_ffmpeg(
         .stdin
         .take()
         .ok_or_else(|| EncodeError::Ffmpeg("stdin pipe unavailable".into()))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| EncodeError::Ffmpeg("stdout pipe unavailable".into()))?;
     let input = wav_bytes.to_vec();
     let write_task = tokio::spawn(async move {
         let _ = stdin.write_all(&input).await;
         let _ = stdin.shutdown().await;
     });
 
-    let result = tokio::time::timeout(FFMPEG_TIMEOUT, child.wait_with_output()).await;
-    write_task.abort();
-    let output = match result {
-        Ok(Ok(out)) => out,
-        Ok(Err(e)) => return Err(EncodeError::Ffmpeg(e.to_string())),
-        Err(_) => return Err(EncodeError::Ffmpeg("timed out".into())),
+    let read_and_wait = async {
+        let mut out = Vec::new();
+        stdout
+            .take((MAX_FFMPEG_OUTPUT_BYTES as u64).saturating_add(1))
+            .read_to_end(&mut out)
+            .await
+            .map_err(|e| EncodeError::Ffmpeg(e.to_string()))?;
+        if out.len() > MAX_FFMPEG_OUTPUT_BYTES {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(EncodeError::Ffmpeg("output exceeds transcode limit".into()));
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| EncodeError::Ffmpeg(e.to_string()))?;
+        if !status.success() || out.is_empty() {
+            return Err(EncodeError::Ffmpeg(format!("exited with status {status}")));
+        }
+        Ok(out)
     };
-    if !output.status.success() || output.stdout.is_empty() {
-        return Err(EncodeError::Ffmpeg(format!(
-            "exited with status {}",
-            output.status
-        )));
+
+    let result = tokio::time::timeout(FFMPEG_TIMEOUT, read_and_wait).await;
+    write_task.abort();
+    match result {
+        Ok(res) => res,
+        Err(_) => Err(EncodeError::Ffmpeg("timed out".into())),
     }
-    Ok(output.stdout)
 }
 
 /// Transcodes a local TTS response (`audio/wav` or `audio/pcm`) into `requested`.
-/// Falls back cleanly to WAV (`audio/wav`) if `requested` requires `ffmpeg` and it is unavailable
-/// or if encoding fails.
+/// Runs pure-Rust encoders on Tokio's blocking pool and falls back cleanly to WAV (`audio/wav`)
+/// or the upstream PCM when input exceeds bounds or encoding fails.
 pub(crate) async fn transcode_speech(
     bytes: Bytes,
     upstream_content_type: &str,
@@ -518,63 +553,93 @@ pub(crate) async fn transcode_speech(
     }
 
     let is_pcm = upstream_content_type.to_ascii_lowercase().contains("pcm");
-    let decoded = if is_pcm {
-        Some(parse_pcm16(&bytes, DEFAULT_PCM_SAMPLE_RATE, 1))
-    } else {
-        parse_wav(&bytes)
-    };
-    let Some(decoded) = decoded else {
+    if bytes.len() > MAX_TRANSCODE_INPUT_BYTES {
         tracing::warn!(
-            upstream_ct = upstream_content_type,
+            size_bytes = bytes.len(),
+            limit_bytes = MAX_TRANSCODE_INPUT_BYTES,
             target = requested.content_type(),
-            "speech transcode skipped: upstream audio is not supported WAV/PCM"
+            "speech transcode skipped: input exceeds size cap"
         );
-        return (bytes, "audio/wav");
-    };
+        return (bytes, if is_pcm { "audio/pcm" } else { "audio/wav" });
+    }
 
-    match requested {
-        SpeechFormat::Wav => (
-            Bytes::from(to_wav_bytes(&decoded)),
-            requested.content_type(),
-        ),
-        SpeechFormat::Pcm => (
-            Bytes::from(to_pcm16_bytes(&decoded)),
-            requested.content_type(),
-        ),
-        SpeechFormat::Flac => match encode_flac(&decoded) {
-            Ok(out) => (Bytes::from(out), requested.content_type()),
-            Err(err) => {
-                tracing::warn!("{err}; falling back to audio/wav");
-                (Bytes::from(to_wav_bytes(&decoded)), "audio/wav")
-            }
-        },
-        SpeechFormat::Mp3 => match encode_mp3(&decoded) {
-            Ok(out) => (Bytes::from(out), requested.content_type()),
-            Err(err) => {
-                tracing::warn!("{err}; falling back to audio/wav");
-                (Bytes::from(to_wav_bytes(&decoded)), "audio/wav")
-            }
-        },
-        SpeechFormat::Opus => match encode_opus_ogg(&decoded) {
-            Ok(out) => (Bytes::from(out), requested.content_type()),
-            Err(err) => {
-                tracing::warn!("{err}; falling back to audio/wav");
-                (Bytes::from(to_wav_bytes(&decoded)), "audio/wav")
-            }
-        },
-        SpeechFormat::Aac => {
-            let wav_input = if is_pcm {
+    if requested == SpeechFormat::Aac {
+        let wav_input = if is_pcm {
+            let raw = bytes.clone();
+            match tokio::task::spawn_blocking(move || {
+                let decoded = parse_pcm16(&raw, DEFAULT_PCM_SAMPLE_RATE, 1);
                 Bytes::from(to_wav_bytes(&decoded))
-            } else {
-                bytes.clone()
-            };
-            match encode_aac_with_ffmpeg(&wav_input, "ffmpeg").await {
+            })
+            .await
+            {
+                Ok(w) => w,
+                Err(_) => return (bytes, "audio/pcm"),
+            }
+        } else {
+            bytes.clone()
+        };
+        return match encode_aac_with_ffmpeg(&wav_input, "ffmpeg").await {
+            Ok(out) => (Bytes::from(out), requested.content_type()),
+            Err(err) => {
+                tracing::warn!("{err}; falling back to audio/wav");
+                (wav_input, "audio/wav")
+            }
+        };
+    }
+
+    let raw = bytes.clone();
+    let encoded = tokio::task::spawn_blocking(move || {
+        let decoded = if is_pcm {
+            Some(parse_pcm16(&raw, DEFAULT_PCM_SAMPLE_RATE, 1))
+        } else {
+            parse_wav(&raw)
+        };
+        let decoded = decoded?;
+        let out = match requested {
+            SpeechFormat::Wav => (
+                Bytes::from(to_wav_bytes(&decoded)),
+                requested.content_type(),
+            ),
+            SpeechFormat::Pcm => (
+                Bytes::from(to_pcm16_bytes(&decoded)),
+                requested.content_type(),
+            ),
+            SpeechFormat::Flac => match encode_flac(&decoded) {
                 Ok(out) => (Bytes::from(out), requested.content_type()),
                 Err(err) => {
                     tracing::warn!("{err}; falling back to audio/wav");
-                    (wav_input, "audio/wav")
+                    (Bytes::from(to_wav_bytes(&decoded)), "audio/wav")
                 }
-            }
+            },
+            SpeechFormat::Mp3 => match encode_mp3(&decoded) {
+                Ok(out) => (Bytes::from(out), requested.content_type()),
+                Err(err) => {
+                    tracing::warn!("{err}; falling back to audio/wav");
+                    (Bytes::from(to_wav_bytes(&decoded)), "audio/wav")
+                }
+            },
+            SpeechFormat::Opus => match encode_opus_ogg(&decoded) {
+                Ok(out) => (Bytes::from(out), requested.content_type()),
+                Err(err) => {
+                    tracing::warn!("{err}; falling back to audio/wav");
+                    (Bytes::from(to_wav_bytes(&decoded)), "audio/wav")
+                }
+            },
+            SpeechFormat::Aac => unreachable!(),
+        };
+        Some(out)
+    })
+    .await;
+
+    match encoded {
+        Ok(Some(res)) => res,
+        _ => {
+            tracing::warn!(
+                upstream_ct = upstream_content_type,
+                target = requested.content_type(),
+                "speech transcode skipped: upstream audio is not supported WAV/PCM"
+            );
+            (bytes, if is_pcm { "audio/pcm" } else { "audio/wav" })
         }
     }
 }
@@ -603,6 +668,7 @@ pub(crate) fn sse_audio_done_event(input_tokens: u64, output_tokens: u64) -> Str
 }
 
 /// Splits complete audio bytes into OpenAI `speech.audio.delta` SSE events followed by `speech.audio.done`.
+#[cfg(test)]
 pub(crate) fn audio_to_sse_bytes(
     audio_bytes: &[u8],
     chunk_size: usize,
@@ -617,6 +683,35 @@ pub(crate) fn audio_to_sse_bytes(
     let output_tokens = (audio_bytes.len() / 512) as u64;
     out.push_str(&sse_audio_done_event(input_tokens, output_tokens));
     Bytes::from(out)
+}
+
+/// Lazily streams `audio_bytes` as OpenAI `speech.audio.delta` SSE events followed by
+/// `speech.audio.done` without allocating the full base64 transcript up front.
+pub(crate) fn audio_to_sse_stream(
+    audio_bytes: Bytes,
+    chunk_size: usize,
+    input_chars: usize,
+) -> impl futures_util::Stream<Item = Result<Bytes, std::convert::Infallible>> + Send + 'static {
+    let step = chunk_size.max(1024);
+    let total_len = audio_bytes.len();
+    let input_tokens = (input_chars / 4).max(usize::from(input_chars > 0)) as u64;
+    let output_tokens = (total_len / 512) as u64;
+    futures_util::stream::unfold(
+        (audio_bytes, 0usize, false),
+        move |(buf, offset, done)| async move {
+            if done {
+                return None;
+            }
+            if offset < buf.len() {
+                let end = offset.saturating_add(step).min(buf.len());
+                let event = sse_audio_delta_event(&buf[offset..end]);
+                Some((Ok(Bytes::from(event)), (buf, end, false)))
+            } else {
+                let event = sse_audio_done_event(input_tokens, output_tokens);
+                Some((Ok(Bytes::from(event)), (buf, offset, true)))
+            }
+        },
+    )
 }
 
 #[cfg(test)]
@@ -725,5 +820,18 @@ mod tests {
         let wav = to_wav_bytes(&orig);
         let parsed = parse_wav(&wav).expect("parse wav");
         assert_eq!(parsed, orig);
+    }
+
+    #[test]
+    fn opus_rejects_audio_shorter_than_one_frame() {
+        let short_stereo = DecodedAudio {
+            sample_rate: 24_000,
+            channels: 2,
+            samples: vec![123],
+        };
+        assert!(matches!(
+            encode_opus_ogg(&short_stereo),
+            Err(EncodeError::InvalidInput(_))
+        ));
     }
 }

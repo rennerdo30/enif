@@ -1279,15 +1279,18 @@ impl Inner {
                             if slot.estimated_vram_bytes > 0
                                 && slot.backend != enif_core::BackendPreference::Cpu
                             {
-                                let nodes = enif_core::vram::distributed_node_count(
-                                    request.model.engine,
-                                    &request.preset,
-                                );
-                                let local_est = if nodes > 1 {
-                                    slot.estimated_vram_bytes.div_ceil(u64::from(nodes))
-                                } else {
-                                    slot.estimated_vram_bytes
-                                };
+                                let local_est =
+                                    slot.local_estimated_vram_bytes.unwrap_or_else(|| {
+                                        let nodes = enif_core::vram::distributed_node_count(
+                                            request.model.engine,
+                                            &request.preset,
+                                        );
+                                        if nodes > 1 {
+                                            slot.estimated_vram_bytes.div_ceil(u64::from(nodes))
+                                        } else {
+                                            slot.estimated_vram_bytes
+                                        }
+                                    });
                                 entry.vram_bytes =
                                     local_est.max(entry.placement.profile.peak_bytes);
                             }
