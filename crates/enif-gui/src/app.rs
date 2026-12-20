@@ -178,6 +178,16 @@ pub struct EnifApp {
     // Toast notification
     pub toast: Option<Toast>,
 
+    // Auto-tune state
+    pub tune_status: Option<enif_server::tuner::TuneStatus>,
+
+    // Runtime build pin draft (synced with config.runtime_build)
+    pub runtime_build_draft: String,
+
+    // System tray minimize state
+    pub minimize_to_tray: bool,
+    pub tray_quitting: bool,
+
     // In-app updater state
     pub available_update: Option<enif_update::Candidate>,
     pub update_checking: bool,
@@ -202,6 +212,12 @@ impl EnifApp {
         });
 
         let config = AppConfig::load_or_default();
+        let prefs = crate::tray::load_prefs();
+        let ctx_for_tray = cc.egui_ctx.clone();
+        crate::tray::install(cc, prefs.minimize_to_tray, move || {
+            ctx_for_tray.request_repaint();
+        });
+        let runtime_build_draft = config.runtime_build.clone().unwrap_or_default();
         let hardware = enif_hw::detect_hardware();
         let endpoint = config.server.api_v1_url();
         let bridge = BackendBridge::spawn(config.clone());
@@ -284,6 +300,10 @@ impl EnifApp {
             playground_streaming: false,
             playground_last_metrics: None,
             toast: None,
+            tune_status: None,
+            runtime_build_draft,
+            minimize_to_tray: prefs.minimize_to_tray,
+            tray_quitting: false,
             available_update: None,
             update_checking: false,
             update_installing: false,
@@ -672,6 +692,9 @@ impl EnifApp {
                 BackendEvent::ConfigUpdated(cfg) => {
                     // Settings changed elsewhere (web UI, auto-tune, API): adopt them so the
                     // next save from this window does not write an old copy back.
+                    if self.config.runtime_build != cfg.runtime_build {
+                        self.runtime_build_draft = cfg.runtime_build.clone().unwrap_or_default();
+                    }
                     self.config = *cfg;
                 }
                 BackendEvent::RequestLogsUpdated(logs) => {
@@ -734,6 +757,9 @@ impl EnifApp {
                         self.convert_plan_error = Some(err);
                     }
                 },
+                BackendEvent::TuneUpdated(status) => {
+                    self.tune_status = status;
+                }
                 BackendEvent::PlaygroundImage(data) => self.playground_image = Some(data),
                 BackendEvent::PlaygroundDelta(delta) => {
                     if let Some(last) = self.playground_messages.last_mut()
@@ -1459,7 +1485,13 @@ impl EnifApp {
 
             if clicked {
                 match kind {
-                    "min" => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+                    "min" => {
+                        if self.minimize_to_tray && crate::tray::is_available() {
+                            crate::tray::hide_window();
+                        } else {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+                    }
                     "max" => ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized)),
                     "close" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                     _ => {}
@@ -1918,10 +1950,25 @@ impl eframe::App for EnifApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_backend();
-        if self.update_ready_to_close {
-            self.update_ready_to_close = false;
+        if crate::tray::take_quit_requested() {
+            self.tray_quitting = true;
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             return;
+        }
+        if self.update_ready_to_close {
+            self.update_ready_to_close = false;
+            self.tray_quitting = true;
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if self.minimize_to_tray
+            && !self.tray_quitting
+            && crate::tray::is_available()
+            && ui.ctx().input(|i| i.viewport().close_requested())
+        {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            crate::tray::hide_window();
         }
         self.draw_ui(ui);
         crate::clipboard::forward_copies(ui.ctx(), &mut self.clipboard_primed);

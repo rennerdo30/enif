@@ -17,6 +17,7 @@ use enif_runtime::{
 };
 use enif_server::auth::AuthService;
 use enif_server::converter::{ConvertJobStatus, ConvertPhase, ConvertRequest};
+use enif_server::tuner::{TunePhase, TuneStatus, Tuner};
 use enif_server::{ControlEvent, Controller, ControllerOptions, RequestLogEntry};
 use futures_util::StreamExt;
 use tokio::sync::mpsc;
@@ -64,6 +65,7 @@ pub enum BackendEvent {
     ConvertJobUpdated(Option<ConvertJobStatus>),
     ConvertHfInspected(Result<HfSafetensorsRepoInfo, String>),
     ConvertPlanEstimated(Result<QuantPlanEstimate, String>),
+    TuneUpdated(Option<TuneStatus>),
     Statistics(
         Box<enif_server::usage::StatsReport>,
         Vec<(u64, String, String)>,
@@ -122,6 +124,9 @@ pub enum BackendCommand {
     PlanConvert(Box<ConvertRequest>),
     StartConvert(Box<ConvertRequest>),
     CancelConvert,
+    StartTune(String),
+    StopTune,
+    ApplyTune(usize),
     StartDownload(Box<HfGgufOption>),
     PauseDownload(uuid::Uuid),
     ResumeDownload(uuid::Uuid),
@@ -297,6 +302,7 @@ impl BackendBridge {
                     let auth = Arc::new(AuthService::open_default());
                     let controller =
                         Controller::new(initial_config.clone(), auth, ControllerOptions::default());
+                    let tuner = Arc::new(Tuner::default());
                     let mut control_rx = controller.subscribe();
                     controller.spawn_background_tasks();
 
@@ -357,7 +363,7 @@ impl BackendBridge {
                     }
 
                     while let Some(cmd) = cmd_rx.recv().await {
-                        handle_command(&controller, &event_tx, cmd).await;
+                        handle_command(&controller, &tuner, &event_tx, cmd).await;
                     }
 
                     controller.shutdown().await;
@@ -388,6 +394,7 @@ impl BackendBridge {
 
 async fn handle_command(
     controller: &Controller,
+    tuner: &Arc<Tuner>,
     event_tx: &mpsc::UnboundedSender<BackendEvent>,
     cmd: BackendCommand,
 ) {
@@ -516,6 +523,70 @@ async fn handle_command(
         }
         BackendCommand::CancelConvert => {
             controller.converter().cancel(controller);
+        }
+        BackendCommand::StartTune(model_id) => {
+            let controller = controller.clone();
+            let tuner = Arc::clone(tuner);
+            let event_tx = event_tx.clone();
+            tokio::spawn(async move {
+                match tuner.start(controller.state(), &model_id).await {
+                    Ok(status) => {
+                        let _ = event_tx.send(BackendEvent::TuneUpdated(Some(status)));
+                        loop {
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            let current = tuner.status();
+                            let running = current
+                                .as_ref()
+                                .is_some_and(|s| s.phase == TunePhase::Running);
+                            let _ = event_tx.send(BackendEvent::TuneUpdated(current));
+                            if !running {
+                                break;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let _ = event_tx.send(BackendEvent::Toast {
+                            message: format!("Auto-tune failed to start: {err}"),
+                            is_error: true,
+                        });
+                    }
+                }
+            });
+        }
+        BackendCommand::StopTune => {
+            tuner.stop();
+            let _ = event_tx.send(BackendEvent::TuneUpdated(tuner.status()));
+        }
+        BackendCommand::ApplyTune(index) => {
+            let controller = controller.clone();
+            let tuner = Arc::clone(tuner);
+            let event_tx = event_tx.clone();
+            tokio::spawn(async move {
+                match tuner.trial_preset(index) {
+                    Ok((model_id, preset)) => {
+                        match controller.set_model_preset(&model_id, Some(preset)).await {
+                            Ok(()) => {
+                                let _ = event_tx.send(BackendEvent::Toast {
+                                    message: "Applied auto-tune preset".to_string(),
+                                    is_error: false,
+                                });
+                            }
+                            Err(err) => {
+                                let _ = event_tx.send(BackendEvent::Toast {
+                                    message: format!("Failed to save preset: {err}"),
+                                    is_error: true,
+                                });
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let _ = event_tx.send(BackendEvent::Toast {
+                            message: err.to_string(),
+                            is_error: true,
+                        });
+                    }
+                }
+            });
         }
         BackendCommand::StartDownload(option) => {
             controller.start_download(*option).await;
@@ -712,6 +783,102 @@ async fn playground_checks_use_inference_endpoints() {
 
 use enif_server::silent_wav;
 
+/// Returns true only when `url` targets a loopback host (`127.0.0.1`, `localhost`, `::1`, or
+/// `0.0.0.0`). Used to guard sending the local-admin token so it can never leak off-box.
+pub(crate) fn is_loopback_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    if !matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "http" | "https" | "ws" | "wss"
+    ) {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return false;
+        };
+        if !tail.is_empty() && !tail.starts_with(':') {
+            return false;
+        }
+        ipv6
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1" | "0.0.0.0"
+    )
+}
+
+fn read_local_admin_token() -> Option<String> {
+    let path = enif_core::default_data_dir().join("local-admin.token");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Resolves the bearer token for Playground requests: explicit `api_key` wins; otherwise, when
+/// targeting a loopback URL, falls back to `local-admin.token` in the data directory.
+pub(crate) fn resolve_playground_token(endpoint: &str, api_key: Option<&str>) -> Option<String> {
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        return Some(key.to_string());
+    }
+    if is_loopback_url(endpoint) {
+        return read_local_admin_token();
+    }
+    None
+}
+
+#[cfg(test)]
+#[test]
+fn playground_loopback_detection() {
+    for ok in [
+        "http://127.0.0.1:1234/v1",
+        "https://127.0.0.1/v1",
+        "http://localhost:1234/v1",
+        "http://LOCALHOST:8080/v1",
+        "http://[::1]:1234/v1",
+        "http://[::1]/v1",
+        "http://0.0.0.0:1234/v1",
+        "ws://127.0.0.1:1234/v1/realtime",
+        "http://user:pass@localhost:1234/v1",
+    ] {
+        assert!(is_loopback_url(ok), "expected loopback for {ok}");
+    }
+    for bad in [
+        "http://192.168.1.5:1234/v1",
+        "http://10.0.0.1:1234/v1",
+        "https://api.example.com/v1",
+        "http://127.0.0.1.evil.com:1234/v1",
+        "http://localhost.evil.com/v1",
+        "http://notlocalhost/v1",
+        "http://[::2]:1234/v1",
+        "http://[::1]evil/v1",
+        "ftp://127.0.0.1/v1",
+        "127.0.0.1:1234/v1",
+        "",
+    ] {
+        assert!(!is_loopback_url(bad), "expected non-loopback for {bad}");
+    }
+    assert_eq!(
+        resolve_playground_token("https://api.example.com/v1", Some("  my-key  ")),
+        Some("my-key".to_string())
+    );
+    assert_eq!(
+        resolve_playground_token("https://api.example.com/v1", None),
+        None
+    );
+    assert_eq!(
+        resolve_playground_token("https://api.example.com/v1", Some("   ")),
+        None
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn check_model(
     endpoint: &str,
@@ -738,8 +905,8 @@ async fn check_model(
     let mut req = client
         .post(format!("{}/{suffix}", endpoint.trim_end_matches('/')))
         .timeout(Duration::from_secs(180));
-    if let Some(key) = key.filter(|k| !k.is_empty()) {
-        req = req.bearer_auth(key);
+    if let Some(token) = resolve_playground_token(endpoint, key.as_deref()) {
+        req = req.bearer_auth(token);
     }
     let request=match task{
         "audio"=>{
@@ -851,8 +1018,8 @@ async fn run_playground_stream(
     let http = reqwest::Client::new();
     let url = format!("{}/chat/completions", endpoint_v1.trim_end_matches('/'));
     let mut req = http.post(&url).json(&body);
-    if let Some(key) = api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
-        req = req.header("Authorization", format!("Bearer {key}"));
+    if let Some(token) = resolve_playground_token(&endpoint_v1, api_key.as_deref()) {
+        req = req.header("Authorization", format!("Bearer {token}"));
     }
 
     let started = Instant::now();

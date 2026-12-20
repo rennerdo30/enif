@@ -26,7 +26,7 @@ use crate::widgets::{
 };
 
 const TILES_H: f32 = 84.0;
-const MAIN_H: f32 = 318.0;
+const MAIN_H: f32 = 344.0;
 const INSPECTOR_MIN_H: f32 = 260.0;
 const INSPECTOR_EMPTY_MIN_H: f32 = 150.0;
 const CONNECT_FRAC: f32 = 0.36;
@@ -969,6 +969,18 @@ fn draw_server_settings(app: &mut EnifApp, ui: &mut Ui) {
             app.save_config();
         }
     });
+
+    if toggle(ui, &mut app.minimize_to_tray, "Minimize to tray")
+        .on_hover_text("Keep Enif running in the system tray when minimized or closed")
+        .changed()
+    {
+        crate::tray::set_enabled(app.minimize_to_tray);
+        if let Err(err) = crate::tray::save_prefs(&crate::tray::GuiPrefs {
+            minimize_to_tray: app.minimize_to_tray,
+        }) {
+            app.push_toast(format!("Failed to save GUI preferences: {err}"), true);
+        }
+    }
 
     ui.horizontal(|ui| {
         ui.label(regular(

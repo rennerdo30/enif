@@ -8,6 +8,7 @@ mod frame;
 #[cfg(all(test, feature = "screenshots"))]
 mod screenshots;
 mod theme;
+mod tray;
 mod update;
 mod views;
 mod widgets;

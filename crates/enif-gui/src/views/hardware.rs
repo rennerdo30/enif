@@ -2,14 +2,16 @@
 //! with a live VRAM budget visualizer.
 
 use eframe::egui::{
-    Align, Align2, CornerRadius, Layout, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
+    Align, Align2, CornerRadius, Frame, Layout, Margin, Rect, RichText, Sense, Stroke, StrokeKind,
+    Ui, pos2, vec2,
 };
 use enif_core::{
     BackendPreference, KvCacheQuant, LoadPreset, MlxDistributedBackend, MlxDistributedConfig,
-    MlxParallelStrategy, ModelEngine, MoeDirectIoMode, MoeOffloadMode, RopeScaling, SplitMode,
-    VramEstimate, estimate_model_vram, estimate_vram_fit, format_bytes,
+    MlxParallelStrategy, ModelEngine, MoeDirectIoMode, MoeOffloadMode, RopeScaling,
+    SpeculativeMode, SplitMode, VramEstimate, estimate_model_vram, estimate_vram_fit, format_bytes,
 };
 use enif_runtime::ConverterToolKind;
+use enif_server::tuner::{TunePhase, TuneStatus, TuneStop, TuneTrial};
 
 use super::{fit_color, fit_soft, short_model_name};
 use crate::app::EnifApp;
@@ -18,18 +20,23 @@ use crate::theme::{
     alpha, metrics, mono_font, overline, p, regular, regular_font, semibold_font, type_scale,
 };
 use crate::widgets::{
-    Btn, FieldOpts, IconKind, PAGE_HEADER_H, button, dropdown, hairline, menu_item, page_header,
+    Btn, FieldOpts, IconKind, button, button_sm, dropdown, hairline, menu_item, page_header,
     paint_progress, paint_text_fit, panel_at, panel_header, place, segmented_h, slider,
     stepper_u32, tag, tag_outline, text_field, toggle, vline,
 };
 
 const DEVICES_H: f32 = 132.0;
-const RUNTIME_H: f32 = 122.0;
+const RUNTIME_H: f32 = 158.0;
 const COMPANIONS_H: f32 = 266.0;
 const CONVERTER_H: f32 = 178.0;
 const PROP_ROW_H: f32 = 36.0;
 const BUDGET_H: f32 = 104.0;
-const STUDIO_MIN_H: f32 = 560.0;
+const DEFAULT_CONTEXT_WARNING: u32 = 65_536;
+const DEFAULT_DRAFT_MAX: u32 = 3;
+const DEFAULT_CACHE_REUSE: u32 = 256;
+const DEFAULT_PROMPT_CACHE_MIB: u32 = 8192;
+const MAX_CONTEXT_TOKENS: u32 = 1_048_576;
+const SAME_SPEED_THRESHOLD: f64 = 0.02;
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const BUDGET_SCALE_PAD: f64 = 1.08;
 
@@ -72,20 +79,24 @@ pub fn draw(app: &mut EnifApp, ui: &mut Ui) {
 }
 
 pub fn draw_presets(app: &mut EnifApp, ui: &mut Ui) {
+    let pal = p();
     page_header(
         ui,
         "Presets",
-        "Default and per-model launch settings, pinned residency, and live VRAM budget",
+        "Default and per-model launch settings, pinned residency, live VRAM budget, and auto-tune",
         |_| {},
     );
     ui.add_space(8.0);
 
-    let w = ui.available_width();
-    let origin = ui.cursor().min;
-    let used = PAGE_HEADER_H + 8.0 + app.banner_height();
-    let studio_h = (app.canvas_size.y - used).max(STUDIO_MIN_H);
-    let st = Rect::from_min_size(origin, vec2(w, studio_h));
-    panel_at(ui, st, |ui| draw_studio(app, ui));
+    Frame::NONE
+        .fill(pal.surface)
+        .stroke(Stroke::new(1.0, pal.line))
+        .corner_radius(CornerRadius::same(metrics::PANEL_RADIUS))
+        .inner_margin(Margin::same(metrics::PANEL_PAD as i8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            draw_studio(app, ui);
+        });
 }
 
 fn draw_devices(app: &EnifApp, ui: &mut Ui) {
@@ -547,11 +558,23 @@ fn draw_runtime(app: &mut EnifApp, ui: &mut Ui) {
                     metrics::CONTROL_H_SM,
                 ) {
                     app.config.runtime_build = None;
+                    app.runtime_build_draft.clear();
                     app.save_config();
                 }
                 ui.add_enabled_ui(!busy, |ui| {
                     if button(ui, Btn::Primary, Some(IconKind::Download), &label).clicked() {
                         app.start_auto_install_runtime();
+                    }
+                    if let Some(bin) = app
+                        .runtime_binary
+                        .as_ref()
+                        .filter(|b| b.source == enif_runtime::RuntimeSource::Managed)
+                        && button(ui, Btn::Ghost, Some(IconKind::Refresh), "Roll back").clicked()
+                    {
+                        app.send(BackendCommand::RollbackRuntime {
+                            engine: ModelEngine::LlamaCpp,
+                            backend: bin.backend,
+                        });
                     }
                 });
                 if button(ui, Btn::Ghost, Some(IconKind::Folder), "Use custom binary…").clicked()
@@ -561,6 +584,47 @@ fn draw_runtime(app: &mut EnifApp, ui: &mut Ui) {
                     app.save_config();
                     app.push_toast("Using custom llama-server binary", false);
                 }
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let busy = app.runtime_install_progress.is_some();
+                ui.label(regular("Build pin", type_scale::LABEL, pal.text_2));
+                let input_w = (ui.available_width() - 188.0).clamp(110.0, 240.0);
+                let resp = text_field(
+                    ui,
+                    &mut app.runtime_build_draft,
+                    "latest (e.g. b5123)",
+                    input_w,
+                    FieldOpts {
+                        mono: true,
+                        height: Some(metrics::CONTROL_H_SM + 2.0),
+                        ..Default::default()
+                    },
+                );
+                let trimmed = app.runtime_build_draft.trim();
+                let desired = (!trimmed.is_empty()).then(|| trimmed.to_string());
+                let dirty = desired != app.config.runtime_build;
+                if button(ui, Btn::Secondary, Some(IconKind::Check), "Save").clicked()
+                    || (resp.lost_focus() && ui.input(|i| i.key_pressed(eframe::egui::Key::Enter)))
+                {
+                    app.config.runtime_build = desired.clone();
+                    app.save_config();
+                    app.push_toast(
+                        match &desired {
+                            Some(tag) => format!("Pinned llama.cpp build to {tag}"),
+                            None => "Cleared llama.cpp build pin (latest)".to_string(),
+                        },
+                        false,
+                    );
+                }
+                ui.add_enabled_ui(!busy && (dirty || desired.is_some()), |ui| {
+                    if button(ui, Btn::Ghost, Some(IconKind::Download), "Install").clicked() {
+                        app.config.runtime_build = desired;
+                        app.save_config();
+                        app.start_auto_install_runtime();
+                    }
+                });
             });
         }
     });
@@ -746,7 +810,7 @@ fn draw_companion_engines(app: &mut EnifApp, ui: &mut Ui) {
                             if let Some(bin) = installed
                                 .as_ref()
                                 .filter(|b| b.source == enif_runtime::RuntimeSource::Managed)
-                                && button(ui, Btn::Ghost, Some(IconKind::Refresh), "Rollback")
+                                && button(ui, Btn::Ghost, Some(IconKind::Refresh), "Roll back")
                                     .clicked()
                             {
                                 app.send(crate::backend::BackendCommand::RollbackRuntime {
@@ -1822,6 +1886,182 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
         ui.add_space(10.0);
         hairline(ui);
         ui.add_space(8.0);
+        ui.label(overline("Inference & Sampling"));
+        ui.add_space(6.0);
+
+        // Context warning threshold + inline alert when exceeded.
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.label(regular("Context warning", type_scale::LABEL, pal.text_2));
+            let mut warn_on = preset.context_warning_above.is_some();
+            if toggle(ui, &mut warn_on, "Warn above").changed() {
+                preset.context_warning_above = if warn_on {
+                    Some(preset.context_length.min(DEFAULT_CONTEXT_WARNING))
+                } else {
+                    None
+                };
+            }
+            if let Some(limit) = preset.context_warning_above.as_mut() {
+                stepper_u32(
+                    ui,
+                    "ctx_warn_above",
+                    limit,
+                    (512, MAX_CONTEXT_TOKENS),
+                    512,
+                    "",
+                    118.0,
+                );
+                ui.label(regular("tokens", type_scale::LABEL, pal.text_3));
+            }
+            if let Some(limit) = preset.context_warning_above
+                && preset.context_length > limit
+            {
+                tag(
+                    ui,
+                    &format!("Context {} > warning {limit}", preset.context_length),
+                    pal.amber,
+                    pal.amber_soft,
+                );
+            }
+        });
+        ui.add_space(8.0);
+
+        // Speculative decoding (MTP).
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.label(regular(
+                "Speculative decoding",
+                type_scale::LABEL,
+                pal.text_2,
+            ));
+            let mut mtp_on = preset.speculative == SpeculativeMode::Mtp;
+            if toggle(ui, &mut mtp_on, "MTP draft heads").changed() {
+                preset.speculative = if mtp_on {
+                    SpeculativeMode::Mtp
+                } else {
+                    SpeculativeMode::Off
+                };
+            }
+            if preset.speculative == SpeculativeMode::Mtp {
+                let mut auto_draft = preset.spec_draft_max.is_none();
+                if toggle(ui, &mut auto_draft, "Auto draft").changed() {
+                    preset.spec_draft_max = if auto_draft {
+                        None
+                    } else {
+                        Some(DEFAULT_DRAFT_MAX)
+                    };
+                }
+                if let Some(draft) = preset.spec_draft_max.as_mut() {
+                    stepper_u32(ui, "spec_draft_max", draft, (1, 16), 1, "", 92.0);
+                    ui.label(regular("tokens", type_scale::LABEL, pal.text_3));
+                }
+            } else {
+                ui.label(regular(
+                    "Multi-token prediction (forces 1 slot)",
+                    type_scale::CAPTION,
+                    pal.text_3,
+                ));
+            }
+        });
+        ui.add_space(8.0);
+
+        // Prompt cache.
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.label(regular("Prompt cache", type_scale::LABEL, pal.text_2));
+            let mut reuse_on = preset.cache_reuse.is_some();
+            if toggle(ui, &mut reuse_on, "Reuse chunks").changed() {
+                preset.cache_reuse = if reuse_on {
+                    Some(DEFAULT_CACHE_REUSE)
+                } else {
+                    None
+                };
+            }
+            if let Some(reuse) = preset.cache_reuse.as_mut() {
+                stepper_u32(ui, "cache_reuse", reuse, (1, 8192), 64, "", 104.0);
+                ui.label(regular("tok min", type_scale::LABEL, pal.text_3));
+            }
+            let mut ram_auto = preset.prompt_cache_ram_mib.is_none();
+            if toggle(ui, &mut ram_auto, "Auto RAM").changed() {
+                preset.prompt_cache_ram_mib = if ram_auto {
+                    None
+                } else {
+                    Some(DEFAULT_PROMPT_CACHE_MIB)
+                };
+            }
+            if let Some(mib) = preset.prompt_cache_ram_mib.as_mut() {
+                stepper_u32(
+                    ui,
+                    "prompt_cache_ram_mib",
+                    mib,
+                    (0, 1_048_576),
+                    256,
+                    "",
+                    112.0,
+                );
+                ui.label(regular("MiB", type_scale::LABEL, pal.text_3));
+            }
+        });
+        ui.add_space(8.0);
+
+        // Default sampling parameters.
+        let target_key = current.as_deref().unwrap_or("__default__").to_string();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(10.0, 6.0);
+            ui.label(regular("Default sampling", type_scale::LABEL, pal.text_2));
+            optional_f32_field(
+                ui,
+                (&target_key, "temperature"),
+                "Temp",
+                &mut preset.temperature,
+                "–",
+                64.0,
+            );
+            optional_f32_field(
+                ui,
+                (&target_key, "top_p"),
+                "Top-p",
+                &mut preset.top_p,
+                "–",
+                64.0,
+            );
+            optional_u32_field(
+                ui,
+                (&target_key, "top_k"),
+                "Top-k",
+                &mut preset.top_k,
+                "–",
+                64.0,
+            );
+            optional_f32_field(
+                ui,
+                (&target_key, "min_p"),
+                "Min-p",
+                &mut preset.min_p,
+                "–",
+                64.0,
+            );
+            optional_f32_field(
+                ui,
+                (&target_key, "presence_penalty"),
+                "Presence",
+                &mut preset.presence_penalty,
+                "–",
+                64.0,
+            );
+            optional_f32_field(
+                ui,
+                (&target_key, "repeat_penalty"),
+                "Repeat",
+                &mut preset.repeat_penalty,
+                "–",
+                64.0,
+            );
+        });
+
+        ui.add_space(10.0);
+        hairline(ui);
+        ui.add_space(8.0);
         ui.label(overline("Advanced / Distributed"));
         ui.add_space(6.0);
         if target_engine == ModelEngine::LlamaCpp {
@@ -2017,30 +2257,28 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
     }
 
     ui.add_space(14.0);
-    let budget = Rect::from_min_size(
-        ui.cursor().min,
-        vec2(ui.available_width(), BUDGET_H.min(ui.available_height())),
-    );
-    painter.line_segment(
+    let budget_w = ui.available_width();
+    let (budget, _) = ui.allocate_exact_size(vec2(budget_w, BUDGET_H + 14.0), Sense::hover());
+    ui.painter().line_segment(
         [budget.left_top(), budget.right_top()],
         Stroke::new(1.0, pal.line_soft),
     );
-    let budget = budget.shrink2(vec2(0.0, 0.0)).translate(vec2(0.0, 14.0));
-    match target_model {
+    let budget = budget.translate(vec2(0.0, 14.0));
+    match target_model.as_ref() {
         Some(model) => {
             let total_vram = app.hardware.total_vram_bytes();
-            let est = estimate_model_vram(&model, preset, total_vram, app.hardware.ram_total_bytes);
+            let est = estimate_model_vram(model, preset, total_vram, app.hardware.ram_total_bytes);
             draw_budget(ui, budget, &est, total_vram, short_model_name(&model.id));
         }
         None => {
-            painter.text(
+            ui.painter().text(
                 pos2(budget.left(), budget.top() + 14.0),
                 Align2::LEFT_CENTER,
                 "VRAM BUDGET",
                 semibold_font(type_scale::OVERLINE),
                 pal.text_3,
             );
-            painter.text(
+            ui.painter().text(
                 pos2(budget.left(), budget.top() + 40.0),
                 Align2::LEFT_CENTER,
                 "Choose a model in “Applies to” to see its weights, KV cache and compute budget against your GPU.",
@@ -2048,6 +2286,363 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
                 pal.text_2,
             );
         }
+    }
+
+    if let Some(model) = target_model
+        .as_ref()
+        .filter(|m| m.engine == ModelEngine::LlamaCpp)
+    {
+        ui.add_space(10.0);
+        hairline(ui);
+        ui.add_space(10.0);
+        let tune_status = app.tune_status.clone();
+        let mut tune_cmd: Option<BackendCommand> = None;
+        draw_auto_tune(ui, model.id.as_str(), tune_status.as_ref(), &mut tune_cmd);
+        if let Some(cmd) = tune_cmd {
+            app.send(cmd);
+        }
+    }
+}
+
+fn optional_f32_field(
+    ui: &mut Ui,
+    key: (&str, &str),
+    label: &str,
+    value: &mut Option<f32>,
+    hint: &str,
+    width: f32,
+) {
+    let pal = p();
+    ui.label(regular(label, type_scale::CAPTION, pal.text_3));
+    let id = ui.scope_id().with(("sampling_f32", key.0, key.1));
+    let mut draft = ui
+        .ctx()
+        .data(|d| d.get_temp::<String>(id))
+        .unwrap_or_else(|| value.map(|v| format!("{v}")).unwrap_or_default());
+    let resp = text_field(
+        ui,
+        &mut draft,
+        hint,
+        width,
+        FieldOpts {
+            mono: true,
+            height: Some(metrics::CONTROL_H_SM + 2.0),
+            ..Default::default()
+        },
+    );
+    if resp.changed() {
+        let trimmed = draft.trim();
+        if trimmed.is_empty() {
+            *value = None;
+        } else if let Ok(parsed) = trimmed.parse::<f32>()
+            && parsed.is_finite()
+        {
+            *value = Some(parsed);
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(id, draft));
+    } else if !resp.has_focus() {
+        ui.ctx().data_mut(|d| d.remove::<String>(id));
+    }
+}
+
+fn optional_u32_field(
+    ui: &mut Ui,
+    key: (&str, &str),
+    label: &str,
+    value: &mut Option<u32>,
+    hint: &str,
+    width: f32,
+) {
+    let pal = p();
+    ui.label(regular(label, type_scale::CAPTION, pal.text_3));
+    let id = ui.scope_id().with(("sampling_u32", key.0, key.1));
+    let mut draft = ui
+        .ctx()
+        .data(|d| d.get_temp::<String>(id))
+        .unwrap_or_else(|| value.map(|v| v.to_string()).unwrap_or_default());
+    let resp = text_field(
+        ui,
+        &mut draft,
+        hint,
+        width,
+        FieldOpts {
+            mono: true,
+            height: Some(metrics::CONTROL_H_SM + 2.0),
+            ..Default::default()
+        },
+    );
+    if resp.changed() {
+        let trimmed = draft.trim();
+        if trimmed.is_empty() {
+            *value = None;
+        } else if let Ok(parsed) = trimmed.parse::<u32>() {
+            *value = Some(parsed);
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(id, draft));
+    } else if !resp.has_focus() {
+        ui.ctx().data_mut(|d| d.remove::<String>(id));
+    }
+}
+
+fn format_tune_duration(ms: i64) -> String {
+    let secs = (ms.max(0) / 1000) as u64;
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{}m {}s", secs / 60, secs % 60)
+    }
+}
+
+fn format_tune_experts(trial: &TuneTrial) -> String {
+    match trial.moe_action {
+        None => "–".into(),
+        Some(enif_core::MoeOffloadAction::None) => "GPU".into(),
+        Some(enif_core::MoeOffloadAction::AllCpu) => "All CPU".into(),
+        Some(enif_core::MoeOffloadAction::FirstNLayers(n)) => format!("{n}L CPU"),
+    }
+}
+
+fn format_tune_cache(trial: &TuneTrial) -> String {
+    let pin = trial.moe_pin_mib.filter(|m| *m > 0);
+    match (trial.moe_cache_mib, pin) {
+        (Some(c), Some(p)) if c > 0 => format!("{c} MiB + {p} pin"),
+        (_, Some(p)) => format!("{p} MiB pin"),
+        (None, None) => "–".into(),
+        (Some(0), None) => "Off".into(),
+        (Some(c), None) => format!("{c} MiB"),
+    }
+}
+
+fn format_tune_speed(value: Option<f64>, reference: Option<f64>) -> (String, String, bool) {
+    let Some(v) = value else {
+        return ("–".into(), String::new(), false);
+    };
+    let num = if v >= 100.0 {
+        format!("{v:.0}")
+    } else {
+        format!("{v:.1}")
+    };
+    let Some(r) = reference.filter(|r| *r > 0.0) else {
+        return (num, String::new(), false);
+    };
+    let change = v / r - 1.0;
+    if change.abs() < SAME_SPEED_THRESHOLD {
+        return (num, String::new(), false);
+    }
+    let sign = if change > 0.0 { "+" } else { "" };
+    (num, format!("{sign}{:.0}%", change * 100.0), change > 0.0)
+}
+
+fn draw_auto_tune(
+    ui: &mut Ui,
+    model_id: &str,
+    status: Option<&TuneStatus>,
+    out_cmd: &mut Option<BackendCommand>,
+) {
+    let pal = p();
+    let any_running = status.is_some_and(|s| s.phase == TunePhase::Running);
+    let active_for_model = status.filter(|s| s.model_id == model_id);
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.label(overline("Auto-tune"));
+        if let Some(st) = active_for_model {
+            let summary = match st.phase {
+                TunePhase::Running => {
+                    let done = st.trials.iter().filter(|t| !t.running).count();
+                    format!("Measuring {done} / {}…", st.planned)
+                }
+                TunePhase::Done => {
+                    let end = st.finished_at.unwrap_or_else(chrono::Utc::now);
+                    let ms = (end - st.started_at).num_milliseconds();
+                    format!("Completed in {}", format_tune_duration(ms))
+                }
+                TunePhase::Stopped => match st.stop_reason {
+                    Some(TuneStop::OtherRequests) => "Stopped (real request arrived)".into(),
+                    _ => "Stopped".into(),
+                },
+                TunePhase::Failed => "Failed".into(),
+            };
+            ui.label(regular(summary, type_scale::LABEL, pal.text_2));
+        } else if any_running {
+            ui.label(regular(
+                "Another model is currently auto-tuning",
+                type_scale::LABEL,
+                pal.amber,
+            ));
+        } else {
+            ui.label(regular(
+                "Sweeps micro-batch and MoE settings straight against llama-server while idle",
+                type_scale::CAPTION,
+                pal.text_3,
+            ));
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if active_for_model.is_some_and(|s| s.phase == TunePhase::Running) {
+                if button_sm(ui, Btn::Secondary, Some(IconKind::Stop), "Stop").clicked() {
+                    *out_cmd = Some(BackendCommand::StopTune);
+                }
+            } else {
+                ui.add_enabled_ui(!any_running, |ui| {
+                    if button_sm(ui, Btn::Primary, Some(IconKind::Zap), "Start auto-tune").clicked()
+                    {
+                        *out_cmd = Some(BackendCommand::StartTune(model_id.to_string()));
+                    }
+                });
+            }
+        });
+    });
+
+    let Some(st) = active_for_model else {
+        return;
+    };
+
+    if st.phase == TunePhase::Running && st.planned > 0 {
+        let done = st.trials.iter().filter(|t| !t.running).count();
+        let frac = (done as f32 / st.planned as f32).clamp(0.0, 1.0);
+        ui.add_space(6.0);
+        let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 5.0), Sense::hover());
+        paint_progress(ui, bar, Some(frac), pal.accent, pal.line_soft);
+    }
+
+    if st.phase == TunePhase::Failed
+        && let Some(err) = &st.error
+    {
+        ui.add_space(6.0);
+        ui.label(regular(err, type_scale::LABEL, pal.red));
+    }
+
+    if st.trials.is_empty() {
+        return;
+    }
+
+    let running = st.phase == TunePhase::Running;
+    let show_moe = st.trials.iter().any(|t| t.moe_action.is_some());
+    let reference = st
+        .trials
+        .iter()
+        .find(|t| t.baseline && t.prefill_tps.is_some())
+        .or_else(|| st.trials.iter().find(|t| t.prefill_tps.is_some()));
+
+    ui.add_space(8.0);
+    eframe::egui::Grid::new(ui.scope_id().with("auto_tune_trials"))
+        .num_columns(if show_moe { 6 } else { 4 })
+        .spacing(vec2(18.0, 6.0))
+        .striped(true)
+        .show(ui, |ui| {
+            ui.label(overline("Micro-batch"));
+            if show_moe {
+                ui.label(overline("Experts"));
+                ui.label(overline("Cache"));
+            }
+            ui.label(overline("Prompts (tok/s)"));
+            ui.label(overline("Replies (tok/s)"));
+            ui.label(overline("Result"));
+            ui.end_row();
+
+            for (i, tr) in st.trials.iter().enumerate() {
+                ui.label(
+                    RichText::new(format!("{}", tr.preset.ubatch_size))
+                        .font(mono_font(type_scale::LABEL))
+                        .color(pal.text),
+                );
+                if show_moe {
+                    ui.label(regular(
+                        format_tune_experts(tr),
+                        type_scale::LABEL,
+                        pal.text_2,
+                    ));
+                    ui.label(
+                        RichText::new(format_tune_cache(tr))
+                            .font(mono_font(type_scale::LABEL))
+                            .color(pal.text_2),
+                    );
+                }
+                let is_ref = reference.is_some_and(|r| std::ptr::eq(r, tr));
+                let (p_val, p_delta, p_pos) = format_tune_speed(
+                    tr.prefill_tps,
+                    (!is_ref)
+                        .then(|| reference.and_then(|r| r.prefill_tps))
+                        .flatten(),
+                );
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.label(
+                        RichText::new(p_val)
+                            .font(mono_font(type_scale::LABEL))
+                            .color(pal.text),
+                    );
+                    if !p_delta.is_empty() {
+                        ui.label(regular(
+                            p_delta,
+                            type_scale::CAPTION,
+                            if p_pos { pal.green } else { pal.text_3 },
+                        ));
+                    }
+                });
+                let (d_val, d_delta, d_pos) = format_tune_speed(
+                    tr.decode_tps,
+                    (!is_ref)
+                        .then(|| reference.and_then(|r| r.decode_tps))
+                        .flatten(),
+                );
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.label(
+                        RichText::new(d_val)
+                            .font(mono_font(type_scale::LABEL))
+                            .color(pal.text),
+                    );
+                    if !d_delta.is_empty() {
+                        ui.label(regular(
+                            d_delta,
+                            type_scale::CAPTION,
+                            if d_pos { pal.green } else { pal.text_3 },
+                        ));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if tr.running {
+                        ui.label(regular("Measuring…", type_scale::CAPTION, pal.text_3));
+                    }
+                    if let Some(err) = &tr.error {
+                        ui.label(regular(err, type_scale::CAPTION, pal.red));
+                    }
+                    if tr.baseline {
+                        tag_outline(ui, "Saved");
+                    }
+                    if st.best_balanced == Some(i) {
+                        tag(ui, "Best overall", pal.green, pal.green_soft);
+                    }
+                    if st.best_replies == Some(i) && st.best_balanced != Some(i) {
+                        tag(ui, "Fastest replies", pal.accent, pal.accent_soft);
+                    }
+                    if st.best_long_prompts == Some(i) && st.best_balanced != Some(i) {
+                        tag(ui, "Fastest prompts", pal.accent, pal.accent_soft);
+                    }
+                    if !running && !tr.baseline && tr.prefill_tps.is_some() {
+                        let btn_kind = if st.best_balanced == Some(i) {
+                            Btn::Primary
+                        } else {
+                            Btn::Ghost
+                        };
+                        if button_sm(ui, btn_kind, Some(IconKind::Check), "Apply").clicked() {
+                            *out_cmd = Some(BackendCommand::ApplyTune(i));
+                        }
+                    }
+                });
+                ui.end_row();
+            }
+        });
+
+    if let Some(tokens) = reference.and_then(|r| r.prompt_tokens) {
+        ui.add_space(6.0);
+        ui.label(regular(
+            format!("Measured with a {tokens}-token prompt straight against llama-server."),
+            type_scale::CAPTION,
+            pal.text_3,
+        ));
     }
 }
 
