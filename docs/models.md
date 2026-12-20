@@ -364,17 +364,21 @@ Tiny CPU speech families (`tiny-voca`) always run on the CPU with **no VRAM and 
 
 Supported families:
 
-| Model | Language | Voices | Notes |
-|---|---|---|---|
-| **tiny-voca** (`n4ze3m/tiny-voca`) | English | `F2`, `M2` | About 27 MB with its `dizione` phonemizer files (lexicon, homograph classifier, neural G2P). Reads English numbers, dates, times, prices, units, abbreviations and homographs. |
-| **apptor-tiny-tts** (`apptor/apptor-tiny-tts`) | German | `F2`, `M2` | 4.5M parameters, about 50 MB with its companions. Reads German numbers, dates, times, prices and formulas. |
-| **apptor-tiny-tts-at** (`apptor/apptor-tiny-tts-at`) | German with Austrian accent | `F2`, `M2` (Austrian), `F2-standard`, `M2-standard` (standard German) | Same voices with an accent control: send `"accent": 0` (standard German) up to `1.6` (strong Austrian accent). |
+| Model | Task | Language | Voices | Notes |
+|---|---|---|---|---|
+| **Kokoro-82M** (`onnx-community/Kokoro-82M-v1.0-ONNX`) | Speech (`/v1/audio/speech`) | English | 50+ (`af_heart`, `af_bella`, `am_michael`, `bf_emma`, ...) | Apache-2.0. GPU-capable (CUDA / CoreML / CPU); uses Enif's pure-Rust `dizione` → Misaki IPA converter (no GPL eSpeak). |
+| **tiny-voca** (`n4ze3m/tiny-voca`) | Speech (`/v1/audio/speech`) | English | `F2`, `M2` | Apache-2.0. About 27 MB with its `dizione` phonemizer. CPU-only (0 VRAM, 0 GPU slots); reads numbers, dates, times, prices, units, abbreviations and homographs. |
+| **apptor-tiny-tts** (`apptor/apptor-tiny-tts`) | Speech (`/v1/audio/speech`) | German | `F2`, `M2` | Apache-2.0 (Vocos vocoder MIT). 4.5M parameters, about 50 MB with companions. CPU-only; reads German numbers, dates, times, prices and formulas. |
+| **apptor-tiny-tts-at** (`apptor/apptor-tiny-tts-at`) | Speech (`/v1/audio/speech`) | German (Austrian accent) | `F2`, `M2`, `F2-standard`, `M2-standard` | Apache-2.0. Same voices with an accent control: send `"accent": 0` (standard German) up to `1.6` (strong Austrian accent). |
+| **Parakeet-TDT 0.6B v2 / v3** (`istupakov/parakeet-tdt-0.6b-v3-onnx`, `v2-onnx`) | Transcription (`/v1/audio/transcriptions`) | v2: English · v3: 25 European languages (incl. EN, DE) | — | CC-BY-4.0. GPU-capable (CUDA / CoreML / CPU); INT8 (~660 MB), FP16, or FP32. Supports `json`, `text`, `verbose_json`, `srt`, and `vtt`. |
 
-All three are Apache-2.0 (the optional German Vocos vocoder is MIT). Each model reads its own language; for multilingual speech keep a llama.cpp model such as ZONOS3 Mini.
+In addition, installing ONNX Runtime automatically fetches **Silero VAD** (`v6.3`, MIT, ~2 MB, SHA-256 verified) for `/v1/realtime` voice calls, replacing the adaptive RMS energy threshold with neural speech detection (falling back automatically to RMS if ONNX Runtime or Silero VAD is not installed).
 
-**Download.** Enter the repository id (for example `n4ze3m/tiny-voca` or `apptor/apptor-tiny-tts`) in **Models → Discover**, or run `enif pull n4ze3m/tiny-voca` / `enif pull apptor/apptor-tiny-tts`. Enif downloads only the required ONNX and companion files:
+**Download.** Enter the repository id (for example `onnx-community/Kokoro-82M-v1.0-ONNX`, `istupakov/parakeet-tdt-0.6b-v3-onnx`, `n4ze3m/tiny-voca`, or `apptor/apptor-tiny-tts`) in **Models → Discover**, or run `enif pull <repo>`. Enif downloads only the required ONNX and companion files:
 
-- **English (`n4ze3m/tiny-voca`)** — keeps the repository layout (`onnx/model.onnx`, `config.json`, `phonemizer/{lexicon.tsv, align.json, g2p.json, g2p.npz, homographs.json}`), skipping PyTorch checkpoints, samples and custom JS GGUFs. A flat layout (`model.onnx` + `config.json` + `phonemizer/` in one folder) is also recognised.
+- **Kokoro-82M (`onnx-community/Kokoro-82M-v1.0-ONNX`)** — pick a quantization (`Q8F16`, `INT8`, `FP16`, `FP32`); Enif bundles `config.json`, `tokenizer.json`, `voices/*.bin`, and the Apache-2.0/BSD `dizione` `phonemizer/*` files automatically.
+- **Parakeet-TDT (`istupakov/parakeet-tdt-0.6b-v{2,3}-onnx`)** — pick `INT8` (recommended), `FP16`, or `FP32`; Enif bundles the matching encoder (+ `.onnx.data` for FP32), `decoder_joint-model*.onnx`, `nemo128.onnx`, `vocab.txt`, and `config.json`.
+- **English tiny-voca (`n4ze3m/tiny-voca`)** — keeps the repository layout (`onnx/model.onnx`, `config.json`, `phonemizer/{lexicon.tsv, align.json, g2p.json, g2p.npz, homographs.json}`), skipping PyTorch checkpoints, samples and custom JS GGUFs. A flat layout (`model.onnx` + `config.json` + `phonemizer/` in one folder) is also recognised.
 - **German (`apptor/apptor-tiny-tts*`)** — downloads into one folder:
 
 | File | Role |

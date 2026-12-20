@@ -166,6 +166,10 @@ export interface OnnxSpeechModel {
   vocoder_path?: string | null
   phonemizer_dir?: string | null
   config_path?: string | null
+  decoder_path?: string | null
+  preprocessor_path?: string | null
+  vocab_path?: string | null
+  multilingual?: boolean | null
 }
 
 export interface LoadPreset {
