@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { KeyRound, Plus, ShieldOff, Trash2, UserPlus } from 'lucide-react'
+import { KeyRound, Pencil, Plus, ShieldOff, Trash2, UserPlus } from 'lucide-react'
 import { api } from '../api'
 import {
   Badge,
@@ -235,9 +235,17 @@ function PasswordModal({ user, onClose }: { user: PublicUser; onClose: () => voi
   )
 }
 
+function parseModelList(raw: string): string[] {
+  return raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
 function KeysCard() {
   const keys = useQuery({ queryKey: KEYS_KEY, queryFn: () => api.get<{ keys: ApiKeyInfo[] }>('/api/keys') })
   const [creating, setCreating] = useState(false)
+  const [editing, setEditing] = useState<ApiKeyInfo | null>(null)
   const [created, setCreated] = useState<{ name: string; secret: string } | null>(null)
   const refresh = () => queryClient.invalidateQueries({ queryKey: KEYS_KEY })
   const revoke = (k: ApiKeyInfo) =>
@@ -265,24 +273,51 @@ function KeysCard() {
       )}
       {keys.data && keys.data.keys.length > 0 && (
         <ul>
-          {keys.data.keys.map((k) => (
-            <li key={k.id} className="flex flex-wrap items-center gap-4 [overflow-wrap:anywhere] border-b border-line-soft px-[1.125rem] py-2.5 last:border-0">
-              <div className="min-w-0 flex-[1_1_14rem]">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-medium">{k.name}</span>
-                  <Badge tone={k.scope === 'inference' ? 'accent' : k.scope === 'admin' ? 'red' : 'neutral'}>{t(`scope.${k.scope}`)}</Badge>
+          {keys.data.keys.map((k) => {
+            const allowed = k.allowed_models ?? []
+            return (
+              <li key={k.id} className="flex flex-wrap items-center gap-4 [overflow-wrap:anywhere] border-b border-line-soft px-[1.125rem] py-2.5 last:border-0">
+                <div className="min-w-0 flex-[1_1_14rem]">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-medium">{k.name}</span>
+                    <Badge tone={k.scope === 'inference' ? 'accent' : k.scope === 'admin' ? 'red' : 'neutral'}>{t(`scope.${k.scope}`)}</Badge>
+                    {k.rate_limit_rpm != null && k.rate_limit_rpm > 0 && (
+                      <Badge>{t('access.rpmBadge', { count: k.rate_limit_rpm })}</Badge>
+                    )}
+                    {k.rate_limit_tpm != null && k.rate_limit_tpm > 0 && (
+                      <Badge>{t('access.tpmBadge', { count: k.rate_limit_tpm })}</Badge>
+                    )}
+                    {allowed.length > 0 && (
+                      <Badge tone="violet" title={allowed.join(', ')}>
+                        {t('access.modelsCount', { count: allowed.length })}
+                      </Badge>
+                    )}
+                  </div>
+                  <div className="font-mono text-xs text-text-3">{k.display}</div>
+                  {allowed.length > 0 && (
+                    <div className="mt-0.5 truncate font-mono text-[0.6875rem] text-text-3" title={allowed.join(', ')}>
+                      {allowed.join(', ')}
+                    </div>
+                  )}
                 </div>
-                <div className="font-mono text-xs text-text-3">{k.display}</div>
-              </div>
-              <div className="text-right text-xs text-text-3">
-                <div>{t('access.createdBy', { date: formatDate(k.created_at), user: k.created_by ?? t('access.cli') })}</div>
-                <div>{k.expires_at ? t('access.expires', { date: formatDate(k.expires_at) }) : t('access.noExpiry')}</div>
-              </div>
-              <Button size="sm" variant="danger" onClick={() => revoke(k)}>
-                {t('access.revoke')}
-              </Button>
-            </li>
-          ))}
+                <div className="text-right text-xs text-text-3">
+                  <div>{t('access.createdBy', { date: formatDate(k.created_at), user: k.created_by ?? t('access.cli') })}</div>
+                  <div>{k.expires_at ? t('access.expires', { date: formatDate(k.expires_at) }) : t('access.noExpiry')}</div>
+                  {k.last_used_at !== undefined && (
+                    <div>{k.last_used_at ? t('access.lastUsed', { date: formatDate(k.last_used_at) }) : t('access.neverUsed')}</div>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Button size="sm" variant="ghost" title={t('access.editKey')} icon={<Pencil className="size-3.5" />} onClick={() => setEditing(k)}>
+                    <span className="sr-only">{t('access.editKey')}</span>
+                  </Button>
+                  <Button size="sm" variant="danger" onClick={() => revoke(k)}>
+                    {t('access.revoke')}
+                  </Button>
+                </div>
+              </li>
+            )
+          })}
         </ul>
       )}
       {creating && (
@@ -291,6 +326,16 @@ function KeysCard() {
           onCreated={(name, secret) => {
             setCreating(false)
             setCreated({ name, secret })
+            void refresh()
+          }}
+        />
+      )}
+      {editing && (
+        <EditKeyModal
+          apiKey={editing}
+          onClose={() => setEditing(null)}
+          onSaved={() => {
+            setEditing(null)
             void refresh()
           }}
         />
@@ -314,13 +359,24 @@ function CreateKeyModal({ onClose, onCreated }: { onClose: () => void; onCreated
   const [name, setName] = useState('')
   const [scope, setScope] = useState<KeyScope>('inference')
   const [days, setDays] = useState(0)
+  const [rpm, setRpm] = useState(0)
+  const [tpm, setTpm] = useState(0)
+  const [modelsDraft, setModelsDraft] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const submit = async () => {
     setBusy(true)
     setError(null)
     try {
-      const res = await api.post<{ secret: string }>('/api/keys', { name: name.trim(), scope, expires_in_days: days > 0 ? days : null })
+      const allowedModels = parseModelList(modelsDraft)
+      const res = await api.post<{ secret: string }>('/api/keys', {
+        name: name.trim(),
+        scope,
+        expires_in_days: days > 0 ? days : null,
+        rate_limit_rpm: rpm > 0 ? rpm : null,
+        rate_limit_tpm: tpm > 0 ? tpm : null,
+        allowed_models: allowedModels,
+      })
       onCreated(name.trim(), res.secret)
     } catch (err) {
       setError(errorMessage(err))
@@ -353,6 +409,86 @@ function CreateKeyModal({ onClose, onCreated }: { onClose: () => void; onCreated
         </Field>
         <Field label={t('access.expiresIn')} hint={t('access.expiresHint')}>
           <NumberInput value={days} min={0} max={3650} onChange={setDays} />
+        </Field>
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <Field label={t('access.rpmLimit')} hint={t('access.rpmLimitHint')}>
+            <NumberInput value={rpm} min={0} max={1_000_000} onChange={setRpm} />
+          </Field>
+          <Field label={t('access.tpmLimit')} hint={t('access.tpmLimitHint')}>
+            <NumberInput value={tpm} min={0} max={100_000_000} onChange={setTpm} />
+          </Field>
+        </div>
+        <Field label={t('access.allowedModels')} hint={t('access.allowedModelsHint')}>
+          <TextInput
+            className="font-mono"
+            placeholder={t('access.allowedModelsPlaceholder')}
+            value={modelsDraft}
+            onChange={(e) => setModelsDraft(e.target.value)}
+          />
+        </Field>
+      </div>
+    </Modal>
+  )
+}
+
+function EditKeyModal({ apiKey, onClose, onSaved }: { apiKey: ApiKeyInfo; onClose: () => void; onSaved: () => void }) {
+  const [rpm, setRpm] = useState(apiKey.rate_limit_rpm ?? 0)
+  const [tpm, setTpm] = useState(apiKey.rate_limit_tpm ?? 0)
+  const [modelsDraft, setModelsDraft] = useState((apiKey.allowed_models ?? []).join(', '))
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const submit = async () => {
+    setBusy(true)
+    setError(null)
+    try {
+      const ok = await run(
+        () =>
+          api.updateKey(apiKey.id, {
+            rate_limit_rpm: rpm > 0 ? rpm : null,
+            rate_limit_tpm: tpm > 0 ? tpm : null,
+            allowed_models: parseModelList(modelsDraft),
+          }),
+        t('access.keyUpdated', { name: apiKey.name }),
+      )
+      if (ok) onSaved()
+    } catch (err) {
+      setError(errorMessage(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <Modal
+      title={t('access.editKeyFor', { name: apiKey.name })}
+      onClose={onClose}
+      footer={
+        <>
+          <Button variant="ghost" onClick={onClose}>
+            {t('common.cancel')}
+          </Button>
+          <Button variant="primary" busy={busy} onClick={submit}>
+            {t('common.save')}
+          </Button>
+        </>
+      }
+    >
+      <div className="flex flex-col gap-4">
+        {error && <ErrorNote>{error}</ErrorNote>}
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <Field label={t('access.rpmLimit')} hint={t('access.rpmLimitHint')}>
+            <NumberInput value={rpm} min={0} max={1_000_000} onChange={setRpm} />
+          </Field>
+          <Field label={t('access.tpmLimit')} hint={t('access.tpmLimitHint')}>
+            <NumberInput value={tpm} min={0} max={100_000_000} onChange={setTpm} />
+          </Field>
+        </div>
+        <Field label={t('access.allowedModels')} hint={t('access.allowedModelsHint')}>
+          <TextInput
+            className="font-mono"
+            placeholder={t('access.allowedModelsPlaceholder')}
+            value={modelsDraft}
+            onChange={(e) => setModelsDraft(e.target.value)}
+          />
         </Field>
       </div>
     </Modal>

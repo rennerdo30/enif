@@ -1462,7 +1462,193 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
                 ),
             ],
         ),
-        ModelEngine::LlamaCpp | ModelEngine::Mlx => {
+        ModelEngine::Mlx => (
+            vec![
+                (
+                    "Residency",
+                    Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                        ui.spacing_mut().item_spacing.x = 16.0;
+                        toggle(ui, &mut preset.keep_loaded, "Keep loaded (pin)");
+                        toggle(ui, &mut preset.load_on_startup, "Load on startup");
+                    }),
+                ),
+                (
+                    "KV cache bits",
+                    Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                        let mut kv_choice = preset.mlx_kv_bits.unwrap_or(0);
+                        if segmented_h(
+                            ui,
+                            "mlx_kv_bits",
+                            &mut kv_choice,
+                            &[
+                                (0, "Auto"),
+                                (2, "2"),
+                                (3, "3"),
+                                (4, "4"),
+                                (6, "6"),
+                                (8, "8"),
+                            ],
+                            metrics::CONTROL_H_SM,
+                        ) {
+                            preset.mlx_kv_bits = (kv_choice != 0).then_some(kv_choice);
+                        }
+                    }),
+                ),
+                (
+                    "KV group size",
+                    Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                        let mut auto_group = preset.mlx_kv_group_size.is_none();
+                        if toggle(ui, &mut auto_group, "Auto").changed() {
+                            preset.mlx_kv_group_size = if auto_group { None } else { Some(64) };
+                        }
+                        if let Some(group) = preset.mlx_kv_group_size.as_mut() {
+                            stepper_u32(ui, "mlx_kv_group", group, (1, 4096), 32, "", 96.0);
+                        } else {
+                            ui.label(
+                                eframe::egui::RichText::new("MLX default")
+                                    .font(regular_font(type_scale::LABEL))
+                                    .color(pal.text_3),
+                            );
+                        }
+                    }),
+                ),
+                (
+                    "Metal cache limit",
+                    Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                        let mut auto_cache = preset.mlx_cache_limit_mib.is_none();
+                        if toggle(ui, &mut auto_cache, "Auto").changed() {
+                            preset.mlx_cache_limit_mib = if auto_cache { None } else { Some(4096) };
+                        }
+                        if let Some(mib) = preset.mlx_cache_limit_mib.as_mut() {
+                            stepper_u32(ui, "mlx_cache_mib", mib, (0, 1_048_576), 256, "", 104.0);
+                            ui.label(regular("MiB", type_scale::CAPTION, pal.text_3));
+                        } else {
+                            ui.label(
+                                eframe::egui::RichText::new("MLX default")
+                                    .font(regular_font(type_scale::LABEL))
+                                    .color(pal.text_3),
+                            );
+                        }
+                    }),
+                ),
+                (
+                    "Prompt cache size",
+                    Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                        let mut auto_sz = preset.mlx_prompt_cache_size.is_none();
+                        if toggle(ui, &mut auto_sz, "Auto").changed() {
+                            preset.mlx_prompt_cache_size = if auto_sz { None } else { Some(10) };
+                        }
+                        if let Some(sz) = preset.mlx_prompt_cache_size.as_mut() {
+                            stepper_u32(ui, "mlx_pc_size", sz, (0, 10_000), 1, "", 96.0);
+                            ui.label(regular("entries", type_scale::CAPTION, pal.text_3));
+                        }
+                    }),
+                ),
+                (
+                    "Prompt cache budget",
+                    Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                        let mut auto_b = preset.mlx_prompt_cache_bytes_mib.is_none();
+                        if toggle(ui, &mut auto_b, "Auto").changed() {
+                            preset.mlx_prompt_cache_bytes_mib =
+                                if auto_b { None } else { Some(2048) };
+                        }
+                        if let Some(mib) = preset.mlx_prompt_cache_bytes_mib.as_mut() {
+                            stepper_u32(ui, "mlx_pc_mib", mib, (0, 1_048_576), 256, "", 104.0);
+                            ui.label(regular("MiB", type_scale::CAPTION, pal.text_3));
+                        }
+                    }),
+                ),
+            ],
+            vec![
+                (
+                    "LoRA adapter path",
+                    Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                        let mut txt = preset
+                            .mlx_adapter_path
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default();
+                        if text_field(
+                            ui,
+                            &mut txt,
+                            "Optional --adapter-path",
+                            (ui.available_width() - 8.0).max(120.0),
+                            FieldOpts {
+                                mono: true,
+                                height: Some(metrics::CONTROL_H_SM + 2.0),
+                                ..Default::default()
+                            },
+                        )
+                        .changed()
+                        {
+                            let t = txt.trim();
+                            preset.mlx_adapter_path =
+                                (!t.is_empty()).then(|| std::path::PathBuf::from(t));
+                        }
+                    }),
+                ),
+                (
+                    "Draft model path",
+                    Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                        let mut txt = preset
+                            .mlx_draft_model
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default();
+                        if text_field(
+                            ui,
+                            &mut txt,
+                            "Optional --draft-model",
+                            (ui.available_width() - 8.0).max(120.0),
+                            FieldOpts {
+                                mono: true,
+                                height: Some(metrics::CONTROL_H_SM + 2.0),
+                                ..Default::default()
+                            },
+                        )
+                        .changed()
+                        {
+                            let t = txt.trim();
+                            preset.mlx_draft_model =
+                                (!t.is_empty()).then(|| std::path::PathBuf::from(t));
+                        }
+                    }),
+                ),
+                (
+                    "Trust remote code",
+                    Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                        toggle(
+                            ui,
+                            &mut preset.mlx_trust_remote_code,
+                            "Allow custom Python code (--trust-remote-code)",
+                        );
+                    }),
+                ),
+                (
+                    "Extra CLI args",
+                    Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                        let mut joined = preset.extra_args.join(" ");
+                        if text_field(
+                            ui,
+                            &mut joined,
+                            "--max-tokens 4096",
+                            (ui.available_width() - 8.0).max(120.0),
+                            FieldOpts {
+                                mono: true,
+                                height: Some(metrics::CONTROL_H_SM + 2.0),
+                                ..Default::default()
+                            },
+                        )
+                        .changed()
+                        {
+                            preset.extra_args =
+                                joined.split_whitespace().map(ToString::to_string).collect();
+                        }
+                    }),
+                ),
+            ],
+        ),
+        ModelEngine::LlamaCpp => {
             let kv_opts = [
                 (KvCacheQuant::F16, "f16"),
                 (KvCacheQuant::Q8_0, "q8_0"),
@@ -1882,7 +2068,152 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
         }
     }
 
-    if matches!(target_engine, ModelEngine::LlamaCpp | ModelEngine::Mlx) {
+    if target_engine == ModelEngine::Mlx {
+        if preset.mlx_kv_bits.is_some() {
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                tag(ui, "BATCHING OFF", pal.amber, pal.amber_soft);
+                ui.label(regular(
+                    "Quantized KV cache disables continuous batching in mlx_lm.server.",
+                    type_scale::LABEL,
+                    pal.amber,
+                ));
+            });
+        }
+        ui.add_space(10.0);
+        hairline(ui);
+        ui.add_space(8.0);
+        ui.label(overline("MLX Distributed"));
+        ui.add_space(6.0);
+        let mut dist_on = preset.mlx_distributed.as_ref().is_some_and(|d| d.enabled);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(12.0, 6.0);
+            if toggle(ui, &mut dist_on, "MLX distributed (mlx.launch)").changed() {
+                let dist = preset
+                    .mlx_distributed
+                    .get_or_insert_with(MlxDistributedConfig::default);
+                dist.enabled = dist_on;
+            }
+            if dist_on {
+                let dist = preset
+                    .mlx_distributed
+                    .get_or_insert_with(MlxDistributedConfig::default);
+                segmented_h(
+                    ui,
+                    "mlx_dist_backend",
+                    &mut dist.backend,
+                    &[
+                        (MlxDistributedBackend::Auto, "Auto"),
+                        (MlxDistributedBackend::Ring, "ring"),
+                        (MlxDistributedBackend::Jaccl, "jaccl"),
+                        (MlxDistributedBackend::JacclRing, "jaccl-ring"),
+                        (MlxDistributedBackend::Mpi, "mpi"),
+                    ],
+                    metrics::CONTROL_H_SM,
+                );
+                segmented_h(
+                    ui,
+                    "mlx_dist_strategy",
+                    &mut dist.strategy,
+                    &[
+                        (MlxParallelStrategy::Pipeline, "Pipeline"),
+                        (MlxParallelStrategy::Tensor, "Tensor"),
+                    ],
+                    metrics::CONTROL_H_SM,
+                );
+            }
+        });
+        if dist_on {
+            let dist = preset
+                .mlx_distributed
+                .get_or_insert_with(MlxDistributedConfig::default);
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.label(regular("Hosts", type_scale::LABEL, pal.text_2));
+                let hosts_id = ui.scope_id().with((
+                    "mlx_hosts_draft",
+                    current.as_deref().unwrap_or("__default__"),
+                ));
+                let mut hosts_txt = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<String>(hosts_id))
+                    .unwrap_or_else(|| dist.hosts.join(", "));
+                let h_resp = text_field(
+                    ui,
+                    &mut hosts_txt,
+                    "mac1.local, mac2.local",
+                    240.0,
+                    FieldOpts {
+                        mono: true,
+                        height: Some(metrics::CONTROL_H_SM + 2.0),
+                        ..Default::default()
+                    },
+                );
+                if h_resp.changed() {
+                    dist.hosts = hosts_txt
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .collect();
+                    ui.ctx().data_mut(|d| d.insert_temp(hosts_id, hosts_txt));
+                } else if !h_resp.has_focus() {
+                    ui.ctx().data_mut(|d| d.remove::<String>(hosts_id));
+                }
+                ui.label(regular("Hostfile", type_scale::LABEL, pal.text_2));
+                let mut hf_txt = dist
+                    .hostfile
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                if text_field(
+                    ui,
+                    &mut hf_txt,
+                    "Optional path to hostfile",
+                    (ui.available_width() - 12.0).max(160.0),
+                    FieldOpts {
+                        mono: true,
+                        height: Some(metrics::CONTROL_H_SM + 2.0),
+                        ..Default::default()
+                    },
+                )
+                .changed()
+                {
+                    let t = hf_txt.trim();
+                    dist.hostfile = (!t.is_empty()).then(|| std::path::PathBuf::from(t));
+                }
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                ui.label(regular(
+                    "Distributed VRAM pool (MiB)",
+                    type_scale::LABEL,
+                    pal.text_2,
+                ));
+                let mut auto_pool = preset.distributed_vram_mib.is_none();
+                if toggle(ui, &mut auto_pool, "Auto (scale local)").changed() {
+                    preset.distributed_vram_mib = if auto_pool { None } else { Some(49_152) };
+                }
+                if let Some(mib) = preset.distributed_vram_mib.as_mut() {
+                    let mut mib_u32 = (*mib).min(u64::from(u32::MAX)) as u32;
+                    stepper_u32(
+                        ui,
+                        "distributed_vram_mib",
+                        &mut mib_u32,
+                        (1024, 16_777_216),
+                        1024,
+                        "",
+                        116.0,
+                    );
+                    *mib = u64::from(mib_u32);
+                }
+            });
+        }
+    }
+
+    if target_engine == ModelEngine::LlamaCpp {
         ui.add_space(10.0);
         hairline(ui);
         ui.add_space(8.0);
@@ -2099,136 +2430,7 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
                 }
             });
         }
-        if target_engine == ModelEngine::Mlx {
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 14.0;
-                ui.label(regular("MLX KV bits", type_scale::LABEL, pal.text_2));
-                let mut kv_choice = preset.mlx_kv_bits.unwrap_or(0);
-                if segmented_h(
-                    ui,
-                    "mlx_kv_bits",
-                    &mut kv_choice,
-                    &[(0, "None"), (4, "4-bit"), (8, "8-bit")],
-                    metrics::CONTROL_H_SM,
-                ) {
-                    preset.mlx_kv_bits = (kv_choice != 0).then_some(kv_choice);
-                }
-                ui.label(regular("Cache limit (MiB)", type_scale::LABEL, pal.text_2));
-                let mut auto_cache = preset.mlx_cache_limit_mib.is_none();
-                if toggle(ui, &mut auto_cache, "Auto").changed() {
-                    preset.mlx_cache_limit_mib = if auto_cache { None } else { Some(4096) };
-                }
-                if let Some(mib) = preset.mlx_cache_limit_mib.as_mut() {
-                    stepper_u32(ui, "mlx_cache_mib", mib, (256, 131_072), 256, "", 104.0);
-                }
-            });
-            ui.add_space(8.0);
-            let mut dist_on = preset.mlx_distributed.as_ref().is_some_and(|d| d.enabled);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
-                if toggle(ui, &mut dist_on, "MLX distributed (mlx.launch)").changed() {
-                    let dist = preset
-                        .mlx_distributed
-                        .get_or_insert_with(MlxDistributedConfig::default);
-                    dist.enabled = dist_on;
-                }
-                if dist_on {
-                    let dist = preset
-                        .mlx_distributed
-                        .get_or_insert_with(MlxDistributedConfig::default);
-                    segmented_h(
-                        ui,
-                        "mlx_dist_backend",
-                        &mut dist.backend,
-                        &[
-                            (MlxDistributedBackend::Auto, "Auto"),
-                            (MlxDistributedBackend::Ring, "ring"),
-                            (MlxDistributedBackend::Jaccl, "jaccl"),
-                            (MlxDistributedBackend::JacclRing, "jaccl-ring"),
-                            (MlxDistributedBackend::Mpi, "mpi"),
-                        ],
-                        metrics::CONTROL_H_SM,
-                    );
-                    segmented_h(
-                        ui,
-                        "mlx_dist_strategy",
-                        &mut dist.strategy,
-                        &[
-                            (MlxParallelStrategy::Pipeline, "Pipeline"),
-                            (MlxParallelStrategy::Tensor, "Tensor"),
-                        ],
-                        metrics::CONTROL_H_SM,
-                    );
-                }
-            });
-            if dist_on {
-                let dist = preset
-                    .mlx_distributed
-                    .get_or_insert_with(MlxDistributedConfig::default);
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    ui.label(regular("Hosts", type_scale::LABEL, pal.text_2));
-                    let hosts_id = ui.scope_id().with((
-                        "mlx_hosts_draft",
-                        current.as_deref().unwrap_or("__default__"),
-                    ));
-                    let mut hosts_txt = ui
-                        .ctx()
-                        .data(|d| d.get_temp::<String>(hosts_id))
-                        .unwrap_or_else(|| dist.hosts.join(", "));
-                    let h_resp = text_field(
-                        ui,
-                        &mut hosts_txt,
-                        "mac1.local, mac2.local",
-                        240.0,
-                        FieldOpts {
-                            mono: true,
-                            height: Some(metrics::CONTROL_H_SM + 2.0),
-                            ..Default::default()
-                        },
-                    );
-                    if h_resp.changed() {
-                        dist.hosts = hosts_txt
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string)
-                            .collect();
-                        ui.ctx().data_mut(|d| d.insert_temp(hosts_id, hosts_txt));
-                    } else if !h_resp.has_focus() {
-                        ui.ctx().data_mut(|d| d.remove::<String>(hosts_id));
-                    }
-                    ui.label(regular("Hostfile", type_scale::LABEL, pal.text_2));
-                    let mut hf_txt = dist
-                        .hostfile
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_default();
-                    if text_field(
-                        ui,
-                        &mut hf_txt,
-                        "Optional path to hostfile",
-                        (ui.available_width() - 12.0).max(160.0),
-                        FieldOpts {
-                            mono: true,
-                            height: Some(metrics::CONTROL_H_SM + 2.0),
-                            ..Default::default()
-                        },
-                    )
-                    .changed()
-                    {
-                        let t = hf_txt.trim();
-                        dist.hostfile = (!t.is_empty()).then(|| std::path::PathBuf::from(t));
-                    }
-                });
-            }
-        }
-        let show_dist_vram = (target_engine == ModelEngine::LlamaCpp
-            && preset.rpc_servers.iter().any(|s| !s.trim().is_empty()))
-            || (target_engine == ModelEngine::Mlx
-                && preset.mlx_distributed.as_ref().is_some_and(|d| d.enabled));
+        let show_dist_vram = preset.rpc_servers.iter().any(|s| !s.trim().is_empty());
         if show_dist_vram {
             ui.add_space(8.0);
             ui.horizontal(|ui| {

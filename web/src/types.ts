@@ -233,7 +233,14 @@ export interface LoadPreset {
   moe_pin_warmup?: number | null
   moe_expert_stats?: boolean
   mlx_kv_bits?: number | null
+  mlx_kv_group_size?: number | null
   mlx_cache_limit_mib?: number | null
+  mlx_adapter_path?: string | null
+  mlx_draft_model?: string | null
+  mlx_prompt_cache_size?: number | null
+  mlx_prompt_cache_bytes_mib?: number | null
+  mlx_trust_remote_code?: boolean
+  mlx_chat_template?: string | null
   mlx_distributed?: MlxDistributedConfig | null
   rpc_servers?: string[]
   distributed_vram_mib?: number | null
@@ -323,8 +330,8 @@ export interface Placement {
 }
 
 export interface SchedulerSnapshot {
-  models: { model_id: string; phase: ModelPhase; in_flight: number; vram_bytes: number; pinned?: boolean; placement?: Placement }[]
-  queue: { model_id: string; waiting_ms: number }[]
+  models: { model_id: string; phase: ModelPhase; in_flight: number; vram_bytes: number; pinned?: boolean; cpu_only?: boolean; placement?: Placement }[]
+  queue: { model_id: string; waiting_ms: number; position?: number; estimated_wait_ms?: number | null; client?: string | null }[]
   vram_budget_bytes: number | null
   max_loaded_models: number
 }
@@ -689,6 +696,7 @@ export interface AppConfig {
     reserve_mib_per_gpu?: number
     queue_timeout_secs: number
     max_queue_length: number
+    max_queue_per_client?: number | null
   }
   default_preset: LoadPreset
   model_presets: Record<string, LoadPreset>
@@ -728,6 +736,16 @@ export interface ApiKeyInfo {
   created_by: string | null
   created_at: string
   expires_at: string | null
+  rate_limit_rpm?: number | null
+  rate_limit_tpm?: number | null
+  allowed_models?: string[]
+  last_used_at?: string | null
+}
+
+export interface KeyLimitsPatch {
+  rate_limit_rpm?: number | null
+  rate_limit_tpm?: number | null
+  allowed_models?: string[]
 }
 
 export interface VramEstimate {

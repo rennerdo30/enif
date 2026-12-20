@@ -1,3 +1,5 @@
+import type { KeyLimitsPatch } from './types'
+
 // HTTP client for the Enif management API. Session cookies are HttpOnly; the CSRF token the
 // server hands out with the session is echoed on every state-changing request.
 
@@ -87,4 +89,6 @@ export const api = {
     const n = node?.trim()
     return request<T>('POST', '/api/convert/tools/install', n ? { kind, node: n } : { kind })
   },
+  updateKey: <T>(id: string, body: KeyLimitsPatch) =>
+    request<T>('PATCH', `/api/keys/${encodeURIComponent(id)}`, body),
 }

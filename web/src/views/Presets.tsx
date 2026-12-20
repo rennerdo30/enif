@@ -45,6 +45,9 @@ const DEFAULT_PROMPT_CACHE_MIB = 8192
 /** Starting value when the MTP draft length is set by hand. */
 const DEFAULT_DRAFT_MAX = 3
 const DEFAULT_MLX_CACHE_LIMIT_MIB = 4096
+const DEFAULT_MLX_KV_GROUP_SIZE = 64
+const DEFAULT_MLX_PROMPT_CACHE_SIZE = 10
+const DEFAULT_MLX_PROMPT_CACHE_BYTES_MIB = 2048
 const MLX_BACKENDS: MlxDistributedBackend[] = ['auto', 'ring', 'jaccl', 'jaccl_ring', 'mpi']
 
 function parseCommaList(raw: string): string[] {
@@ -687,11 +690,38 @@ function PresetStudio() {
                     onChange={(v) => set('mlx_kv_bits', v === 'auto' ? null : Number(v))}
                     options={[
                       { value: 'auto', label: t('preset.mlxKvBitsAuto') },
+                      { value: '2', label: '2' },
+                      { value: '3', label: '3' },
                       { value: '4', label: '4' },
+                      { value: '6', label: '6' },
                       { value: '8', label: '8' },
                     ]}
                   />
+                  {preset.mlx_kv_bits != null && (
+                    <div className="basis-full pt-1">
+                      <InfoNote tone="amber">{t('preset.mlxKvBitsBatchWarning')}</InfoNote>
+                    </div>
+                  )}
                 </Row>
+                {preset.mlx_kv_bits != null && (
+                  <Row label={t('preset.mlxKvGroupSize')} hint={t('preset.mlxKvGroupSizeHint')}>
+                    <Toggle
+                      checked={preset.mlx_kv_group_size == null}
+                      onChange={(auto) => set('mlx_kv_group_size', auto ? null : DEFAULT_MLX_KV_GROUP_SIZE)}
+                      label={t('preset.auto')}
+                    />
+                    {preset.mlx_kv_group_size != null && (
+                      <NumberInput
+                        className="w-24"
+                        ariaLabel={t('preset.mlxKvGroupSize')}
+                        value={preset.mlx_kv_group_size}
+                        min={1}
+                        max={4096}
+                        onChange={(v) => set('mlx_kv_group_size', v)}
+                      />
+                    )}
+                  </Row>
+                )}
                 <Row label={t('preset.mlxCacheLimit')} hint={t('preset.mlxCacheLimitHint')}>
                   <Toggle
                     checked={preset.mlx_cache_limit_mib == null}
@@ -709,8 +739,67 @@ function PresetStudio() {
                     />
                   )}
                 </Row>
+                <Row label={t('preset.mlxPromptCacheSize')} hint={t('preset.mlxPromptCacheSizeHint')}>
+                  <Toggle
+                    checked={preset.mlx_prompt_cache_size == null}
+                    onChange={(auto) => set('mlx_prompt_cache_size', auto ? null : DEFAULT_MLX_PROMPT_CACHE_SIZE)}
+                    label={t('preset.auto')}
+                  />
+                  {preset.mlx_prompt_cache_size != null && (
+                    <NumberInput
+                      className="w-24"
+                      ariaLabel={t('preset.mlxPromptCacheSize')}
+                      value={preset.mlx_prompt_cache_size}
+                      min={0}
+                      max={10000}
+                      onChange={(v) => set('mlx_prompt_cache_size', v)}
+                    />
+                  )}
+                </Row>
+                <Row label={t('preset.mlxPromptCacheBytes')} hint={t('preset.mlxPromptCacheBytesHint')}>
+                  <Toggle
+                    checked={preset.mlx_prompt_cache_bytes_mib == null}
+                    onChange={(auto) => set('mlx_prompt_cache_bytes_mib', auto ? null : DEFAULT_MLX_PROMPT_CACHE_BYTES_MIB)}
+                    label={t('preset.auto')}
+                  />
+                  {preset.mlx_prompt_cache_bytes_mib != null && (
+                    <NumberInput
+                      className="w-28"
+                      ariaLabel={t('preset.mlxPromptCacheBytes')}
+                      value={preset.mlx_prompt_cache_bytes_mib}
+                      min={0}
+                      max={1_048_576}
+                      onChange={(v) => set('mlx_prompt_cache_bytes_mib', v)}
+                    />
+                  )}
+                </Row>
               </div>
               <div>
+                <Row label={t('preset.mlxAdapterPath')} hint={t('preset.mlxAdapterPathHint')}>
+                  <TextInput
+                    className="font-mono"
+                    aria-label={t('preset.mlxAdapterPath')}
+                    placeholder={t('preset.mlxAdapterPathPlaceholder')}
+                    value={preset.mlx_adapter_path ?? ''}
+                    onChange={(e) => set('mlx_adapter_path', e.target.value.trim() ? e.target.value : null)}
+                  />
+                </Row>
+                <Row label={t('preset.mlxDraftModel')} hint={t('preset.mlxDraftModelHint')}>
+                  <TextInput
+                    className="font-mono"
+                    aria-label={t('preset.mlxDraftModel')}
+                    placeholder={t('preset.mlxDraftModelPlaceholder')}
+                    value={preset.mlx_draft_model ?? ''}
+                    onChange={(e) => set('mlx_draft_model', e.target.value.trim() ? e.target.value : null)}
+                  />
+                </Row>
+                <Row label={t('preset.mlxTrustRemoteCode')} hint={t('preset.mlxTrustRemoteCodeHint')}>
+                  <Toggle
+                    checked={Boolean(preset.mlx_trust_remote_code)}
+                    onChange={(v) => set('mlx_trust_remote_code', v)}
+                    label={t('preset.mlxTrustRemoteCode')}
+                  />
+                </Row>
                 <Row label={t('preset.mlxDistributed')} hint={t('preset.mlxDistributedDesc')}>
                   <Toggle
                     checked={Boolean(preset.mlx_distributed?.enabled)}

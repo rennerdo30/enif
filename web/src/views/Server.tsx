@@ -376,14 +376,32 @@ function QueueNotice() {
   const { snapshot } = useAppData()
   const queue = snapshot.scheduler.queue
   const waiting = useMemo(() => {
-    const map = new Map<string, { count: number; oldest: number }>()
-    for (const q of queue) {
-      const e = map.get(q.model_id) ?? { count: 0, oldest: 0 }
+    const map = new Map<
+      string,
+      { count: number; oldest: number; minPos: number; maxPos: number; etaMs: number | null }
+    >()
+    for (let i = 0; i < queue.length; i += 1) {
+      const q = queue[i]
+      const pos = q.position != null && q.position > 0 ? q.position : i + 1
+      const e = map.get(q.model_id) ?? {
+        count: 0,
+        oldest: 0,
+        minPos: pos,
+        maxPos: pos,
+        etaMs: null,
+      }
       e.count += 1
       e.oldest = Math.max(e.oldest, q.waiting_ms)
+      if (pos < e.minPos) {
+        e.minPos = pos
+        if (q.estimated_wait_ms != null) e.etaMs = q.estimated_wait_ms
+      } else if (e.etaMs == null && q.estimated_wait_ms != null) {
+        e.etaMs = q.estimated_wait_ms
+      }
+      e.maxPos = Math.max(e.maxPos, pos)
       map.set(q.model_id, e)
     }
-    return [...map.entries()]
+    return [...map.entries()].sort((a, b) => a[1].minPos - b[1].minPos)
   }, [queue])
   if (waiting.length === 0) return null
   const name = (id: string) => snapshot.models.find((m) => m.id === id)?.display_name ?? id
@@ -392,7 +410,17 @@ function QueueNotice() {
       {waiting.map(([model, info]) => (
         <li key={model} className="flex items-center gap-2 rounded-md bg-amber-soft px-3 py-2 text-xs text-amber">
           <Hourglass className="size-3.5 shrink-0" aria-hidden />
+          <span className="tabular shrink-0 font-mono font-semibold">
+            {info.minPos === info.maxPos
+              ? t('queue.position', { pos: info.minPos })
+              : t('queue.positionRange', { start: info.minPos, end: info.maxPos })}
+          </span>
           <span className="min-w-0 flex-1 truncate">{t('queue.notice', { count: info.count, model: name(model) })}</span>
+          {info.etaMs != null && (
+            <span className="tabular shrink-0 opacity-85">
+              {t('queue.eta', { eta: formatDuration(info.etaMs) })}
+            </span>
+          )}
           <span className="tabular shrink-0">{formatDuration(info.oldest)}</span>
         </li>
       ))}

@@ -971,9 +971,10 @@ fn draw_server_settings(app: &mut EnifApp, ui: &mut Ui) {
         }
     });
 
-    if toggle(ui, &mut app.minimize_to_tray, "Minimize to tray")
-        .on_hover_text("Keep Enif running in the system tray when minimized or closed")
-        .changed()
+    if crate::tray::is_available()
+        && toggle(ui, &mut app.minimize_to_tray, "Minimize to tray")
+            .on_hover_text("Keep Enif running in the system tray when minimized or closed")
+            .changed()
     {
         crate::tray::set_enabled(app.minimize_to_tray);
         if let Err(err) = crate::tray::save_prefs(&crate::tray::GuiPrefs {

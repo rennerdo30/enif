@@ -437,6 +437,18 @@ function repoSize(repo: HfRepo): number | null {
 function quantPreference(quant: string | null, fit: FitLevel): number {
   const q = (quant ?? '').toUpperCase()
   const fullGpu = fit === 'full_gpu'
+  if (q.startsWith('MLX-')) {
+    const bitsMatch = q.match(/^MLX-(\d+)BIT/)
+    const bits = bitsMatch ? Number(bitsMatch[1]) : 0
+    if (bits >= 8) return fullGpu ? 90 : 50
+    if (bits === 6) return fullGpu ? 85 : 60
+    if (bits === 5) return fullGpu ? 80 : 80
+    if (bits === 4) return fullGpu ? 75 : 90
+    if (bits === 3) return fullGpu ? 55 : 70
+    if (bits === 2) return fullGpu ? 35 : 40
+    return fullGpu ? 45 : 50
+  }
+  if (q === 'MLX') return fullGpu ? 40 : 45
   if (/^Q8/.test(q)) return fullGpu ? 90 : 50
   if (/^Q6/.test(q)) return fullGpu ? 85 : 60
   if (/^I?Q5/.test(q)) return fullGpu ? 80 : 80
@@ -491,7 +503,7 @@ function baseModelKey(repo: HfRepo): string {
   const name = raw.includes('/') ? raw.slice(raw.lastIndexOf('/') + 1) : raw
   return name
     .toLowerCase()
-    .replace(/-(gguf|ud|imatrix|uncensored|abliterated|heretic|gsq|rco|instruct|it|chat|bf16|fp16|f16)(?=-|$)/g, '')
+    .replace(/-(gguf|mlx|[23468]bit|ud|imatrix|uncensored|abliterated|heretic|gsq|rco|instruct|it|chat|bf16|fp16|f16)(?=-|$)/g, '')
     .replace(/[^a-z0-9.]+/g, '-')
     .replace(/^-|-$/g, '')
 }

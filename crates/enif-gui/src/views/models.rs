@@ -667,10 +667,33 @@ fn best_entry_fit(
     preset: &enif_core::LoadPreset,
     total_vram: u64,
     total_ram: u64,
+    is_mlx: bool,
 ) -> Option<VramFitLevel> {
     let bytes = smallest_primary_bytes(entry)?;
     if bytes == 0 {
         return None;
+    }
+    if is_mlx {
+        let synthetic = enif_core::LocalModel {
+            id: entry.repo.id.clone(),
+            display_name: entry.repo.id.clone(),
+            path: std::path::PathBuf::new(),
+            shard_paths: Vec::new(),
+            total_bytes: bytes,
+            modified_at: None,
+            quant: Some("MLX".to_string()),
+            metadata: None,
+            mmproj_path: None,
+            source_repo: Some(entry.repo.id.clone()),
+            mmproj_bytes: 0,
+            draft_path: None,
+            draft_bytes: 0,
+            variant_of: None,
+            engine: ModelEngine::Mlx,
+            sd_components: None,
+            onnx: None,
+        };
+        return Some(estimate_model_vram(&synthetic, preset, total_vram, total_ram).fit);
     }
     Some(estimate_vram_fit(bytes, None, preset, total_vram, total_ram).fit)
 }
@@ -695,6 +718,7 @@ fn build_recommendations<'a>(
     total_vram: u64,
     total_ram: u64,
     is_safetensors: bool,
+    is_mlx: bool,
 ) -> Vec<&'a HfRepoSearchResult> {
     let mut candidates: Vec<&HfRepoSearchResult> =
         entries.iter().filter(|e| e.repo.downloads > 0).collect();
@@ -704,12 +728,12 @@ fn build_recommendations<'a>(
         let fa = if is_safetensors {
             0
         } else {
-            fit_rank(best_entry_fit(a, preset, total_vram, total_ram))
+            fit_rank(best_entry_fit(a, preset, total_vram, total_ram, is_mlx))
         };
         let fb = if is_safetensors {
             0
         } else {
-            fit_rank(best_entry_fit(b, preset, total_vram, total_ram))
+            fit_rank(best_entry_fit(b, preset, total_vram, total_ram, is_mlx))
         };
         fa.cmp(&fb)
             .then_with(|| ga.cmp(&gb))
@@ -895,12 +919,14 @@ fn draw_discover(app: &mut EnifApp, ui: &mut Ui, h: f32) {
     let mut open_convert_repo: Option<String> = None;
 
     // Smart hardware-aware Recommendations strip.
+    let is_mlx = app.hf_format == HfSearchFormat::Mlx;
     let recs = build_recommendations(
         &entries,
         &app.config.default_preset,
         total_vram,
         total_ram,
         is_safetensors,
+        is_mlx,
     );
     if !recs.is_empty() {
         ui.add_space(metrics::GAP);
@@ -958,7 +984,9 @@ fn draw_discover(app: &mut EnifApp, ui: &mut Ui, h: f32) {
             );
             let pad = 12.0;
             let fit = (!is_safetensors)
-                .then(|| best_entry_fit(entry, &app.config.default_preset, total_vram, total_ram))
+                .then(|| {
+                    best_entry_fit(entry, &app.config.default_preset, total_vram, total_ram, is_mlx)
+                })
                 .flatten();
             let badge_reserve = if fit.is_some() || is_safetensors {
                 86.0
@@ -1114,7 +1142,13 @@ fn draw_discover(app: &mut EnifApp, ui: &mut Ui, h: f32) {
                     let name = short_model_name(&repo.id);
                     let fit = (!is_safetensors)
                         .then(|| {
-                            best_entry_fit(entry, &app.config.default_preset, total_vram, total_ram)
+                            best_entry_fit(
+                                entry,
+                                &app.config.default_preset,
+                                total_vram,
+                                total_ram,
+                                is_mlx,
+                            )
                         })
                         .flatten();
                     let right_badge_w = if fit.is_some() || repo.gated {
@@ -1154,7 +1188,13 @@ fn draw_discover(app: &mut EnifApp, ui: &mut Ui, h: f32) {
                             VramFitLevel::PartialOffload => "PARTIAL",
                             VramFitLevel::NvmeStreaming => "STREAM",
                             VramFitLevel::TooLarge => "LARGE",
-                            VramFitLevel::Unknown => "GGUF",
+                            VramFitLevel::Unknown => {
+                                if is_mlx {
+                                    "MLX"
+                                } else {
+                                    "GGUF"
+                                }
+                            }
                         };
                         let g = painter.layout_no_wrap(
                             lbl.to_string(),

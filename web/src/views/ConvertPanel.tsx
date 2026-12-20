@@ -145,10 +145,24 @@ export function ConvertPanel({
     [onlineNodes],
   )
 
-  const ggufModels = useMemo(
-    () => snapshot.models.filter((m) => (m.engine ?? 'llama_cpp') === 'llama_cpp' && !m.variant_of),
-    [snapshot.models],
-  )
+  const ggufModels = useMemo(() => {
+    if (activeNode) {
+      return (selectedWorker?.models ?? []).map((m) => ({
+        id: m.id,
+        display_name: m.display_name,
+        quant: null as string | null,
+        total_bytes: m.total_bytes,
+      }))
+    }
+    return snapshot.models
+      .filter((m) => (m.engine ?? 'llama_cpp') === 'llama_cpp' && !m.variant_of)
+      .map((m) => ({
+        id: m.id,
+        display_name: m.display_name,
+        quant: m.quant,
+        total_bytes: m.total_bytes,
+      }))
+  }, [activeNode, selectedWorker, snapshot.models])
 
   const [mode, setMode] = useState<ConversionKind>('quantize_gguf')
   const [modelId, setModelId] = useState<string>(() => initialModelId ?? ggufModels[0]?.id ?? '')
@@ -206,10 +220,16 @@ export function ConvertPanel({
   }, [initialHfRepo])
 
   useEffect(() => {
-    if (!modelId && ggufModels.length > 0) {
+    if (ggufModels.length === 0) {
+      if (modelId && (activeNode || !initialModelId)) {
+        setModelId('')
+      }
+      return
+    }
+    if (!ggufModels.some((m) => m.id === modelId)) {
       setModelId(ggufModels[0].id)
     }
-  }, [ggufModels, modelId])
+  }, [ggufModels, modelId, activeNode, initialModelId])
 
   // If imatrix binary vanishes, turn off the toggle cleanly.
   useEffect(() => {
@@ -465,7 +485,10 @@ export function ConvertPanel({
             {mode === 'quantize_gguf' && (
               <>
                 {ggufModels.length === 0 ? (
-                  <EmptyState icon={<FolderOpen className="size-6" />} title={t('convert.sourceModelEmpty')} />
+                  <EmptyState
+                    icon={<FolderOpen className="size-6" />}
+                    title={activeNode ? t('convert.sourceModelEmptyRemote') : t('convert.sourceModelEmpty')}
+                  />
                 ) : (
                   <Field label={t('convert.sourceModel')}>
                     <Select
@@ -474,7 +497,11 @@ export function ConvertPanel({
                       onChange={setModelId}
                       options={ggufModels.map((m) => ({
                         value: m.id,
-                        label: `${m.display_name} · ${m.quant ?? 'GGUF'} · ${formatBytes(m.total_bytes, 1)}`,
+                        label: m.quant
+                          ? `${m.display_name} · ${m.quant} · ${formatBytes(m.total_bytes, 1)}`
+                          : activeNode
+                            ? `${m.display_name} · ${formatBytes(m.total_bytes, 1)}`
+                            : `${m.display_name} · GGUF · ${formatBytes(m.total_bytes, 1)}`,
                       }))}
                     />
                   </Field>
