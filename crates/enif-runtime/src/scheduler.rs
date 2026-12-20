@@ -1273,7 +1273,7 @@ impl Inner {
                     .map(|(_, e)| e.vram_bytes)
                     .sum();
                 let slots_ok =
-                    active_after_victims + reserved_slots + 1 <= limits.slot_limit(pinned_count);
+                    active_after_victims + reserved_slots < limits.slot_limit(pinned_count);
                 let vram_ok = limits.vram_budget.is_none_or(|budget| {
                     used_after_victims
                         .saturating_add(reserved_vram)
@@ -2769,7 +2769,7 @@ mod tests {
         let e1 = snap.queue[1].estimated_wait_ms.expect("b#1 ETA");
         let e2 = snap.queue[2].estimated_wait_ms.expect("b#2 ETA");
         let e3 = snap.queue[3].estimated_wait_ms.expect("c ETA");
-        assert!(e0 <= 7_500 && e0 >= 6_000, "e0={e0}");
+        assert!((6_000..=7_500).contains(&e0), "e0={e0}");
         assert_eq!(e1, e2, "waiters for the same model share one load ETA");
         assert!(e1 >= e0 + 4_500 && e1 <= e0 + 5_500, "e1={e1}, e0={e0}");
         assert!(e3 >= e1 + 3_500 && e3 <= e1 + 4_500, "e3={e3}, e1={e1}");

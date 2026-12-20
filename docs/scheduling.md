@@ -56,7 +56,11 @@ All requests that cannot be admitted right away wait in one first-in, first-out 
 The scheduler plans in queue order. It walks through the distinct models the waiting requests ask for, oldest request first:
 
 - If the model fits next to the loaded models, its load starts right away, and planning moves on to the next waiting model.
-- If it does not fit, the scheduler frees room for it (see [Eviction](#eviction-which-model-makes-room)) and stops planning. Requests further back may not take the capacity that is being freed for the oldest one.
+- If it does not fit, the scheduler frees room for it (see [Eviction](#eviction-which-model-makes-room)) and reserves that capacity. Later queued requests that are **CPU-only** (such as tiny ONNX speech models) or target a **different free CUDA device** without stealing capacity reserved for the head-of-line model bypass it and load immediately.
+
+Waiters can be ordered by request priority (`Low`, `Normal`, `High`; FIFO within each priority), and `max_queue_per_client` (defaulting to half of `max_queue_length`; `0` disables) prevents a single client from exhausting the queue. Each queued entry reports its 1-based `position`, `estimated_wait_ms` (from learned load durations), and `client`.
+
+If the last waiter for a loading user-triggered model disconnects — or an operator explicitly unloads a loading slot — the scheduler cancels the startup immediately instead of waiting for the full startup timeout.
 
 The oldest waiting request therefore decides the next swap, so no model starves, even when one client sends a steady stream of requests for another model.
 
@@ -112,6 +116,7 @@ A client that disconnects while its request is queued leaves the queue right awa
 | Unload when idle | `idle_ttl_secs` | `1800` (30 minutes) | Unload models that have been idle this long; `0` (Never) disables it. |
 | Queue timeout | `queue_timeout_secs` | `300` | How long a request may wait, including the model load, before it fails with `503` (minimum 1). |
 | Max queued requests | `max_queue_length` | `128` | Requests allowed to wait at once; further ones get `429` right away (minimum 1). |
+| Max queued per client | `max_queue_per_client` | auto (half of `max_queue_length`) | Per-client cap inside the queue (`0` disables). |
 
 All of these are under **Settings → Model scheduling** and take effect for the next request without a restart. The equivalent `config.toml` section:
 
@@ -190,7 +195,7 @@ More slots give more throughput when several clients use the same model, at the 
 
 Clients of `/v1/messages` get the same status codes in the Anthropic error format (`rate_limit_error` for 429, `overloaded_error` for 503, `not_found_error` for 404).
 
-Enif does not retry these for the client, except that a [routing preset](providers-and-routing.md#routing-presets) moves on to its next target. Every `429` and `503` in this table carries `Retry-After: 5`, and clients that retry on these statuses (many SDKs do) ride out short bursts on their own. If you see many `429`s, raise **Max queued requests** or add capacity; if you see `503` timeouts on cold loads, raise **Queue timeout**.
+Enif does not retry these for the client, except that a [routing preset](providers-and-routing.md#routing-presets) moves on to its next target (and cluster mode fails over on worker `429`/`503` responses). Every `429` and `503` in this table carries a dynamic `Retry-After` header (clamped to `2–30s` based on queue depth and active load ETA), and clients that retry on these statuses ride out short bursts on their own.
 
 ### Queue time in logs and statistics
 

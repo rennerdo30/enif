@@ -26,8 +26,7 @@ use crate::audio_encode::{self, SSE_AUDIO_CHUNK_BYTES, StreamFormat};
 use crate::auth::ApiKeyPolicy;
 use crate::cluster;
 use crate::gateway::{
-    RequestLogEntry, ServerState, Upstream, elapsed_ms, preview_request, resolve_upstream,
-    truncate_preview,
+    RequestLogEntry, ServerState, Upstream, elapsed_ms, preview_request, truncate_preview,
 };
 use crate::speech;
 use crate::translate::{
@@ -701,23 +700,31 @@ async fn try_enif(state: &ServerState, call: &InferenceCall, target: &str) -> At
     let mut last_busy: Option<Box<Sent>> = None;
     let conversation = cluster::conversation_key(target, &call.openai_body);
     loop {
-        let upstream =
-            match resolve_upstream(state, call.endpoint, target, &failed, conversation).await {
-                Ok(u) => u,
-                Err(resp) => {
-                    if let Some(prev) = last_busy {
-                        return Attempt::Sent(prev);
-                    }
-                    let status = resp.status();
-                    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-                        .await
-                        .unwrap_or_default();
-                    return Attempt::Next {
-                        status,
-                        message: error_message(&bytes),
-                    };
+        let upstream = match crate::gateway::resolve_upstream_for_client(
+            state,
+            call.endpoint,
+            target,
+            &failed,
+            conversation,
+            call.client.as_deref(),
+        )
+        .await
+        {
+            Ok(u) => u,
+            Err(resp) => {
+                if let Some(prev) = last_busy {
+                    return Attempt::Sent(prev);
                 }
-            };
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap_or_default();
+                return Attempt::Next {
+                    status,
+                    message: error_message(&bytes),
+                };
+            }
+        };
         let local_engine = if upstream.node.is_none() {
             state
                 .runtime
@@ -1768,7 +1775,16 @@ async fn try_enif_upload(state: &ServerState, call: &UploadCall, target: &str) -
     let mut failed: Vec<String> = Vec::new();
     let mut last_busy: Option<Box<Sent>> = None;
     loop {
-        let upstream = match resolve_upstream(state, call.endpoint, target, &failed, None).await {
+        let upstream = match crate::gateway::resolve_upstream_for_client(
+            state,
+            call.endpoint,
+            target,
+            &failed,
+            None,
+            call.client.as_deref(),
+        )
+        .await
+        {
             Ok(u) => u,
             Err(resp) => {
                 if let Some(prev) = last_busy {

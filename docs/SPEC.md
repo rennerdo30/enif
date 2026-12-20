@@ -91,9 +91,12 @@ An ONNX file contains only the network. Its tokenizer/text front end, input and 
 - `ParakeetTdt`: `istupakov/parakeet-tdt-0.6b-v2-onnx` and `v3-onnx` (CC-BY-4.0, GPU-capable, 16 kHz STT). Serves `/v1/audio/transcriptions`, `/v1/audio/translations`, and `/inference` with WAV/PCM decoding, silence-aware chunking, NeMo `nemo128.onnx` preprocessor, FastConformer encoder, TDT duration-aware greedy decoder, SentencePiece detokenization, and `json`/`text`/`verbose_json`/`srt`/`vtt` output.
 - **Silero VAD (`crates/enif-onnx/src/vad.rs`):** MIT-licensed `snakers4/silero-vad` `v6.3` (~2 MB, SHA-256 verified), auto-fetched with ONNX Runtime and wired into `/v1/realtime` (`Vad::with_silero`) with OpenAI `turn_detection.threshold` hysteresis and automatic fallback to the RMS energy gate.
 
-**Remaining limitations:**
-- **Audio output:** Pure-Rust **FLAC** (`flacenc`), **MP3** (`audio2mp3-core`), and **Ogg Opus** (`rusty-opus` + `ogg`) encoding, plus optional `ffmpeg` CLI transcoding for **AAC** (WAV fallback when absent) and sentence-by-sentence chunked streaming (`stream_format: "sse"` and `"audio"`).
-- **Kokoro languages:** Pure-Rust phonemizers cover American English (`dizione` → Misaki IPA), British English (`en-GB`), Spanish (`es`), Italian (`it`), Brazilian Portuguese (`pt-BR`), and French (`fr`), routed by voice prefix with zero GPL/eSpeak dependencies.
+**Implemented extensions:**
+- **DirectML on Windows:** Installs `microsoft.ml.onnxruntime.directml` (NuGet, `win-x64` / `win-arm64`) with side-by-side `onnxruntime.dll` + `DirectML.dll` and `--device directml` probe.
+- **Compressed audio STT:** Pure-Rust `symphonia` decoding for `mp3`, `flac`, `ogg`/`vorbis`, `m4a`/`mp4`, `aac`, `webm`/`mkv`, and `alac` in Parakeet-TDT (2-hour cap), plus `X-Audio-Duration` header telemetry.
+- **Audio output & resampling:** Pure-Rust **FLAC** (`flacenc`), **MP3** (`audio2mp3-core`), and **Ogg Opus** (`rusty-opus` + `ogg`) encoding with Lanczos-3 windowed-sinc resampling, optional `ffmpeg` CLI transcoding for **AAC** (WAV fallback when absent), and sentence-by-sentence chunked streaming (`stream_format: "sse"` and `"audio"`).
+- **Kokoro languages & voice blending:** Pure-Rust phonemizers cover American English (`dizione` → Misaki IPA), British English (`en-GB`), Spanish (`es`), Italian (`it`), Brazilian Portuguese (`pt-BR`), and French (`fr`) with number/decimal/percent verbalization, weighted voice blending (`af_heart+af_bella` or `0.6*af_heart+0.4*af_bella`), and zero GPL/eSpeak dependencies.
+- **Remaining:** Japanese/Mandarin/Hindi (`j*`/`z*`/`h*`) Kokoro phonemizers emit a warning and fall back to English; Linux ROCm/MIGraphX EP and ONNX embedding/reranker adapters are not yet implemented.
 
 ### MLX engine on Apple Silicon (status)
 **Implemented.** On Apple Silicon macOS, Enif runs native MLX model directories (`config.json` + MLX-quantized `.safetensors`, distinguished from Stable Diffusion checkpoints in the scanner) via `ModelEngine::Mlx` and `MlxServerBackend`:

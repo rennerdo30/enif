@@ -14,7 +14,7 @@
 
 ## Why Enif
 
-- **One endpoint for every kind of model.** Chat, embeddings, reranking, speech-to-text, text-to-speech, realtime voice and image generation run on `llama.cpp`, `whisper.cpp`, `stable-diffusion.cpp`, a managed ONNX Runtime engine (CPU, CUDA and CoreML) and native Apple Silicon MLX behind OpenAI-compatible `/v1` routes. Coding agents and other Anthropic-style clients use `/v1/messages` on the same server.
+- **One endpoint for every kind of model.** Chat, embeddings, reranking, speech-to-text, text-to-speech, realtime voice and image generation run on `llama.cpp`, `whisper.cpp`, `stable-diffusion.cpp`, a managed ONNX Runtime engine (CPU, CUDA, CoreML and Windows DirectML) and native Apple Silicon MLX (`mlx_lm.server` and `mlx_vlm.server`) behind OpenAI-compatible `/v1` routes. Coding agents and other Anthropic-style clients use `/v1/messages` on the same server.
 - **A scheduler that shares your GPUs.** Pin Whisper, Parakeet-TDT, Kokoro-82M or an embedding model so it is always ready while larger models take turns. Tiny CPU speech models take zero VRAM and zero GPU slots. Requests wait instead of failing, the oldest request decides the next swap, and busy models finish their answers before they unload.
 - **Models larger than your VRAM — or split across pods.** Mixture-of-experts models keep attention on the GPU and park experts in system RAM (a 45 GiB coding model decodes at 8.44 tok/s on a 16 GiB GPU). When a single machine is not enough, combine VRAM across machines with `llama.cpp` `--rpc` (`enif rpc-worker`) or multi-Mac MLX distributed launches (`mlx.launch`).
 - **Built-in quantization, conversion and smart discovery.** Browse Hugging Face Hub with **GGUF**, **Safetensors** and **MLX** filtering, sorting (trending, downloads, likes, last modified, newest, file size) and hardware-aware recommendations. Download pre-quantized `mlx-community/*` repositories in one click, quantize GGUFs with `Fit server` / `Smart MoE` / `llama-imatrix`, or convert Safetensors to GGUF and Apple Silicon MLX right from Enif — even remotely on a cluster worker.
@@ -71,12 +71,12 @@ Coding agents that speak the Anthropic API point at the server root and use a [r
 | `/v1/chat/completions`, `/v1/completions` | `llama.cpp`, Apple Silicon MLX | Chat with streaming, tools and images; single-Mac or multi-Mac distributed (`mlx.launch`) |
 | `/v1/embeddings` | `llama.cpp` | Embeddings |
 | `/v1/rerank` (also `/v1/reranking`) | `llama.cpp` | Document reranking |
-| `/v1/audio/transcriptions`, `/v1/audio/translations` | `whisper.cpp`, managed ONNX Runtime | Speech-to-text (including **Parakeet-TDT 0.6B v2/v3** on CUDA, CoreML or CPU) |
-| `/v1/audio/speech` | `llama.cpp`, managed ONNX Runtime | Text-to-speech (`wav`, `pcm`, `flac`, `mp3`, `opus`, optional `ffmpeg` `aac`, `sse`/`audio` streaming; [recommended models](docs/models.md#recommended-models), [ONNX speech & audio models](docs/models.md#onnx-speech--audio-models-managed-onnx-runtime): **Kokoro-82M** EN/ES/IT/PT/FR, **tiny-voca**) |
-| `/v1/realtime` | WebSocket voice pipeline | OpenAI Realtime voice calls with **Silero neural VAD v6.3** (RMS fallback), STT, chat hand-off and TTS |
+| `/v1/audio/transcriptions`, `/v1/audio/translations` | `whisper.cpp`, managed ONNX Runtime | Speech-to-text (including **Parakeet-TDT 0.6B v2/v3** on CUDA, CoreML, DirectML or CPU with pure-Rust `mp3`/`flac`/`ogg`/`m4a`/`aac`/`webm` decoding) |
+| `/v1/audio/speech` | `llama.cpp`, managed ONNX Runtime | Text-to-speech (`wav`, `pcm`, `flac`, `mp3`, `opus`, optional `ffmpeg` `aac`, `sse`/`audio` streaming; **Kokoro-82M** EN/ES/IT/PT/FR with numbers + voice blending, **tiny-voca**) |
+| `/v1/realtime` | WebSocket voice pipeline | OpenAI Realtime voice calls with **Silero neural VAD v6.3** (RMS fallback), barge-in cancellation, STT, chat hand-off and TTS |
 | `/v1/images/generations`, `/v1/images/edits` | `stable-diffusion.cpp` | Image generation |
 | `/v1/messages`, `/v1/messages/count_tokens` | every target | Anthropic Messages API for coding agents |
-| `/v1/responses` | every target | OpenAI Responses API with SSE streaming, `previous_response_id` chaining, `store`, and `GET`/`DELETE /v1/responses/{id}` |
+| `/v1/responses` | every target | OpenAI Responses API with SSE streaming, persistent `previous_response_id` chaining, `store`, and `GET`/`DELETE /v1/responses/{id}` |
 
 `/v1/models` lists every library model, routing preset, cluster model and provider model that clients can use. The full reference is in [HTTP API](docs/api.md).
 

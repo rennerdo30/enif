@@ -95,7 +95,9 @@ fn verify_file_inside_root(canonical_root: &Path, path: &Path) -> Result<(PathBu
     Ok((resolved, meta.len()))
 }
 
-fn collect_mlx_files(root: &Path) -> Result<(Vec<(String, u64)>, Vec<PathBuf>)> {
+type CollectedFiles = (Vec<(String, u64)>, Vec<PathBuf>);
+
+fn collect_mlx_files(root: &Path) -> Result<CollectedFiles> {
     let canonical_root = root.canonicalize().map_err(|_| "Source folder missing")?;
     let mut stack = vec![canonical_root.clone()];
     let mut entries = Vec::new();
@@ -153,7 +155,7 @@ fn push_if_file(out: &mut Vec<PathBuf>, path: PathBuf) {
     }
 }
 
-fn collect_onnx_files(m: &LocalModel) -> Result<(Vec<(String, u64)>, Vec<PathBuf>)> {
+fn collect_onnx_files(m: &LocalModel) -> Result<CollectedFiles> {
     let parent = m.path.parent().ok_or("Source file missing")?;
     let root = if parent
         .file_name()
@@ -170,12 +172,10 @@ fn collect_onnx_files(m: &LocalModel) -> Result<(Vec<(String, u64)>, Vec<PathBuf
     push_if_file(&mut raw_paths, ext_data);
 
     if let Some(onnx) = &m.onnx {
-        for opt in [&onnx.g2p_path, &onnx.vocoder_path] {
-            if let Some(p) = opt {
-                raw_paths.push(p.clone());
-                let json = p.with_extension("json");
-                push_if_file(&mut raw_paths, json);
-            }
+        for p in [&onnx.g2p_path, &onnx.vocoder_path].into_iter().flatten() {
+            raw_paths.push(p.clone());
+            let json = p.with_extension("json");
+            push_if_file(&mut raw_paths, json);
         }
         if let Some(p) = &onnx.config_path {
             raw_paths.push(p.clone());

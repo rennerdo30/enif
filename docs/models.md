@@ -360,17 +360,17 @@ All three models are Apache-2.0. ZONOS3 Mini's model card states Apache-2.0, but
 
 Enif supports a managed ONNX Runtime engine for speech and transcription models. Install the official ONNX Runtime shared library once from **Hardware & Runtime** or via `enif runtime install --engine onnx` (or point `custom_onnx_runtime_path` / `ORT_DYLIB_PATH` at an existing `onnxruntime` library). Enif downloads the matching CPU, NVIDIA CUDA (Windows/Linux x64), or Apple CoreML (macOS Apple Silicon) release from `microsoft/onnxruntime`, verifies it with `enif onnx-serve --ort-lib <lib> --check`, and runs each loaded model in its own supervised child process (`enif onnx-serve`), with full health-checking, idle-unloading, pinning, and rollback support.
 
-Tiny CPU speech families (`tiny-voca`) always run on the CPU with **no VRAM and no GPU model slot**: they load next to your GPU models even when every slot (`max_loaded_models`) is in use, and are never evicted to make room for LLMs. Larger GPU-capable families (`Kokoro`, `Parakeet TDT`) automatically use CUDA or CoreML when a GPU-capable ONNX Runtime is installed (counting toward GPU slots and VRAM), and fall back to CPU with 0 VRAM when forced to CPU (`gpu_layers = 0`) or on a CPU-only runtime.
+Tiny CPU speech families (`tiny-voca`) always run on the CPU with **no VRAM and no GPU model slot**: they load next to your GPU models even when every slot (`max_loaded_models`) is in use, and are never evicted to make room for LLMs. Larger GPU-capable families (`Kokoro`, `Parakeet TDT`) automatically use CUDA, CoreML, or Windows DirectML (via `microsoft.ml.onnxruntime.directml` for AMD/Intel/NVIDIA GPUs) when a GPU-capable ONNX Runtime is installed (counting toward GPU slots and VRAM), and fall back to CPU with 0 VRAM when forced to CPU (`gpu_layers = 0`) or on a CPU-only runtime.
 
 Supported families:
 
 | Model | Task | Language | Voices | Notes |
 |---|---|---|---|---|
-| **Kokoro-82M** (`onnx-community/Kokoro-82M-v1.0-ONNX`) | Speech (`/v1/audio/speech`) | English (US & UK), Spanish, Italian, Portuguese (BR), French | 50+ (`af_heart`, `bf_emma`, `ef_dora`, `ff_siwis`, `if_sara`, `pf_dora`, ...) | Apache-2.0. GPU-capable (CUDA / CoreML / CPU); pure-Rust `dizione` → Misaki IPA plus rule-based multilingual phonemizers (zero GPL eSpeak). |
+| **Kokoro-82M** (`onnx-community/Kokoro-82M-v1.0-ONNX`) | Speech (`/v1/audio/speech`) | English (US & UK), Spanish, Italian, Portuguese (BR), French | 50+ (`af_heart`, `bf_emma`, `ef_dora`, `ff_siwis`, `if_sara`, `pf_dora`, plus weighted blends like `0.6*af_heart+0.4*af_bella`) | Apache-2.0. GPU-capable (CUDA / CoreML / DirectML / CPU); pure-Rust `dizione` → Misaki IPA plus rule-based multilingual phonemizers with number/decimal/percent verbalization (zero GPL eSpeak). |
 | **tiny-voca** (`n4ze3m/tiny-voca`) | Speech (`/v1/audio/speech`) | English | `F2`, `M2` | Apache-2.0. About 27 MB with its `dizione` phonemizer. CPU-only (0 VRAM, 0 GPU slots); reads numbers, dates, times, prices, units, abbreviations and homographs. |
 | **apptor-tiny-tts** (`apptor/apptor-tiny-tts`) | Speech (`/v1/audio/speech`) | German | `F2`, `M2` | Apache-2.0 (Vocos vocoder MIT). 4.5M parameters, about 50 MB with companions. CPU-only; reads German numbers, dates, times, prices and formulas. |
 | **apptor-tiny-tts-at** (`apptor/apptor-tiny-tts-at`) | Speech (`/v1/audio/speech`) | German (Austrian accent) | `F2`, `M2`, `F2-standard`, `M2-standard` | Apache-2.0. Same voices with an accent control: send `"accent": 0` (standard German) up to `1.6` (strong Austrian accent). |
-| **Parakeet-TDT 0.6B v2 / v3** (`istupakov/parakeet-tdt-0.6b-v3-onnx`, `v2-onnx`) | Transcription (`/v1/audio/transcriptions`) | v2: English · v3: 25 European languages (incl. EN, DE) | — | CC-BY-4.0. GPU-capable (CUDA / CoreML / CPU); INT8 (~660 MB), FP16, or FP32. Supports `json`, `text`, `verbose_json`, `srt`, and `vtt`. |
+| **Parakeet-TDT 0.6B v2 / v3** (`istupakov/parakeet-tdt-0.6b-v3-onnx`, `v2-onnx`) | Transcription (`/v1/audio/transcriptions`) | v2: English · v3: 25 European languages (incl. EN, DE) | — | CC-BY-4.0. GPU-capable (CUDA / CoreML / DirectML / CPU); INT8 (~660 MB), FP16, or FP32. Accepts WAV/PCM plus pure-Rust `mp3`/`flac`/`ogg`/`m4a`/`mp4`/`aac`/`webm`/`alac` decoding (2-hour cap); supports `json`, `text`, `verbose_json`, `srt`, and `vtt`. |
 
 In addition, installing ONNX Runtime automatically fetches **Silero VAD** (`v6.3`, MIT, ~2 MB, SHA-256 verified) for `/v1/realtime` voice calls, replacing the adaptive RMS energy threshold with neural speech detection (falling back automatically to RMS if ONNX Runtime or Silero VAD is not installed).
 
@@ -396,8 +396,8 @@ A model whose required phonemizer or letter-to-sound companion is missing is not
 **Limitations.** The ONNX engine is not a general ONNX model loader:
 
 - It runs only supported model families with dedicated front ends. Arbitrary unrecognised `.onnx` files do not appear in the model list.
-- GPU acceleration uses CUDA (NVIDIA on Windows/Linux x64), CoreML (Apple Silicon macOS), or DirectML (when a DirectML-enabled custom library is configured); tiny-voca models intentionally stay on CPU because they are faster there than GPU transfer overhead.
-- Speech endpoints support `wav`, `pcm`, `flac`, `mp3`, `opus` (pure Rust), and `aac` (via `ffmpeg` on `PATH`, falling back to WAV if absent), plus sentence-by-sentence streaming (`stream_format: "sse"` and `"audio"`).
+- GPU acceleration uses CUDA (NVIDIA on Windows/Linux x64), CoreML (Apple Silicon macOS), or DirectML (installed automatically from NuGet `microsoft.ml.onnxruntime.directml` on Windows AMD/Intel/NVIDIA hosts); tiny-voca models intentionally stay on CPU because they are faster there than GPU transfer overhead.
+- Speech endpoints support `wav`, `pcm`, `flac`, `mp3`, `opus` (pure Rust with Lanczos-3 resampling), and `aac` (via `ffmpeg` on `PATH`, falling back to WAV if absent), plus sentence-by-sentence streaming (`stream_format: "sse"` and `"audio"`).
 
 ### Voices and languages
 

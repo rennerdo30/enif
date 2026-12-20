@@ -988,12 +988,13 @@ pub(crate) struct Upstream {
 /// this server wins. `exclude` lists workers that already failed for this request. A conversation
 /// goes back to the node that served its earlier turns while that node still has the model ready,
 /// so its prompt cache is reused.
-pub(crate) async fn resolve_upstream(
+pub(crate) async fn resolve_upstream_for_client(
     state: &ServerState,
     endpoint: Endpoint,
     requested_model: &str,
     exclude: &[String],
     conversation: Option<u64>,
+    client_key: Option<&str>,
 ) -> Result<Upstream, Response> {
     let requested = requested_model.trim();
     let cfg = state.config.read().await.clone();
@@ -1038,7 +1039,8 @@ pub(crate) async fn resolve_upstream(
             None => {}
         }
     }
-    let (lease, queue_ms) = resolve_or_jit_load(state, requested_model, endpoint.task()).await?;
+    let (lease, queue_ms) =
+        resolve_or_jit_load(state, requested_model, endpoint.task(), client_key).await?;
     state.runtime.touch_slot(lease.model_id()).await;
     Ok(Upstream {
         base: lease.upstream_base_url().to_string(),
@@ -1095,6 +1097,7 @@ async fn resolve_or_jit_load(
     state: &ServerState,
     requested_model: &str,
     task: &str,
+    client_key: Option<&str>,
 ) -> Result<(Lease, Option<u64>), Response> {
     let trimmed = requested_model.trim();
 
@@ -1166,13 +1169,24 @@ async fn resolve_or_jit_load(
         return Err(incompatible());
     }
     let started = Instant::now();
-    match state.scheduler.acquire(&model, preset, &cfg, &hw).await {
+    match state
+        .scheduler
+        .acquire_with_options(
+            &model,
+            preset,
+            &cfg,
+            &hw,
+            client_key.map(str::to_string),
+            enif_runtime::RequestPriority::Normal,
+        )
+        .await
+    {
         Ok(lease) => Ok((lease, Some(elapsed_ms(started)))),
-        Err(err) => Err(schedule_error_response(&err)),
+        Err(err) => Err(schedule_error_response(state, &err)),
     }
 }
 
-fn schedule_error_response(err: &ScheduleError) -> Response {
+fn schedule_error_response(state: &ServerState, err: &ScheduleError) -> Response {
     let (status, kind) = match err {
         ScheduleError::QueueFull(_) => (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error"),
         ScheduleError::QueueTimeout { .. } => (StatusCode::SERVICE_UNAVAILABLE, "server_error"),
@@ -1180,10 +1194,15 @@ fn schedule_error_response(err: &ScheduleError) -> Response {
     };
     let mut resp = openai_error(status, &err.to_string(), kind);
     if !matches!(err, ScheduleError::LoadFailed(_)) {
-        resp.headers_mut().insert(
-            header::RETRY_AFTER,
-            HeaderValue::from_static(RETRY_AFTER_SECS),
-        );
+        let retry = state.scheduler.retry_after_secs().to_string();
+        if let Ok(val) = HeaderValue::from_str(&retry) {
+            resp.headers_mut().insert(header::RETRY_AFTER, val);
+        } else {
+            resp.headers_mut().insert(
+                header::RETRY_AFTER,
+                HeaderValue::from_static(RETRY_AFTER_SECS),
+            );
+        }
     }
     resp
 }

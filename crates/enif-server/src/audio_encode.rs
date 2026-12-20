@@ -918,7 +918,7 @@ mod tests {
         }
         let stereo_out = resample_i16(&stereo, 2, 24_000, 48_000);
         assert_eq!(stereo_out.len(), 400);
-        for frame in stereo_out.chunks_exact(2) {
+        for frame in stereo_out.as_chunks::<2>().0 {
             assert_eq!(frame[1], 0, "silent right channel must remain silent");
         }
     }

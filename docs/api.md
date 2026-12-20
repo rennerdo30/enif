@@ -15,6 +15,7 @@ All routes are served on one port (default `127.0.0.1:1234`, set by `server.host
 | `/api/*` | Full management: config, models, users, keys, cluster, providers, statistics, live events | Web UI, automation | Session cookie or management API key; role per route |
 | `/health` | Liveness check | Load balancers, monitors | None |
 | `/ping` | Readiness check (`204` loading, `200` ready, `503` failed; also served on `PORT_HEALTH` / `ENIF_HEALTH_PORT`) | Serverless load balancers | None |
+| `/metrics` | Prometheus / OpenMetrics scrape endpoint (`text/plain; version=0.0.4`) | Monitoring (Prometheus, Grafana) | Viewer |
 | everything else | The embedded web UI (single-page app) | Browsers | None for the static files |
 
 The `/api` routes and the web UI are only mounted when `web.enabled` is `true` (the default). With the web UI turned off, `/api/*` answers `404`, which also breaks commands that use it, such as `enif tune`. `/v1`, `/enif` and `/health` are always available.
@@ -639,7 +640,8 @@ The web UI is built entirely on these routes, so anything the UI can do is scrip
 | `PATCH` | `/api/users/{id}` | admin |
 | `DELETE` | `/api/users/{id}` | admin |
 | `GET` | `/api/keys` | admin |
-| `POST` | `/api/keys` | admin |
+| `POST` | `/api/keys` | admin (supports optional `rate_limit_rpm`, `rate_limit_tpm`, `allowed_models`) |
+| `PATCH` | `/api/keys/{id}` | admin (update or clear per-key rate limits and `allowed_models`) |
 | `DELETE` | `/api/keys/{id}` | admin |
 | `GET` | `/api/cluster` | viewer |
 | `PUT` | `/api/cluster` | admin |

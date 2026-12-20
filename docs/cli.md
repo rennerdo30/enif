@@ -477,7 +477,7 @@ enif --server-url http://127.0.0.1:1234 health
 
 ## enif runtime
 
-Manages the `llama.cpp` (`llama-server`), `whisper.cpp` (`whisper-server`), `stable-diffusion.cpp` (`sd-server`), and managed ONNX Runtime (`microsoft/onnxruntime` + Silero VAD) binaries that Enif starts for each model. (Apple Silicon MLX serving and conversion share the managed `mlx-lm` environment installed via `enif convert install mlx` or configured with `custom_mlx_python_path`.) These commands work on this machine's runtime folder (`runtime_dir`) and do not contact the server. See [Installation](installation.md) for choosing a backend.
+Manages the `llama.cpp` (`llama-server`), `whisper.cpp` (`whisper-server`), `stable-diffusion.cpp` (`sd-server`), managed ONNX Runtime (`microsoft/onnxruntime` CPU/CUDA/CoreML/DirectML + Silero VAD), and Apple Silicon MLX (`enif runtime install --engine mlx`, sharing the `mlx-lm` / `mlx-vlm` environment from `enif convert install mlx`) binaries that Enif starts for each model. These commands work on this machine's runtime folder (`runtime_dir`) and do not contact the server. See [Installation](installation.md) for choosing a backend.
 
 ### enif runtime status
 

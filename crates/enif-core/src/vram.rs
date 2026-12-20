@@ -1429,7 +1429,7 @@ mod tests {
             Some(dist_est.total_required_bytes.div_ceil(2))
         );
 
-        // Single host or unreadable hostfile falls back to minimum 2.
+        // Single host or unreadable hostfile falls back to 1 (matching MlxServerBackend single-node launch).
         let one_host = LoadPreset {
             mlx_distributed: Some(crate::config::MlxDistributedConfig {
                 enabled: true,
@@ -1438,7 +1438,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert_eq!(distributed_node_count(ModelEngine::Mlx, &one_host), 2);
+        assert_eq!(distributed_node_count(ModelEngine::Mlx, &one_host), 1);
 
         // Plain-text hostfile with comments and blank lines.
         let tmp_dir = std::env::temp_dir().join(format!("enif-hostfile-{}", std::process::id()));

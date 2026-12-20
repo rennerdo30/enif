@@ -985,7 +985,13 @@ fn draw_discover(app: &mut EnifApp, ui: &mut Ui, h: f32) {
             let pad = 12.0;
             let fit = (!is_safetensors)
                 .then(|| {
-                    best_entry_fit(entry, &app.config.default_preset, total_vram, total_ram, is_mlx)
+                    best_entry_fit(
+                        entry,
+                        &app.config.default_preset,
+                        total_vram,
+                        total_ram,
+                        is_mlx,
+                    )
                 })
                 .flatten();
             let badge_reserve = if fit.is_some() || is_safetensors {
