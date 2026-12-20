@@ -936,19 +936,100 @@ async fn resolve_plan_internal(
             };
 
             if req.kind == ConversionKind::SafetensorsToMlx {
-                plan.estimated_fit = estimate_vram_fit(
+                plan.estimated_fit = estimate_mlx_fit(
                     plan.estimated_output_bytes,
-                    None,
                     &cfg.default_preset,
                     hw.total_vram_bytes(),
-                    hw.ram_available_bytes,
-                )
-                .fit;
+                );
             }
 
             Ok((plan, resolved))
         }
     }
+}
+
+/// Estimates VRAM fit for an MLX conversion output without GGUF partial offload.
+pub fn estimate_mlx_fit(
+    output_bytes: u64,
+    preset: &enif_core::LoadPreset,
+    available_vram_bytes: u64,
+) -> VramFitLevel {
+    if available_vram_bytes == 0 {
+        return VramFitLevel::Unknown;
+    }
+    const MIB: u64 = 1024 * 1024;
+    let ctx = u64::from(preset.context_length.max(512));
+    let kv_bpe = match preset.mlx_kv_bits {
+        Some(bits) if (1..=16).contains(&bits) => f64::from(bits) / 8.0 * 1.1,
+        _ => 2.0,
+    };
+    let scale = ctx as f64 / 8192.0;
+    let kv_cache_bytes =
+        (((output_bytes as f64) * 0.12 * scale * (kv_bpe / 2.0)) as u64).max(64 * MIB);
+    let cache_headroom = preset
+        .mlx_cache_limit_mib
+        .map(|m| u64::from(m).saturating_mul(MIB))
+        .unwrap_or(512 * MIB);
+    let compute_overhead_bytes = (output_bytes * 15 / 100).max(cache_headroom);
+    let total_required_bytes = output_bytes
+        .saturating_add(kv_cache_bytes)
+        .saturating_add(compute_overhead_bytes);
+    if total_required_bytes <= (available_vram_bytes as f64 * 0.95) as u64 {
+        VramFitLevel::FullGpu
+    } else {
+        VramFitLevel::TooLarge
+    }
+}
+
+/// Builds `mlx_lm.convert` CLI arguments honoring `quantize`, `q_mode`, `quant_predicate`,
+/// `dtype`, and `trust_remote_code`.
+pub fn build_mlx_convert_args(src_dir: &Path, out_dir: &Path, cfg: &MlxQuantConfig) -> Vec<String> {
+    let mut args = vec![
+        "-m".to_string(),
+        "mlx_lm.convert".to_string(),
+        "--hf-path".to_string(),
+        src_dir.to_string_lossy().into_owned(),
+        "--mlx-path".to_string(),
+        out_dir.to_string_lossy().into_owned(),
+    ];
+    if cfg.quantize {
+        args.push("-q".to_string());
+        args.push("--q-bits".to_string());
+        args.push(cfg.bits.to_string());
+        args.push("--q-group-size".to_string());
+        args.push(cfg.group_size.to_string());
+        if let Some(mode) = cfg
+            .q_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            args.push("--q-mode".to_string());
+            args.push(mode.to_ascii_lowercase());
+        }
+        if let Some(pred) = cfg
+            .quant_predicate
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            args.push("--quant-predicate".to_string());
+            args.push(pred.to_ascii_lowercase());
+        }
+    }
+    if let Some(dtype) = cfg
+        .dtype
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+    {
+        args.push("--dtype".to_string());
+        args.push(dtype.to_ascii_lowercase());
+    }
+    if cfg.trust_remote_code {
+        args.push("--trust-remote-code".to_string());
+    }
+    args
 }
 
 fn default_output_base(
@@ -971,7 +1052,20 @@ fn default_output_base(
         }
     };
     let suffix = match req.kind {
-        ConversionKind::SafetensorsToMlx => format!("-mlx-{}bit", req.mlx.bits),
+        ConversionKind::SafetensorsToMlx if req.mlx.quantize => {
+            format!("-mlx-{}bit", req.mlx.bits)
+        }
+        ConversionKind::SafetensorsToMlx => {
+            let dtype = req
+                .mlx
+                .dtype
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| normalize_name_fragment(&s.to_ascii_lowercase()))
+                .unwrap_or_else(|| "unquantized".to_string());
+            format!("-mlx-{dtype}")
+        }
         _ => format!("-{}", normalize_name_fragment(quant_label)),
     };
     let max_stem = MAX_OUTPUT_NAME_LEN.saturating_sub(suffix.len()).max(1);
@@ -1670,29 +1764,21 @@ async fn execute_job(
 
             let conv_base = if is_hf { 0.45 } else { 0.05 };
             let conv_span = 0.90 - conv_base;
-            job.set_phase(
-                controller,
-                ConvertPhase::Converting,
-                conv_base,
-                format!("Converting Safetensors to {}-bit MLX…", jp.req.mlx.bits),
-            );
-            let mut args = vec![
-                "-m".to_string(),
-                "mlx_lm.convert".to_string(),
-                "--hf-path".to_string(),
-                src_dir.to_string_lossy().into_owned(),
-                "--mlx-path".to_string(),
-                tmp_output.to_string_lossy().into_owned(),
-                "-q".to_string(),
-                "--q-bits".to_string(),
-                jp.req.mlx.bits.to_string(),
-                "--q-group-size".to_string(),
-                jp.req.mlx.group_size.to_string(),
-            ];
-            if let Some(dtype) = jp.req.mlx.dtype.as_deref().filter(|d| !d.trim().is_empty()) {
-                args.push("--dtype".to_string());
-                args.push(dtype.to_ascii_lowercase());
-            }
+            let step_msg = if jp.req.mlx.quantize {
+                format!("Converting Safetensors to {}-bit MLX…", jp.req.mlx.bits)
+            } else {
+                format!(
+                    "Converting Safetensors to {} MLX…",
+                    jp.req
+                        .mlx
+                        .dtype
+                        .as_deref()
+                        .filter(|d| !d.trim().is_empty())
+                        .unwrap_or("unquantized")
+                )
+            };
+            job.set_phase(controller, ConvertPhase::Converting, conv_base, step_msg);
+            let args = build_mlx_convert_args(&src_dir, tmp_output, &jp.req.mlx);
 
             let hf_cache = scratch_dir.join("hf-cache");
             run_child_with_progress(
@@ -1950,7 +2036,18 @@ impl Converter {
 
         let source_label = source_label_for(&resolved);
         let target_label = if req.kind == ConversionKind::SafetensorsToMlx {
-            format!("MLX {}-bit", req.mlx.bits)
+            if req.mlx.quantize {
+                format!("MLX {}-bit", req.mlx.bits)
+            } else {
+                format!(
+                    "MLX {}",
+                    req.mlx
+                        .dtype
+                        .as_deref()
+                        .filter(|d| !d.trim().is_empty())
+                        .unwrap_or("unquantized")
+                )
+            }
         } else {
             plan.recommended_quant.clone()
         };
@@ -2153,5 +2250,89 @@ mod tests {
         assert_eq!(status.logs.len(), MAX_LOG_LINES);
         assert_eq!(status.logs.first().unwrap(), "line 35");
         assert_eq!(status.logs.last().unwrap(), "line 134");
+    }
+
+    #[test]
+    fn mlx_convert_args_honor_quantize_and_extra_flags() {
+        let unquant = MlxQuantConfig {
+            quantize: false,
+            bits: 4,
+            group_size: 64,
+            dtype: Some("bfloat16".into()),
+            q_mode: Some("mxfp4".into()),
+            quant_predicate: Some("mixed_4_6".into()),
+            trust_remote_code: true,
+        };
+        let args = build_mlx_convert_args(Path::new("src"), Path::new("dst"), &unquant);
+        assert_eq!(
+            args,
+            vec![
+                "-m",
+                "mlx_lm.convert",
+                "--hf-path",
+                "src",
+                "--mlx-path",
+                "dst",
+                "--dtype",
+                "bfloat16",
+                "--trust-remote-code",
+            ]
+        );
+        assert!(!args.contains(&"-q".to_string()));
+        assert!(!args.contains(&"--q-bits".to_string()));
+        assert!(!args.contains(&"--q-group-size".to_string()));
+        assert!(!args.contains(&"--q-mode".to_string()));
+        assert!(!args.contains(&"--quant-predicate".to_string()));
+
+        let quant = MlxQuantConfig {
+            quantize: true,
+            bits: 4,
+            group_size: 128,
+            dtype: Some("float16".into()),
+            q_mode: Some("MXFP4".into()),
+            quant_predicate: Some("MIXED_3_6".into()),
+            trust_remote_code: false,
+        };
+        let q_args = build_mlx_convert_args(Path::new("src"), Path::new("dst"), &quant);
+        assert_eq!(
+            q_args,
+            vec![
+                "-m",
+                "mlx_lm.convert",
+                "--hf-path",
+                "src",
+                "--mlx-path",
+                "dst",
+                "-q",
+                "--q-bits",
+                "4",
+                "--q-group-size",
+                "128",
+                "--q-mode",
+                "mxfp4",
+                "--quant-predicate",
+                "mixed_3_6",
+                "--dtype",
+                "float16",
+            ]
+        );
+    }
+
+    #[test]
+    fn mlx_preflight_fit_never_reports_partial_offload() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let preset = enif_core::LoadPreset {
+            context_length: 8192,
+            ..Default::default()
+        };
+        assert_eq!(estimate_mlx_fit(5 * GIB, &preset, 0), VramFitLevel::Unknown);
+        assert_eq!(
+            estimate_mlx_fit(5 * GIB, &preset, 16 * GIB),
+            VramFitLevel::FullGpu
+        );
+        assert_eq!(
+            estimate_mlx_fit(18 * GIB, &preset, 16 * GIB),
+            VramFitLevel::TooLarge
+        );
     }
 }

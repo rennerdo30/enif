@@ -907,7 +907,39 @@ pub fn process_memory(pids: &[u32], query_nvidia: bool) -> ProcessMemory {
             usage.insert(*pid, bytes);
         }
     }
+    #[cfg(target_os = "macos")]
+    for (pid, bytes) in process_memory_from_sysinfo(pids) {
+        usage.entry(pid).or_insert(bytes);
+    }
     result
+}
+
+/// Queries per-process resident memory bytes via `sysinfo` (used on Apple Silicon macOS
+/// where unified memory processes do not report discrete GPU allocations).
+#[cfg(any(target_os = "macos", test))]
+fn process_memory_from_sysinfo(pids: &[u32]) -> std::collections::HashMap<u32, u64> {
+    let mut out = std::collections::HashMap::new();
+    if pids.is_empty() {
+        return out;
+    }
+    let Ok(mut sys) = System::new() else {
+        return out;
+    };
+    let target_pids: Vec<sysinfo::Pid> = pids.iter().copied().map(sysinfo::Pid::from_u32).collect();
+    sys.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::Some(&target_pids),
+        true,
+        sysinfo::ProcessRefreshKind::nothing().with_memory(),
+    );
+    for &pid in pids {
+        if let Some(proc_info) = sys.process(sysinfo::Pid::from_u32(pid)) {
+            let bytes = proc_info.memory();
+            if bytes > 0 {
+                out.insert(pid, bytes);
+            }
+        }
+    }
+    out
 }
 
 /// `(pid, bytes, UUID)` per process and GPU from `nvidia-smi`.
@@ -1045,6 +1077,17 @@ mod tests {
             Some(("17".to_string(), 1024 * MIB))
         );
         assert_eq!(parse_drm_fdinfo("pos:\t0\nflags:\t02\n"), None);
+    }
+
+    #[test]
+    fn sysinfo_process_memory_reports_current_process() {
+        assert!(process_memory_from_sysinfo(&[]).is_empty());
+        let me = std::process::id();
+        let mem = process_memory_from_sysinfo(&[me]);
+        assert!(
+            mem.get(&me).copied().unwrap_or(0) > 0,
+            "expected positive resident memory for PID {me}, got {mem:?}"
+        );
     }
 
     #[test]

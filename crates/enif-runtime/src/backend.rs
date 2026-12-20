@@ -626,7 +626,7 @@ impl OnnxBackend {
             .unwrap_or(1)
     }
 
-    /// Resolves the `--device` value (`cpu`, `cuda`, `cuda:<idx>`, `coreml`) for `model` and `preset`.
+    /// Resolves the `--device` value (`cpu`, `cuda`, `cuda:<idx>`, `coreml`, `directml`) for `model` and `preset`.
     pub fn resolved_device(&self, model: &LocalModel, preset: &LoadPreset) -> String {
         if !model.onnx_uses_gpu(preset, self.backend) {
             return "cpu".to_string();
@@ -637,6 +637,7 @@ impl OnnxBackend {
                 _ => "cuda".to_string(),
             },
             BackendPreference::Metal => "coreml".to_string(),
+            BackendPreference::Vulkan if cfg!(target_os = "windows") => "directml".to_string(),
             _ => "cpu".to_string(),
         }
     }
@@ -800,14 +801,42 @@ impl InferenceBackend for SdServerBackend {
     }
 }
 
-/// Default MLX Metal buffer cache limit (512 MiB).
-const DEFAULT_MLX_CACHE_LIMIT_MIB: u64 = 512;
-
-/// Apple Silicon MLX backend backed by `mlx_lm.server` (via `enif_mlx_server.py` launcher).
+/// Apple Silicon MLX backend backed by `mlx_lm.server` / `mlx_vlm.server` (via `enif_mlx_server.py` launcher).
 pub struct MlxServerBackend {
     pub backend: BackendPreference,
     pub python_path: Option<PathBuf>,
     pub launcher_path: Option<PathBuf>,
+}
+
+const MLX_PROTECTED_FLAGS: [&str; 3] = ["--host", "--port", "--model"];
+
+fn append_validated_mlx_extra_args(dst: &mut Vec<String>, extra_args: &[String]) {
+    let mut skip_next_value = false;
+    for raw in extra_args {
+        let arg = raw.trim();
+        if arg.is_empty() {
+            continue;
+        }
+        if skip_next_value {
+            skip_next_value = false;
+            if !arg.starts_with('-') {
+                continue;
+            }
+        }
+        if MLX_PROTECTED_FLAGS.contains(&arg) {
+            tracing::warn!("Ignoring unsafe MLX extra_args override '{arg}'");
+            skip_next_value = true;
+            continue;
+        }
+        if MLX_PROTECTED_FLAGS.iter().any(|flag| {
+            arg.strip_prefix(flag)
+                .is_some_and(|rest| rest.starts_with('='))
+        }) {
+            tracing::warn!("Ignoring unsafe MLX extra_args override '{arg}'");
+            continue;
+        }
+        dst.push(raw.clone());
+    }
 }
 
 impl MlxServerBackend {
@@ -871,72 +900,165 @@ impl InferenceBackend for MlxServerBackend {
             "--port".to_string(),
             port.to_string(),
         ]);
-        if let Some(bits) = preset.mlx_kv_bits
-            && matches!(bits, 2 | 3 | 4 | 6 | 8)
-        {
-            base_args.extend(["--kv-bits".to_string(), bits.to_string()]);
+
+        let dist_target = preset
+            .mlx_distributed
+            .as_ref()
+            .filter(|d| d.enabled)
+            .and_then(|dist| {
+                let valid_hosts: Vec<String> = dist
+                    .hosts
+                    .iter()
+                    .map(|s| s.trim())
+                    .filter(|s| {
+                        !s.is_empty()
+                            && !s.starts_with('-')
+                            && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+                    })
+                    .map(ToString::to_string)
+                    .collect();
+                let valid_hostfile = dist.hostfile.as_ref().filter(|hf| {
+                    let s = hf.to_string_lossy();
+                    !s.trim().is_empty()
+                        && !s.trim_start().starts_with('-')
+                        && !s.chars().any(|c| c.is_control())
+                });
+                (valid_hostfile.is_some() || valid_hosts.len() > 1).then_some((
+                    dist.backend,
+                    dist.strategy,
+                    valid_hosts,
+                    valid_hostfile,
+                ))
+            });
+        let is_distributed = dist_target.is_some();
+
+        let mut notes = Vec::new();
+        if let Some(bits) = preset.mlx_kv_bits {
+            if matches!(bits, 2 | 3 | 4 | 6 | 8) {
+                base_args.extend(["--kv-bits".to_string(), bits.to_string()]);
+                if let Some(group_size) = preset.mlx_kv_group_size
+                    && group_size > 0
+                {
+                    base_args.extend(["--kv-group-size".to_string(), group_size.to_string()]);
+                }
+            }
+            notes.push(LaunchNote::MlxKvQuantDisablesBatching);
         }
 
-        let cache_mib = preset
-            .mlx_cache_limit_mib
-            .map(u64::from)
-            .unwrap_or(DEFAULT_MLX_CACHE_LIMIT_MIB);
-        let cache_bytes = cache_mib.saturating_mul(1024 * 1024);
-        let env = vec![
-            ("HF_HUB_OFFLINE".to_string(), "1".to_string()),
-            (
+        if let Some(adapter) = preset
+            .mlx_adapter_path
+            .as_ref()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            if is_distributed {
+                tracing::warn!(
+                    "Skipping --adapter-path '{}' for '{}' because mlx_lm.server rejects adapters in distributed mode",
+                    adapter.display(),
+                    model.id
+                );
+            } else {
+                base_args.extend([
+                    "--adapter-path".to_string(),
+                    adapter.to_string_lossy().to_string(),
+                ]);
+            }
+        }
+
+        if let Some(draft) = preset
+            .mlx_draft_model
+            .as_ref()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            if is_distributed {
+                tracing::warn!(
+                    "Skipping --draft-model '{}' for '{}' because mlx_lm.server rejects speculative decoding in distributed mode",
+                    draft.display(),
+                    model.id
+                );
+            } else {
+                base_args.extend([
+                    "--draft-model".to_string(),
+                    draft.to_string_lossy().to_string(),
+                ]);
+                if let Some(n) = preset.spec_draft_max.filter(|&n| n > 0) {
+                    base_args.extend(["--num-draft-tokens".to_string(), n.to_string()]);
+                }
+            }
+        }
+
+        if let Some(size) = preset.mlx_prompt_cache_size {
+            base_args.extend(["--prompt-cache-size".to_string(), size.to_string()]);
+        }
+        if let Some(mib) = preset.mlx_prompt_cache_bytes_mib {
+            let bytes = u64::from(mib).saturating_mul(1024 * 1024);
+            base_args.extend(["--prompt-cache-bytes".to_string(), bytes.to_string()]);
+        }
+        if preset.mlx_trust_remote_code {
+            base_args.push("--trust-remote-code".to_string());
+        }
+        if let Some(template) = preset
+            .mlx_chat_template
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            base_args.extend(["--chat-template".to_string(), template.to_string()]);
+        }
+
+        for (flag, value) in [
+            ("--temp", preset.temperature.map(|v| v.to_string())),
+            ("--top-p", preset.top_p.map(|v| v.to_string())),
+            ("--top-k", preset.top_k.map(|v| v.to_string())),
+            ("--min-p", preset.min_p.map(|v| v.to_string())),
+        ] {
+            if let Some(value) = value {
+                base_args.extend([flag.to_string(), value]);
+            }
+        }
+
+        append_validated_mlx_extra_args(&mut base_args, &preset.extra_args);
+
+        let mut env = vec![("HF_HUB_OFFLINE".to_string(), "1".to_string())];
+        if let Some(cache_mib) = preset.mlx_cache_limit_mib {
+            let cache_bytes = u64::from(cache_mib).saturating_mul(1024 * 1024);
+            env.push((
                 "ENIF_MLX_CACHE_LIMIT_BYTES".to_string(),
                 cache_bytes.to_string(),
-            ),
-        ];
+            ));
+        }
+        if model.supports_vision() {
+            env.push(("ENIF_MLX_VLM".to_string(), "1".to_string()));
+        }
 
         let mut executable_override = None;
-        let args = if let Some(dist) = preset.mlx_distributed.as_ref().filter(|d| d.enabled) {
-            let valid_hosts: Vec<String> = dist
-                .hosts
-                .iter()
-                .map(|s| s.trim())
-                .filter(|s| {
-                    !s.is_empty()
-                        && !s.starts_with('-')
-                        && !s.chars().any(|c| c.is_whitespace() || c.is_control())
-                })
-                .map(ToString::to_string)
-                .collect();
-            let valid_hostfile = dist.hostfile.as_ref().filter(|hf| {
-                let s = hf.to_string_lossy();
-                !s.trim().is_empty()
-                    && !s.trim_start().starts_with('-')
-                    && !s.chars().any(|c| c.is_control())
-            });
-            if valid_hostfile.is_some() || valid_hosts.len() > 1 {
-                if dist.strategy == MlxParallelStrategy::Pipeline {
-                    base_args.push("--pipeline".to_string());
-                }
-                let py = self
-                    .python_path
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from("python"));
-                executable_override = Some(Self::locate_mlx_launch(self.python_path.as_deref()));
-                let mut launch_args = Vec::new();
-                if let Some(cli_backend) = dist.backend.cli_value() {
-                    launch_args.extend(["--backend".to_string(), cli_backend.to_string()]);
-                }
-                if let Some(hostfile) = valid_hostfile {
-                    launch_args.extend([
-                        "--hostfile".to_string(),
-                        hostfile.to_string_lossy().to_string(),
-                    ]);
-                } else {
-                    launch_args.extend(["--hosts".to_string(), valid_hosts.join(",")]);
-                }
-                launch_args.push("--".to_string());
-                launch_args.push(py.to_string_lossy().to_string());
-                launch_args.extend(base_args);
-                launch_args
-            } else {
-                base_args
+        let args = if let Some((backend, strategy, valid_hosts, valid_hostfile)) = dist_target {
+            if strategy == MlxParallelStrategy::Pipeline {
+                base_args.push("--pipeline".to_string());
             }
+            let py = self
+                .python_path
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("python"));
+            executable_override = Some(Self::locate_mlx_launch(self.python_path.as_deref()));
+            let mut launch_args = Vec::new();
+            if let Some(cli_backend) = backend.cli_value() {
+                launch_args.extend(["--backend".to_string(), cli_backend.to_string()]);
+            }
+            if let Some(hostfile) = valid_hostfile {
+                launch_args.extend([
+                    "--hostfile".to_string(),
+                    hostfile.to_string_lossy().to_string(),
+                ]);
+            } else {
+                launch_args.extend(["--hosts".to_string(), valid_hosts.join(",")]);
+            }
+            for (k, v) in &env {
+                launch_args.extend(["--env".to_string(), format!("{k}={v}")]);
+            }
+            launch_args.push("--".to_string());
+            launch_args.push(py.to_string_lossy().to_string());
+            launch_args.extend(base_args);
+            launch_args
         } else {
             base_args
         };
@@ -946,7 +1068,7 @@ impl InferenceBackend for MlxServerBackend {
             env,
             moe_plan: None,
             speculative: false,
-            notes: Vec::new(),
+            notes,
             health_path: "/health",
             executable_override,
         }
@@ -1478,6 +1600,207 @@ mod tests {
                 .windows(2)
                 .any(|w| w == ["--device", "cpu"])
         );
+    }
+
+    #[test]
+    fn onnx_vulkan_maps_to_directml_on_windows() {
+        let lib = PathBuf::from("runtime/onnx/directml/lib/onnxruntime.dll");
+        let mut kokoro = moe_model();
+        kokoro.id = "test/kokoro".into();
+        kokoro.path = PathBuf::from("models/model.onnx");
+        kokoro.engine = enif_core::ModelEngine::Onnx;
+        kokoro.onnx = Some(enif_core::OnnxSpeechModel {
+            family: enif_core::OnnxFamily::Kokoro,
+            task: enif_core::OnnxFamily::Kokoro.task(),
+            voices: vec!["af_heart".into()],
+            sample_rate: 24_000,
+            accent: false,
+            g2p_path: None,
+            vocoder_path: None,
+            phonemizer_dir: None,
+            config_path: None,
+            decoder_path: None,
+            preprocessor_path: None,
+            vocab_path: None,
+            multilingual: None,
+            companion_bytes: 0,
+        });
+        let backend = OnnxBackend::new(BackendPreference::Vulkan, lib);
+        let expected = if cfg!(target_os = "windows") {
+            "directml"
+        } else {
+            "cpu"
+        };
+        assert_eq!(
+            backend.resolved_device(&kokoro, &LoadPreset::default()),
+            expected
+        );
+    }
+
+    #[test]
+    fn mlx_backend_wires_new_flags_notes_env_and_distributed_forwarding() {
+        let mut model = LocalModel {
+            id: "mlx-community/Qwen2.5-VL-7B-4bit".into(),
+            display_name: "Qwen2.5-VL-7B-4bit".into(),
+            path: PathBuf::from("models/Qwen2.5-VL-7B-4bit"),
+            shard_paths: vec![PathBuf::from("models/Qwen2.5-VL-7B-4bit/model.safetensors")],
+            total_bytes: 5 * GIB,
+            modified_at: None,
+            quant: Some("MLX-4bit".into()),
+            metadata: Some(enif_core::GgufMetadata {
+                version: 0,
+                tensor_count: 0,
+                kv_count: 0,
+                architecture: Some("qwen2_5_vl".into()),
+                name: Some("Qwen2.5-VL-7B-4bit".into()),
+                author: None,
+                file_type: None,
+                quant_label: Some("MLX-4bit".into()),
+                block_count: Some(28),
+                context_length: Some(32768),
+                embedding_length: Some(3584),
+                attention_head_count: Some(28),
+                attention_head_count_kv: Some(4),
+                feed_forward_length: None,
+                attention_key_length: None,
+                attention_value_length: None,
+                expert_count: None,
+                expert_used_count: None,
+                expert_feed_forward_length: None,
+                expert_shared_feed_forward_length: None,
+                leading_dense_block_count: None,
+                vocab_size: None,
+                parameter_count: None,
+                is_embedding_model: false,
+                is_rerank_model: false,
+                supports_vision: true,
+                has_chat_template: true,
+                split_count: None,
+                split_index: None,
+                full_attention_interval: None,
+                kv_heads_per_layer: None,
+                sliding_window: None,
+                sliding_window_pattern: None,
+                kv_lora_rank: None,
+                rope_dimension_count: None,
+                nextn_predict_layers: None,
+                generates_audio: false,
+                tensor_summary: None,
+                tensors: Vec::new(),
+            }),
+            mmproj_path: None,
+            mmproj_bytes: 0,
+            draft_path: None,
+            draft_bytes: 0,
+            variant_of: None,
+            source_repo: Some("mlx-community/Qwen2.5-VL-7B-4bit".into()),
+            engine: enif_core::ModelEngine::Mlx,
+            sd_components: None,
+            onnx: None,
+        };
+        let py = PathBuf::from("/opt/enif/tools/mlx-convert/.venv/bin/python");
+        let launcher = PathBuf::from("/opt/enif/tools/mlx-convert/enif_mlx_server.py");
+        let backend = MlxServerBackend::new(BackendPreference::Metal, Some(py), Some(launcher));
+
+        let full_preset = LoadPreset {
+            mlx_kv_bits: Some(4),
+            mlx_kv_group_size: Some(64),
+            mlx_cache_limit_mib: None,
+            mlx_adapter_path: Some(PathBuf::from("/adapters/lora")),
+            mlx_draft_model: Some(PathBuf::from("/models/draft")),
+            spec_draft_max: Some(6),
+            mlx_prompt_cache_size: Some(8),
+            mlx_prompt_cache_bytes_mib: Some(256),
+            mlx_trust_remote_code: true,
+            mlx_chat_template: Some("{% for m in messages %}{% endfor %}".into()),
+            temperature: Some(0.6),
+            top_p: Some(0.9),
+            top_k: Some(40),
+            min_p: Some(0.05),
+            extra_args: vec![
+                "--host".into(),
+                "0.0.0.0".into(),
+                "--port=9999".into(),
+                "--model".into(),
+                "/evil".into(),
+                "--max-tokens".into(),
+                "4096".into(),
+            ],
+            ..LoadPreset::default()
+        };
+        let spec = backend.build_launch_spec(&model, &full_preset, 8095, 32 * GIB, 32 * GIB);
+        assert!(has_pair(&spec.args, "--kv-bits", "4"));
+        assert!(has_pair(&spec.args, "--kv-group-size", "64"));
+        assert!(has_pair(&spec.args, "--adapter-path", "/adapters/lora"));
+        assert!(has_pair(&spec.args, "--draft-model", "/models/draft"));
+        assert!(has_pair(&spec.args, "--num-draft-tokens", "6"));
+        assert!(has_pair(&spec.args, "--prompt-cache-size", "8"));
+        assert!(has_pair(
+            &spec.args,
+            "--prompt-cache-bytes",
+            &(256u64 * 1024 * 1024).to_string()
+        ));
+        assert!(spec.args.contains(&"--trust-remote-code".to_string()));
+        assert!(has_pair(
+            &spec.args,
+            "--chat-template",
+            "{% for m in messages %}{% endfor %}"
+        ));
+        assert!(has_pair(&spec.args, "--temp", "0.6"));
+        assert!(has_pair(&spec.args, "--top-p", "0.9"));
+        assert!(has_pair(&spec.args, "--top-k", "40"));
+        assert!(has_pair(&spec.args, "--min-p", "0.05"));
+        assert!(has_pair(&spec.args, "--max-tokens", "4096"));
+        assert!(!spec.args.contains(&"0.0.0.0".to_string()));
+        assert!(!spec.args.iter().any(|a| a == "--port=9999"));
+        assert!(!spec.args.contains(&"/evil".to_string()));
+        assert!(spec.notes.contains(&LaunchNote::MlxKvQuantDisablesBatching));
+        assert!(
+            spec.env
+                .contains(&("HF_HUB_OFFLINE".to_string(), "1".to_string()))
+        );
+        assert!(
+            !spec
+                .env
+                .iter()
+                .any(|(k, _)| k == "ENIF_MLX_CACHE_LIMIT_BYTES"),
+            "Auto cache limit must omit ENIF_MLX_CACHE_LIMIT_BYTES"
+        );
+        assert!(
+            spec.env
+                .contains(&("ENIF_MLX_VLM".to_string(), "1".to_string()))
+        );
+
+        // Distributed mode forwards --env and skips --adapter-path / --draft-model.
+        let dist_preset = LoadPreset {
+            mlx_cache_limit_mib: Some(2048),
+            mlx_distributed: Some(enif_core::MlxDistributedConfig {
+                enabled: true,
+                backend: enif_core::MlxDistributedBackend::Ring,
+                strategy: MlxParallelStrategy::Tensor,
+                hosts: vec!["10.0.0.1".into(), "10.0.0.2".into()],
+                hostfile: None,
+            }),
+            ..full_preset
+        };
+        let dist = backend.build_launch_spec(&model, &dist_preset, 8096, 32 * GIB, 32 * GIB);
+        assert!(has_pair(&dist.args, "--env", "HF_HUB_OFFLINE=1"));
+        assert!(has_pair(
+            &dist.args,
+            "--env",
+            &format!("ENIF_MLX_CACHE_LIMIT_BYTES={}", 2048u64 * 1024 * 1024)
+        ));
+        assert!(has_pair(&dist.args, "--env", "ENIF_MLX_VLM=1"));
+        assert!(!dist.args.contains(&"--adapter-path".to_string()));
+        assert!(!dist.args.contains(&"--draft-model".to_string()));
+        assert!(!dist.args.contains(&"--num-draft-tokens".to_string()));
+
+        // Non-VLM model omits ENIF_MLX_VLM.
+        model.metadata.as_mut().unwrap().supports_vision = false;
+        let text_spec =
+            backend.build_launch_spec(&model, &LoadPreset::default(), 8097, 32 * GIB, 32 * GIB);
+        assert!(!text_spec.env.iter().any(|(k, _)| k == "ENIF_MLX_VLM"));
+        assert!(text_spec.notes.is_empty());
     }
 
     #[test]

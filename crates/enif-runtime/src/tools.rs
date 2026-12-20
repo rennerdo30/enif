@@ -268,7 +268,18 @@ if memory_limit:
     if hasattr(mx, "set_memory_limit"):
         mx.set_memory_limit(val)
 
-from mlx_lm.server import main
+if os.environ.get("ENIF_MLX_VLM") == "1":
+    try:
+        from mlx_vlm.server import main
+    except ImportError as exc:
+        sys.stderr.write(
+            f"Error: mlx-vlm is required to serve MLX vision-language models ({exc}). "
+            "Install it with: uv pip install mlx-vlm (or reinstall the MLX runtime in Enif).\n"
+        )
+        sys.exit(1)
+else:
+    from mlx_lm.server import main
+
 if __name__ == "__main__":
     main()
 "#;
@@ -775,6 +786,24 @@ where
             )
             .await?;
 
+            on_progress(
+                0,
+                0,
+                "Installing optional mlx-vlm package for vision models...",
+            );
+            if let Err(err) = run_uv_command(
+                &uv_path,
+                runtime_dir,
+                &["pip", "install", "--python", &python_str, "mlx-vlm"],
+                "uv pip install mlx-vlm",
+            )
+            .await
+            {
+                tracing::warn!(
+                    "Optional mlx-vlm install failed; continuing with mlx-lm only: {err}"
+                );
+            }
+
             on_progress(0, 0, "Verifying mlx_lm.convert...");
             let mut verify = Command::new(&python);
             verify.args(["-m", "mlx_lm.convert", "--help"]);
@@ -987,6 +1016,18 @@ mod tests {
         assert!(!tool_dir.join("conversion").join("stale.py").exists());
         assert!(!tool_dir.join("README.md").exists());
 
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn mlx_launcher_dispatches_vlm_with_clear_error() {
+        let root = test_temp_dir("mlx-launcher");
+        let path = ensure_mlx_server_launcher(&root).unwrap();
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert!(body.contains("ENIF_MLX_VLM"));
+        assert!(body.contains("mlx_vlm.server"));
+        assert!(body.contains("mlx_lm.server"));
+        assert!(body.contains("uv pip install mlx-vlm"));
         let _ = std::fs::remove_dir_all(root);
     }
 }

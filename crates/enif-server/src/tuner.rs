@@ -156,6 +156,8 @@ pub enum TuneError {
     ModelNotFound(String),
     #[error("No finished auto-tune result with that number")]
     NoSuchTrial,
+    #[error("{0}")]
+    UnsupportedEngine(String),
 }
 
 /// Measurements of one trial.
@@ -201,6 +203,11 @@ impl Tuner {
             crate::gateway::find_local_model(&models, model_id).cloned()
         }
         .ok_or_else(|| TuneError::ModelNotFound(model_id.to_string()))?;
+        if model.engine == enif_core::ModelEngine::Mlx {
+            return Err(TuneError::UnsupportedEngine(
+                "Auto-tuning is currently supported for llama.cpp models only; MLX models are not yet supported.".to_string(),
+            ));
+        }
         let base = state.config.read().await.preset_for(&model.id);
         let is_moe = model.metadata.as_ref().is_some_and(GgufMetadata::is_moe);
         let status = TuneStatus {
@@ -851,5 +858,53 @@ mod tests {
         );
         best.moe_pin_mib = Some(4_096);
         assert_eq!(pin_variant(&best).and_then(|p| p.moe_pin_mib), Some(0));
+    }
+
+    #[tokio::test]
+    async fn tuner_rejects_mlx_models_explicitly() {
+        let dir = std::env::temp_dir().join(format!("enif-tuner-mlx-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = enif_core::AppConfig {
+            models_dir: dir.join("models"),
+            ..Default::default()
+        };
+        cfg.server.port = 0;
+        let auth = Arc::new(crate::auth::AuthService::open(dir.join("auth.json")).unwrap());
+        let controller = crate::Controller::new(
+            cfg,
+            auth,
+            crate::ControllerOptions {
+                persist_config: false,
+            },
+        );
+        let mlx_model = LocalModel {
+            id: "mlx-community/Qwen3-4B-4bit".into(),
+            display_name: "Qwen3-4B-4bit".into(),
+            path: dir.join("models/Qwen3-4B-4bit"),
+            shard_paths: vec![dir.join("models/Qwen3-4B-4bit/model.safetensors")],
+            total_bytes: 2 * 1024 * 1024 * 1024,
+            modified_at: None,
+            quant: Some("MLX-4bit".into()),
+            metadata: None,
+            mmproj_path: None,
+            mmproj_bytes: 0,
+            draft_path: None,
+            draft_bytes: 0,
+            variant_of: None,
+            source_repo: Some("mlx-community/Qwen3-4B-4bit".into()),
+            engine: enif_core::ModelEngine::Mlx,
+            sd_components: None,
+            onnx: None,
+        };
+        controller.state().models.write().await.push(mlx_model);
+
+        let err = controller
+            .tuner()
+            .start(controller.state(), "mlx-community/Qwen3-4B-4bit")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TuneError::UnsupportedEngine(_)));
+        assert!(err.to_string().contains("llama.cpp"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

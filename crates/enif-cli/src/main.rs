@@ -220,12 +220,13 @@ impl From<CliSearchFormat> for HfSearchFormat {
     }
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliEngine {
     Llama,
     Whisper,
     Sd,
     Onnx,
+    Mlx,
 }
 
 impl From<CliEngine> for ModelEngine {
@@ -235,17 +236,18 @@ impl From<CliEngine> for ModelEngine {
             CliEngine::Whisper => Self::WhisperCpp,
             CliEngine::Sd => Self::StableDiffusionCpp,
             CliEngine::Onnx => Self::Onnx,
+            CliEngine::Mlx => Self::Mlx,
         }
     }
 }
 
 #[derive(Debug, Subcommand)]
 enum RuntimeAction {
-    /// Inspect discovered runtime binaries (llama.cpp, whisper.cpp, stable-diffusion.cpp, ONNX Runtime).
+    /// Inspect discovered runtime binaries (llama.cpp, whisper.cpp, stable-diffusion.cpp, ONNX Runtime, MLX).
     Status,
     /// Download and install a prebuilt runtime engine for this OS & GPU.
     Install {
-        /// Inference engine to install (`llama`, `whisper`, `sd`, or `onnx`).
+        /// Inference engine to install (`llama`, `whisper`, `sd`, `onnx`, or `mlx`).
         #[arg(long, value_enum, default_value_t = CliEngine::Llama)]
         engine: CliEngine,
         #[arg(long, value_enum, default_value_t = CliBackend::Auto)]
@@ -259,7 +261,7 @@ enum RuntimeAction {
     },
     /// Switch back to the build that was active before the last install.
     Rollback {
-        /// Inference engine to roll back (`llama`, `whisper`, `sd`, or `onnx`).
+        /// Inference engine to roll back (`llama`, `whisper`, `sd`, `onnx`, or `mlx`).
         #[arg(long, value_enum, default_value_t = CliEngine::Llama)]
         engine: CliEngine,
         #[arg(long, value_enum, default_value_t = CliBackend::Auto)]
@@ -2008,6 +2010,33 @@ mod tests {
                 assert_eq!(HfSearchFormat::from(format), HfSearchFormat::Mlx);
             }
             other => panic!("expected Search, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn runtime_cli_parses_mlx_engine() {
+        let install =
+            Cli::try_parse_from(["enif", "runtime", "install", "--engine", "mlx"]).unwrap();
+        match install.command {
+            Commands::Runtime {
+                action: RuntimeAction::Install { engine, .. },
+            } => {
+                assert_eq!(engine, CliEngine::Mlx);
+                assert_eq!(ModelEngine::from(engine), ModelEngine::Mlx);
+            }
+            other => panic!("expected Runtime Install, got {other:?}"),
+        }
+
+        let rollback =
+            Cli::try_parse_from(["enif", "runtime", "rollback", "--engine", "mlx"]).unwrap();
+        match rollback.command {
+            Commands::Runtime {
+                action: RuntimeAction::Rollback { engine, .. },
+            } => {
+                assert_eq!(engine, CliEngine::Mlx);
+                assert_eq!(ModelEngine::from(engine), ModelEngine::Mlx);
+            }
+            other => panic!("expected Runtime Rollback, got {other:?}"),
         }
     }
 }

@@ -971,19 +971,9 @@ impl HfClient {
                 "{HF_API_BASE}/{}/resolve/{encoded_rev}/{}",
                 info.repo_id, part.rfilename
             );
-            let mut req = self.apply_auth(self.http.get(&url));
-            if existing > 0 {
-                req = req.header(RANGE, format!("bytes={existing}-"));
-            }
+            let (resp, resumed) =
+                send_with_range_recovery(self, &url, &part_path, existing).await?;
 
-            let resp = req.send().await?;
-            let status = resp.status();
-            if !status.is_success() && status.as_u16() != 206 {
-                let body = resp.text().await.unwrap_or_default();
-                return Err(HfError::ApiStatus(status.as_u16(), body));
-            }
-
-            let resumed = status.as_u16() == 206 && existing > 0;
             let mut file = if resumed {
                 OpenOptions::new()
                     .create(true)
@@ -1044,7 +1034,7 @@ impl HfClient {
     }
 }
 
-const SAFETENSORS_COMPANION_FILES: [&str; 15] = [
+const SAFETENSORS_COMPANION_FILES: [&str; 22] = [
     "config.json",
     "generation_config.json",
     "tokenizer.json",
@@ -1053,13 +1043,20 @@ const SAFETENSORS_COMPANION_FILES: [&str; 15] = [
     "added_tokens.json",
     "tokenizer.model",
     "spiece.model",
+    "sentencepiece.bpe.model",
     "vocab.json",
     "vocab.txt",
     "merges.txt",
+    "tekken.json",
+    "params.json",
     "chat_template.jinja",
+    "chat_template.json",
     "preprocessor_config.json",
+    "image_processor_config.json",
+    "video_processor_config.json",
     "video_preprocessor_config.json",
     "processor_config.json",
+    "adapter_config.json",
 ];
 
 fn default_main_revision() -> String {
@@ -1156,6 +1153,8 @@ fn is_mlx_tokenizer_file(path: &str) -> bool {
             | "tokenizer_config.json"
             | "tokenizer.model"
             | "spiece.model"
+            | "sentencepiece.bpe.model"
+            | "tekken.json"
             | "vocab.json"
             | "vocab.txt"
     ) || lower.ends_with(".tiktoken")
@@ -2070,9 +2069,24 @@ impl DownloadManager {
             .lock()
             .map(|c| c.clone())
             .unwrap_or_else(|_| HfClient::new(None));
+        let models_dir = self
+            .tasks
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&id).map(|t| t.models_dir.clone()))
+            .unwrap_or_else(|| dest_dir.parent().unwrap_or(&dest_dir).to_path_buf());
 
         tokio::spawn(async move {
-            let res = run_download_job(&client, id, &option, &dest_dir, &tasks, ctrl_rx).await;
+            let res = run_download_job(
+                &client,
+                id,
+                &option,
+                &models_dir,
+                &dest_dir,
+                &tasks,
+                ctrl_rx,
+            )
+            .await;
             if let Ok(mut guard) = tasks.lock()
                 && let Some(task) = guard.get_mut(&id)
             {
@@ -2098,6 +2112,95 @@ impl DownloadManager {
     }
 }
 
+/// RAII guard for a `.enif-incoming-<uuid>` staging directory. Removes the directory on drop
+/// unless [`Self::commit`] has been called after promoting all completed files.
+struct TempStageDir {
+    path: PathBuf,
+    committed: bool,
+}
+
+impl TempStageDir {
+    async fn create(models_dir: &Path) -> Result<Self, HfError> {
+        tokio::fs::create_dir_all(models_dir).await?;
+        let path = models_dir.join(format!(".enif-incoming-{}", Uuid::new_v4()));
+        tokio::fs::create_dir_all(&path).await?;
+        Ok(Self {
+            path,
+            committed: false,
+        })
+    }
+
+    async fn promote_to(
+        mut self,
+        dest_dir: &Path,
+        files: &[(PathBuf, PathBuf)],
+    ) -> Result<(), HfError> {
+        if !dest_dir.exists() {
+            if let Some(parent) = dest_dir.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            if tokio::fs::rename(&self.path, dest_dir).await.is_ok() {
+                self.committed = true;
+                return Ok(());
+            }
+        }
+        tokio::fs::create_dir_all(dest_dir).await?;
+        for (staged, final_path) in files {
+            if let Some(parent) = final_path.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            tokio::fs::rename(staged, final_path).await?;
+        }
+        self.committed = true;
+        let _ = tokio::fs::remove_dir_all(&self.path).await;
+        Ok(())
+    }
+}
+
+impl Drop for TempStageDir {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+/// Sends an HTTP GET with optional Range resume. If the server replies `416 Range Not Satisfiable`
+/// for a stale `.part` file, deletes the `.part` file and retries once without a `Range` header.
+async fn send_with_range_recovery(
+    client: &HfClient,
+    url: &str,
+    part_path: &Path,
+    existing: u64,
+) -> Result<(reqwest::Response, bool), HfError> {
+    let mut req = client.apply_auth(client.http.get(url));
+    if existing > 0 {
+        req = req.header(RANGE, format!("bytes={existing}-"));
+    }
+    let resp = req.send().await?;
+    if resp.status().as_u16() == 416 && existing > 0 {
+        tracing::warn!(
+            "HTTP 416 Range Not Satisfiable for {} (stale .part of {existing} bytes); deleting and retrying without Range",
+            part_path.display()
+        );
+        let _ = tokio::fs::remove_file(part_path).await;
+        let retry_resp = client.apply_auth(client.http.get(url)).send().await?;
+        let status = retry_resp.status();
+        if !status.is_success() && status.as_u16() != 206 {
+            let body = retry_resp.text().await.unwrap_or_default();
+            return Err(HfError::ApiStatus(status.as_u16(), body));
+        }
+        return Ok((retry_resp, false));
+    }
+    let status = resp.status();
+    if !status.is_success() && status.as_u16() != 206 {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(HfError::ApiStatus(status.as_u16(), body));
+    }
+    let resumed = status.as_u16() == 206 && existing > 0;
+    Ok((resp, resumed))
+}
+
 /// Standalone helper for CLI `enif pull` to download a GGUF option synchronously with a progress callback.
 pub async fn download_option_blocking<F>(
     client: &HfClient,
@@ -2110,21 +2213,31 @@ where
 {
     option.validate()?;
     let dest_dir = repo_dest_dir(models_dir, &option.repo_id);
-    tokio::fs::create_dir_all(&dest_dir).await?;
+    let stage = if option.is_mlx() && option.parts.len() > 1 {
+        Some(TempStageDir::create(models_dir).await?)
+    } else {
+        tokio::fs::create_dir_all(&dest_dir).await?;
+        None
+    };
+    let work_dir = stage
+        .as_ref()
+        .map_or(dest_dir.as_path(), |s| s.path.as_path());
 
     let mut completed = Vec::with_capacity(option.parts.len());
+    let mut staged_moves = Vec::with_capacity(option.parts.len());
     let mut base_done = 0u64;
 
     for part in &option.parts {
         let final_path = part_dest_path(&dest_dir, option, part)?;
+        let target_path = part_dest_path(work_dir, option, part)?;
         let file_name = final_path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(&part.rfilename);
-        if let Some(parent) = final_path.parent() {
+        if let Some(parent) = target_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        let part_path = part_temp_path(&final_path);
+        let part_path = part_temp_path(&target_path);
 
         if final_path.exists()
             && tokio::fs::metadata(&final_path)
@@ -2143,19 +2256,8 @@ where
             .unwrap_or(0);
 
         let url = option.download_url(part);
-        let mut req = client.apply_auth(client.http.get(&url));
-        if existing > 0 {
-            req = req.header(RANGE, format!("bytes={existing}-"));
-        }
+        let (resp, resumed) = send_with_range_recovery(client, &url, &part_path, existing).await?;
 
-        let resp = req.send().await?;
-        let status = resp.status();
-        if !status.is_success() && status.as_u16() != 206 {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(HfError::ApiStatus(status.as_u16(), body));
-        }
-
-        let resumed = status.as_u16() == 206 && existing > 0;
         let mut file = if resumed {
             OpenOptions::new()
                 .create(true)
@@ -2201,10 +2303,17 @@ where
         if let Some(expected) = &part.sha256 {
             verify_sha256(&part_path, expected, file_name).await?;
         }
-        tokio::fs::rename(&part_path, &final_path).await?;
+        tokio::fs::rename(&part_path, &target_path).await?;
+        if stage.is_some() {
+            staged_moves.push((target_path, final_path.clone()));
+        }
         base_done = base_done.saturating_add(part.size.max(part_done));
         on_progress(base_done, option.total_bytes, speed);
         completed.push(final_path);
+    }
+
+    if let Some(stage_dir) = stage {
+        stage_dir.promote_to(&dest_dir, &staged_moves).await?;
     }
 
     Ok(completed)
@@ -2214,29 +2323,38 @@ async fn run_download_job(
     client: &HfClient,
     id: Uuid,
     option: &HfGgufOption,
+    models_dir: &Path,
     dest_dir: &Path,
     tasks: &Arc<Mutex<HashMap<Uuid, ManagedTask>>>,
     ctrl_rx: watch::Receiver<ControlSignal>,
 ) -> Result<Vec<PathBuf>, HfError> {
     option.validate()?;
-    tokio::fs::create_dir_all(dest_dir).await?;
+    let stage = if option.is_mlx() && option.parts.len() > 1 {
+        Some(TempStageDir::create(models_dir).await?)
+    } else {
+        tokio::fs::create_dir_all(dest_dir).await?;
+        None
+    };
+    let work_dir = stage.as_ref().map_or(dest_dir, |s| s.path.as_path());
     set_task_status(tasks, id, DownloadStatus::Downloading);
 
     let mut completed = Vec::with_capacity(option.parts.len());
+    let mut staged_moves = Vec::with_capacity(option.parts.len());
     let mut base_done = 0u64;
 
     for part in &option.parts {
         check_ctrl(&ctrl_rx)?;
 
         let final_path = part_dest_path(dest_dir, option, part)?;
+        let target_path = part_dest_path(work_dir, option, part)?;
         let file_name = final_path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(&part.rfilename);
-        if let Some(parent) = final_path.parent() {
+        if let Some(parent) = target_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        let part_path = part_temp_path(&final_path);
+        let part_path = part_temp_path(&target_path);
 
         if final_path.exists()
             && tokio::fs::metadata(&final_path)
@@ -2255,19 +2373,8 @@ async fn run_download_job(
             .unwrap_or(0);
 
         let url = option.download_url(part);
-        let mut req = client.apply_auth(client.http.get(&url));
-        if existing > 0 {
-            req = req.header(RANGE, format!("bytes={existing}-"));
-        }
+        let (resp, resumed) = send_with_range_recovery(client, &url, &part_path, existing).await?;
 
-        let resp = req.send().await?;
-        let status = resp.status();
-        if !status.is_success() && status.as_u16() != 206 {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(HfError::ApiStatus(status.as_u16(), body));
-        }
-
-        let resumed = status.as_u16() == 206 && existing > 0;
         let mut file = if resumed {
             OpenOptions::new()
                 .create(true)
@@ -2323,10 +2430,17 @@ async fn run_download_job(
             set_task_status(tasks, id, DownloadStatus::Downloading);
         }
 
-        tokio::fs::rename(&part_path, &final_path).await?;
+        tokio::fs::rename(&part_path, &target_path).await?;
+        if stage.is_some() {
+            staged_moves.push((target_path, final_path.clone()));
+        }
         base_done = base_done.saturating_add(part.size.max(part_done));
         update_task_progress(tasks, id, base_done, 0);
         completed.push(final_path);
+    }
+
+    if let Some(stage_dir) = stage {
+        stage_dir.promote_to(dest_dir, &staged_moves).await?;
     }
 
     Ok(completed)
@@ -3445,5 +3559,126 @@ mod tests {
             Some("mlx-community/Qwen3-8B-4bit")
         );
         assert_eq!(model.shard_paths.len(), 2);
+    }
+
+    #[test]
+    fn select_safetensors_repo_files_includes_expanded_mlx_and_vlm_allowlist() {
+        let entries = vec![
+            tree_file("config.json", 10),
+            tree_file("tekken.json", 10),
+            tree_file("params.json", 10),
+            tree_file("chat_template.json", 10),
+            tree_file("sentencepiece.bpe.model", 10),
+            tree_file("preprocessor_config.json", 10),
+            tree_file("image_processor_config.json", 10),
+            tree_file("video_processor_config.json", 10),
+            tree_file("adapter_config.json", 10),
+            tree_file("adapters.safetensors", 10),
+            tree_file("README.md", 10),
+        ];
+        let selected = select_safetensors_repo_files(&entries);
+        let names: Vec<&str> = selected.iter().map(|p| p.rfilename.as_str()).collect();
+        for expected in [
+            "tekken.json",
+            "params.json",
+            "chat_template.json",
+            "sentencepiece.bpe.model",
+            "preprocessor_config.json",
+            "image_processor_config.json",
+            "video_processor_config.json",
+            "adapter_config.json",
+            "adapters.safetensors",
+        ] {
+            assert!(names.contains(&expected), "missing {expected} in {names:?}");
+        }
+        assert!(!names.contains(&"README.md"));
+        assert!(is_mlx_tokenizer_file("tekken.json"));
+        assert!(is_mlx_tokenizer_file("sentencepiece.bpe.model"));
+    }
+
+    #[tokio::test]
+    async fn send_with_range_recovery_restarts_on_http_416() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut seen_ranges = Vec::new();
+            for i in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let has_range = req.to_ascii_lowercase().contains("\r\nrange:");
+                seen_ranges.push(has_range);
+                let resp = if i == 0 && has_range {
+                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+                };
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                sock.shutdown().await.unwrap();
+            }
+            seen_ranges
+        });
+
+        let root = std::env::temp_dir().join(format!("enif-hf-416-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let part_path = root.join("model.safetensors.part");
+        std::fs::write(&part_path, b"stale-bytes").unwrap();
+
+        let client = HfClient::new(None);
+        let url = format!("http://{addr}/model.safetensors");
+        let (resp, resumed) = send_with_range_recovery(&client, &url, &part_path, 11)
+            .await
+            .expect("should recover from 416");
+        assert!(!resumed);
+        assert!(!part_path.exists(), "stale .part file must be deleted");
+        let body = resp.bytes().await.unwrap();
+        assert_eq!(&body[..], b"hello");
+
+        let seen_ranges = server.await.unwrap();
+        assert_eq!(seen_ranges, vec![true, false]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn temp_stage_dir_cleans_up_on_drop_and_promotes_atomically() {
+        let root = std::env::temp_dir().join(format!("enif-hf-stage-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Uncommitted stage directory is removed on drop.
+        let abandoned_path = {
+            let stage = TempStageDir::create(&root).await.unwrap();
+            let p = stage.path.clone();
+            assert!(p.exists());
+            std::fs::write(p.join("partial.safetensors"), b"half").unwrap();
+            p
+        };
+        assert!(!abandoned_path.exists());
+
+        // Committed stage directory promotes all files into target dir.
+        let dest = root.join("org").join("model");
+        let stage = TempStageDir::create(&root).await.unwrap();
+        let staged_cfg = stage.path.join("config.json");
+        let staged_w = stage.path.join("model.safetensors");
+        std::fs::write(&staged_cfg, b"{}").unwrap();
+        std::fs::write(&staged_w, b"weights").unwrap();
+        stage
+            .promote_to(
+                &dest,
+                &[
+                    (staged_cfg, dest.join("config.json")),
+                    (staged_w, dest.join("model.safetensors")),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(dest.join("config.json")).unwrap(), b"{}");
+        assert_eq!(
+            std::fs::read(dest.join("model.safetensors")).unwrap(),
+            b"weights"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
