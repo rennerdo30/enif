@@ -445,35 +445,126 @@ async fn run_uv_command(
     Ok(())
 }
 
-async fn download_convert_script<F>(
+fn extract_convert_bundle(archive_path: &Path, tool_dir: &Path) -> Result<(), InstallError> {
+    let file = std::fs::File::open(archive_path)?;
+    let gz = flate2::read::GzDecoder::new(file);
+    let mut archive = tar::Archive::new(gz);
+
+    let conversion_dir = tool_dir.join("conversion");
+    let gguf_py_dir = tool_dir.join("gguf-py");
+    let _ = std::fs::remove_dir_all(&conversion_dir);
+    let _ = std::fs::remove_dir_all(&gguf_py_dir);
+
+    let mut extracted_script = false;
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let path = entry.path()?;
+        let mut components = path.components();
+        // Skip the top-level GitHub archive directory (e.g. `llama.cpp-b13526/`).
+        if components.next().is_none() {
+            continue;
+        }
+        let mut rel = PathBuf::new();
+        let mut safe = true;
+        for c in components {
+            match c {
+                std::path::Component::Normal(part) => rel.push(part),
+                _ => {
+                    safe = false;
+                    break;
+                }
+            }
+        }
+        if !safe || rel.as_os_str().is_empty() {
+            continue;
+        }
+        let is_script = rel == Path::new(CONVERT_SCRIPT_NAME);
+        let is_conversion = rel.starts_with("conversion");
+        let is_gguf_py = rel.starts_with("gguf-py");
+        if !(is_script || is_conversion || is_gguf_py) {
+            continue;
+        }
+        let out_path = tool_dir.join(&rel);
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut out_file = std::fs::File::create(&out_path)?;
+        std::io::copy(&mut entry, &mut out_file)?;
+        if is_script {
+            extracted_script = true;
+        }
+    }
+
+    if !extracted_script {
+        return Err(InstallError::Archive(format!(
+            "{CONVERT_SCRIPT_NAME} not found inside llama.cpp source archive"
+        )));
+    }
+    Ok(())
+}
+
+async fn download_convert_bundle<F>(
     http: &reqwest::Client,
-    dest: &Path,
+    tool_dir: &Path,
     llama_tag: Option<&str>,
     on_progress: &mut F,
 ) -> Result<String, InstallError>
 where
     F: FnMut(u64, u64, &str) + Send,
 {
-    let candidates: Vec<&str> = match llama_tag.map(str::trim).filter(|t| is_numeric_llama_tag(t)) {
-        Some(tag) => vec![tag, "master"],
-        None => vec!["master"],
-    };
+    let candidates: Vec<(&str, String)> =
+        match llama_tag.map(str::trim).filter(|t| is_numeric_llama_tag(t)) {
+            Some(tag) => vec![
+                (
+                    tag,
+                    format!("https://github.com/ggml-org/llama.cpp/archive/refs/tags/{tag}.tar.gz"),
+                ),
+                (
+                    "master",
+                    "https://github.com/ggml-org/llama.cpp/archive/refs/heads/master.tar.gz"
+                        .to_string(),
+                ),
+            ],
+            None => vec![(
+                "master",
+                "https://github.com/ggml-org/llama.cpp/archive/refs/heads/master.tar.gz"
+                    .to_string(),
+            )],
+        };
 
+    let archive_path = tool_dir.join(".llama-cpp-src.tar.gz");
     let mut last_err = None;
-    for tag in candidates {
-        let url = format!(
-            "https://raw.githubusercontent.com/ggml-org/llama.cpp/{tag}/{CONVERT_SCRIPT_NAME}"
-        );
-        let label = format!("Downloading {CONVERT_SCRIPT_NAME} ({tag})...");
-        match download(http, &url, dest, 0, &label, on_progress).await {
-            Ok(()) => return Ok(tag.to_string()),
+    for (tag, url) in candidates {
+        let label = format!("Downloading llama.cpp converter sources ({tag})...");
+        match download(http, &url, &archive_path, 0, &label, on_progress).await {
+            Ok(()) => {
+                on_progress(
+                    0,
+                    0,
+                    "Extracting converter script, conversion/ and gguf-py/...",
+                );
+                let archive_clone = archive_path.clone();
+                let dir_clone = tool_dir.to_path_buf();
+                let extracted = tokio::task::spawn_blocking(move || {
+                    extract_convert_bundle(&archive_clone, &dir_clone)
+                })
+                .await
+                .map_err(|e| InstallError::Archive(e.to_string()));
+                let _ = tokio::fs::remove_file(&archive_path).await;
+                extracted??;
+                return Ok(tag.to_string());
+            }
             Err(InstallError::ApiStatus(404, _)) if tag != "master" => {
                 tracing::warn!(
-                    "{CONVERT_SCRIPT_NAME} not found for llama.cpp tag {tag}; falling back to master"
+                    "llama.cpp source archive not found for tag {tag}; falling back to master"
                 );
                 continue;
             }
             Err(err) => {
+                let _ = tokio::fs::remove_file(&archive_path).await;
                 last_err = Some(err);
                 break;
             }
@@ -562,7 +653,7 @@ where
                     "numpy",
                     "sentencepiece",
                     "transformers",
-                    "gguf",
+                    "pyyaml",
                     "protobuf",
                     "huggingface-hub",
                 ],
@@ -571,7 +662,7 @@ where
             .await?;
 
             let tag_used =
-                download_convert_script(&http, &script, llama_tag, &mut on_progress).await?;
+                download_convert_bundle(&http, &tool_dir, llama_tag, &mut on_progress).await?;
 
             on_progress(0, 0, "Verifying convert_hf_to_gguf.py...");
             let mut verify = Command::new(&python);
@@ -780,5 +871,61 @@ mod tests {
             venv.join("bin").join("python")
         };
         assert_eq!(venv_python_path(&venv), expected);
+    }
+
+    #[test]
+    fn extract_convert_bundle_keeps_converter_dirs_and_skips_unrelated() {
+        let root = test_temp_dir("convert-bundle");
+        std::fs::create_dir_all(&root).unwrap();
+        let archive_path = root.join("llama-src.tar.gz");
+        let tool_dir = root.join("tool");
+        std::fs::create_dir_all(&tool_dir).unwrap();
+        // Pre-seed stale file to verify cleanup before extraction.
+        std::fs::create_dir_all(tool_dir.join("conversion")).unwrap();
+        std::fs::write(tool_dir.join("conversion").join("stale.py"), b"old").unwrap();
+
+        {
+            let file = std::fs::File::create(&archive_path).unwrap();
+            let gz = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            let mut tar = tar::Builder::new(gz);
+            for (name, body) in [
+                (
+                    "llama.cpp-b13526/convert_hf_to_gguf.py",
+                    b"print('ok')".as_slice(),
+                ),
+                (
+                    "llama.cpp-b13526/conversion/__init__.py",
+                    b"x = 1".as_slice(),
+                ),
+                (
+                    "llama.cpp-b13526/gguf-py/gguf/__init__.py",
+                    b"y = 2".as_slice(),
+                ),
+                ("llama.cpp-b13526/README.md", b"ignored".as_slice()),
+            ] {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(body.len() as u64);
+                hdr.set_mode(0o644);
+                hdr.set_cksum();
+                tar.append_data(&mut hdr, name, &body[..]).unwrap();
+            }
+            let gz = tar.into_inner().unwrap();
+            gz.finish().unwrap();
+        }
+
+        extract_convert_bundle(&archive_path, &tool_dir).unwrap();
+        assert!(tool_dir.join(CONVERT_SCRIPT_NAME).is_file());
+        assert!(tool_dir.join("conversion").join("__init__.py").is_file());
+        assert!(
+            tool_dir
+                .join("gguf-py")
+                .join("gguf")
+                .join("__init__.py")
+                .is_file()
+        );
+        assert!(!tool_dir.join("conversion").join("stale.py").exists());
+        assert!(!tool_dir.join("README.md").exists());
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

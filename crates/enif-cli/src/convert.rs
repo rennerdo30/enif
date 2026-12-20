@@ -148,6 +148,9 @@ pub struct ConvertGgufArgs {
     /// Treat `<source>` as a local directory path on the server instead of a Hugging Face repo id.
     #[arg(long)]
     pub local: bool,
+    /// Hugging Face revision (branch, tag, commit SHA, or `refs/pr/<n>`).
+    #[arg(long)]
+    pub revision: Option<String>,
     /// Intermediate GGUF tensor type (`q8_0`, `bf16`, `f16`, or `f32`).
     #[arg(long, value_enum, default_value_t = CliOutType::Q8_0)]
     pub out_type: CliOutType,
@@ -188,6 +191,9 @@ pub struct ConvertMlxArgs {
     /// Treat `<source>` as a local directory path on the server instead of a Hugging Face repo id.
     #[arg(long)]
     pub local: bool,
+    /// Hugging Face revision (branch, tag, commit SHA, or `refs/pr/<n>`).
+    #[arg(long)]
+    pub revision: Option<String>,
     /// MLX quantization bit width (2, 3, 4, 6, or 8).
     #[arg(long, default_value_t = 4)]
     pub bits: u8,
@@ -415,6 +421,28 @@ fn print_progress_if_changed(
     }
 }
 
+fn parse_install_state(
+    state: &serde_json::Value,
+    tool: CliConverterTool,
+) -> CliResult<(ConverterInstallStatus, bool)> {
+    let snap = state.get("snapshot").unwrap_or(state);
+    let install: ConverterInstallStatus = snap
+        .get("converter_install")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
+    let tool_installed = snap
+        .get("converter_tools")
+        .cloned()
+        .and_then(|v| serde_json::from_value::<ConverterToolsStatus>(v).ok())
+        .is_some_and(|tools| match tool {
+            CliConverterTool::Gguf => tools.gguf_converter.installed,
+            CliConverterTool::Mlx => tools.mlx_converter.installed,
+        });
+    Ok((install, tool_installed))
+}
+
 async fn install_tool(
     http: &reqwest::Client,
     server: &str,
@@ -444,20 +472,7 @@ async fn install_tool(
                 .await?
                 .json()
                 .await?;
-        let install: ConverterInstallStatus = state
-            .get("converter_install")
-            .cloned()
-            .map(serde_json::from_value)
-            .transpose()?
-            .unwrap_or_default();
-        let tool_installed = state
-            .get("converter_tools")
-            .cloned()
-            .and_then(|v| serde_json::from_value::<ConverterToolsStatus>(v).ok())
-            .is_some_and(|tools| match tool {
-                CliConverterTool::Gguf => tools.gguf_converter.installed,
-                CliConverterTool::Mlx => tools.mlx_converter.installed,
-            });
+        let (install, tool_installed) = parse_install_state(&state, tool)?;
         let matches_kind = install.kind == Some(expected_kind);
 
         if matches_kind {
@@ -561,7 +576,7 @@ fn build_convert_gguf_payload(args: &ConvertGgufArgs) -> serde_json::Value {
     let imatrix_enabled = args.imatrix || args.calibration_file.is_some();
     let mut obj = serde_json::json!({
         "kind": "safetensors_to_gguf",
-        "source": build_source(&args.source, args.local),
+        "source": build_source(&args.source, args.local, args.revision.as_deref()),
         "out_type": args.out_type.as_api_str(),
         "quantize_after": quantize_after,
         "recipe": recipe.as_api_str(),
@@ -597,7 +612,7 @@ fn build_convert_gguf_payload(args: &ConvertGgufArgs) -> serde_json::Value {
 fn build_convert_mlx_payload(args: &ConvertMlxArgs) -> serde_json::Value {
     let mut obj = serde_json::json!({
         "kind": "safetensors_to_mlx",
-        "source": build_source(&args.source, args.local),
+        "source": build_source(&args.source, args.local, args.revision.as_deref()),
         "out_type": "q8_0",
         "quantize_after": false,
         "recipe": "standard",
@@ -625,17 +640,23 @@ fn build_convert_mlx_payload(args: &ConvertMlxArgs) -> serde_json::Value {
     obj
 }
 
-fn build_source(source: &str, local: bool) -> serde_json::Value {
+fn build_source(source: &str, local: bool, revision: Option<&str>) -> serde_json::Value {
     if local {
         serde_json::json!({
             "type": "local_dir",
             "path": source,
         })
     } else {
-        serde_json::json!({
+        let mut obj = serde_json::json!({
             "type": "hugging_face",
             "repo_id": source,
-        })
+        });
+        if let Some(rev) = revision.map(str::trim).filter(|r| !r.is_empty())
+            && let Some(map) = obj.as_object_mut()
+        {
+            map.insert("revision".into(), serde_json::json!(rev));
+        }
+        obj
     }
 }
 
@@ -817,6 +838,7 @@ mod tests {
         let bare = ConvertGgufArgs {
             source: "org/model".into(),
             local: false,
+            revision: None,
             out_type: CliOutType::Bf16,
             quant: None,
             recipe: None,
@@ -834,6 +856,32 @@ mod tests {
         assert_eq!(p["out_type"], "bf16");
         assert_eq!(p["source"]["type"], "hugging_face");
         assert_eq!(p["source"]["repo_id"], "org/model");
+        assert!(p["source"].get("revision").is_none());
+
+        let with_rev = ConvertGgufArgs {
+            source: "org/model".into(),
+            local: false,
+            revision: Some("  refs/pr/7  ".into()),
+            out_type: CliOutType::Bf16,
+            quant: None,
+            recipe: None,
+            imatrix: false,
+            calibration_file: None,
+            threads: None,
+            keep_intermediate: false,
+            keep_source: false,
+            output: None,
+            plan: false,
+        };
+        let pr = build_convert_gguf_payload(&with_rev);
+        assert_eq!(pr["source"]["revision"], "refs/pr/7");
+
+        let blank_rev = ConvertGgufArgs {
+            revision: Some("   ".into()),
+            ..with_rev
+        };
+        let pb = build_convert_gguf_payload(&blank_rev);
+        assert!(pb["source"].get("revision").is_none());
 
         let with_quant = ConvertGgufArgs {
             local: true,
@@ -847,6 +895,7 @@ mod tests {
         assert_eq!(p2["quant"], "Q4_K_M");
         assert_eq!(p2["source"]["type"], "local_dir");
         assert_eq!(p2["source"]["path"], "/models/raw");
+        assert!(p2["source"].get("revision").is_none());
     }
 
     #[test]
@@ -888,6 +937,7 @@ mod tests {
         let args = ConvertMlxArgs {
             source: "org/repo".into(),
             local: false,
+            revision: Some("v2.0".into()),
             bits: 8,
             group_size: 128,
             dtype: Some("bfloat16".into()),
@@ -897,9 +947,62 @@ mod tests {
         };
         let p = build_convert_mlx_payload(&args);
         assert_eq!(p["kind"], "safetensors_to_mlx");
+        assert_eq!(p["source"]["revision"], "v2.0");
         assert_eq!(p["mlx"]["bits"], 8);
         assert_eq!(p["mlx"]["group_size"], 128);
         assert_eq!(p["mlx"]["dtype"], "bfloat16");
         assert_eq!(p["keep_source_download"], true);
+    }
+
+    #[test]
+    fn parse_install_state_unwraps_snapshot_envelope() {
+        let payload = serde_json::json!({
+            "snapshot": {
+                "converter_install": {
+                    "active": true,
+                    "kind": "gguf_converter",
+                    "downloaded": 50,
+                    "total": 100,
+                    "message": "Installing packages...",
+                    "error": null
+                },
+                "converter_tools": {
+                    "llama_quantize": null,
+                    "llama_imatrix": null,
+                    "gguf_converter": {
+                        "kind": "gguf_converter",
+                        "supported": true,
+                        "unsupported_reason": null,
+                        "installed": true,
+                        "version": "b13526",
+                        "python_path": null,
+                        "script_path": null,
+                        "uv_path": null
+                    },
+                    "mlx_converter": {
+                        "kind": "mlx_converter",
+                        "supported": false,
+                        "unsupported_reason": "Apple Silicon only",
+                        "installed": false,
+                        "version": null,
+                        "python_path": null,
+                        "script_path": null,
+                        "uv_path": null
+                    }
+                }
+            }
+        });
+        let (install, installed) = parse_install_state(&payload, CliConverterTool::Gguf).unwrap();
+        assert!(install.active);
+        assert_eq!(
+            install.kind,
+            Some(enif_runtime::ConverterToolKind::GgufConverter)
+        );
+        assert_eq!(install.downloaded, 50);
+        assert_eq!(install.total, 100);
+        assert!(installed);
+
+        let (_, mlx_installed) = parse_install_state(&payload, CliConverterTool::Mlx).unwrap();
+        assert!(!mlx_installed);
     }
 }

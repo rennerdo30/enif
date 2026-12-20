@@ -100,6 +100,23 @@ pub struct HfRepoSummary {
     pub gated: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HfSearchFormat {
+    #[default]
+    Gguf,
+    Safetensors,
+}
+
+impl HfSearchFormat {
+    fn hub_filter(self) -> &'static str {
+        match self {
+            Self::Gguf => "gguf",
+            Self::Safetensors => "safetensors",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HfRepoSearchResult {
     #[serde(flatten)]
@@ -109,6 +126,10 @@ pub struct HfRepoSearchResult {
     /// True when the repository tree could not be fetched; an empty list alone is ambiguous.
     #[serde(default)]
     pub files_error: bool,
+    #[serde(default)]
+    pub safetensors_total_bytes: Option<u64>,
+    #[serde(default)]
+    pub safetensors_count: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,6 +146,8 @@ pub struct HfFilePart {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HfSafetensorsRepoInfo {
     pub repo_id: String,
+    #[serde(default = "default_main_revision")]
+    pub revision: String,
     pub files: Vec<HfFilePart>,
     pub total_bytes: u64,
     pub safetensors_count: usize,
@@ -228,12 +251,15 @@ const HF_TREE_CACHE_MAX_ENTRIES: usize = 256;
 
 type CachedTree = (Instant, Vec<HfGgufOption>);
 type TreeCache = Arc<Mutex<HashMap<String, CachedTree>>>;
+type CachedSafetensors = (Instant, HfSafetensorsRepoInfo);
+type SafetensorsCache = Arc<Mutex<HashMap<String, CachedSafetensors>>>;
 
 #[derive(Debug, Clone)]
 pub struct HfClient {
     http: reqwest::Client,
     token: Option<String>,
     tree_cache: TreeCache,
+    safetensors_cache: SafetensorsCache,
 }
 
 impl HfClient {
@@ -247,6 +273,7 @@ impl HfClient {
             http,
             token: token.filter(|t| !t.trim().is_empty()),
             tree_cache: Arc::new(Mutex::new(HashMap::new())),
+            safetensors_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -259,6 +286,7 @@ impl HfClient {
             http: self.http.clone(),
             token: normalized,
             tree_cache: Arc::new(Mutex::new(HashMap::new())),
+            safetensors_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -278,11 +306,12 @@ impl HfClient {
         limit: usize,
     ) -> Result<Vec<HfRepoSummary>, HfError> {
         Ok(self
-            .search_gguf_models_inner(
+            .search_models_inner(
                 query,
-                limit,
+                HfSearchFormat::Gguf,
                 HfSearchSort::Downloads,
                 HfSearchDirection::Desc,
+                limit,
                 false,
             )
             .await?
@@ -301,16 +330,31 @@ impl HfClient {
         sort: HfSearchSort,
         direction: HfSearchDirection,
     ) -> Result<Vec<HfRepoSearchResult>, HfError> {
-        self.search_gguf_models_inner(query, limit, sort, direction, true)
+        self.search_models_detailed(query, HfSearchFormat::Gguf, sort, direction, limit)
             .await
     }
 
-    async fn search_gguf_models_inner(
+    /// Searches Hub repositories filtered by `format` and enriches results with lightweight file
+    /// or Safetensors metadata for sorting and fit estimates.
+    pub async fn search_models_detailed(
         &self,
         query: &str,
-        limit: usize,
+        format: HfSearchFormat,
         sort: HfSearchSort,
         direction: HfSearchDirection,
+        limit: usize,
+    ) -> Result<Vec<HfRepoSearchResult>, HfError> {
+        self.search_models_inner(query, format, sort, direction, limit, true)
+            .await
+    }
+
+    async fn search_models_inner(
+        &self,
+        query: &str,
+        format: HfSearchFormat,
+        sort: HfSearchSort,
+        direction: HfSearchDirection,
+        limit: usize,
         include_files: bool,
     ) -> Result<Vec<HfRepoSearchResult>, HfError> {
         let trimmed = query.trim();
@@ -326,6 +370,8 @@ impl HfClient {
                 repo: direct,
                 files: Vec::new(),
                 files_error: false,
+                safetensors_total_bytes: None,
+                safetensors_count: None,
             });
         }
 
@@ -339,7 +385,7 @@ impl HfClient {
             direction
         };
         let mut params = vec![
-            ("filter", "gguf".to_string()),
+            ("filter", format.hub_filter().to_string()),
             ("sort", sort.hub_sort().to_string()),
             ("direction", hub_direction.hub_direction().to_string()),
             ("limit", limit_str),
@@ -376,6 +422,8 @@ impl HfClient {
                 repo: item.into_summary(),
                 files: Vec::new(),
                 files_error: false,
+                safetensors_total_bytes: None,
+                safetensors_count: None,
             });
         }
 
@@ -384,20 +432,45 @@ impl HfClient {
             results = stream::iter(results.into_iter().map(move |mut result| {
                 let client = client.clone();
                 async move {
-                    let (files, files_error) = match tokio::time::timeout(
-                        Duration::from_secs(20),
-                        client.list_gguf_files(&result.repo.id),
-                    )
-                    .await
-                    {
-                        Ok(Ok(options)) => (
-                            options.into_iter().map(HfGgufOptionSummary::from).collect(),
-                            false,
-                        ),
-                        _ => (Vec::new(), true),
-                    };
-                    result.files = files;
-                    result.files_error = files_error;
+                    match format {
+                        HfSearchFormat::Gguf => {
+                            let (files, files_error) = match tokio::time::timeout(
+                                Duration::from_secs(20),
+                                client.list_gguf_files(&result.repo.id),
+                            )
+                            .await
+                            {
+                                Ok(Ok(options)) => (
+                                    options.into_iter().map(HfGgufOptionSummary::from).collect(),
+                                    false,
+                                ),
+                                _ => (Vec::new(), true),
+                            };
+                            result.files = files;
+                            result.files_error = files_error;
+                        }
+                        HfSearchFormat::Safetensors => {
+                            match tokio::time::timeout(
+                                Duration::from_secs(20),
+                                client.inspect_safetensors_repo(&result.repo.id, None),
+                            )
+                            .await
+                            {
+                                Ok(Ok(info)) => {
+                                    result.files = Vec::new();
+                                    result.files_error = false;
+                                    result.safetensors_total_bytes = Some(info.total_bytes);
+                                    result.safetensors_count = Some(info.safetensors_count);
+                                }
+                                _ => {
+                                    result.files = Vec::new();
+                                    result.files_error = true;
+                                    result.safetensors_total_bytes = None;
+                                    result.safetensors_count = None;
+                                }
+                            }
+                        }
+                    }
                     result
                 }
             }))
@@ -406,7 +479,7 @@ impl HfClient {
             .await;
         }
 
-        sort_search_results(&mut results, sort, direction);
+        sort_search_results(&mut results, format, sort, direction);
         if let Some(exact_id) = direct_id
             && let Some(pos) = results.iter().position(|r| r.repo.id == exact_id)
         {
@@ -551,6 +624,7 @@ impl HfClient {
     pub async fn inspect_safetensors_repo(
         &self,
         repo_id: &str,
+        revision: Option<&str>,
     ) -> Result<HfSafetensorsRepoInfo, HfError> {
         if !is_valid_hf_repo_id(repo_id) {
             return Err(HfError::ApiStatus(
@@ -558,8 +632,24 @@ impl HfClient {
                 format!("Invalid repository id: {repo_id}"),
             ));
         }
+        let rev = revision
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .unwrap_or("main");
+        if !is_valid_hf_revision(rev) {
+            return Err(HfError::ApiStatus(400, format!("Invalid revision: {rev}")));
+        }
 
-        let url = format!("{HF_API_BASE}/api/models/{repo_id}/tree/main");
+        let cache_key = format!("{repo_id}@{rev}");
+        if let Ok(guard) = self.safetensors_cache.lock()
+            && let Some((cached_at, cached)) = guard.get(&cache_key)
+            && cached_at.elapsed() < HF_TREE_CACHE_TTL
+        {
+            return Ok(cached.clone());
+        }
+
+        let encoded_rev = encode_hf_revision(rev);
+        let url = format!("{HF_API_BASE}/api/models/{repo_id}/tree/{encoded_rev}");
         let resp = self
             .apply_auth(self.http.get(&url).query(&[("recursive", "true")]))
             .send()
@@ -588,14 +678,33 @@ impl HfClient {
             ) || lower.ends_with(".tiktoken")
         });
 
-        Ok(HfSafetensorsRepoInfo {
+        let info = HfSafetensorsRepoInfo {
             repo_id: repo_id.to_string(),
+            revision: rev.to_string(),
             files,
             total_bytes,
             safetensors_count,
             has_config,
             has_tokenizer,
-        })
+        };
+
+        if let Ok(mut guard) = self.safetensors_cache.lock() {
+            let now = Instant::now();
+            if guard.len() >= HF_TREE_CACHE_MAX_ENTRIES {
+                guard.retain(|_, (ts, _)| now.saturating_duration_since(*ts) < HF_TREE_CACHE_TTL);
+            }
+            if guard.len() >= HF_TREE_CACHE_MAX_ENTRIES
+                && let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, (ts, _))| *ts)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+            guard.insert(cache_key, (now, info.clone()));
+        }
+
+        Ok(info)
     }
 
     /// Downloads all selected files from a Safetensors repository into `dest_dir` with `.part`
@@ -610,6 +719,15 @@ impl HfClient {
     where
         F: FnMut(u64, u64, &str),
     {
+        let rev = Some(info.revision.as_str())
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .unwrap_or("main");
+        if !is_valid_hf_revision(rev) {
+            return Err(HfError::ApiStatus(400, format!("Invalid revision: {rev}")));
+        }
+        let encoded_rev = encode_hf_revision(rev);
+
         tokio::fs::create_dir_all(dest_dir).await?;
 
         let mut base_done = 0u64;
@@ -649,7 +767,7 @@ impl HfClient {
                 .unwrap_or(0);
 
             let url = format!(
-                "{HF_API_BASE}/{}/resolve/main/{}",
+                "{HF_API_BASE}/{}/resolve/{encoded_rev}/{}",
                 info.repo_id, part.rfilename
             );
             let mut req = self.apply_auth(self.http.get(&url));
@@ -743,6 +861,29 @@ const SAFETENSORS_COMPANION_FILES: [&str; 15] = [
     "processor_config.json",
 ];
 
+fn default_main_revision() -> String {
+    "main".to_string()
+}
+
+fn encode_hf_revision(rev: &str) -> String {
+    rev.replace('/', "%2F")
+}
+
+/// Validates a Hugging Face git revision (branch, tag, commit SHA, or `refs/pr/<n>`).
+pub fn is_valid_hf_revision(rev: &str) -> bool {
+    if rev.is_empty() || rev.len() > 128 {
+        return false;
+    }
+    if rev.starts_with('/') || rev.ends_with('/') || rev.contains("..") || rev.contains("//") {
+        return false;
+    }
+    rev.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
+        && rev
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
 fn is_valid_hf_repo_id(repo_id: &str) -> bool {
     if repo_id.is_empty() || repo_id.len() > 200 {
         return false;
@@ -794,6 +935,7 @@ fn select_safetensors_repo_files(entries: &[RawTreeEntry]) -> Vec<HfFilePart> {
             rfilename: e.path.clone(),
             size: e.lfs.as_ref().map_or(e.size, |l| l.size),
             sha256: e.lfs.as_ref().and_then(|l| l.oid.clone()),
+            source_repo: None,
         })
         .collect();
     files.sort_by(|a, b| a.rfilename.cmp(&b.rfilename));
@@ -1050,6 +1192,7 @@ fn kokoro_onnx_options(repo_id: &str, files: &[HfFilePart]) -> Vec<HfGgufOption>
             total_bytes: parts.iter().map(|p| p.size).sum(),
             parts,
             is_mmproj: false,
+            is_draft: false,
             is_auxiliary: false,
         });
     }
@@ -1178,13 +1321,16 @@ fn group_key_for_hf_path(rfilename: &str) -> String {
     fname.to_string()
 }
 
-fn repo_size(result: &HfRepoSearchResult) -> Option<u64> {
-    result
-        .files
-        .iter()
-        .filter(|file| !file.is_auxiliary)
-        .map(|file| file.total_bytes)
-        .min()
+fn repo_size_for(result: &HfRepoSearchResult, format: HfSearchFormat) -> Option<u64> {
+    match format {
+        HfSearchFormat::Gguf => result
+            .files
+            .iter()
+            .filter(|file| !file.is_auxiliary)
+            .map(|file| file.total_bytes)
+            .min(),
+        HfSearchFormat::Safetensors => result.safetensors_total_bytes.filter(|&b| b > 0),
+    }
 }
 
 fn compare_values<T: Ord>(a: T, b: T, direction: HfSearchDirection) -> Ordering {
@@ -1227,6 +1373,7 @@ fn compare_timestamps(a: Option<&str>, b: Option<&str>, direction: HfSearchDirec
 
 fn sort_search_results(
     results: &mut [HfRepoSearchResult],
+    format: HfSearchFormat,
     sort: HfSearchSort,
     direction: HfSearchDirection,
 ) {
@@ -1249,7 +1396,11 @@ fn sort_search_results(
                 b.repo.created_at.as_deref(),
                 direction,
             ),
-            HfSearchSort::Size => compare_optional(repo_size(a), repo_size(b), direction),
+            HfSearchSort::Size => compare_optional(
+                repo_size_for(a, format),
+                repo_size_for(b, format),
+                direction,
+            ),
         };
         ordering.then_with(|| a.repo.id.cmp(&b.repo.id))
     });
@@ -1906,6 +2057,8 @@ mod tests {
                 })
                 .collect(),
             files_error: false,
+            safetensors_total_bytes: None,
+            safetensors_count: None,
         }
     }
 
@@ -2278,7 +2431,12 @@ mod tests {
         assert!(json.get("repo").is_none());
         assert_eq!(json["files_error"], false);
 
-        sort_search_results(&mut results, HfSearchSort::Size, HfSearchDirection::Asc);
+        sort_search_results(
+            &mut results,
+            HfSearchFormat::Gguf,
+            HfSearchSort::Size,
+            HfSearchDirection::Asc,
+        );
         assert_eq!(
             results
                 .iter()
@@ -2286,7 +2444,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["small", "large", "unknown"]
         );
-        sort_search_results(&mut results, HfSearchSort::Size, HfSearchDirection::Desc);
+        sort_search_results(
+            &mut results,
+            HfSearchFormat::Gguf,
+            HfSearchSort::Size,
+            HfSearchDirection::Desc,
+        );
         assert_eq!(
             results
                 .iter()
@@ -2294,10 +2457,16 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["large", "small", "unknown"]
         );
-        sort_search_results(&mut results, HfSearchSort::Likes, HfSearchDirection::Desc);
+        sort_search_results(
+            &mut results,
+            HfSearchFormat::Gguf,
+            HfSearchSort::Likes,
+            HfSearchDirection::Desc,
+        );
         assert_eq!(results[0].repo.id, "large");
         sort_search_results(
             &mut results,
+            HfSearchFormat::Gguf,
             HfSearchSort::Downloads,
             HfSearchDirection::Asc,
         );
@@ -2329,18 +2498,21 @@ mod tests {
 
         sort_search_results(
             &mut results,
+            HfSearchFormat::Gguf,
             HfSearchSort::LastModified,
             HfSearchDirection::Desc,
         );
         assert_eq!(results[0].repo.id, "new");
         sort_search_results(
             &mut results,
+            HfSearchFormat::Gguf,
             HfSearchSort::CreatedAt,
             HfSearchDirection::Asc,
         );
         assert_eq!(results[0].repo.id, "old");
         sort_search_results(
             &mut results,
+            HfSearchFormat::Gguf,
             HfSearchSort::Trending,
             HfSearchDirection::Desc,
         );
@@ -2358,5 +2530,137 @@ mod tests {
             Some("2026-02-03T04:05:06Z")
         );
         assert_eq!(summary.created_at.as_deref(), Some("2026-01-02T03:04:05Z"));
+    }
+
+    #[test]
+    fn is_valid_hf_revision_validates_refs() {
+        for valid in [
+            "main",
+            "v1.0.0",
+            "refs/pr/1",
+            "release/2026-12_rc1",
+            "abcdef0123456789",
+            "a.b",
+            "123",
+        ] {
+            assert!(is_valid_hf_revision(valid), "expected valid: {valid:?}");
+        }
+        let too_long = "a".repeat(129);
+        let max_len = "a".repeat(128);
+        assert!(is_valid_hf_revision(&max_len));
+
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "a/../b",
+            "a..b",
+            "a/./b",
+            "/main",
+            "main/",
+            "refs//pr/1",
+            "main branch",
+            "main\t",
+            "main?foo=1",
+            "main#frag",
+            "main\0",
+            "main\\sub",
+            "refs%2Fpr%2F1",
+            &too_long,
+        ] {
+            assert!(
+                !is_valid_hf_revision(invalid),
+                "expected invalid: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn encode_hf_revision_encodes_slashes() {
+        assert_eq!(encode_hf_revision("main"), "main");
+        assert_eq!(encode_hf_revision("refs/pr/1"), "refs%2Fpr%2F1");
+        assert_eq!(encode_hf_revision("feature/v1.0"), "feature%2Fv1.0");
+    }
+
+    #[test]
+    fn safetensors_repo_info_defaults_revision_to_main() {
+        let json = r#"{
+            "repo_id": "org/model",
+            "files": [],
+            "total_bytes": 100,
+            "safetensors_count": 1,
+            "has_config": true,
+            "has_tokenizer": true
+        }"#;
+        let info: HfSafetensorsRepoInfo = serde_json::from_str(json).unwrap();
+        assert_eq!(info.revision, "main");
+
+        let with_rev = r#"{
+            "repo_id": "org/model",
+            "revision": "refs/pr/42",
+            "files": [],
+            "total_bytes": 100,
+            "safetensors_count": 1,
+            "has_config": true,
+            "has_tokenizer": true
+        }"#;
+        let info_rev: HfSafetensorsRepoInfo = serde_json::from_str(with_rev).unwrap();
+        assert_eq!(info_rev.revision, "refs/pr/42");
+    }
+
+    #[test]
+    fn safetensors_search_sorts_by_size_with_unknown_and_zero_last() {
+        let unknown = search_result("unknown", 1, 1, None, None, &[]);
+        let mut zero = search_result("zero", 2, 2, None, None, &[]);
+        zero.safetensors_total_bytes = Some(0);
+        zero.safetensors_count = Some(0);
+        let mut small = search_result("small", 3, 3, None, None, &[]);
+        small.safetensors_total_bytes = Some(1_000);
+        small.safetensors_count = Some(1);
+        let mut large = search_result("large", 4, 4, None, None, &[]);
+        large.safetensors_total_bytes = Some(9_000);
+        large.safetensors_count = Some(2);
+
+        let val = serde_json::to_value(&large).unwrap();
+        assert_eq!(val["safetensors_total_bytes"], 9_000);
+        assert_eq!(val["safetensors_count"], 2);
+        assert_eq!(
+            serde_json::to_string(&HfSearchFormat::Gguf).unwrap(),
+            "\"gguf\""
+        );
+        assert_eq!(
+            serde_json::to_string(&HfSearchFormat::Safetensors).unwrap(),
+            "\"safetensors\""
+        );
+        assert_eq!(HfSearchFormat::default(), HfSearchFormat::Gguf);
+
+        let mut results = vec![unknown, zero, large, small];
+        sort_search_results(
+            &mut results,
+            HfSearchFormat::Safetensors,
+            HfSearchSort::Size,
+            HfSearchDirection::Asc,
+        );
+        let asc_ids: Vec<&str> = results.iter().map(|r| r.repo.id.as_str()).collect();
+        assert_eq!(&asc_ids[..2], &["small", "large"]);
+        assert!(asc_ids[2..].contains(&"unknown") && asc_ids[2..].contains(&"zero"));
+
+        sort_search_results(
+            &mut results,
+            HfSearchFormat::Safetensors,
+            HfSearchSort::Size,
+            HfSearchDirection::Desc,
+        );
+        let desc_ids: Vec<&str> = results.iter().map(|r| r.repo.id.as_str()).collect();
+        assert_eq!(&desc_ids[..2], &["large", "small"]);
+        assert!(desc_ids[2..].contains(&"unknown") && desc_ids[2..].contains(&"zero"));
+
+        // Deserializing older JSON without safetensors fields keeps them None.
+        let legacy: HfRepoSearchResult = serde_json::from_str(
+            r#"{"id":"org/old","author":"org","downloads":1,"likes":0,"last_modified":null,"tags":[],"gated":false}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.safetensors_total_bytes, None);
+        assert_eq!(legacy.safetensors_count, None);
     }
 }

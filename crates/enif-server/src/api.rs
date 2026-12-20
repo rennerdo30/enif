@@ -17,7 +17,9 @@ use enif_core::{
     AppConfig, BackendPreference, LoadPreset, QuantPlanEstimate, Role, SafetensorsSource,
     VramEstimate, estimate_model_vram,
 };
-use enif_hf::{HfGgufOption, HfSafetensorsRepoInfo, HfSearchDirection, HfSearchSort};
+use enif_hf::{
+    HfGgufOption, HfSafetensorsRepoInfo, HfSearchDirection, HfSearchFormat, HfSearchSort,
+};
 use enif_runtime::{ConverterToolKind, ConverterToolsStatus};
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
@@ -1065,6 +1067,8 @@ async fn rollback_runtime(
 #[derive(Deserialize)]
 struct SearchQuery {
     q: String,
+    #[serde(default)]
+    format: HfSearchFormat,
     sort: Option<HfSearchSort>,
     direction: Option<HfSearchDirection>,
 }
@@ -1078,6 +1082,7 @@ async fn hf_search(
     let results = c
         .search_hf_detailed(
             &q.q,
+            q.format,
             q.sort.unwrap_or_default(),
             q.direction.unwrap_or_default(),
         )
@@ -1214,10 +1219,17 @@ async fn install_convert_tool(
     }
 }
 
+#[derive(Deserialize)]
+struct ConvertHfQuery {
+    repo: String,
+    #[serde(default)]
+    revision: Option<String>,
+}
+
 async fn convert_hf_info(
     State(c): State<Controller>,
     Authed(p): Authed,
-    Query(q): Query<FilesQuery>,
+    Query(q): Query<ConvertHfQuery>,
 ) -> ApiResult<Json<HfSafetensorsRepoInfo>> {
     p.require(Role::Operator)?;
     let repo = q.repo.trim();
@@ -1226,7 +1238,7 @@ async fn convert_hf_info(
     }
     let info = c
         .hf_client()
-        .inspect_safetensors_repo(repo)
+        .inspect_safetensors_repo(repo, q.revision.as_deref())
         .await
         .map_err(|err| match err {
             enif_hf::HfError::ApiStatus(404, msg) => ApiError::new(StatusCode::NOT_FOUND, msg),

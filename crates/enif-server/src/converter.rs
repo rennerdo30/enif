@@ -803,17 +803,17 @@ async fn resolve_plan_internal(
                             "Hugging Face repo_id cannot be empty".to_string(),
                         ));
                     }
-                    if revision
-                        .as_deref()
-                        .is_some_and(|r| !r.trim().is_empty() && r.trim() != "main")
+                    let rev = revision.as_deref().map(str::trim).filter(|r| !r.is_empty());
+                    if let Some(r) = rev
+                        && !enif_hf::is_valid_hf_revision(r)
                     {
-                        return Err(ConvertError::BadRequest(
-                            "Custom Hugging Face revisions are not supported yet; omit revision or use 'main'".to_string(),
-                        ));
+                        return Err(ConvertError::BadRequest(format!(
+                            "Invalid Hugging Face revision '{r}'"
+                        )));
                     }
                     let hf = controller.hf_client();
                     let info = hf
-                        .inspect_safetensors_repo(repo)
+                        .inspect_safetensors_repo(repo, rev)
                         .await
                         .map_err(map_hf_error)?;
                     if info.safetensors_count == 0 {
