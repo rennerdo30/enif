@@ -111,6 +111,9 @@ pub struct QuantizeArgs {
     /// Optional output model name override.
     #[arg(long)]
     pub output: Option<String>,
+    /// Target cluster worker node name (optional; defaults to the server itself).
+    #[arg(long)]
+    pub node: Option<String>,
     /// Print the conversion plan, disk estimate and warnings without starting a job.
     #[arg(long)]
     pub plan: bool,
@@ -127,16 +130,31 @@ pub enum ConvertAction {
     /// Convert a Hugging Face or local Safetensors checkpoint to MLX format (Apple Silicon macOS).
     Mlx(ConvertMlxArgs),
     /// Show the active or most recent conversion job.
-    Status,
+    Status {
+        /// Target cluster worker node name (optional; defaults to the server itself).
+        #[arg(long)]
+        node: Option<String>,
+    },
     /// Cancel the active conversion job.
-    Stop,
+    Stop {
+        /// Target cluster worker node name (optional; defaults to the server itself).
+        #[arg(long)]
+        node: Option<String>,
+    },
     /// Show installed converter tools and platform support.
-    Tools,
+    Tools {
+        /// Target cluster worker node name (optional; defaults to the server itself).
+        #[arg(long)]
+        node: Option<String>,
+    },
     /// Install a converter toolchain on the server (`gguf` or `mlx`).
     Install {
         /// Tool to install (`gguf` or `mlx`).
         #[arg(value_enum)]
         tool: CliConverterTool,
+        /// Target cluster worker node name (optional; defaults to the server itself).
+        #[arg(long)]
+        node: Option<String>,
     },
 }
 
@@ -178,6 +196,9 @@ pub struct ConvertGgufArgs {
     /// Optional output model name override.
     #[arg(long)]
     pub output: Option<String>,
+    /// Target cluster worker node name (optional; defaults to the server itself).
+    #[arg(long)]
+    pub node: Option<String>,
     /// Print the conversion plan, disk estimate and warnings without starting a job.
     #[arg(long)]
     pub plan: bool,
@@ -209,6 +230,9 @@ pub struct ConvertMlxArgs {
     /// Optional output model name override.
     #[arg(long)]
     pub output: Option<String>,
+    /// Target cluster worker node name (optional; defaults to the server itself).
+    #[arg(long)]
+    pub node: Option<String>,
     /// Print the conversion plan, disk estimate and warnings without starting a job.
     #[arg(long)]
     pub plan: bool,
@@ -220,8 +244,9 @@ pub async fn run_quantize(
     args: QuantizeArgs,
 ) -> CliResult<()> {
     let plan_only = args.plan;
+    let node = args.node.clone();
     let payload = build_quantize_payload(&args);
-    run_or_plan(http, server, &payload, plan_only).await
+    run_or_plan(http, server, node.as_deref(), payload, plan_only).await
 }
 
 pub async fn run_convert(
@@ -241,75 +266,96 @@ pub async fn run_convert(
                 );
             }
             let plan_only = args.plan;
+            let node = args.node.clone();
             let payload = build_convert_gguf_payload(&args);
-            run_or_plan(http, server, &payload, plan_only).await
+            run_or_plan(http, server, node.as_deref(), payload, plan_only).await
         }
         ConvertAction::Mlx(args) => {
             let plan_only = args.plan;
+            let node = args.node.clone();
             let payload = build_convert_mlx_payload(&args);
-            run_or_plan(http, server, &payload, plan_only).await
+            run_or_plan(http, server, node.as_deref(), payload, plan_only).await
         }
-        ConvertAction::Status => match fetch_job(http, server).await? {
+        ConvertAction::Status { node } => match fetch_job(http, server, node.as_deref()).await? {
             Some(job) => {
-                print_status(&job);
+                print_status(&job, node.as_deref());
                 Ok(())
             }
             None => {
-                println!("No conversion job since the server started.");
+                match normalize_node(node.as_deref()) {
+                    Some(n) => println!("No conversion job on node '{n}' since it started."),
+                    None => println!("No conversion job since the server started."),
+                }
                 Ok(())
             }
         },
-        ConvertAction::Stop => {
-            send(http.delete(format!("{server}/api/convert")), "Stop").await?;
-            println!("Cancellation requested for the active conversion job.");
+        ConvertAction::Stop { node } => {
+            let url = convert_url(server, "/api/convert", node.as_deref());
+            send(http.delete(url), "Stop").await?;
+            match normalize_node(node.as_deref()) {
+                Some(n) => {
+                    println!("Cancellation requested for the active conversion job on node '{n}'.");
+                }
+                None => println!("Cancellation requested for the active conversion job."),
+            }
             Ok(())
         }
-        ConvertAction::Tools => {
-            let tools: ConverterToolsStatus =
-                send(http.get(format!("{server}/api/convert/tools")), "Tools")
-                    .await?
-                    .json()
-                    .await?;
+        ConvertAction::Tools { node } => {
+            let url = convert_url(server, "/api/convert/tools", node.as_deref());
+            let tools: ConverterToolsStatus = send(http.get(url), "Tools").await?.json().await?;
+            if let Some(n) = normalize_node(node.as_deref()) {
+                println!("Target node    : {n}");
+            }
             print_tools(&tools);
             Ok(())
         }
-        ConvertAction::Install { tool } => install_tool(http, server, tool).await,
+        ConvertAction::Install { tool, node } => {
+            install_tool(http, server, tool, node.as_deref()).await
+        }
     }
 }
 
 async fn run_or_plan(
     http: &reqwest::Client,
     server: &str,
-    payload: &serde_json::Value,
+    node: Option<&str>,
+    mut payload: serde_json::Value,
     plan_only: bool,
 ) -> CliResult<()> {
+    let target_node = normalize_node(node);
+    attach_node_field(&mut payload, target_node);
+
     if plan_only {
-        let estimate: QuantPlanEstimate = send(
-            http.post(format!("{server}/api/convert/plan"))
-                .json(payload),
-            "Plan",
-        )
-        .await?
-        .json()
-        .await?;
+        let url = convert_url(server, "/api/convert/plan", target_node);
+        let estimate: QuantPlanEstimate = send(http.post(url).json(&payload), "Plan")
+            .await?
+            .json()
+            .await?;
+        if let Some(n) = target_node {
+            println!("Target node       : {n}");
+        }
         print_plan(&estimate);
         return Ok(());
     }
 
-    let started: ConvertJobStatus = send(
-        http.post(format!("{server}/api/convert")).json(payload),
-        "Convert",
-    )
-    .await?
-    .json()
-    .await?;
-    println!(
-        "Started conversion {} ({} -> {}).",
-        started.id, started.source_label, started.target_label
-    );
+    let url = convert_url(server, "/api/convert", target_node);
+    let started: ConvertJobStatus = send(http.post(url).json(&payload), "Convert")
+        .await?
+        .json()
+        .await?;
+    match target_node {
+        Some(n) => println!(
+            "Started conversion {} on node '{n}' ({} -> {}).",
+            started.id, started.source_label, started.target_label
+        ),
+        None => println!(
+            "Started conversion {} ({} -> {}).",
+            started.id, started.source_label, started.target_label
+        ),
+    }
     println!("Press Ctrl+C to cancel.\n");
 
-    let final_status = follow_job(http, server, &started).await?;
+    let final_status = follow_job(http, server, target_node, &started).await?;
     println!();
     match final_status.phase {
         ConvertPhase::Done => {
@@ -334,6 +380,7 @@ async fn run_or_plan(
 async fn follow_job(
     http: &reqwest::Client,
     server: &str,
+    node: Option<&str>,
     initial: &ConvertJobStatus,
 ) -> CliResult<ConvertJobStatus> {
     let mut last_phase = None;
@@ -358,11 +405,12 @@ async fn follow_job(
             () = tokio::time::sleep(POLL_INTERVAL) => {}
             _ = tokio::signal::ctrl_c(), if !cancel_sent => {
                 println!("Cancelling…");
-                send(http.delete(format!("{server}/api/convert")), "Cancel").await?;
+                let cancel_url = convert_url(server, "/api/convert", node);
+                send(http.delete(cancel_url), "Cancel").await?;
                 cancel_sent = true;
             }
         }
-        let status = fetch_job(http, server)
+        let status = fetch_job(http, server, node)
             .await?
             .ok_or("The conversion job disappeared (did the server restart?)")?;
         print_progress_if_changed(
@@ -447,17 +495,28 @@ async fn install_tool(
     http: &reqwest::Client,
     server: &str,
     tool: CliConverterTool,
+    node: Option<&str>,
 ) -> CliResult<()> {
+    let target_node = normalize_node(node);
     let expected_kind = match tool {
         CliConverterTool::Gguf => enif_runtime::ConverterToolKind::GgufConverter,
         CliConverterTool::Mlx => enif_runtime::ConverterToolKind::MlxConverter,
     };
-    send(
-        http.post(format!("{server}/api/convert/tools/install"))
-            .json(&serde_json::json!({ "kind": tool.as_api_str() })),
-        "Install",
-    )
-    .await?;
+    let mut body = serde_json::json!({ "kind": tool.as_api_str() });
+    attach_node_field(&mut body, target_node);
+    let url = convert_url(server, "/api/convert/tools/install", target_node);
+    send(http.post(url).json(&body), "Install").await?;
+
+    if let Some(n) = target_node {
+        println!(
+            "Installing {} on node '{n}' (via {server})...",
+            tool.label()
+        );
+        println!("Install request accepted on node '{n}'.");
+        println!("Check progress with: enif convert tools --node {n}");
+        return Ok(());
+    }
+
     println!("Installing {} on {server}...", tool.label());
 
     let mut saw_active = false;
@@ -714,8 +773,11 @@ fn print_plan(estimate: &QuantPlanEstimate) {
     }
 }
 
-fn print_status(job: &ConvertJobStatus) {
+fn print_status(job: &ConvertJobStatus, node: Option<&str>) {
     let pct = (job.progress.clamp(0.0, 1.0) * PERCENT_SCALE).round() as u32;
+    if let Some(n) = normalize_node(node) {
+        println!("Node    : {n}");
+    }
     println!("Job     : {} ({})", job.id, phase_label(job.phase));
     println!("Route   : {} -> {}", job.source_label, job.target_label);
     println!("Progress: {pct}%");
@@ -807,11 +869,45 @@ fn is_terminal_phase(phase: ConvertPhase) -> bool {
     )
 }
 
-async fn fetch_job(http: &reqwest::Client, server: &str) -> CliResult<Option<ConvertJobStatus>> {
-    Ok(send(http.get(format!("{server}/api/convert")), "Status")
-        .await?
-        .json()
-        .await?)
+fn normalize_node(node: Option<&str>) -> Option<&str> {
+    node.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn percent_encode_query_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn convert_url(server: &str, path: &str, node: Option<&str>) -> String {
+    match normalize_node(node) {
+        Some(n) => format!("{server}{path}?node={}", percent_encode_query_value(n)),
+        None => format!("{server}{path}"),
+    }
+}
+
+fn attach_node_field(payload: &mut serde_json::Value, node: Option<&str>) {
+    if let Some(n) = normalize_node(node)
+        && let Some(map) = payload.as_object_mut()
+    {
+        map.insert("node".into(), serde_json::json!(n));
+    }
+}
+
+async fn fetch_job(
+    http: &reqwest::Client,
+    server: &str,
+    node: Option<&str>,
+) -> CliResult<Option<ConvertJobStatus>> {
+    let url = convert_url(server, "/api/convert", node);
+    Ok(send(http.get(url), "Status").await?.json().await?)
 }
 
 /// Sends a request and turns an error status into a readable error.
@@ -848,6 +944,7 @@ mod tests {
             keep_intermediate: false,
             keep_source: false,
             output: None,
+            node: None,
             plan: false,
         };
         let p = build_convert_gguf_payload(&bare);
@@ -871,6 +968,7 @@ mod tests {
             keep_intermediate: false,
             keep_source: false,
             output: None,
+            node: None,
             plan: false,
         };
         let pr = build_convert_gguf_payload(&with_rev);
@@ -910,6 +1008,7 @@ mod tests {
             allow_requantize: false,
             delete_source: true,
             output: Some("llama-fit".into()),
+            node: None,
             plan: true,
         };
         let p = build_quantize_payload(&auto);
@@ -943,6 +1042,7 @@ mod tests {
             dtype: Some("bfloat16".into()),
             keep_source: true,
             output: None,
+            node: None,
             plan: false,
         };
         let p = build_convert_mlx_payload(&args);
@@ -1004,5 +1104,45 @@ mod tests {
 
         let (_, mlx_installed) = parse_install_state(&payload, CliConverterTool::Mlx).unwrap();
         assert!(!mlx_installed);
+    }
+
+    #[test]
+    fn convert_url_appends_encoded_node_query_param() {
+        let base = "http://127.0.0.1:1234";
+        for path in [
+            "/api/convert",
+            "/api/convert/plan",
+            "/api/convert/tools",
+            "/api/convert/tools/install",
+        ] {
+            assert_eq!(convert_url(base, path, None), format!("{base}{path}"));
+            assert_eq!(
+                convert_url(base, path, Some("   ")),
+                format!("{base}{path}")
+            );
+            assert_eq!(
+                convert_url(base, path, Some(" gpu-node_1.local~2 ")),
+                format!("{base}{path}?node=gpu-node_1.local~2")
+            );
+            assert_eq!(
+                convert_url(base, path, Some("a&admin=1#frag?x=/%")),
+                format!("{base}{path}?node=a%26admin%3D1%23frag%3Fx%3D%2F%25")
+            );
+        }
+        assert_eq!(
+            convert_url(base, "/api/convert", Some("mac studio")),
+            "http://127.0.0.1:1234/api/convert?node=mac%20studio"
+        );
+    }
+
+    #[test]
+    fn attach_node_field_sets_trimmed_node_only_when_present() {
+        let mut p = serde_json::json!({ "kind": "gguf_converter" });
+        attach_node_field(&mut p, None);
+        assert!(p.get("node").is_none());
+        attach_node_field(&mut p, Some("  "));
+        assert!(p.get("node").is_none());
+        attach_node_field(&mut p, Some(" mac-worker "));
+        assert_eq!(p["node"], "mac-worker");
     }
 }

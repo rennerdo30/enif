@@ -12,7 +12,9 @@ use enif_core::{
     AppConfig, BackendPreference, KvCacheQuant, ModelEngine, MoeDirectIoMode, MoeOffloadMode, Role,
     RuntimeChannel, estimate_model_vram, format_bytes, format_params, scan_model_directories,
 };
-use enif_hf::{HfClient, download_option_blocking};
+use enif_hf::{
+    HfClient, HfSearchDirection, HfSearchFormat, HfSearchSort, download_option_blocking,
+};
 use enif_hw::detect_hardware;
 use enif_runtime::{
     discover_all_runtimes, discover_runtime, install_engine_runtime, rollback_engine_runtime,
@@ -157,11 +159,14 @@ enum Commands {
         #[command(subcommand)]
         action: convert::ConvertAction,
     },
-    /// Search Hugging Face Hub for GGUF model repositories.
+    /// Search Hugging Face Hub for model repositories.
     Search {
         query: String,
         #[arg(long, default_value_t = 12)]
         limit: usize,
+        /// Model format filter (`gguf` or `safetensors`).
+        #[arg(long, value_enum, default_value_t = CliSearchFormat::Gguf)]
+        format: CliSearchFormat,
     },
     /// Download a GGUF model from Hugging Face Hub with resume and SHA256 verification.
     Pull {
@@ -190,11 +195,27 @@ enum Commands {
         #[command(subcommand)]
         action: accounts::KeyAction,
     },
-    /// Run Enif as a background service (systemd on Linux, launchd on macOS).
+    /// Run Enif as a background service (systemd on Linux, launchd on macOS, Task Scheduler on Windows).
     Service {
         #[command(subcommand)]
         action: service::ServiceAction,
     },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+enum CliSearchFormat {
+    #[default]
+    Gguf,
+    Safetensors,
+}
+
+impl From<CliSearchFormat> for HfSearchFormat {
+    fn from(value: CliSearchFormat) -> Self {
+        match value {
+            CliSearchFormat::Gguf => Self::Gguf,
+            CliSearchFormat::Safetensors => Self::Safetensors,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -1103,18 +1124,51 @@ Shutting down Enif server..."
             Ok(())
         }
 
-        Commands::Search { query, limit } => {
+        Commands::Search {
+            query,
+            limit,
+            format,
+        } => {
             let client = HfClient::new(config.hf_token.clone());
-            let repos = client.search_gguf_models(&query, limit).await?;
-            println!("{:<52} {:<12} {:<8}", "REPOSITORY", "DOWNLOADS", "LIKES");
-            println!("{}", "-".repeat(74));
-            for r in repos {
+            let repos = client
+                .search_models_detailed(
+                    &query,
+                    format.into(),
+                    HfSearchSort::Downloads,
+                    HfSearchDirection::Desc,
+                    limit,
+                )
+                .await?;
+            if format == CliSearchFormat::Safetensors {
                 println!(
-                    "{:<52} {:<12} {:<8}",
-                    truncate_col(&r.id, 51),
-                    r.downloads,
-                    r.likes
+                    "{:<52} {:<12} {:<8} {:<10}",
+                    "REPOSITORY", "DOWNLOADS", "LIKES", "SIZE"
                 );
+                println!("{}", "-".repeat(86));
+                for r in repos {
+                    let size = r
+                        .safetensors_total_bytes
+                        .map(format_bytes)
+                        .unwrap_or_else(|| "-".into());
+                    println!(
+                        "{:<52} {:<12} {:<8} {:<10}",
+                        truncate_col(&r.repo.id, 51),
+                        r.repo.downloads,
+                        r.repo.likes,
+                        size
+                    );
+                }
+            } else {
+                println!("{:<52} {:<12} {:<8}", "REPOSITORY", "DOWNLOADS", "LIKES");
+                println!("{}", "-".repeat(74));
+                for r in repos {
+                    println!(
+                        "{:<52} {:<12} {:<8}",
+                        truncate_col(&r.repo.id, 51),
+                        r.repo.downloads,
+                        r.repo.likes
+                    );
+                }
             }
             Ok(())
         }
@@ -1922,5 +1976,27 @@ mod tests {
             resolve_serve_host(None, None, None, None, "127.0.0.1"),
             "127.0.0.1"
         );
+    }
+
+    #[test]
+    fn search_format_flag_defaults_to_gguf_and_maps_to_hf_format() {
+        let default_cli = Cli::try_parse_from(["enif", "search", "qwen"]).unwrap();
+        match default_cli.command {
+            Commands::Search { format, .. } => {
+                assert_eq!(format, CliSearchFormat::Gguf);
+                assert_eq!(HfSearchFormat::from(format), HfSearchFormat::Gguf);
+            }
+            other => panic!("expected Search, got {other:?}"),
+        }
+
+        let st_cli =
+            Cli::try_parse_from(["enif", "search", "qwen", "--format", "safetensors"]).unwrap();
+        match st_cli.command {
+            Commands::Search { format, .. } => {
+                assert_eq!(format, CliSearchFormat::Safetensors);
+                assert_eq!(HfSearchFormat::from(format), HfSearchFormat::Safetensors);
+            }
+            other => panic!("expected Search, got {other:?}"),
+        }
     }
 }

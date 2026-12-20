@@ -3,6 +3,7 @@
 //! Linux (systemd): system mode (root) uses a dedicated `enif` user, data in `/var/lib/enif` and a
 //! unit in `/etc/systemd/system`; `--user` installs a unit in `~/.config/systemd/user`.
 //! macOS (launchd): a per-user LaunchAgent in `~/Library/LaunchAgents`.
+//! Windows (Task Scheduler): a scheduled task named `"Enif Server"` managed via `schtasks.exe`.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -47,9 +48,12 @@ pub fn run(action: ServiceAction) -> CliResult {
     if cfg!(target_os = "macos") {
         return launchd::run(action);
     }
+    if cfg!(target_os = "windows") {
+        return windows_task::run(action);
+    }
     if !cfg!(target_os = "linux") {
         return Err(
-            "`enif service` manages systemd (Linux) and launchd (macOS) services. \
+            "`enif service` manages systemd (Linux), launchd (macOS), and Task Scheduler (Windows) services. \
                     On other systems run `enif serve` under your service manager of choice."
                 .into(),
         );
@@ -363,6 +367,312 @@ mod launchd {
     }
 }
 
+/// Windows: a Task Scheduler task managed via `schtasks.exe`.
+///
+/// The XML generator, UTF-16LE encoder, host validator, and status parser are compiled on all
+/// platforms so unit tests cover them everywhere.
+mod windows_task {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    use super::{CliResult, ServiceAction};
+
+    pub(super) const TASK_NAME: &str = "Enif Server";
+    const SYSTEM_SID: &str = "S-1-5-18";
+    const RESTART_INTERVAL: &str = "PT1M";
+    const RESTART_COUNT: u32 = 999;
+
+    pub(super) fn validate_host(host: &str) -> Result<&str, String> {
+        if host.is_empty() {
+            return Err("invalid --host value: must not be empty".into());
+        }
+        if host.starts_with('-') {
+            return Err(format!(
+                "invalid --host value '{host}': must not start with '-'"
+            ));
+        }
+        if host
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\''))
+        {
+            return Err(format!(
+                "invalid --host value '{host}': must not contain whitespace, control characters, or quotes"
+            ));
+        }
+        Ok(host)
+    }
+
+    pub(super) fn escape_xml(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for ch in s.chars() {
+            match ch {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&quot;"),
+                '\'' => out.push_str("&apos;"),
+                _ => out.push(ch),
+            }
+        }
+        out
+    }
+
+    pub(super) fn encode_utf16le_bom(text: &str) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(2 + text.len() * 2);
+        bytes.extend_from_slice(&[0xFF, 0xFE]);
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes
+    }
+
+    pub(super) fn task_xml(
+        exe: &str,
+        host: &str,
+        port: u16,
+        working_dir: Option<&str>,
+        user: bool,
+        current_user: Option<&str>,
+    ) -> Result<String, String> {
+        let host = validate_host(host)?;
+        let exe_xml = escape_xml(exe);
+        let host_xml = escape_xml(host);
+        let user_xml = current_user
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(escape_xml);
+        let work_dir_xml = working_dir
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|dir| {
+                format!(
+                    "\n      <WorkingDirectory>{}</WorkingDirectory>",
+                    escape_xml(dir)
+                )
+            })
+            .unwrap_or_default();
+
+        let (trigger, principal) = if user {
+            let user_id = user_xml
+                .as_deref()
+                .map(|u| format!("\n      <UserId>{u}</UserId>"))
+                .unwrap_or_default();
+            (
+                format!(
+                    "<LogonTrigger>\n      <Enabled>true</Enabled>{user_id}\n    </LogonTrigger>"
+                ),
+                format!(
+                    "<Principal id=\"Author\">{user_id}\n      <LogonType>InteractiveToken</LogonType>\n      <RunLevel>LeastPrivilege</RunLevel>\n    </Principal>"
+                ),
+            )
+        } else {
+            (
+                "<BootTrigger>\n      <Enabled>true</Enabled>\n    </BootTrigger>".to_string(),
+                format!(
+                    "<Principal id=\"Author\">\n      <UserId>{SYSTEM_SID}</UserId>\n      <RunLevel>HighestAvailable</RunLevel>\n    </Principal>"
+                ),
+            )
+        };
+
+        Ok(format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n\
+<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n\
+  <RegistrationInfo>\n\
+    <Description>Enif local AI model server</Description>\n\
+  </RegistrationInfo>\n\
+  <Triggers>\n\
+    {trigger}\n\
+  </Triggers>\n\
+  <Principals>\n\
+    {principal}\n\
+  </Principals>\n\
+  <Settings>\n\
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n\
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n\
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n\
+    <AllowHardTerminate>true</AllowHardTerminate>\n\
+    <StartWhenAvailable>true</StartWhenAvailable>\n\
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\n\
+    <IdleSettings>\n\
+      <StopOnIdleEnd>false</StopOnIdleEnd>\n\
+      <RestartOnIdle>false</RestartOnIdle>\n\
+    </IdleSettings>\n\
+    <AllowStartOnDemand>true</AllowStartOnDemand>\n\
+    <Enabled>true</Enabled>\n\
+    <Hidden>true</Hidden>\n\
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>\n\
+    <WakeToRun>false</WakeToRun>\n\
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n\
+    <Priority>7</Priority>\n\
+    <RestartOnFailure>\n\
+      <Interval>{RESTART_INTERVAL}</Interval>\n\
+      <Count>{RESTART_COUNT}</Count>\n\
+    </RestartOnFailure>\n\
+  </Settings>\n\
+  <Actions Context=\"Author\">\n\
+    <Exec>\n\
+      <Command>{exe_xml}</Command>\n\
+      <Arguments>serve --host {host_xml} --port {port}</Arguments>{work_dir_xml}\n\
+    </Exec>\n\
+  </Actions>\n\
+</Task>\n"
+        ))
+    }
+
+    pub(super) fn is_task_running_output(stdout: &str) -> bool {
+        stdout.lines().any(|line| {
+            line.split_once(':').is_some_and(|(key, value)| {
+                key.trim().eq_ignore_ascii_case("status")
+                    && value.trim().eq_ignore_ascii_case("running")
+            })
+        })
+    }
+
+    struct TempFileGuard(PathBuf);
+
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn current_user_id() -> Option<String> {
+        let user = std::env::var("USERNAME").ok()?;
+        let user = user.trim();
+        if user.is_empty() {
+            return None;
+        }
+        match std::env::var("USERDOMAIN")
+            .ok()
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty())
+        {
+            Some(domain) => Some(format!("{domain}\\{user}")),
+            None => Some(user.to_string()),
+        }
+    }
+
+    pub(super) fn run(action: ServiceAction) -> CliResult {
+        match action {
+            ServiceAction::Install { user, host, port } => install(user, &host, port),
+            ServiceAction::Uninstall { .. } => uninstall(),
+            ServiceAction::Status { .. } => status(),
+        }
+    }
+
+    fn install(user: bool, host: &str, port: u16) -> CliResult {
+        let host = validate_host(host)?;
+        let exe = std::env::current_exe()?;
+        let exe_str = exe.to_string_lossy();
+        let working_dir = exe.parent().map(|p| p.to_string_lossy().into_owned());
+        let current_user = user.then(current_user_id).flatten();
+
+        let xml = task_xml(
+            &exe_str,
+            host,
+            port,
+            working_dir.as_deref(),
+            user,
+            current_user.as_deref(),
+        )?;
+        let encoded = encode_utf16le_bom(&xml);
+
+        let temp_path = std::env::temp_dir().join(format!(
+            "enif-service-{}-{}.xml",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let _guard = TempFileGuard(temp_path.clone());
+        std::fs::write(&temp_path, encoded)?;
+
+        let create_out = Command::new("schtasks")
+            .args(["/Create", "/F", "/TN", TASK_NAME, "/XML"])
+            .arg(&temp_path)
+            .output()?;
+        drop(_guard);
+
+        if !create_out.status.success() {
+            let detail = command_error_text(&create_out);
+            let hint = if user {
+                ""
+            } else {
+                " (system boot tasks require an elevated Administrator prompt; or pass --user for a per-user logon task)"
+            };
+            return Err(
+                format!("schtasks /Create failed for task '{TASK_NAME}': {detail}{hint}").into(),
+            );
+        }
+
+        let run_out = Command::new("schtasks")
+            .args(["/Run", "/TN", TASK_NAME])
+            .output()?;
+        if !run_out.status.success() {
+            let detail = command_error_text(&run_out);
+            return Err(format!(
+                "scheduled task '{TASK_NAME}' was created, but schtasks /Run failed: {detail}"
+            )
+            .into());
+        }
+
+        println!("Installed and started scheduled task '{TASK_NAME}' on port {port}.");
+        println!("Open http://127.0.0.1:{port}/ to finish setup.");
+        println!("Check status with `enif service status`; remove with `enif service uninstall`.");
+        Ok(())
+    }
+
+    fn status() -> CliResult {
+        let output = Command::new("schtasks")
+            .args(["/Query", "/TN", TASK_NAME, "/FO", "LIST", "/V"])
+            .output()?;
+        if !output.status.success() {
+            let detail = command_error_text(&output);
+            return Err(format!("scheduled task '{TASK_NAME}' is not installed: {detail}").into());
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let trimmed = stdout.trim();
+        if !trimmed.is_empty() {
+            println!("{trimmed}");
+        }
+        if is_task_running_output(&stdout) {
+            Ok(())
+        } else {
+            Err(format!("the Enif service task '{TASK_NAME}' is not running").into())
+        }
+    }
+
+    fn uninstall() -> CliResult {
+        let _ = Command::new("schtasks")
+            .args(["/End", "/TN", TASK_NAME])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        let delete_out = Command::new("schtasks")
+            .args(["/Delete", "/F", "/TN", TASK_NAME])
+            .output()?;
+        if !delete_out.status.success() {
+            let detail = command_error_text(&delete_out);
+            return Err(format!("schtasks /Delete failed for task '{TASK_NAME}': {detail}").into());
+        }
+        println!("Removed scheduled task '{TASK_NAME}'.");
+        println!("Your data and models were kept.");
+        Ok(())
+    }
+
+    fn command_error_text(output: &std::process::Output) -> String {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = stderr.trim();
+        if !stderr.is_empty() {
+            return stderr.to_string();
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stdout = stdout.trim();
+        if !stdout.is_empty() {
+            return stdout.to_string();
+        }
+        format!("exit code {:?}", output.status.code())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,5 +703,108 @@ mod tests {
         let user_unit = unit_file("/home/a/.local/bin/enif", "127.0.0.1", 8080, false);
         assert!(!user_unit.contains("User="));
         assert!(user_unit.contains("WantedBy=default.target"));
+    }
+
+    #[test]
+    fn windows_task_xml_escapes_entities_and_handles_spaces() {
+        let xml = windows_task::task_xml(
+            r#"C:\Program Files\Enif & Co\enif.exe"#,
+            "0.0.0.0",
+            1234,
+            Some(r#"C:\Program Files\Enif & Co"#),
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(xml.starts_with(r#"<?xml version="1.0" encoding="UTF-16"?>"#));
+        assert!(xml.contains("<BootTrigger>"));
+        assert!(!xml.contains("<LogonTrigger>"));
+        assert!(xml.contains("<UserId>S-1-5-18</UserId>"));
+        assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+        assert!(xml.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(xml.contains("<Hidden>true</Hidden>"));
+        assert!(xml.contains("<Interval>PT1M</Interval>"));
+        assert!(xml.contains("<Count>999</Count>"));
+        assert!(xml.contains(r#"<Command>C:\Program Files\Enif &amp; Co\enif.exe</Command>"#));
+        assert!(xml.contains("<Arguments>serve --host 0.0.0.0 --port 1234</Arguments>"));
+        assert!(
+            xml.contains(r#"<WorkingDirectory>C:\Program Files\Enif &amp; Co</WorkingDirectory>"#)
+        );
+
+        let encoded = windows_task::encode_utf16le_bom(&xml);
+        assert_eq!(&encoded[..2], &[0xFF, 0xFE]);
+        let units: Vec<u16> = encoded[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(String::from_utf16(&units).unwrap(), xml);
+    }
+
+    #[test]
+    fn windows_task_xml_user_mode_uses_logon_trigger_and_escapes_user() {
+        let xml = windows_task::task_xml(
+            r#"C:\Users\o'brien\bin\enif.exe"#,
+            "::1",
+            8080,
+            Some(r#"C:\Users\o'brien\bin"#),
+            true,
+            Some(r#"DOMAIN\user<1>&"x""#),
+        )
+        .unwrap();
+        assert!(xml.contains("<LogonTrigger>"));
+        assert!(!xml.contains("<BootTrigger>"));
+        assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
+        assert!(xml.contains("<RunLevel>LeastPrivilege</RunLevel>"));
+        assert!(xml.contains(r#"<UserId>DOMAIN\user&lt;1&gt;&amp;&quot;x&quot;</UserId>"#));
+        assert!(xml.contains(r#"<Command>C:\Users\o&apos;brien\bin\enif.exe</Command>"#));
+        assert!(xml.contains("<Arguments>serve --host ::1 --port 8080</Arguments>"));
+    }
+
+    #[test]
+    fn windows_task_rejects_invalid_hosts() {
+        for bad in [
+            "",
+            " ",
+            "127.0.0.1 --port 9999",
+            "host\nname",
+            "host\tname",
+            "\"0.0.0.0\"",
+            "'0.0.0.0'",
+            "-flag",
+            "bad\0host",
+        ] {
+            assert!(
+                windows_task::validate_host(bad).is_err(),
+                "expected invalid host: {bad:?}"
+            );
+            assert!(
+                windows_task::task_xml("enif.exe", bad, 1234, None, true, None).is_err(),
+                "expected task_xml error for host: {bad:?}"
+            );
+        }
+        for good in [
+            "0.0.0.0",
+            "127.0.0.1",
+            "localhost",
+            "::",
+            "::1",
+            "[::1]",
+            "ai-box.local",
+        ] {
+            assert_eq!(windows_task::validate_host(good), Ok(good));
+        }
+    }
+
+    #[test]
+    fn windows_task_status_parser_detects_running_state() {
+        let running = "TaskName: \\Enif Server\r\nStatus:                       Running\r\n";
+        let ready = "TaskName: \\Enif Server\r\nStatus:                       Ready\r\n";
+        let disabled = "TaskName: \\Enif Server\r\nStatus:                       Disabled\r\n";
+        assert!(windows_task::is_task_running_output(running));
+        assert!(!windows_task::is_task_running_output(ready));
+        assert!(!windows_task::is_task_running_output(disabled));
+        assert!(!windows_task::is_task_running_output(""));
     }
 }
