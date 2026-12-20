@@ -38,6 +38,8 @@ pub enum InstallError {
     ApiStatus(u16, String),
     #[error("The downloaded runtime does not start on this system: {0}")]
     Verify(String),
+    #[error("{0}")]
+    Unsupported(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -345,7 +347,11 @@ fn find_managed_in_engine(
     })
 }
 
-fn find_binary_recursive(dir: &Path, target_name: &str, depth: usize) -> Option<PathBuf> {
+pub(crate) fn find_binary_recursive(
+    dir: &Path,
+    target_name: &str,
+    depth: usize,
+) -> Option<PathBuf> {
     let direct = dir.join(target_name);
     if direct.is_file() {
         return Some(direct);
@@ -365,7 +371,7 @@ fn find_binary_recursive(dir: &Path, target_name: &str, depth: usize) -> Option<
     None
 }
 
-fn find_on_path(bin_name: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
+pub(crate) fn find_on_path(bin_name: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
     for dir in std::env::split_paths(path_env?) {
         let candidate = dir.join(bin_name);
         if candidate.is_file() {
@@ -376,20 +382,20 @@ fn find_on_path(bin_name: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
 }
 
 #[derive(Debug, Deserialize)]
-struct GhRelease {
-    tag_name: String,
-    assets: Vec<GhAsset>,
+pub(crate) struct GhRelease {
+    pub(crate) tag_name: String,
+    pub(crate) assets: Vec<GhAsset>,
 }
 
 #[derive(Debug, Deserialize)]
-struct GhAsset {
-    name: String,
-    browser_download_url: String,
-    size: u64,
+pub(crate) struct GhAsset {
+    pub(crate) name: String,
+    pub(crate) browser_download_url: String,
+    pub(crate) size: u64,
 }
 
 /// Downloads `url` to `dest`, reporting progress.
-async fn download<F>(
+pub(crate) async fn download<F>(
     http: &reqwest::Client,
     url: &str,
     dest: &Path,
@@ -1623,7 +1629,7 @@ fn create_links(mut pending: Vec<PendingLink>) -> Result<(), InstallError> {
     Ok(())
 }
 
-fn extract_archive(archive_path: &Path, dest_dir: &Path) -> Result<(), InstallError> {
+pub(crate) fn extract_archive(archive_path: &Path, dest_dir: &Path) -> Result<(), InstallError> {
     let name = archive_path
         .file_name()
         .and_then(|s| s.to_str())

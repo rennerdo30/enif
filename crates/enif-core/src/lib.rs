@@ -1,4 +1,5 @@
 pub mod config;
+pub mod convert;
 pub mod gguf;
 pub mod models;
 pub mod onnx;
@@ -12,6 +13,12 @@ pub use config::{
     RouteRule, RuntimeChannel, ServerConfig, SpeculativeMode, SplitMode, WebConfig,
     default_config_path, default_data_dir, default_models_dir, default_runtime_dir,
     write_private_file,
+};
+pub use convert::{
+    ConversionKind, ImatrixConfig, MlxQuantConfig, QuantPlanEstimate, QuantRecipe,
+    SUPPORTED_GGUF_QUANTS, SafetensorsOutType, SafetensorsSource, TensorTypeOverride,
+    estimate_quantized_bytes, estimate_safetensors_plan, is_lossy_quant, is_valid_gguf_quant,
+    is_valid_tensor_pattern, moe_dynamic_tensor_rules, plan_gguf_quant,
 };
 pub use gguf::{
     GgufError, GgufMetadata, bits_per_weight, file_type_to_label, infer_quant_from_filename,

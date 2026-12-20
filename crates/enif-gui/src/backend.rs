@@ -8,6 +8,7 @@ use enif_hf::{DownloadTaskInfo, HfGgufOption, HfRepoSummary};
 use enif_hw::HardwareSnapshot;
 use enif_runtime::{LoadedSlotInfo, RuntimeBinary, SchedulerSnapshot};
 use enif_server::auth::AuthService;
+use enif_server::converter::ConvertPhase;
 use enif_server::{ControlEvent, Controller, ControllerOptions, RequestLogEntry};
 use futures_util::StreamExt;
 use tokio::sync::mpsc;
@@ -136,6 +137,7 @@ pub struct BackendBridge {
 struct EventMapper {
     event_tx: mpsc::UnboundedSender<BackendEvent>,
     install_finished_engine: Option<ModelEngine>,
+    last_convert_toast: Option<(String, ConvertPhase)>,
 }
 
 impl EventMapper {
@@ -194,6 +196,45 @@ impl EventMapper {
             // Runtime-install failures already surface through RuntimeInstalled(Err).
             ControlEvent::Scheduler(snapshot) => BackendEvent::SchedulerUpdated(snapshot),
             ControlEvent::Cluster(view) => BackendEvent::Cluster(view),
+            ControlEvent::ConverterTools(_) => return,
+            ControlEvent::ConverterInstall(status) => {
+                if let Some(err) = status.error {
+                    BackendEvent::Toast {
+                        message: format!("Converter install failed: {err}"),
+                        is_error: true,
+                    }
+                } else {
+                    return;
+                }
+            }
+            ControlEvent::Convert(status) => {
+                let key = (status.id.to_string(), status.phase);
+                if matches!(
+                    status.phase,
+                    ConvertPhase::Done | ConvertPhase::Failed | ConvertPhase::Cancelled
+                ) && self.last_convert_toast.as_ref() != Some(&key)
+                {
+                    let (message, is_error) = match status.phase {
+                        ConvertPhase::Done => (
+                            format!("Conversion finished: {}", status.target_label),
+                            false,
+                        ),
+                        ConvertPhase::Cancelled => (
+                            format!("Conversion cancelled: {}", status.target_label),
+                            false,
+                        ),
+                        ConvertPhase::Failed => {
+                            let err = status.error.unwrap_or_else(|| "unknown error".to_string());
+                            (format!("Conversion failed: {err}"), true)
+                        }
+                        _ => return,
+                    };
+                    self.last_convert_toast = Some(key);
+                    BackendEvent::Toast { message, is_error }
+                } else {
+                    return;
+                }
+            }
             ControlEvent::ConfigChanged => return,
         };
         let _ = self.event_tx.send(mapped);
@@ -232,6 +273,7 @@ impl BackendBridge {
                         let mut mapper = EventMapper {
                             event_tx: event_tx.clone(),
                             install_finished_engine: None,
+                            last_convert_toast: None,
                         };
                         let config_source = controller.clone();
                         let config_tx = event_tx.clone();

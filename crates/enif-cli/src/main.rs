@@ -1,4 +1,5 @@
 mod accounts;
+mod convert;
 mod service;
 mod tune;
 
@@ -135,6 +136,13 @@ enum Commands {
         /// Together with a model, the result is saved when the run finishes.
         #[arg(long, value_name = "CHOICE")]
         apply: Option<String>,
+    },
+    /// Quantize a local GGUF model on the running server.
+    Quantize(convert::QuantizeArgs),
+    /// Convert Safetensors models to GGUF or MLX, or manage converter tools.
+    Convert {
+        #[command(subcommand)]
+        action: convert::ConvertAction,
     },
     /// Search Hugging Face Hub for GGUF model repositories.
     Search {
@@ -614,6 +622,16 @@ Shutting down Enif server..."
                 },
             )
             .await
+        }
+
+        Commands::Quantize(args) => {
+            let http = control_client(api_key.as_deref())?;
+            convert::run_quantize(&http, server_base, args).await
+        }
+
+        Commands::Convert { action } => {
+            let http = control_client(api_key.as_deref())?;
+            convert::run_convert(&http, server_base, action).await
         }
 
         Commands::Health => {

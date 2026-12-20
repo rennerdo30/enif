@@ -615,6 +615,13 @@ The web UI is built entirely on these routes, so anything the UI can do is scrip
 | `POST` | `/api/downloads/{id}/{action}` | operator |
 | `POST` | `/api/runtime/install` | admin |
 | `POST` | `/api/runtime/rollback` | admin |
+| `GET` | `/api/convert/tools` | viewer |
+| `POST` | `/api/convert/tools/install` | admin |
+| `GET` | `/api/convert/hf` | operator |
+| `POST` | `/api/convert/plan` | operator |
+| `GET` | `/api/convert` | viewer |
+| `POST` | `/api/convert` | operator (admin for `local_dir`, `calibration_file` or `delete_source`) |
+| `DELETE` | `/api/convert` | operator |
 | `GET` | `/api/users` | admin |
 | `POST` | `/api/users` | admin |
 | `PATCH` | `/api/users/{id}` | admin |
@@ -988,6 +995,32 @@ Downloads and installs a `llama-server` build. Body: `{"backend": "cuda", "chann
 #### POST /api/runtime/rollback
 
 Switches back to the previously installed build for a backend. Body: `{"backend": "cuda"}` (`auto` follows `backend_preference`, like install). Models loaded from then on use that build; loaded models keep theirs until they reload. Returns `{"ok": true, "build": "b13150"}`; `400` with the reason if there is nothing to roll back to.
+
+### Model conversion and quantization
+
+Endpoints for quantizing local GGUF models (with optional `llama-imatrix`) and converting Safetensors checkpoints to GGUF or MLX. Only one conversion job runs at a time; live updates arrive as `converter_tools`, `converter_install` and `convert` events.
+
+#### GET /api/convert/tools
+
+Viewer role. Returns discovered `llama-quantize` and `llama-imatrix` paths alongside managed converter tool status (`gguf_converter` and `mlx_converter`, each with `supported`, `unsupported_reason`, `installed`, `version`, `python_path`, `script_path` and `uv_path`).
+
+#### POST /api/convert/tools/install
+
+Admin role. Downloads `uv` and creates the isolated Python 3.12 virtual environment for a converter toolchain. Body: `{"kind": "gguf_converter"}` or `{"kind": "mlx_converter"}`. Returns `202 {"accepted": true}`; progress arrives as `converter_install` events. Errors: `409` if an install is already running, `400` if unsupported (for example `mlx_converter` outside Apple Silicon macOS).
+
+#### GET /api/convert/hf
+
+Operator role. Query: `repo` (Hugging Face repository id). Inspects root-level `.safetensors` weights and companion config/tokenizer files and returns `repo_id`, `files`, `total_bytes`, `safetensors_count`, `has_config` and `has_tokenizer`.
+
+#### POST /api/convert/plan
+
+Operator role. Accepts a conversion request body (same shape as `POST /api/convert`) and returns a pre-flight `QuantPlanEstimate`: `recommended_quant`, `recipe`, `estimated_output_bytes`, `estimated_peak_scratch_bytes`, `available_disk_bytes`, `disk_space_ok`, `estimated_fit`, `source_is_lossy`, `warnings` and `tensor_type_rules`.
+
+#### GET /api/convert, POST /api/convert, DELETE /api/convert
+
+- `GET /api/convert` (viewer) returns the active or last `ConvertJobStatus`, or `null` if none ran since startup. Progress is `0.0` to `1.0`, phases are `queued`, `downloading`, `converting`, `imatrix`, `quantizing`, `verifying`, `done`, `cancelled` and `failed`, and `logs` holds the latest 100 lines.
+- `POST /api/convert` (operator) starts a conversion job and returns `202` with the initial `ConvertJobStatus`. Fields: `kind` (`quantize_gguf`, `safetensors_to_gguf` or `safetensors_to_mlx`), `model_id` (for `quantize_gguf`), `source` (`{"type":"hugging_face","repo_id":"..."}` or `{"type":"local_dir","path":"..."}`), `out_type` (`q8_0`, `bf16`, `f16` or `f32`), `quantize_after`, `recipe` (`fit_server`, `standard`, `smart_moe_dynamic` or `custom`), `quant`, `tensor_type_rules`, `imatrix`, `mlx` (`bits`, `group_size`, `dtype`), `threads`, `allow_requantize`, `delete_source`, `keep_intermediate`, `keep_source_download` and `output_name`. **Admin is required** whenever `source.type` is `local_dir`, `imatrix.calibration_file` is set, or `delete_source` is `true`. Errors: `409` if a job is already running or the server is busy, `400` for missing tools, invalid parameters or insufficient disk space, `404` if a source model or path is missing.
+- `DELETE /api/convert` (operator) requests cancellation of the active conversion job and cleans up scratch files. Returns `{"ok": true}`.
 
 ### Users
 

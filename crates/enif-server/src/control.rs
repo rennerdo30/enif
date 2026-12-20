@@ -18,8 +18,10 @@ use enif_hf::{
 };
 use enif_hw::{HardwareMonitor, HardwareSnapshot};
 use enif_runtime::{
-    LoadedSlotInfo, RuntimeBinary, RuntimeManager, SchedulerSnapshot, discover_all_runtimes,
-    discover_runtime, discover_runtime_for, install_engine_runtime as install_engine_bin,
+    ConverterInstallStatus, ConverterToolKind, ConverterToolsStatus, LoadedSlotInfo, RuntimeBinary,
+    RuntimeManager, SchedulerSnapshot, discover_all_runtimes, discover_converter_tools,
+    discover_llama_tools, discover_runtime, discover_runtime_for,
+    install_converter_tool as install_converter_bin, install_engine_runtime as install_engine_bin,
 };
 use serde::Serialize;
 use tokio::sync::broadcast;
@@ -27,6 +29,7 @@ use uuid::Uuid;
 
 use crate::auth::AuthService;
 use crate::cluster::ClusterView;
+use crate::converter::{ConvertJobStatus, Converter};
 use crate::gateway::{RequestLogEntry, ServerState};
 use crate::tuner::Tuner;
 use crate::usage::UsageStore;
@@ -73,6 +76,9 @@ pub enum ControlEvent {
     Runtime(Option<RuntimeBinary>),
     Runtimes(HashMap<ModelEngine, RuntimeBinary>),
     RuntimeInstall(RuntimeInstallStatus),
+    ConverterTools(ConverterToolsStatus),
+    ConverterInstall(ConverterInstallStatus),
+    Convert(ConvertJobStatus),
     Models(Vec<LocalModel>),
     Slots(Vec<LoadedSlotInfo>),
     Scheduler(SchedulerSnapshot),
@@ -113,6 +119,9 @@ pub struct ControlSnapshot {
     pub runtime: Option<RuntimeBinary>,
     pub runtimes: HashMap<ModelEngine, RuntimeBinary>,
     pub runtime_install: RuntimeInstallStatus,
+    pub converter_tools: ConverterToolsStatus,
+    pub converter_install: ConverterInstallStatus,
+    pub convert: Option<ConvertJobStatus>,
     pub models: Vec<LocalModel>,
     pub slots: Vec<LoadedSlotInfo>,
     pub scheduler: SchedulerSnapshot,
@@ -128,6 +137,8 @@ struct Inner {
     gateway: tokio::sync::Mutex<Option<ServerHandle>>,
     gateway_status: Mutex<GatewayStatus>,
     install: Mutex<RuntimeInstallStatus>,
+    converter: Converter,
+    converter_install: Mutex<ConverterInstallStatus>,
     events: broadcast::Sender<ControlEvent>,
     options: ControllerOptions,
     tuner: Tuner,
@@ -216,6 +227,8 @@ impl Controller {
                 gateway: tokio::sync::Mutex::new(None),
                 gateway_status: Mutex::new(GatewayStatus::default()),
                 install: Mutex::new(RuntimeInstallStatus::default()),
+                converter: Converter::default(),
+                converter_install: Mutex::new(ConverterInstallStatus::default()),
                 events,
                 options,
                 tuner: Tuner::default(),
@@ -234,6 +247,113 @@ impl Controller {
 
     pub(crate) fn tuner(&self) -> &Tuner {
         &self.inner.tuner
+    }
+
+    pub fn converter(&self) -> &Converter {
+        &self.inner.converter
+    }
+
+    pub(crate) async fn hf_client(&self) -> HfClient {
+        HfClient::new(self.config().await.hf_token)
+    }
+
+    pub(crate) fn emit_convert(&self, status: ConvertJobStatus) {
+        self.emit(ControlEvent::Convert(status));
+    }
+
+    pub async fn converter_tools(&self) -> ConverterToolsStatus {
+        let cfg = self.config().await;
+        let hw = self.state().hardware.read().await.clone();
+        discover_converter_tools(&cfg, &hw)
+    }
+
+    pub fn converter_install_status(&self) -> ConverterInstallStatus {
+        self.inner
+            .converter_install
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default()
+    }
+
+    fn update_converter_install(&self, f: impl FnOnce(&mut ConverterInstallStatus)) {
+        let snapshot = {
+            let Ok(mut guard) = self.inner.converter_install.lock() else {
+                return;
+            };
+            f(&mut guard);
+            guard.clone()
+        };
+        self.emit(ControlEvent::ConverterInstall(snapshot));
+    }
+
+    /// Installs a `uv`-managed converter environment (`gguf_converter` or `mlx_converter`).
+    /// Returns `Ok(true)` if started, `Ok(false)` if an install is already active, or `Err(msg)`
+    /// if the platform does not support the requested tool.
+    pub async fn install_converter_tool(&self, kind: ConverterToolKind) -> Result<bool, String> {
+        if kind == ConverterToolKind::MlxConverter && !enif_runtime::is_mlx_supported() {
+            return Err("MLX conversion requires Apple Silicon macOS".to_string());
+        }
+        {
+            let Ok(mut guard) = self.inner.converter_install.lock() else {
+                return Err("Converter install state lock poisoned".to_string());
+            };
+            if guard.active {
+                return Ok(false);
+            }
+            *guard = ConverterInstallStatus {
+                active: true,
+                kind: Some(kind),
+                message: "Starting…".to_string(),
+                ..ConverterInstallStatus::default()
+            };
+            self.emit(ControlEvent::ConverterInstall(guard.clone()));
+        }
+
+        let cfg = self.config().await;
+        let hw = self.state().hardware.read().await.clone();
+        let llama_tag = discover_llama_tools(&cfg, &hw).llama_tag;
+        let this = self.clone();
+        tokio::spawn(async move {
+            let progress = this.clone();
+            let result = install_converter_bin(
+                &cfg.runtime_dir,
+                kind,
+                llama_tag.as_deref(),
+                move |downloaded, total, msg| {
+                    progress.update_converter_install(|s| {
+                        s.downloaded = downloaded;
+                        s.total = total;
+                        s.message = msg.to_string();
+                    });
+                },
+            )
+            .await;
+            match result {
+                Ok(status) => {
+                    this.update_converter_install(|s| {
+                        s.active = false;
+                        s.message = format!(
+                            "Installed converter tool {}",
+                            status.version.as_deref().unwrap_or("latest")
+                        );
+                    });
+                    let hw = this.state().hardware.read().await.clone();
+                    let cfg = this.config().await;
+                    this.emit(ControlEvent::ConverterTools(discover_converter_tools(
+                        &cfg, &hw,
+                    )));
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    this.update_converter_install(|s| {
+                        s.active = false;
+                        s.error = Some(msg.clone());
+                    });
+                    this.toast(format!("Converter tool install failed: {msg}"), true);
+                }
+            }
+        });
+        Ok(true)
     }
 
     pub fn state(&self) -> &ServerState {
@@ -414,6 +534,7 @@ impl Controller {
     pub async fn snapshot(&self) -> ControlSnapshot {
         let cfg = self.config().await;
         let hardware = self.state().hardware.read().await.clone();
+        let converter_tools = discover_converter_tools(&cfg, &hardware);
         ControlSnapshot {
             version: env!("CARGO_PKG_VERSION"),
             gateway: self.gateway_status(),
@@ -426,6 +547,9 @@ impl Controller {
                 .lock()
                 .map(|s| s.clone())
                 .unwrap_or_default(),
+            converter_tools,
+            converter_install: self.converter_install_status(),
+            convert: self.converter().status(),
             models: self.state().models.read().await.clone(),
             slots: self.state().runtime.list_slots().await,
             scheduler: self.state().scheduler.snapshot(),
@@ -850,6 +974,11 @@ impl Controller {
                     let cfg = this.config().await;
                     this.emit(ControlEvent::Runtime(discover_runtime(&cfg, &hw)));
                     this.emit(ControlEvent::Runtimes(discover_all_runtimes(&cfg, &hw)));
+                    if engine == ModelEngine::LlamaCpp {
+                        this.emit(ControlEvent::ConverterTools(discover_converter_tools(
+                            &cfg, &hw,
+                        )));
+                    }
                 }
                 Err(err) => {
                     let msg = err.to_string();

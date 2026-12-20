@@ -9,6 +9,7 @@ import {
   Pause,
   Play,
   RefreshCw,
+  Scissors,
   Search,
   SlidersHorizontal,
   Copy,
@@ -34,14 +35,21 @@ import { formatBytes, formatCompact, formatNumber, formatParams, t } from '../i1
 import { navigate } from '../router'
 import { errorMessage, run, toast, useAppData, useCan } from '../state'
 import type { Download, FitLevel, HfOption, HfRepo, LocalModel, VramEstimate } from '../types'
+import { ConvertPanel, isConvertActive } from './ConvertPanel'
 
-type Tab = 'library' | 'discover' | 'downloads'
+type Tab = 'library' | 'discover' | 'convert' | 'downloads'
 
 export function ModelsView() {
   const { snapshot } = useAppData()
   const canOperate = useCan('operator')
   const [tab, setTab] = useState<Tab>('library')
+  const [convertModelId, setConvertModelId] = useState<string | null>(null)
   const active = snapshot.downloads.filter((d) => d.status === 'downloading' || d.status === 'queued' || d.status === 'verifying').length
+  const converting = isConvertActive(snapshot.convert)
+  const openQuantize = (modelId: string) => {
+    setConvertModelId(modelId)
+    setTab('convert')
+  }
   return (
     <div className="mx-auto flex max-w-[93.75rem] flex-col gap-[0.875rem]">
       <div className="flex flex-wrap items-center gap-4">
@@ -53,12 +61,18 @@ export function ModelsView() {
           options={[
             { value: 'library', label: t('models.tabLibrary', { count: snapshot.models.length }) },
             ...(canOperate ? [{ value: 'discover' as const, label: t('models.tabDiscover') }] : []),
+            ...(canOperate
+              ? [{ value: 'convert' as const, label: converting ? t('models.tabConvertActive') : t('models.tabConvert') }]
+              : []),
             { value: 'downloads', label: active ? t('models.tabDownloadsActive', { count: active }) : t('models.tabDownloads') },
           ]}
         />
       </div>
-      {tab === 'library' && <Library />}
+      {tab === 'library' && <Library onQuantize={openQuantize} />}
       {tab === 'discover' && canOperate && <Discover onStarted={() => setTab('downloads')} />}
+      {tab === 'convert' && canOperate && (
+        <ConvertPanel initialModelId={convertModelId} onDoneViewLibrary={() => setTab('library')} />
+      )}
       {tab === 'downloads' && <Downloads downloads={snapshot.downloads} />}
     </div>
   )
@@ -103,7 +117,7 @@ function GpuModelFit({ model }: { model: LocalModel }) {
   return <FitBadge fit={data.fit} />
 }
 
-function Library() {
+function Library({ onQuantize }: { onQuantize: (modelId: string) => void }) {
   const { snapshot, config } = useAppData()
   const canOperate = useCan('operator')
   const isAdmin = useCan('admin')
@@ -207,6 +221,17 @@ function Library() {
                         >
                           <span className="sr-only">{t('models.preset')}</span>
                         </Button>
+                        {canOperate && (m.engine ?? 'llama_cpp') === 'llama_cpp' && !m.variant_of && (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            title={t('models.quantize')}
+                            icon={<Scissors className="size-3.5" />}
+                            onClick={() => onQuantize(m.id)}
+                          >
+                            <span className="sr-only">{t('models.quantize')}</span>
+                          </Button>
+                        )}
                         {isAdmin && !m.variant_of && (
                           <Button size="sm" variant="ghost" title={t('models.addVariant')} icon={<Copy className="size-3.5" />} onClick={() => setVariantOf(m)}>
                             <span className="sr-only">{t('models.addVariant')}</span>

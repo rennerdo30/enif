@@ -69,6 +69,8 @@ function patchSnapshot(patch: (s: Snapshot) => Snapshot) {
   queryClient.setQueryData<StateResponse>(STATE_KEY, (old) => (old ? { ...old, snapshot: patch(old.snapshot) } : old))
 }
 
+let lastConvertToast: string | null = null
+
 function applyEvent(event: ControlEvent) {
   switch (event.type) {
     case 'gateway':
@@ -81,6 +83,26 @@ function applyEvent(event: ControlEvent) {
       return patchSnapshot((s) => ({ ...s, runtimes: event.data }))
     case 'runtime_install':
       return patchSnapshot((s) => ({ ...s, runtime_install: event.data }))
+    case 'converter_tools':
+      return patchSnapshot((s) => ({ ...s, converter_tools: event.data }))
+    case 'converter_install':
+      return patchSnapshot((s) => ({ ...s, converter_install: event.data }))
+    case 'convert': {
+      patchSnapshot((s) => ({ ...s, convert: event.data }))
+      const job = event.data
+      if (job.phase === 'done' || job.phase === 'failed') {
+        const key = `${job.id}:${job.phase}`
+        if (lastConvertToast !== key) {
+          lastConvertToast = key
+          if (job.phase === 'done') {
+            toast(t('convert.toastDone', { target: job.target_label }))
+          } else {
+            toast(t('convert.toastFailed', { target: job.target_label, error: job.error ?? t('convert.phase.failed') }), true)
+          }
+        }
+      }
+      return
+    }
     case 'models':
       return patchSnapshot((s) => ({ ...s, models: event.data }))
     case 'slots':

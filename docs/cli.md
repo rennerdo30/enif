@@ -14,6 +14,8 @@ The same `enif` binary is the server (`enif serve`) and the client for it. Some 
 | [`load`](#enif-load) | Loads a model, optionally with changed settings | Yes | Operator |
 | [`unload`](#enif-unload) | Unloads one model or all of them | Yes | Operator |
 | [`tune`](#enif-tune) | Measures load settings and saves the fastest | Yes | Viewer for `--status`, else Operator |
+| [`quantize`](#enif-quantize) | Quantizes a local GGUF model on the server | Yes | Operator (Admin for `--calibration-file` or `--delete-source`) |
+| [`convert`](#enif-convert) | Converts Safetensors checkpoints to GGUF or MLX and manages converter tools | Yes | Viewer for `status`/`tools`, Operator for jobs, Admin for `install`/`--local`/`--calibration-file` |
 | [`search`](#enif-search) | Searches Hugging Face for GGUF repositories | No | - |
 | [`pull`](#enif-pull) | Downloads a GGUF model from Hugging Face | No (tells a running server to rescan) | Operator for the rescan |
 | [`hw`](#enif-hw) | Shows CPUs, RAM, GPUs and the recommended backend | No | - |
@@ -318,6 +320,64 @@ enif tune --stop                   # stop a run started from the web UI or anoth
 ```
 
 `enif tune` uses the management API (`/api/tune`), so it needs the web UI and API enabled on the server (`[web] enabled = true`, the default).
+
+## enif quantize
+
+Quantizes a local GGUF model on the running server (`POST /api/convert`) and follows live progress until completion. Pass `--plan` to print the recommended quantization, estimated output and scratch disk size, fit, tensor rules and warnings without starting a job.
+
+```text
+enif quantize <MODEL> [--quant <QUANT>] [--recipe <fit-server|standard|smart-moe-dynamic>]
+              [--imatrix] [--calibration-file <PATH>] [--threads <N>]
+              [--allow-requantize] [--delete-source] [--output <NAME>] [--plan]
+```
+
+| Flag | Meaning |
+|---|---|
+| `<MODEL>` | Local GGUF model id to quantize. |
+| `--quant <QUANT>` | Target quantization (for example `Q4_K_M`, `Q5_K_M`, `IQ4_XS`). Defaults `--recipe` to `standard` when omitted. |
+| `--recipe <RECIPE>` | `fit-server` (auto-selects the highest quality that fits), `standard`, or `smart-moe-dynamic` (keeps sensitive MoE tensors at `Q6_K`). |
+| `--imatrix` | Compute an importance matrix with `llama-imatrix` before quantizing. |
+| `--calibration-file <PATH>` | Server path to a calibration text file for `llama-imatrix` (implies `--imatrix`, Admin only). |
+| `--threads <N>` | Worker thread count. |
+| `--allow-requantize` | Allow requantizing a source model already below `Q8_0`. |
+| `--delete-source` | Delete the source GGUF after the output is verified (Admin only). |
+| `--output <NAME>` | Override the output model base name. |
+| `--plan` | Print the plan and pre-flight estimate without running. |
+
+```bash
+enif quantize qwen3-30b-a3b-Q8_0 --plan
+enif quantize qwen3-30b-a3b-Q8_0 --quant IQ4_XS --recipe smart-moe-dynamic --imatrix
+```
+
+## enif convert
+
+Converts Hugging Face or server-local Safetensors checkpoints to GGUF or MLX format on the running server, and manages optional converter toolchains.
+
+```text
+enif convert gguf <SOURCE> [--local] [--out-type <q8_0|bf16|f16|f32>]
+                  [--quant <QUANT>] [--recipe <fit-server|standard|smart-moe-dynamic>]
+                  [--imatrix] [--calibration-file <PATH>] [--threads <N>]
+                  [--keep-intermediate] [--keep-source] [--output <NAME>] [--plan]
+
+enif convert mlx <SOURCE> [--local] [--bits <2|3|4|6|8>] [--group-size <32|64|128>]
+                 [--dtype <float16|bfloat16|float32>] [--keep-source] [--output <NAME>] [--plan]
+
+enif convert status
+enif convert stop
+enif convert tools
+enif convert install <gguf|mlx>
+```
+
+- `gguf` converts a Safetensors repository (or local directory with `--local`, Admin only) using `uv` and `convert_hf_to_gguf.py`. When `--quant` or `--recipe` is set, the intermediate GGUF is quantized afterward and removed unless `--keep-intermediate` is passed.
+- `mlx` converts a Safetensors checkpoint into a quantized MLX directory using `uv` and `mlx-lm`. Available on Apple Silicon macOS only.
+- `status`, `stop`, `tools` and `install` inspect or cancel the active job, list installed converter tools, and install the `gguf` or `mlx` toolchain (Admin only).
+
+```bash
+enif convert tools
+enif convert install gguf
+enif convert gguf Qwen/Qwen2.5-7B-Instruct --quant Q4_K_M --imatrix
+enif convert mlx Qwen/Qwen2.5-7B-Instruct --bits 4 --group-size 64
+```
 
 ## enif search
 

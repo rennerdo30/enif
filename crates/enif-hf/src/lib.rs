@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -56,6 +57,16 @@ pub struct HfFilePart {
     pub rfilename: String,
     pub size: u64,
     pub sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HfSafetensorsRepoInfo {
+    pub repo_id: String,
+    pub files: Vec<HfFilePart>,
+    pub total_bytes: u64,
+    pub safetensors_count: usize,
+    pub has_config: bool,
+    pub has_tokenizer: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -284,6 +295,259 @@ impl HfClient {
 
         Ok(options)
     }
+
+    /// Inspects a Hugging Face repository for root-level Safetensors weights and companion
+    /// config/tokenizer files suitable for local conversion or hosting.
+    pub async fn inspect_safetensors_repo(
+        &self,
+        repo_id: &str,
+    ) -> Result<HfSafetensorsRepoInfo, HfError> {
+        if !is_valid_hf_repo_id(repo_id) {
+            return Err(HfError::ApiStatus(
+                400,
+                format!("Invalid repository id: {repo_id}"),
+            ));
+        }
+
+        let url = format!("{HF_API_BASE}/api/models/{repo_id}/tree/main");
+        let resp = self
+            .apply_auth(self.http.get(&url).query(&[("recursive", "true")]))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(HfError::ApiStatus(status.as_u16(), body));
+        }
+
+        let entries: Vec<RawTreeEntry> = resp.json().await?;
+        let files = select_safetensors_repo_files(&entries);
+        let total_bytes: u64 = files.iter().map(|p| p.size).sum();
+        let safetensors_count = files
+            .iter()
+            .filter(|p| p.rfilename.to_ascii_lowercase().ends_with(".safetensors"))
+            .count();
+        let has_config = files
+            .iter()
+            .any(|p| p.rfilename.eq_ignore_ascii_case("config.json"));
+        let has_tokenizer = files.iter().any(|p| {
+            let lower = p.rfilename.to_ascii_lowercase();
+            matches!(
+                lower.as_str(),
+                "tokenizer.json" | "tokenizer.model" | "spiece.model" | "vocab.json" | "vocab.txt"
+            ) || lower.ends_with(".tiktoken")
+        });
+
+        Ok(HfSafetensorsRepoInfo {
+            repo_id: repo_id.to_string(),
+            files,
+            total_bytes,
+            safetensors_count,
+            has_config,
+            has_tokenizer,
+        })
+    }
+
+    /// Downloads all selected files from a Safetensors repository into `dest_dir` with `.part`
+    /// Range resume, SHA256 verification (when available), cancellation, and throttled progress.
+    pub async fn download_safetensors_repo<F>(
+        &self,
+        info: &HfSafetensorsRepoInfo,
+        dest_dir: &Path,
+        cancelled: &AtomicBool,
+        mut on_progress: F,
+    ) -> Result<PathBuf, HfError>
+    where
+        F: FnMut(u64, u64, &str),
+    {
+        tokio::fs::create_dir_all(dest_dir).await?;
+
+        let mut base_done = 0u64;
+
+        for part in &info.files {
+            if cancelled.load(Ordering::SeqCst) {
+                return Err(HfError::Cancelled);
+            }
+            if !is_safe_relative_hf_path(&part.rfilename) {
+                return Err(HfError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("Unsafe relative Hugging Face path: {}", part.rfilename),
+                )));
+            }
+
+            let file_name = part.rfilename.rsplit('/').next().unwrap_or(&part.rfilename);
+            let final_path = dest_dir.join(&part.rfilename);
+            if let Some(parent) = final_path.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            let part_path = part_temp_path(&final_path);
+
+            if part.size > 0
+                && final_path.exists()
+                && tokio::fs::metadata(&final_path)
+                    .await
+                    .is_ok_and(|m| m.len() == part.size)
+            {
+                base_done = base_done.saturating_add(part.size);
+                on_progress(base_done, info.total_bytes, &part.rfilename);
+                continue;
+            }
+
+            let existing = tokio::fs::metadata(&part_path)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0);
+
+            let url = format!(
+                "{HF_API_BASE}/{}/resolve/main/{}",
+                info.repo_id, part.rfilename
+            );
+            let mut req = self.apply_auth(self.http.get(&url));
+            if existing > 0 {
+                req = req.header(RANGE, format!("bytes={existing}-"));
+            }
+
+            let resp = req.send().await?;
+            let status = resp.status();
+            if !status.is_success() && status.as_u16() != 206 {
+                let body = resp.text().await.unwrap_or_default();
+                return Err(HfError::ApiStatus(status.as_u16(), body));
+            }
+
+            let resumed = status.as_u16() == 206 && existing > 0;
+            let mut file = if resumed {
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&part_path)
+                    .await?
+            } else {
+                OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&part_path)
+                    .await?
+            };
+
+            let mut part_done = if resumed { existing } else { 0 };
+            on_progress(
+                base_done.saturating_add(part_done),
+                info.total_bytes,
+                &part.rfilename,
+            );
+
+            let mut stream = resp.bytes_stream();
+            let mut last_tick = Instant::now();
+
+            while let Some(chunk) = stream.next().await {
+                if cancelled.load(Ordering::SeqCst) {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    return Err(HfError::Cancelled);
+                }
+
+                let chunk = chunk?;
+                file.write_all(&chunk).await?;
+                part_done = part_done.saturating_add(chunk.len() as u64);
+
+                if last_tick.elapsed() >= Duration::from_millis(250) {
+                    last_tick = Instant::now();
+                    on_progress(
+                        base_done.saturating_add(part_done),
+                        info.total_bytes,
+                        &part.rfilename,
+                    );
+                }
+            }
+            file.flush().await?;
+            drop(file);
+
+            if let Some(expected) = &part.sha256 {
+                verify_sha256(&part_path, expected, file_name).await?;
+            }
+            tokio::fs::rename(&part_path, &final_path).await?;
+            base_done = base_done.saturating_add(part.size.max(part_done));
+            on_progress(base_done, info.total_bytes, &part.rfilename);
+        }
+
+        Ok(dest_dir.to_path_buf())
+    }
+}
+
+const SAFETENSORS_COMPANION_FILES: [&str; 15] = [
+    "config.json",
+    "generation_config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+    "added_tokens.json",
+    "tokenizer.model",
+    "spiece.model",
+    "vocab.json",
+    "vocab.txt",
+    "merges.txt",
+    "chat_template.jinja",
+    "preprocessor_config.json",
+    "video_preprocessor_config.json",
+    "processor_config.json",
+];
+
+fn is_valid_hf_repo_id(repo_id: &str) -> bool {
+    if repo_id.is_empty() || repo_id.len() > 200 {
+        return false;
+    }
+    let parts: Vec<&str> = repo_id.split('/').collect();
+    if parts.is_empty() || parts.len() > 2 {
+        return false;
+    }
+    parts.iter().all(|seg| {
+        !seg.is_empty()
+            && *seg != "."
+            && *seg != ".."
+            && !seg.contains("..")
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    })
+}
+
+fn is_safe_relative_hf_path(path: &str) -> bool {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.starts_with('\\')
+        || path.contains('\\')
+        || path.contains(':')
+        || path.contains('\0')
+    {
+        return false;
+    }
+    path.split('/')
+        .all(|component| !component.is_empty() && component != "." && component != "..")
+}
+
+fn select_safetensors_repo_files(entries: &[RawTreeEntry]) -> Vec<HfFilePart> {
+    let mut files: Vec<HfFilePart> = entries
+        .iter()
+        .filter(|e| {
+            if e.entry_type != "file" || e.path.contains('/') || !is_safe_relative_hf_path(&e.path)
+            {
+                return false;
+            }
+            let lower = e.path.to_ascii_lowercase();
+            lower.ends_with(".safetensors")
+                || lower.ends_with(".safetensors.index.json")
+                || lower.ends_with(".tiktoken")
+                || SAFETENSORS_COMPANION_FILES.contains(&lower.as_str())
+        })
+        .map(|e| HfFilePart {
+            rfilename: e.path.clone(),
+            size: e.lfs.as_ref().map_or(e.size, |l| l.size),
+            sha256: e.lfs.as_ref().and_then(|l| l.oid.clone()),
+        })
+        .collect();
+    files.sort_by(|a, b| a.rfilename.cmp(&b.rfilename));
+    files
 }
 
 /// Format label of ONNX download options.
@@ -1183,5 +1447,114 @@ mod tests {
             group_key_for_hf_path("Qwen2.5-7B-Instruct-Q6_K.gguf"),
             "Qwen2.5-7B-Instruct-Q6_K.gguf"
         );
+    }
+
+    fn tree_file(path: &str, size: u64) -> RawTreeEntry {
+        RawTreeEntry {
+            entry_type: "file".to_string(),
+            path: path.to_string(),
+            size,
+            lfs: None,
+        }
+    }
+
+    #[test]
+    fn is_safe_relative_hf_path_validates_paths() {
+        assert!(is_safe_relative_hf_path("model-00001-of-00002.safetensors"));
+        assert!(is_safe_relative_hf_path("config.json"));
+        assert!(is_safe_relative_hf_path("subdir/file.json"));
+
+        assert!(!is_safe_relative_hf_path(""));
+        assert!(!is_safe_relative_hf_path("../secret"));
+        assert!(!is_safe_relative_hf_path("a/../secret"));
+        assert!(!is_safe_relative_hf_path("./config.json"));
+        assert!(!is_safe_relative_hf_path("."));
+        assert!(!is_safe_relative_hf_path(".."));
+        assert!(!is_safe_relative_hf_path("/etc/passwd"));
+        assert!(!is_safe_relative_hf_path(r"\etc\passwd"));
+        assert!(!is_safe_relative_hf_path(r"a\b"));
+        assert!(!is_safe_relative_hf_path("C:/x"));
+        assert!(!is_safe_relative_hf_path("model\0.safetensors"));
+    }
+
+    #[test]
+    fn is_valid_hf_repo_id_validates_owner_and_repo() {
+        assert!(is_valid_hf_repo_id("Qwen/Qwen2.5-7B-Instruct"));
+        assert!(is_valid_hf_repo_id("org_1/model.v2-GGUF"));
+        assert!(is_valid_hf_repo_id("gpt2"));
+
+        assert!(!is_valid_hf_repo_id(""));
+        assert!(!is_valid_hf_repo_id("a/b/c"));
+        assert!(!is_valid_hf_repo_id("/repo"));
+        assert!(!is_valid_hf_repo_id("org/"));
+        assert!(!is_valid_hf_repo_id("org/../repo"));
+        assert!(!is_valid_hf_repo_id("org/repo?foo=bar"));
+        assert!(!is_valid_hf_repo_id("org/repo#frag"));
+        assert!(!is_valid_hf_repo_id("org/repo%2fbad"));
+        assert!(!is_valid_hf_repo_id("org/repo name"));
+        assert!(!is_valid_hf_repo_id("org\\repo"));
+    }
+
+    #[test]
+    fn select_safetensors_repo_files_keeps_root_weights_and_companions() {
+        let entries = vec![
+            RawTreeEntry {
+                entry_type: "directory".to_string(),
+                path: "original".to_string(),
+                size: 0,
+                lfs: None,
+            },
+            tree_file("README.md", 10),
+            tree_file(".gitattributes", 5),
+            tree_file("pytorch_model.bin", 500),
+            tree_file("banner.png", 42),
+            tree_file("original/model.safetensors", 1000),
+            tree_file("onnx/model.onnx", 800),
+            tree_file("onnx/config.json", 12),
+            tree_file("gguf/model-Q4_K_M.gguf", 600),
+            tree_file("flax/flax_model.msgpack", 700),
+            tree_file("tf/tf_model.h5", 700),
+            RawTreeEntry {
+                entry_type: "file".to_string(),
+                path: "model-00002-of-00002.safetensors".to_string(),
+                size: 0,
+                lfs: Some(RawLfsInfo {
+                    oid: Some("abc123".to_string()),
+                    size: 2048,
+                }),
+            },
+            tree_file("model-00001-of-00002.safetensors", 4096),
+            tree_file("model.safetensors.index.json", 128),
+            tree_file("config.json", 64),
+            tree_file("tokenizer.json", 256),
+            tree_file("tokenizer_config.json", 32),
+            tree_file("chat_template.jinja", 16),
+            tree_file("qwen.tiktoken", 99),
+            tree_file("CONFIG.JSON", 1),
+        ];
+
+        let selected = select_safetensors_repo_files(&entries);
+        let names: Vec<&str> = selected.iter().map(|p| p.rfilename.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "CONFIG.JSON",
+                "chat_template.jinja",
+                "config.json",
+                "model-00001-of-00002.safetensors",
+                "model-00002-of-00002.safetensors",
+                "model.safetensors.index.json",
+                "qwen.tiktoken",
+                "tokenizer.json",
+                "tokenizer_config.json",
+            ]
+        );
+
+        let shard2 = selected
+            .iter()
+            .find(|p| p.rfilename == "model-00002-of-00002.safetensors")
+            .unwrap();
+        assert_eq!(shard2.size, 2048);
+        assert_eq!(shard2.sha256.as_deref(), Some("abc123"));
     }
 }

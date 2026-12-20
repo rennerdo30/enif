@@ -371,6 +371,130 @@ export interface GatewayStatus {
   error: string | null
 }
 
+export type ConversionKind = 'quantize_gguf' | 'safetensors_to_gguf' | 'safetensors_to_mlx'
+export type QuantRecipe = 'fit_server' | 'standard' | 'smart_moe_dynamic' | 'custom'
+export type SafetensorsOutType = 'q8_0' | 'bf16' | 'f16' | 'f32'
+
+export type SafetensorsSource =
+  | { type: 'hugging_face'; repo_id: string; revision?: string | null }
+  | { type: 'local_dir'; path: string }
+
+export interface ImatrixConfig {
+  enabled: boolean
+  calibration_text?: string | null
+  calibration_file?: string | null
+  chunks?: number | null
+  ctx_size?: number | null
+}
+
+export interface TensorTypeOverride {
+  pattern: string
+  quant_type: string
+}
+
+export interface MlxQuantConfig {
+  bits: number
+  group_size: number
+  dtype?: string | null
+}
+
+export interface QuantPlanEstimate {
+  recommended_quant: string
+  recipe: QuantRecipe
+  estimated_output_bytes: number
+  estimated_peak_scratch_bytes: number
+  available_disk_bytes: number | null
+  disk_space_ok: boolean
+  estimated_fit: FitLevel
+  source_is_lossy: boolean
+  warnings: string[]
+  tensor_type_rules: TensorTypeOverride[]
+}
+
+export interface HfSafetensorsRepoInfo {
+  repo_id: string
+  files: { rfilename: string; size: number; sha256: string | null }[]
+  total_bytes: number
+  safetensors_count: number
+  has_config: boolean
+  has_tokenizer: boolean
+}
+
+export type ConverterToolKind = 'gguf_converter' | 'mlx_converter'
+
+export interface ConverterToolStatus {
+  kind: ConverterToolKind
+  supported: boolean
+  unsupported_reason: string | null
+  installed: boolean
+  version: string | null
+  python_path: string | null
+  script_path: string | null
+  uv_path: string | null
+}
+
+export interface ConverterToolsStatus {
+  llama_quantize: string | null
+  llama_imatrix: string | null
+  gguf_converter: ConverterToolStatus
+  mlx_converter: ConverterToolStatus
+}
+
+export interface ConverterInstallStatus {
+  active: boolean
+  kind: ConverterToolKind | null
+  downloaded: number
+  total: number
+  message: string
+  error: string | null
+}
+
+export type ConvertPhase =
+  | 'queued'
+  | 'downloading'
+  | 'converting'
+  | 'imatrix'
+  | 'quantizing'
+  | 'verifying'
+  | 'done'
+  | 'cancelled'
+  | 'failed'
+
+export interface ConvertJobStatus {
+  id: string
+  kind: ConversionKind
+  source_label: string
+  target_label: string
+  phase: ConvertPhase
+  progress: number
+  step_label: string
+  output_path: string | null
+  output_bytes: number | null
+  started_at: string
+  finished_at: string | null
+  error: string | null
+  logs: string[]
+}
+
+export interface ConvertRequest {
+  kind: ConversionKind
+  model_id?: string | null
+  source?: SafetensorsSource | null
+  out_type?: SafetensorsOutType
+  quantize_after?: boolean
+  recipe?: QuantRecipe
+  quant?: string | null
+  tensor_type_rules?: TensorTypeOverride[]
+  imatrix?: ImatrixConfig
+  mlx?: MlxQuantConfig
+  threads?: number | null
+  allow_requantize?: boolean
+  delete_source?: boolean
+  keep_intermediate?: boolean
+  keep_source_download?: boolean
+  output_name?: string | null
+}
+
 export interface Snapshot {
   version: string
   gateway: GatewayStatus
@@ -378,6 +502,9 @@ export interface Snapshot {
   runtime: RuntimeBinary | null
   runtimes?: Partial<Record<ModelEngine, RuntimeBinary>>
   runtime_install: RuntimeInstallStatus
+  converter_tools?: ConverterToolsStatus
+  converter_install?: ConverterInstallStatus
+  convert?: ConvertJobStatus | null
   models: LocalModel[]
   slots: Slot[]
   scheduler: SchedulerSnapshot
@@ -700,6 +827,9 @@ export type ControlEvent =
   | { type: 'runtime'; data: RuntimeBinary | null }
   | { type: 'runtimes'; data: Partial<Record<ModelEngine, RuntimeBinary>> }
   | { type: 'runtime_install'; data: RuntimeInstallStatus }
+  | { type: 'converter_tools'; data: ConverterToolsStatus }
+  | { type: 'converter_install'; data: ConverterInstallStatus }
+  | { type: 'convert'; data: ConvertJobStatus }
   | { type: 'models'; data: LocalModel[] }
   | { type: 'slots'; data: Slot[] }
   | { type: 'scheduler'; data: SchedulerSnapshot }

@@ -15,7 +15,7 @@ import {
 import { formatBytes, formatNumber, t } from '../i18n'
 import { navigate, searchParam } from '../router'
 import { run, toast, useAppData, useCan } from '../state'
-import type { Backend, CpuDetails, GpuDetails, ModelEngine, RuntimeChannel } from '../types'
+import type { Backend, ConverterToolKind, CpuDetails, GpuDetails, ModelEngine, RuntimeChannel } from '../types'
 
 const BACKENDS: Backend[] = ['auto', 'cuda', 'vulkan', 'rocm', 'metal', 'cpu']
 
@@ -82,6 +82,7 @@ export function HardwareView() {
       </div>
       <RuntimeCard backend={backend} onBackendChange={setBackend} />
       <CompanionEnginesCard backend={backend} />
+      <ConversionToolsCard />
     </div>
   )
 }
@@ -462,6 +463,167 @@ function CompanionEnginesCard({ backend }: { backend: Backend }) {
             </div>
           )
         })}
+      </div>
+    </Card>
+  )
+}
+
+function ConversionToolsCard() {
+  const { snapshot } = useAppData()
+  const isAdmin = useCan('admin')
+  const tools = snapshot.converter_tools
+  const install = snapshot.converter_install
+  const pct = install && install.total > 0 ? (install.downloaded / install.total) * 100 : 0
+  const quantReady = Boolean(tools?.llama_quantize)
+  const imatrixReady = Boolean(tools?.llama_imatrix)
+  const gguf = tools?.gguf_converter
+  const mlx = tools?.mlx_converter
+  const installingGguf = Boolean(install?.active && install.kind === 'gguf_converter')
+  const installingMlx = Boolean(install?.active && install.kind === 'mlx_converter')
+  const ggufError = install && !install.active && install.kind === 'gguf_converter' ? install.error : null
+  const mlxError = install && !install.active && install.kind === 'mlx_converter' ? install.error : null
+
+  const installTool = (kind: ConverterToolKind) =>
+    run(() => api.post('/api/convert/tools/install', { kind }), t('hardware.toolsInstallStarted'))
+
+  return (
+    <Card title={t('hardware.toolsTitle')} subtitle={t('hardware.toolsSubtitle')}>
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
+        <div className="flex min-w-0 flex-col gap-3 rounded-md border border-line-soft bg-raised/30 p-4">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-sm font-semibold">{t('hardware.toolsQuantizerTitle')}</span>
+            <Badge tone={quantReady ? 'green' : 'amber'}>{quantReady ? t('runtime.ready') : t('hardware.toolsMissingShort')}</Badge>
+          </div>
+          <p className="text-xs text-text-3">{t('hardware.toolsQuantizerHint')}</p>
+          <div className="flex flex-col gap-1.5 text-xs">
+            <div className="flex min-w-0 items-center justify-between gap-2">
+              <span className="shrink-0 font-medium text-text-2">{t('hardware.toolsQuantizeBin')}</span>
+              <Badge tone={quantReady ? 'green' : 'amber'}>{quantReady ? t('runtime.ready') : t('hardware.toolsMissingShort')}</Badge>
+            </div>
+            {tools?.llama_quantize && (
+              <code className="truncate font-mono text-xs text-text-2" title={tools.llama_quantize}>
+                {tools.llama_quantize}
+              </code>
+            )}
+            <div className="mt-1 flex min-w-0 items-center justify-between gap-2">
+              <span className="shrink-0 font-medium text-text-2">{t('hardware.toolsImatrixBin')}</span>
+              <Badge tone={imatrixReady ? 'green' : 'amber'}>{imatrixReady ? t('runtime.ready') : t('hardware.toolsMissingShort')}</Badge>
+            </div>
+            {tools?.llama_imatrix && (
+              <code className="truncate font-mono text-xs text-text-2" title={tools.llama_imatrix}>
+                {tools.llama_imatrix}
+              </code>
+            )}
+          </div>
+        </div>
+
+        <div className="flex min-w-0 flex-col gap-3 rounded-md border border-line-soft bg-raised/30 p-4">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-sm font-semibold">{t('hardware.toolsGgufTitle')}</span>
+            <Badge tone={gguf?.installed ? 'green' : 'amber'}>{gguf?.installed ? t('runtime.ready') : t('hardware.toolsMissingShort')}</Badge>
+          </div>
+          <p className="text-xs text-text-3">{t('hardware.toolsGgufHint')}</p>
+          {gguf?.installed ? (
+            <div className="flex min-w-0 flex-col gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {gguf.version && <Badge>{gguf.version}</Badge>}
+              </div>
+              {gguf.script_path && (
+                <code className="truncate font-mono text-xs text-text-2" title={`${t('hardware.toolsScriptPath')}: ${gguf.script_path}`}>
+                  {gguf.script_path}
+                </code>
+              )}
+              {gguf.python_path && (
+                <code className="truncate font-mono text-xs text-text-3" title={`${t('hardware.toolsPythonPath')}: ${gguf.python_path}`}>
+                  {gguf.python_path}
+                </code>
+              )}
+            </div>
+          ) : (
+            <p className="text-xs text-text-3">{t('hardware.toolsGgufMissing')}</p>
+          )}
+          {installingGguf && install && (
+            <div>
+              <div className="flex justify-between gap-2 text-xs">
+                <span className="truncate text-text-2">{install.message}</span>
+                {install.total > 0 && <span className="tabular shrink-0 text-text-3">{formatNumber(pct, 0)} %</span>}
+              </div>
+              <Meter className="mt-1.5" value={install.downloaded} max={install.total || 1} label={t('hardware.toolsInstalling')} />
+            </div>
+          )}
+          {ggufError && <ErrorNote>{ggufError}</ErrorNote>}
+          {isAdmin && (
+            <div className="mt-auto pt-1">
+              <Button
+                size="sm"
+                variant={gguf?.installed ? 'secondary' : 'primary'}
+                icon={<Download className="size-3.5" />}
+                busy={installingGguf}
+                disabled={Boolean(install?.active)}
+                onClick={() => installTool('gguf_converter')}
+              >
+                {gguf?.installed ? t('hardware.toolsUpdate') : t('hardware.toolsInstall')}
+              </Button>
+            </div>
+          )}
+        </div>
+
+        <div className="flex min-w-0 flex-col gap-3 rounded-md border border-line-soft bg-raised/30 p-4">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-sm font-semibold">{t('hardware.toolsMlxTitle')}</span>
+            {mlx && !mlx.supported ? (
+              <Badge tone="neutral">{t('hardware.toolsMlxUnsupported')}</Badge>
+            ) : (
+              <Badge tone={mlx?.installed ? 'green' : 'amber'}>{mlx?.installed ? t('runtime.ready') : t('hardware.toolsMissingShort')}</Badge>
+            )}
+          </div>
+          <p className="text-xs text-text-3">{t('hardware.toolsMlxHint')}</p>
+          {mlx && !mlx.supported ? (
+            <p className="text-xs text-text-3">{mlx.unsupported_reason ?? t('hardware.toolsMlxUnsupportedHint')}</p>
+          ) : mlx?.installed ? (
+            <div className="flex min-w-0 flex-col gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {mlx.version && <Badge>{mlx.version}</Badge>}
+              </div>
+              {mlx.python_path && (
+                <code className="truncate font-mono text-xs text-text-2" title={`${t('hardware.toolsPythonPath')}: ${mlx.python_path}`}>
+                  {mlx.python_path}
+                </code>
+              )}
+              {mlx.uv_path && (
+                <code className="truncate font-mono text-xs text-text-3" title={`${t('hardware.toolsUvPath')}: ${mlx.uv_path}`}>
+                  {mlx.uv_path}
+                </code>
+              )}
+            </div>
+          ) : (
+            <p className="text-xs text-text-3">{t('hardware.toolsMlxMissing')}</p>
+          )}
+          {installingMlx && install && (
+            <div>
+              <div className="flex justify-between gap-2 text-xs">
+                <span className="truncate text-text-2">{install.message}</span>
+                {install.total > 0 && <span className="tabular shrink-0 text-text-3">{formatNumber(pct, 0)} %</span>}
+              </div>
+              <Meter className="mt-1.5" value={install.downloaded} max={install.total || 1} label={t('hardware.toolsInstalling')} />
+            </div>
+          )}
+          {mlxError && <ErrorNote>{mlxError}</ErrorNote>}
+          {isAdmin && mlx?.supported && (
+            <div className="mt-auto pt-1">
+              <Button
+                size="sm"
+                variant={mlx.installed ? 'secondary' : 'primary'}
+                icon={<Download className="size-3.5" />}
+                busy={installingMlx}
+                disabled={Boolean(install?.active)}
+                onClick={() => installTool('mlx_converter')}
+              >
+                {mlx.installed ? t('hardware.toolsUpdate') : t('hardware.toolsInstall')}
+              </Button>
+            </div>
+          )}
+        </div>
       </div>
     </Card>
   )

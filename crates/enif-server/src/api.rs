@@ -14,9 +14,11 @@ use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use chrono::{Duration as ChronoDuration, Utc};
 use enif_core::{
-    AppConfig, BackendPreference, LoadPreset, Role, VramEstimate, estimate_model_vram,
+    AppConfig, BackendPreference, LoadPreset, QuantPlanEstimate, Role, SafetensorsSource,
+    VramEstimate, estimate_model_vram,
 };
-use enif_hf::HfGgufOption;
+use enif_hf::{HfGgufOption, HfSafetensorsRepoInfo};
+use enif_runtime::{ConverterToolKind, ConverterToolsStatus};
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -28,6 +30,7 @@ use crate::auth::{
     cookie_value, set_cookie,
 };
 use crate::control::{ControlEvent, Controller};
+use crate::converter::{ConvertError, ConvertJobStatus, ConvertPlanRequest, ConvertRequest};
 use crate::gateway::extra_args_allowed;
 use crate::tuner::{TuneError, TuneStatus};
 use crate::usage::{StatsRange, StatsReport};
@@ -78,6 +81,16 @@ pub fn routes(controller: Controller) -> Router {
         .route("/api/downloads/{id}/{action}", post(download_action))
         .route("/api/runtime/install", post(install_runtime))
         .route("/api/runtime/rollback", post(rollback_runtime))
+        .route("/api/convert/tools", get(convert_tools))
+        .route("/api/convert/tools/install", post(install_convert_tool))
+        .route("/api/convert/plan", post(plan_convert))
+        .route("/api/convert/hf", get(convert_hf_info))
+        .route(
+            "/api/convert",
+            get(convert_status)
+                .post(start_convert)
+                .delete(cancel_convert),
+        )
         .route("/api/users", get(list_users).post(create_user))
         .route("/api/users/{id}", patch(update_user).delete(delete_user))
         .route("/api/keys", get(list_keys).post(create_key))
@@ -174,6 +187,21 @@ impl From<StoreErrorRef<'_>> for ApiError {
 impl From<StoreError> for ApiError {
     fn from(err: StoreError) -> Self {
         Self::from(StoreErrorRef(&err))
+    }
+}
+
+impl From<ConvertError> for ApiError {
+    fn from(err: ConvertError) -> Self {
+        let status = match &err {
+            ConvertError::AlreadyRunning | ConvertError::ServerBusy => StatusCode::CONFLICT,
+            ConvertError::NotFound(_) => StatusCode::NOT_FOUND,
+            ConvertError::BadRequest(_)
+            | ConvertError::ToolMissing(_)
+            | ConvertError::Unsupported(_)
+            | ConvertError::InsufficientDiskSpace { .. } => StatusCode::BAD_REQUEST,
+            ConvertError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        Self::new(status, err.to_string())
     }
 }
 
@@ -1139,6 +1167,107 @@ async fn install_runtime(
         ));
     }
     Ok((StatusCode::ACCEPTED, Json(json!({ "accepted": true }))))
+}
+
+// ---------------------------------------------------------------------------
+// Model conversion & quantization
+// ---------------------------------------------------------------------------
+
+async fn convert_tools(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+) -> ApiResult<Json<ConverterToolsStatus>> {
+    p.require(Role::Viewer)?;
+    Ok(Json(c.converter_tools().await))
+}
+
+#[derive(Deserialize)]
+struct InstallConvertToolRequest {
+    kind: ConverterToolKind,
+}
+
+async fn install_convert_tool(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Json(req): Json<InstallConvertToolRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    p.require(Role::Admin)?;
+    match c.install_converter_tool(req.kind).await {
+        Ok(true) => Ok((StatusCode::ACCEPTED, Json(json!({ "accepted": true })))),
+        Ok(false) => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "A converter tool install is already running",
+        )),
+        Err(msg) => Err(ApiError::bad_request(msg)),
+    }
+}
+
+async fn convert_hf_info(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Query(q): Query<FilesQuery>,
+) -> ApiResult<Json<HfSafetensorsRepoInfo>> {
+    p.require(Role::Operator)?;
+    let repo = q.repo.trim();
+    if repo.is_empty() {
+        return Err(ApiError::bad_request("Query parameter 'repo' is required"));
+    }
+    let info = c
+        .hf_client()
+        .await
+        .inspect_safetensors_repo(repo)
+        .await
+        .map_err(|err| match err {
+            enif_hf::HfError::ApiStatus(404, msg) => ApiError::new(StatusCode::NOT_FOUND, msg),
+            enif_hf::HfError::ApiStatus(400, msg) => ApiError::bad_request(msg),
+            other => ApiError::new(StatusCode::BAD_GATEWAY, other.to_string()),
+        })?;
+    Ok(Json(info))
+}
+
+fn require_convert_role(p: &Principal, req: &ConvertRequest, check_delete: bool) -> ApiResult<()> {
+    p.require(Role::Operator)?;
+    let needs_admin = matches!(req.source, Some(SafetensorsSource::LocalDir { .. }))
+        || req.imatrix.calibration_file.is_some()
+        || (check_delete && req.delete_source);
+    if needs_admin {
+        p.require(Role::Admin)?;
+    }
+    Ok(())
+}
+
+async fn plan_convert(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Json(req): Json<ConvertPlanRequest>,
+) -> ApiResult<Json<QuantPlanEstimate>> {
+    require_convert_role(&p, &req, false)?;
+    let plan = c.converter().plan(&c, &req).await?;
+    Ok(Json(plan))
+}
+
+async fn convert_status(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+) -> ApiResult<Json<Option<ConvertJobStatus>>> {
+    p.require(Role::Viewer)?;
+    Ok(Json(c.converter().status()))
+}
+
+async fn start_convert(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Json(req): Json<ConvertRequest>,
+) -> ApiResult<(StatusCode, Json<ConvertJobStatus>)> {
+    require_convert_role(&p, &req, true)?;
+    let status = c.converter().start(c.clone(), req).await?;
+    Ok((StatusCode::ACCEPTED, Json(status)))
+}
+
+async fn cancel_convert(State(c): State<Controller>, Authed(p): Authed) -> ApiResult<Json<Value>> {
+    p.require(Role::Operator)?;
+    c.converter().cancel(&c);
+    Ok(ok())
 }
 
 // ---------------------------------------------------------------------------

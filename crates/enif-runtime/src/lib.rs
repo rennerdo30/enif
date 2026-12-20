@@ -3,6 +3,7 @@ mod child_guard;
 pub mod installer;
 pub mod manager;
 pub mod scheduler;
+pub mod tools;
 
 pub use backend::{
     InferenceBackend, LaunchNote, LaunchSpec, LlamaServerBackend, OnnxBackend, SdServerBackend,
@@ -20,4 +21,9 @@ pub use manager::{
 pub use scheduler::{
     HardwareProbe, Lease, ModelPhase, QueuedRequest, ScheduleError, ScheduledModel, Scheduler,
     SchedulerSnapshot,
+};
+pub use tools::{
+    ConverterInstallStatus, ConverterToolKind, ConverterToolStatus, ConverterToolsStatus,
+    LlamaToolBinaries, discover_converter_tools, discover_llama_tools, free_disk_bytes,
+    install_converter_tool, is_mlx_supported, venv_python_path,
 };

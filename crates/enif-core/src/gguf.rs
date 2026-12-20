@@ -909,6 +909,8 @@ pub fn bits_per_weight(quant: &str) -> f64 {
         3.6
     } else if q.starts_with("Q2") || q.starts_with("IQ2") {
         2.6
+    } else if q.starts_with("TQ2") {
+        2.06
     } else if q.starts_with("IQ1") || q.starts_with("TQ1") {
         1.75
     } else {

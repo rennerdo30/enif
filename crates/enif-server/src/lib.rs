@@ -8,6 +8,7 @@ pub mod auth;
 mod checks;
 pub mod cluster;
 pub mod control;
+pub mod converter;
 mod forward;
 mod realtime;
 mod replication;
@@ -1145,6 +1146,194 @@ mod tests {
         assert_eq!(view.nodes.len(), 1);
         assert_eq!(view.nodes[0].health, cluster::NodeHealth::Online);
         assert_eq!(view.nodes[0].forwarding, 0, "forwarding guard released");
+
+        controller.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn convert_api_tools_rbac_and_plan_errors() {
+        let mut cfg = AppConfig::default();
+        cfg.server.port = 0;
+        let (auth, dir) = temp_auth();
+        cfg.runtime_dir = dir.join("runtime");
+        cfg.models_dir = dir.join("models");
+        std::fs::create_dir_all(&cfg.models_dir).expect("models dir");
+        let controller = Controller::new(
+            cfg,
+            auth,
+            ControllerOptions {
+                persist_config: false,
+            },
+        );
+        let endpoint = controller
+            .start_gateway(None)
+            .await
+            .expect("bind ephemeral server");
+        let base = endpoint.trim_end_matches("/v1").to_string();
+        let client = reqwest::Client::new();
+
+        // Create an admin user to end loopback trust, then mint an operator API key.
+        let setup = client
+            .post(format!("{base}/api/auth/setup"))
+            .json(&serde_json::json!({ "username": "admin", "password": "password123" }))
+            .send()
+            .await
+            .expect("setup");
+        assert_eq!(setup.status(), 200);
+        let cookie = setup
+            .headers()
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .expect("session cookie")
+            .to_string();
+        let me: Value = setup.json().await.expect("me");
+        let csrf = me["csrf_token"].as_str().expect("csrf").to_string();
+
+        let key: Value = client
+            .post(format!("{base}/api/keys"))
+            .header("cookie", &cookie)
+            .header(auth::CSRF_HEADER, &csrf)
+            .json(&serde_json::json!({ "name": "op", "scope": "operator" }))
+            .send()
+            .await
+            .expect("create key")
+            .json()
+            .await
+            .expect("key json");
+        let op_key = key["secret"].as_str().expect("operator secret").to_string();
+
+        // 1. GET /api/convert/tools returns all four tool entries.
+        let tools: Value = client
+            .get(format!("{base}/api/convert/tools"))
+            .bearer_auth(&op_key)
+            .send()
+            .await
+            .expect("tools")
+            .json()
+            .await
+            .expect("tools json");
+        assert!(tools.get("llama_quantize").is_some(), "{tools}");
+        assert!(tools.get("llama_imatrix").is_some(), "{tools}");
+        assert!(tools.get("gguf_converter").is_some(), "{tools}");
+        assert!(tools.get("mlx_converter").is_some(), "{tools}");
+
+        // 2. GET /api/convert returns null initially.
+        let status: Value = client
+            .get(format!("{base}/api/convert"))
+            .bearer_auth(&op_key)
+            .send()
+            .await
+            .expect("status")
+            .json()
+            .await
+            .expect("status json");
+        assert!(status.is_null(), "expected null initially, got {status}");
+
+        // 3. POST /api/convert/tools/install with mlx_converter returns 400 off Apple Silicon.
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            let install = client
+                .post(format!("{base}/api/convert/tools/install"))
+                .header("cookie", &cookie)
+                .header(auth::CSRF_HEADER, &csrf)
+                .json(&serde_json::json!({ "kind": "mlx_converter" }))
+                .send()
+                .await
+                .expect("mlx install");
+            assert_eq!(install.status(), 400);
+        }
+
+        // 4. Operator role gets 403 Forbidden for admin-only convert & plan request flags.
+        let plan_local_dir = client
+            .post(format!("{base}/api/convert/plan"))
+            .bearer_auth(&op_key)
+            .json(&serde_json::json!({
+                "kind": "safetensors_to_gguf",
+                "source": { "type": "local_dir", "path": dir.join("models") }
+            }))
+            .send()
+            .await
+            .expect("local_dir plan");
+        assert_eq!(plan_local_dir.status(), 403);
+
+        let plan_calib = client
+            .post(format!("{base}/api/convert/plan"))
+            .bearer_auth(&op_key)
+            .json(&serde_json::json!({
+                "kind": "quantize_gguf",
+                "model_id": "missing-model",
+                "imatrix": { "enabled": true, "calibration_file": dir.join("calib.txt") }
+            }))
+            .send()
+            .await
+            .expect("calib plan");
+        assert_eq!(plan_calib.status(), 403);
+
+        let local_dir_resp = client
+            .post(format!("{base}/api/convert"))
+            .bearer_auth(&op_key)
+            .json(&serde_json::json!({
+                "kind": "safetensors_to_gguf",
+                "source": { "type": "local_dir", "path": dir.join("models") }
+            }))
+            .send()
+            .await
+            .expect("local_dir convert");
+        assert_eq!(local_dir_resp.status(), 403);
+
+        let calib_resp = client
+            .post(format!("{base}/api/convert"))
+            .bearer_auth(&op_key)
+            .json(&serde_json::json!({
+                "kind": "quantize_gguf",
+                "model_id": "missing-model",
+                "imatrix": { "enabled": true, "calibration_file": dir.join("calib.txt") }
+            }))
+            .send()
+            .await
+            .expect("calib convert");
+        assert_eq!(calib_resp.status(), 403);
+
+        let delete_src_resp = client
+            .post(format!("{base}/api/convert"))
+            .bearer_auth(&op_key)
+            .json(&serde_json::json!({
+                "kind": "quantize_gguf",
+                "model_id": "missing-model",
+                "delete_source": true
+            }))
+            .send()
+            .await
+            .expect("delete_source convert");
+        assert_eq!(delete_src_resp.status(), 403);
+
+        // 5. POST /api/convert/plan returns clean 404/400 on unknown model or invalid input.
+        let plan_missing = client
+            .post(format!("{base}/api/convert/plan"))
+            .bearer_auth(&op_key)
+            .json(&serde_json::json!({
+                "kind": "quantize_gguf",
+                "model_id": "does-not-exist"
+            }))
+            .send()
+            .await
+            .expect("plan missing");
+        assert_eq!(plan_missing.status(), 404);
+
+        let plan_bad = client
+            .post(format!("{base}/api/convert/plan"))
+            .bearer_auth(&op_key)
+            .json(&serde_json::json!({
+                "kind": "quantize_gguf",
+                "model_id": "does-not-exist",
+                "quant": "NOT_A_QUANT"
+            }))
+            .send()
+            .await
+            .expect("plan bad");
+        assert_eq!(plan_bad.status(), 400);
 
         controller.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);
