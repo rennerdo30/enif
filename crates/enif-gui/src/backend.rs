@@ -526,7 +526,11 @@ async fn handle_command(
             let controller = controller.clone();
             let event_tx = event_tx.clone();
             tokio::spawn(async move {
-                match controller.tuner().start(controller.state(), &model_id).await {
+                match controller
+                    .tuner()
+                    .start(controller.state(), &model_id)
+                    .await
+                {
                     Ok(status) => {
                         let _ = event_tx.send(BackendEvent::TuneUpdated(Some(status)));
                         loop {

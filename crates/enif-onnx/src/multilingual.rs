@@ -1093,13 +1093,16 @@ fn french_word_to_ipa(raw: &str) -> String {
             i += 3;
             continue;
         }
-        if matches!(ch, 'a' | 'e') && next == Some('i') && matches!(next2, Some('n' | 'm')) {
-            if !next3.is_some_and(is_fr_vowel) && next3 != next2 {
-                out.push('ɛ');
-                out.push('\u{0303}');
-                i += 3;
-                continue;
-            }
+        if matches!(ch, 'a' | 'e')
+            && next == Some('i')
+            && matches!(next2, Some('n' | 'm'))
+            && !next3.is_some_and(is_fr_vowel)
+            && next3 != next2
+        {
+            out.push('ɛ');
+            out.push('\u{0303}');
+            i += 3;
+            continue;
         }
         if ch == 'o' && next == Some('e') && next2 == Some('u') {
             out.push('ø');
@@ -1138,37 +1141,45 @@ fn french_word_to_ipa(raw: &str) -> String {
             i += 2;
             continue;
         }
-        if matches!(ch, 'a' | 'e') && matches!(next, Some('n' | 'm')) {
-            if !next2.is_some_and(is_fr_vowel) && next2 != next {
-                out.push('ɑ');
-                out.push('\u{0303}');
-                i += 2;
-                continue;
-            }
+        if matches!(ch, 'a' | 'e')
+            && matches!(next, Some('n' | 'm'))
+            && !next2.is_some_and(is_fr_vowel)
+            && next2 != next
+        {
+            out.push('ɑ');
+            out.push('\u{0303}');
+            i += 2;
+            continue;
         }
-        if matches!(ch, 'i' | 'y') && matches!(next, Some('n' | 'm')) {
-            if !next2.is_some_and(is_fr_vowel) && next2 != next {
-                out.push('ɛ');
-                out.push('\u{0303}');
-                i += 2;
-                continue;
-            }
+        if matches!(ch, 'i' | 'y')
+            && matches!(next, Some('n' | 'm'))
+            && !next2.is_some_and(is_fr_vowel)
+            && next2 != next
+        {
+            out.push('ɛ');
+            out.push('\u{0303}');
+            i += 2;
+            continue;
         }
-        if ch == 'o' && matches!(next, Some('n' | 'm')) {
-            if !next2.is_some_and(is_fr_vowel) && next2 != next {
-                out.push('ɔ');
-                out.push('\u{0303}');
-                i += 2;
-                continue;
-            }
+        if ch == 'o'
+            && matches!(next, Some('n' | 'm'))
+            && !next2.is_some_and(is_fr_vowel)
+            && next2 != next
+        {
+            out.push('ɔ');
+            out.push('\u{0303}');
+            i += 2;
+            continue;
         }
-        if ch == 'u' && matches!(next, Some('n' | 'm')) {
-            if !next2.is_some_and(is_fr_vowel) && next2 != next {
-                out.push('œ');
-                out.push('\u{0303}');
-                i += 2;
-                continue;
-            }
+        if ch == 'u'
+            && matches!(next, Some('n' | 'm'))
+            && !next2.is_some_and(is_fr_vowel)
+            && next2 != next
+        {
+            out.push('œ');
+            out.push('\u{0303}');
+            i += 2;
+            continue;
         }
 
         // Single vowels

@@ -1954,7 +1954,7 @@ mod tests {
                             return ([("content-type", "text/event-stream")], body).into_response();
                         }
                         if last == "call-tool" && stream {
-                            let chunks = vec![
+                            let chunks = [
                                 serde_json::json!({ "id": "c", "model": b["model"], "choices": [{ "index": 0, "delta": { "tool_calls": [{ "index": 0, "id": "call_42", "type": "function", "function": { "name": "get_weather", "arguments": "{\"city\":" } }] } }] }),
                                 serde_json::json!({ "id": "c", "model": b["model"], "choices": [{ "index": 0, "delta": { "tool_calls": [{ "index": 0, "function": { "arguments": "\"Tokyo\"}" } }] } }] }),
                                 serde_json::json!({ "id": "c", "model": b["model"], "choices": [], "usage": { "prompt_tokens": 11, "completion_tokens": 6 } }),
@@ -1969,7 +1969,7 @@ mod tests {
                             return ([("content-type", "text/event-stream")], body).into_response();
                         }
                         if stream {
-                            let chunks = vec![
+                            let chunks = [
                                 serde_json::json!({ "id": "c", "model": b["model"], "choices": [{ "index": 0, "delta": { "reasoning_content": "plan." } }] }),
                                 serde_json::json!({ "id": "c", "model": b["model"], "choices": [{ "index": 0, "delta": { "content": "Hel" } }] }),
                                 serde_json::json!({ "id": "c", "model": b["model"], "choices": [{ "index": 0, "delta": { "content": "lo 🚀" } }] }),

@@ -554,6 +554,7 @@ fn build_usage_json(usage: &UsageInfo) -> Value {
     obj
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_response_object(
     id: &str,
     model: &str,
