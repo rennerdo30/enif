@@ -93,6 +93,7 @@ pub struct NodeView {
 #[derive(Debug, Clone, Serialize)]
 pub struct ClusterView {
     pub accept_replicas: bool,
+    pub allow_worker_registration: bool,
     pub replicate: HashMap<String, Vec<String>>,
     pub transfers: HashMap<String, String>,
     pub enabled: bool,
@@ -439,6 +440,7 @@ impl ClusterManager {
         list.sort_by(|a, b| a.name.cmp(&b.name));
         ClusterView {
             accept_replicas: cfg.cluster.accept_replicas,
+            allow_worker_registration: cfg.cluster.allow_worker_registration,
             replicate: cfg
                 .cluster
                 .nodes

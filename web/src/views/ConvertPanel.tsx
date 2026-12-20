@@ -32,13 +32,14 @@ import {
 } from '../components/ui'
 import { formatBytes, formatNumber, t } from '../i18n'
 import { navigate } from '../router'
-import { errorMessage, run, useAppData, useCan } from '../state'
+import { errorMessage, queryClient, run, useAppData, useCan } from '../state'
 import type {
   ConversionKind,
   ConvertJobStatus,
   ConvertPhase,
   ConvertRequest,
   ConverterToolKind,
+  ConverterToolsStatus,
   HfSafetensorsRepoInfo,
   QuantPlanEstimate,
   QuantRecipe,
@@ -91,19 +92,58 @@ function phaseTone(phase: ConvertPhase): 'accent' | 'green' | 'red' | 'neutral' 
   return 'accent'
 }
 
+const REMOTE_POLL_MS = 2000
+
+function formatNodeCapabilities(tools: ConverterToolsStatus | null | undefined): string[] {
+  if (!tools) return []
+  const caps: string[] = []
+  if (tools.mlx_converter?.installed) caps.push(t('cluster.capMlx'))
+  if (tools.gguf_converter?.installed) caps.push(t('cluster.capGguf'))
+  if (tools.llama_quantize) caps.push(t('cluster.capQuantize'))
+  return caps
+}
+
 export function ConvertPanel({
   initialModelId,
+  initialHfRepo,
   onDoneViewLibrary,
 }: {
   initialModelId?: string | null
+  initialHfRepo?: string | null
   onDoneViewLibrary: () => void
 }) {
   const { snapshot } = useAppData()
   const isAdmin = useCan('admin')
-  const tools = snapshot.converter_tools
-  const install = snapshot.converter_install
-  const job = snapshot.convert ?? null
+  const onlineNodes = useMemo(
+    () => snapshot.cluster.nodes.filter((n) => n.enabled && n.health === 'online'),
+    [snapshot.cluster.nodes],
+  )
+  const [selectedNode, setSelectedNode] = useState<string>('')
+  const activeNode = selectedNode.trim() || null
+  const selectedWorker = activeNode ? snapshot.cluster.nodes.find((n) => n.name === activeNode) ?? null : null
+  const selectedNodeOffline = Boolean(activeNode && (!selectedWorker || !selectedWorker.enabled || selectedWorker.health !== 'online'))
+
+  const remoteTools = useQuery({
+    queryKey: ['convert-tools', activeNode],
+    enabled: activeNode != null && !selectedNodeOffline,
+    queryFn: () => api.convertTools<ConverterToolsStatus>(activeNode),
+    staleTime: 15_000,
+  })
+  const remoteJob = useQuery({
+    queryKey: ['convert-job', activeNode],
+    enabled: activeNode != null && !selectedNodeOffline,
+    queryFn: () => api.convertStatus<ConvertJobStatus | null>(activeNode),
+    refetchInterval: (query) => (isConvertActive(query.state.data) ? REMOTE_POLL_MS : false),
+  })
+
+  const tools = activeNode ? (remoteTools.data ?? selectedWorker?.converter_tools ?? undefined) : snapshot.converter_tools
+  const install = activeNode ? undefined : snapshot.converter_install
+  const job = activeNode ? (remoteJob.data ?? null) : (snapshot.convert ?? null)
   const jobRunning = isConvertActive(job)
+  const anyMlxWorker = useMemo(
+    () => onlineNodes.some((n) => n.converter_tools?.mlx_converter?.supported),
+    [onlineNodes],
+  )
 
   const ggufModels = useMemo(
     () => snapshot.models.filter((m) => (m.engine ?? 'llama_cpp') === 'llama_cpp' && !m.variant_of),
@@ -128,8 +168,11 @@ export function ConvertPanel({
 
   // Safetensors shared state
   const [sourceKind, setSourceKind] = useState<'hugging_face' | 'local_dir'>('hugging_face')
-  const [hfRepo, setHfRepo] = useState('')
-  const [inspectedRepo, setInspectedRepo] = useState<string | null>(null)
+  const [hfRepo, setHfRepo] = useState(() => initialHfRepo ?? '')
+  const [revision, setRevision] = useState('')
+  const [inspectedTarget, setInspectedTarget] = useState<{ repo: string; revision: string } | null>(() =>
+    initialHfRepo ? { repo: initialHfRepo, revision: '' } : null,
+  )
   const [localDir, setLocalDir] = useState('')
   const [outType, setOutType] = useState<SafetensorsOutType>('q8_0')
   const [quantizeAfter, setQuantizeAfter] = useState(true)
@@ -151,6 +194,17 @@ export function ConvertPanel({
     }
   }, [initialModelId])
 
+  // Sync pre-selected HF repo when jumping from Discover (Safetensors → Convert).
+  useEffect(() => {
+    if (initialHfRepo) {
+      setMode((prev) => (prev === 'safetensors_to_mlx' ? 'safetensors_to_mlx' : 'safetensors_to_gguf'))
+      setSourceKind('hugging_face')
+      setHfRepo(initialHfRepo)
+      setRevision('')
+      setInspectedTarget({ repo: initialHfRepo, revision: '' })
+    }
+  }, [initialHfRepo])
+
   useEffect(() => {
     if (!modelId && ggufModels.length > 0) {
       setModelId(ggufModels[0].id)
@@ -166,11 +220,20 @@ export function ConvertPanel({
 
   // Non-admins cannot submit local_dir or calibration_file or delete_source.
   const effectiveSourceKind = isAdmin ? sourceKind : 'hugging_face'
+  const trimmedRevision = revision.trim()
 
   const hfInspect = useQuery({
-    queryKey: ['convert-hf', inspectedRepo],
-    enabled: mode !== 'quantize_gguf' && effectiveSourceKind === 'hugging_face' && inspectedRepo != null && inspectedRepo.length > 0,
-    queryFn: () => api.get<HfSafetensorsRepoInfo>(`/api/convert/hf?repo=${encodeURIComponent(inspectedRepo ?? '')}`),
+    queryKey: ['convert-hf', inspectedTarget?.repo, inspectedTarget?.revision],
+    enabled:
+      mode !== 'quantize_gguf' &&
+      effectiveSourceKind === 'hugging_face' &&
+      inspectedTarget != null &&
+      inspectedTarget.repo.length > 0,
+    queryFn: () => {
+      const repoParam = `repo=${encodeURIComponent(inspectedTarget!.repo)}`
+      const revParam = inspectedTarget!.revision ? `&revision=${encodeURIComponent(inspectedTarget!.revision)}` : ''
+      return api.get<HfSafetensorsRepoInfo>(`/api/convert/hf?${repoParam}${revParam}`)
+    },
     retry: false,
   })
 
@@ -214,7 +277,11 @@ export function ConvertPanel({
           ? { type: 'local_dir' as const, path: localDir.trim() }
           : null
         : hfRepo.trim()
-          ? { type: 'hugging_face' as const, repo_id: hfRepo.trim() }
+          ? {
+              type: 'hugging_face' as const,
+              repo_id: hfRepo.trim(),
+              ...(trimmedRevision ? { revision: trimmedRevision } : {}),
+            }
           : null
     if (!source) return null
 
@@ -268,6 +335,7 @@ export function ConvertPanel({
     effectiveSourceKind,
     localDir,
     hfRepo,
+    trimmedRevision,
     outType,
     quantizeAfter,
     keepIntermediate,
@@ -300,9 +368,9 @@ export function ConvertPanel({
     !tools.llama_quantize
 
   const plan = useQuery({
-    queryKey: ['convert-plan', debouncedRequest?.key],
-    enabled: debouncedRequest != null && !mlxUnsupported,
-    queryFn: () => api.post<QuantPlanEstimate>('/api/convert/plan', debouncedRequest!.body),
+    queryKey: ['convert-plan', activeNode, debouncedRequest?.key],
+    enabled: debouncedRequest != null && !mlxUnsupported && !selectedNodeOffline,
+    queryFn: () => api.convertPlan<QuantPlanEstimate>(debouncedRequest!.body as unknown as Record<string, unknown>, activeNode),
     retry: false,
     staleTime: 10_000,
   })
@@ -311,7 +379,7 @@ export function ConvertPanel({
   const lossyBlocked =
     mode === 'quantize_gguf' && Boolean(plan.data?.source_is_lossy) && !allowRequantize
 
-  const prereqMissing = mlxUnsupported || ggufToolMissing || mlxToolMissing || quantizeToolMissing
+  const prereqMissing = mlxUnsupported || ggufToolMissing || mlxToolMissing || quantizeToolMissing || selectedNodeOffline
   const canStart =
     !jobRunning &&
     !starting &&
@@ -326,19 +394,40 @@ export function ConvertPanel({
   const startJob = async () => {
     if (!request || !canStart) return
     setStarting(true)
-    await run(() => api.post('/api/convert', request), t('convert.started'))
+    const ok = await run(
+      () => api.convertStart(request as unknown as Record<string, unknown>, activeNode),
+      t('convert.started'),
+    )
+    if (ok && activeNode) {
+      await queryClient.invalidateQueries({ queryKey: ['convert-job', activeNode] })
+    }
     setStarting(false)
   }
 
   const installTool = (kind: ConverterToolKind) =>
-    run(() => api.post('/api/convert/tools/install', { kind }), t('hardware.toolsInstallStarted'))
+    run(() => api.installConvertTool(kind, activeNode), t('hardware.toolsInstallStarted'))
 
   const showQuantConfig = mode === 'quantize_gguf' || (mode === 'safetensors_to_gguf' && quantizeAfter)
   const imatrixAvailable = Boolean(tools?.llama_imatrix)
 
+  const nodeOptions = useMemo(() => {
+    const opts = [{ value: '', label: t('convert.thisServer') }]
+    for (const n of onlineNodes) {
+      const caps = formatNodeCapabilities(n.converter_tools)
+      opts.push({
+        value: n.name,
+        label: caps.length > 0 ? `${n.name} (${caps.join(', ')})` : n.name,
+      })
+    }
+    if (activeNode && !onlineNodes.some((n) => n.name === activeNode)) {
+      opts.push({ value: activeNode, label: activeNode })
+    }
+    return opts
+  }, [onlineNodes, activeNode])
+
   return (
     <div className="flex flex-col gap-[0.875rem]">
-      {job && <ActiveJobCard job={job} onDoneViewLibrary={onDoneViewLibrary} />}
+      {job && <ActiveJobCard job={job} node={activeNode} onDoneViewLibrary={onDoneViewLibrary} />}
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <Segmented<ConversionKind>
@@ -351,7 +440,24 @@ export function ConvertPanel({
             { value: 'safetensors_to_mlx', label: t('convert.mode.safetensors_to_mlx') },
           ]}
         />
+        {nodeOptions.length > 1 && (
+          <div className="flex items-center gap-2">
+            <span className="shrink-0 text-xs font-medium text-text-2">{t('convert.runOnNode')}</span>
+            <Select
+              ariaLabel={t('convert.runOnNode')}
+              className="w-56"
+              value={selectedNode}
+              onChange={setSelectedNode}
+              options={nodeOptions}
+            />
+          </div>
+        )}
       </div>
+
+      {selectedNodeOffline && <InfoNote tone="amber">{t('convert.nodeOffline')}</InfoNote>}
+      {activeNode && remoteTools.isFetching && !remoteTools.data && (
+        <InfoNote tone="accent">{t('convert.targetToolsLoading')}</InfoNote>
+      )}
 
       <div className="grid grid-cols-1 gap-[0.875rem] xl:grid-cols-[minmax(0,1.25fr)_minmax(0,0.9fr)] xl:items-start">
         <Card title={t('convert.title')}>
@@ -405,7 +511,11 @@ export function ConvertPanel({
             {mode === 'safetensors_to_mlx' && mlxUnsupported && (
               <InfoNote tone="accent">
                 <div className="flex flex-col gap-1.5">
-                  <span>{tools?.mlx_converter.unsupported_reason ?? t('convert.mlxUnsupportedNote')}</span>
+                  <span>
+                    {anyMlxWorker && !activeNode
+                      ? t('convert.nodeMlxAvailable')
+                      : (tools?.mlx_converter.unsupported_reason ?? t('convert.mlxUnsupportedNote'))}
+                  </span>
                   <button
                     type="button"
                     className="w-fit text-xs font-medium text-accent underline underline-offset-2 hover:opacity-80"
@@ -446,30 +556,46 @@ export function ConvertPanel({
 
                 {effectiveSourceKind === 'hugging_face' ? (
                   <div className="flex flex-col gap-2">
-                    <Field label={t('convert.hfRepo')}>
-                      <div className="flex gap-2">
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1fr)_12rem]">
+                      <Field label={t('convert.hfRepo')}>
+                        <div className="flex gap-2">
+                          <TextInput
+                            className="font-mono"
+                            placeholder={t('convert.hfRepoPlaceholder')}
+                            value={hfRepo}
+                            onChange={(e) => setHfRepo(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && hfRepo.trim()) {
+                                e.preventDefault()
+                                setInspectedTarget({ repo: hfRepo.trim(), revision: trimmedRevision })
+                              }
+                            }}
+                          />
+                          <Button
+                            icon={<Search className="size-3.5" />}
+                            disabled={!hfRepo.trim()}
+                            busy={hfInspect.isFetching}
+                            onClick={() => setInspectedTarget({ repo: hfRepo.trim(), revision: trimmedRevision })}
+                          >
+                            {t('convert.inspect')}
+                          </Button>
+                        </div>
+                      </Field>
+                      <Field label={t('convert.revision')} hint={t('convert.revisionHint')}>
                         <TextInput
                           className="font-mono"
-                          placeholder={t('convert.hfRepoPlaceholder')}
-                          value={hfRepo}
-                          onChange={(e) => setHfRepo(e.target.value)}
+                          placeholder={t('convert.revisionPlaceholder')}
+                          value={revision}
+                          onChange={(e) => setRevision(e.target.value)}
                           onKeyDown={(e) => {
                             if (e.key === 'Enter' && hfRepo.trim()) {
                               e.preventDefault()
-                              setInspectedRepo(hfRepo.trim())
+                              setInspectedTarget({ repo: hfRepo.trim(), revision: e.currentTarget.value.trim() })
                             }
                           }}
                         />
-                        <Button
-                          icon={<Search className="size-3.5" />}
-                          disabled={!hfRepo.trim()}
-                          busy={hfInspect.isFetching}
-                          onClick={() => setInspectedRepo(hfRepo.trim())}
-                        >
-                          {t('convert.inspect')}
-                        </Button>
-                      </div>
-                    </Field>
+                      </Field>
+                    </div>
                     {hfInspect.isError && <ErrorNote>{errorMessage(hfInspect.error)}</ErrorNote>}
                     {hfInspect.data && !hfInspect.isFetching && (
                       <div className="flex flex-wrap items-center gap-2 rounded-md border border-line-soft bg-raised/40 px-3 py-2 text-xs">
@@ -935,7 +1061,15 @@ function PlanDetails({ plan, showFit }: { plan: QuantPlanEstimate; showFit: bool
   )
 }
 
-function ActiveJobCard({ job, onDoneViewLibrary }: { job: ConvertJobStatus; onDoneViewLibrary: () => void }) {
+function ActiveJobCard({
+  job,
+  node,
+  onDoneViewLibrary,
+}: {
+  job: ConvertJobStatus
+  node: string | null
+  onDoneViewLibrary: () => void
+}) {
   const [logsOpen, setLogsOpen] = useState(job.phase === 'failed')
   useEffect(() => {
     if (job.phase === 'failed') setLogsOpen(true)
@@ -946,7 +1080,7 @@ function ActiveJobCard({ job, onDoneViewLibrary }: { job: ConvertJobStatus; onDo
   return (
     <Card
       title={t('convert.jobTitle')}
-      subtitle={`${job.source_label} → ${job.target_label}`}
+      subtitle={`${job.source_label} → ${job.target_label}${node ? ` · ${node}` : ''}`}
       actions={
         <>
           <Badge tone={phaseTone(job.phase)}>{t(`convert.phase.${job.phase}`)}</Badge>
@@ -955,7 +1089,12 @@ function ActiveJobCard({ job, onDoneViewLibrary }: { job: ConvertJobStatus; onDo
               size="sm"
               variant="danger"
               icon={<X className="size-3.5" />}
-              onClick={() => run(() => api.del('/api/convert'), t('convert.cancelled'))}
+              onClick={() =>
+                run(async () => {
+                  await api.convertCancel(node)
+                  if (node) await queryClient.invalidateQueries({ queryKey: ['convert-job', node] })
+                }, t('convert.cancelled'))
+              }
             >
               {t('convert.cancel')}
             </Button>

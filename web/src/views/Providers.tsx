@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Cloud, ListChecks, Pause, Play, Plus, Trash2 } from 'lucide-react'
 import { api } from '../api'
-import { Badge, Button, Card, EmptyState, ErrorNote, Field, InfoNote, Modal, Select, TextInput } from '../components/ui'
+import { Badge, Button, Card, EmptyState, ErrorNote, Field, InfoNote, Modal, Select, TextInput, cx } from '../components/ui'
 import { formatCompact, formatCost, t } from '../i18n'
 import { errorMessage, queryClient, run, toast, useCan } from '../state'
 import type { ProviderKind, ProviderModel, ProviderView } from '../types'
@@ -20,9 +20,25 @@ const TEMPLATES: { id: string; label: string; name: string; kind: ProviderKind; 
   { id: 'groq', label: 'Groq', name: 'groq', kind: 'open_ai', baseUrl: 'https://api.groq.com/openai/v1', needsKey: true },
   { id: 'mistral', label: 'Mistral', name: 'mistral', kind: 'open_ai', baseUrl: 'https://api.mistral.ai/v1', needsKey: true },
   { id: 'together', label: 'Together', name: 'together', kind: 'open_ai', baseUrl: 'https://api.together.xyz/v1', needsKey: true },
+  { id: 'runpod-serverless', label: t('providers.templateRunpodServerless'), name: 'runpod-serverless', kind: 'open_ai', baseUrl: 'https://api.runpod.ai/v2/<ENDPOINT_ID>/openai/v1', needsKey: true },
+  { id: 'runpod-pod', label: t('providers.templateRunpodPod'), name: 'runpod-pod', kind: 'open_ai', baseUrl: 'https://<POD_ID>-1234.proxy.runpod.net/v1', needsKey: false },
+  { id: 'vast-ai', label: t('providers.templateVastAi'), name: 'vast-ai', kind: 'open_ai', baseUrl: 'http://<HOST>:<PORT>/v1', needsKey: false },
+  { id: 'modal', label: t('providers.templateModal'), name: 'modal', kind: 'open_ai', baseUrl: 'https://<WORKSPACE>--enif-serve.modal.run/v1', needsKey: false },
+  { id: 'lambda-labs', label: t('providers.templateLambdaLabs'), name: 'lambda-labs', kind: 'open_ai', baseUrl: 'http://<HOST>:1234/v1', needsKey: false },
   { id: 'ollama', label: 'Ollama', name: 'ollama', kind: 'open_ai', baseUrl: 'http://localhost:11434/v1', needsKey: false },
   { id: 'custom', label: t('providers.custom'), name: '', kind: 'open_ai', baseUrl: '', needsKey: false },
 ]
+
+const QUICK_TEMPLATE_IDS = [
+  'runpod-serverless',
+  'runpod-pod',
+  'vast-ai',
+  'modal',
+  'lambda-labs',
+  'openrouter',
+  'groq',
+  'together',
+] as const
 
 const KIND_LABEL: Record<ProviderKind, string> = {
   open_ai: t('providers.kind.openai'),
@@ -275,6 +291,31 @@ function AddProviderModal({ onClose }: { onClose: () => void }) {
     >
       <div className="flex flex-col gap-4">
         {error && <ErrorNote>{error}</ErrorNote>}
+        <div className="flex flex-col gap-1.5">
+          <span className="text-xs font-medium text-text-2">{t('providers.quickTemplates')}</span>
+          <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+            {QUICK_TEMPLATE_IDS.map((id) => {
+              const item = TEMPLATES.find((x) => x.id === id)
+              if (!item) return null
+              const active = template === id
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => pick(id)}
+                  className={cx(
+                    'inline-flex h-7 items-center justify-center truncate rounded-md border px-2 text-xs font-medium transition-colors',
+                    active
+                      ? 'border-accent/50 bg-accent-soft text-accent'
+                      : 'border-line bg-raised text-text-2 hover:bg-hover hover:text-text',
+                  )}
+                >
+                  {item.label}
+                </button>
+              )
+            })}
+          </div>
+        </div>
         <div className="grid gap-4 sm:grid-cols-2">
           <Field label={t('providers.template')}>
             <Select ariaLabel={t('providers.template')} value={template} onChange={pick} options={TEMPLATES.map((x) => ({ value: x.id, label: x.label }))} />

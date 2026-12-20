@@ -13,13 +13,21 @@ use chrono::{Duration, Utc};
 use eframe::egui::vec2;
 use egui_kittest::Harness;
 use enif_core::{
-    AppConfig, BackendPreference, GgufMetadata, KvCacheQuant, LoadPreset, LocalModel, ModelEngine,
-    SdModelComponents,
+    AppConfig, BackendPreference, ConversionKind, GgufMetadata, KvCacheQuant, LoadPreset,
+    LocalModel, ModelEngine, QuantPlanEstimate, QuantRecipe, SafetensorsOutType, SdModelComponents,
+    VramFitLevel,
 };
-use enif_hf::{DownloadStatus, DownloadTaskInfo, HfFilePart, HfGgufOption, HfRepoSummary};
+use enif_hf::{
+    DownloadStatus, DownloadTaskInfo, HfFilePart, HfGgufOption, HfGgufOptionSummary,
+    HfRepoSearchResult, HfRepoSummary, HfSearchDirection, HfSearchFormat, HfSearchSort,
+};
 use enif_hw::{GpuInfo, GpuVendor, HardwareSnapshot};
-use enif_runtime::{LoadedSlotInfo, RuntimeBinary, RuntimeSource, SlotStatus};
+use enif_runtime::{
+    ConverterInstallStatus, ConverterToolKind, ConverterToolStatus, ConverterToolsStatus,
+    LoadedSlotInfo, RuntimeBinary, RuntimeSource, SlotStatus,
+};
 use enif_server::RequestLogEntry;
+use enif_server::converter::{ConvertJobStatus, ConvertPhase};
 use uuid::Uuid;
 
 use crate::app::{EnifApp, ModelsSubTab, NavTab, PlaygroundMessage, SnippetLang};
@@ -870,6 +878,122 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
         );
     }
 
+    let hf_detailed_results = vec![
+        HfRepoSearchResult {
+            repo: hf_results[0].clone(),
+            files: vec![HfGgufOptionSummary {
+                repo_id: "bartowski/Qwen2.5-Coder-14B-Instruct-GGUF".into(),
+                display_name: "Qwen2.5-Coder-14B-Instruct-Q4_K_M.gguf".into(),
+                quant: Some("Q4_K_M".into()),
+                total_bytes: 8_980_000_000,
+                part_count: 1,
+                is_mmproj: false,
+                is_draft: false,
+                is_auxiliary: false,
+            }],
+            files_error: false,
+            safetensors_total_bytes: None,
+            safetensors_count: None,
+        },
+        HfRepoSearchResult {
+            repo: hf_results[1].clone(),
+            files: vec![HfGgufOptionSummary {
+                repo_id: "unsloth/DeepSeek-R1-Distill-Qwen-14B-GGUF".into(),
+                display_name: "DeepSeek-R1-Distill-Qwen-14B-Q4_K_M.gguf".into(),
+                quant: Some("Q4_K_M".into()),
+                total_bytes: 8_990_000_000,
+                part_count: 1,
+                is_mmproj: false,
+                is_draft: false,
+                is_auxiliary: false,
+            }],
+            files_error: false,
+            safetensors_total_bytes: None,
+            safetensors_count: None,
+        },
+        HfRepoSearchResult {
+            repo: hf_results[2].clone(),
+            files: vec![HfGgufOptionSummary {
+                repo_id: "bartowski/gemma-3-12b-it-GGUF".into(),
+                display_name: "gemma-3-12b-it-Q4_K_M.gguf".into(),
+                quant: Some("Q4_K_M".into()),
+                total_bytes: 7_300_000_000,
+                part_count: 1,
+                is_mmproj: false,
+                is_draft: false,
+                is_auxiliary: false,
+            }],
+            files_error: false,
+            safetensors_total_bytes: None,
+            safetensors_count: None,
+        },
+    ];
+
+    let converter_tools = runtime_installed.then(|| ConverterToolsStatus {
+        llama_quantize: Some(PathBuf::from("runtime/vulkan/enif-b1/llama-quantize.exe")),
+        llama_imatrix: Some(PathBuf::from("runtime/vulkan/enif-b1/llama-imatrix.exe")),
+        gguf_converter: ConverterToolStatus {
+            kind: ConverterToolKind::GgufConverter,
+            supported: true,
+            unsupported_reason: None,
+            installed: true,
+            version: Some("enif-b1".into()),
+            python_path: Some(PathBuf::from(
+                "runtime/converters/gguf/.venv/Scripts/python.exe",
+            )),
+            script_path: Some(PathBuf::from(
+                "runtime/converters/gguf/convert_hf_to_gguf.py",
+            )),
+            uv_path: Some(PathBuf::from("runtime/tools/uv.exe")),
+        },
+        mlx_converter: ConverterToolStatus {
+            kind: ConverterToolKind::MlxConverter,
+            supported: enif_runtime::is_mlx_supported(),
+            unsupported_reason: (!enif_runtime::is_mlx_supported())
+                .then(|| "Apple Silicon macOS only".into()),
+            installed: false,
+            version: None,
+            python_path: None,
+            script_path: None,
+            uv_path: None,
+        },
+    });
+
+    let convert_plan = Some(QuantPlanEstimate {
+        recommended_quant: "Q4_K_M".into(),
+        recipe: QuantRecipe::FitServer,
+        estimated_output_bytes: 8_980_000_000,
+        estimated_peak_scratch_bytes: 19_400_000_000,
+        available_disk_bytes: Some(412_000_000_000),
+        disk_space_ok: true,
+        estimated_fit: VramFitLevel::FullGpu,
+        source_is_lossy: false,
+        warnings: vec![],
+        tensor_type_rules: vec![],
+    });
+
+    let convert_job = Some(ConvertJobStatus {
+        id: Uuid::new_v4(),
+        kind: ConversionKind::QuantizeGguf,
+        source_label: "bartowski/Qwen2.5-Coder-14B-Instruct-Q4_K_M".into(),
+        target_label: "Qwen2.5-Coder-14B-Instruct-Q4_K_M.gguf".into(),
+        phase: ConvertPhase::Quantizing,
+        progress: 0.64,
+        step_label: "Quantizing tensors (371 / 579)".into(),
+        output_path: None,
+        output_bytes: None,
+        started_at: now - Duration::seconds(48),
+        finished_at: None,
+        error: None,
+        logs: vec![
+            "llama-quantize: loading model metadata from source GGUF...".into(),
+            "enif: recipe=fit_server target=Q4_K_M imatrix=enabled".into(),
+            "[ 120/579] blk.9.attn_q.weight   — [Q4_K_M] 2.14 bpw".into(),
+            "[ 240/579] blk.19.ffn_gate.weight — [Q4_K_M] 4.82 bpw".into(),
+            "[ 371/579] blk.30.ffn_down.weight — [Q4_K_M] 4.79 bpw".into(),
+        ],
+    });
+
     EnifApp {
         bridge: None,
         management:Default::default(),
@@ -947,13 +1071,44 @@ profile:enif_runtime::scheduler::Profile{load_ms:3100,tokens_per_sec:Some(43.2),
         local_model_filter: String::new(),
         selected_preset_target: Some("unsloth/Qwen4-35B-A3B-UD-IQ1_S".into()),
         hf_query: "Qwen2.5-Coder".into(),
+        hf_format: HfSearchFormat::Gguf,
+        hf_sort: HfSearchSort::Downloads,
+        hf_direction: HfSearchDirection::Desc,
         hf_searching: false,
         hf_error: None,
         hf_results,
+        hf_detailed_results,
         hf_selected_repo: Some("bartowski/Qwen2.5-Coder-14B-Instruct-GGUF".into()),
         hf_loading_files: false,
         hf_selected_files,
         downloads,
+        converter_tools,
+        converter_install: ConverterInstallStatus::default(),
+        convert_job,
+        convert_mode: ConversionKind::QuantizeGguf,
+        convert_model_id: "bartowski/Qwen2.5-Coder-14B-Instruct-Q4_K_M".into(),
+        convert_source_local: false,
+        convert_hf_repo: "Qwen/Qwen2.5-Coder-14B-Instruct".into(),
+        convert_hf_revision: String::new(),
+        convert_local_dir: String::new(),
+        convert_out_type: SafetensorsOutType::Q8_0,
+        convert_quantize_after: true,
+        convert_recipe: QuantRecipe::FitServer,
+        convert_quant: "Q4_K_M".into(),
+        convert_imatrix: false,
+        convert_calibration_file: String::new(),
+        convert_mlx_bits: 4,
+        convert_mlx_group_size: 64,
+        convert_output_name: String::new(),
+        convert_delete_source: false,
+        convert_keep_intermediate: false,
+        convert_keep_source: false,
+        convert_allow_requantize: false,
+        convert_hf_info: None,
+        convert_hf_error: None,
+        convert_hf_loading: false,
+        convert_plan,
+        convert_plan_error: None,
         playground_model: Some("bartowski/Qwen2.5-Coder-14B-Instruct-Q4_K_M".into()),
         playground_system_prompt: "You are a concise, accurate systems engineering assistant.".into(),
         playground_temperature: 0.2,
@@ -1022,11 +1177,38 @@ fn render_all_screenshots() {
             None,
         ),
         (
+            "models_dark.png",
+            NavTab::Models,
+            ModelsSubTab::Local,
+            true,
+            vec2(1440.0, 900.0),
+            true,
+            None,
+        ),
+        (
             "04_models_discover_hf.png",
             NavTab::Models,
             ModelsSubTab::Discover,
             true,
             FULL,
+            true,
+            None,
+        ),
+        (
+            "models_convert_dark.png",
+            NavTab::Models,
+            ModelsSubTab::Convert,
+            true,
+            vec2(1440.0, 900.0),
+            true,
+            None,
+        ),
+        (
+            "models_discover_dark.png",
+            NavTab::Models,
+            ModelsSubTab::Discover,
+            true,
+            vec2(1440.0, 900.0),
             true,
             None,
         ),
@@ -1054,6 +1236,15 @@ fn render_all_screenshots() {
             ModelsSubTab::Local,
             true,
             FULL,
+            true,
+            None,
+        ),
+        (
+            "hardware_dark.png",
+            NavTab::Hardware,
+            ModelsSubTab::Local,
+            true,
+            vec2(1440.0, 900.0),
             true,
             None,
         ),

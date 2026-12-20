@@ -1,10 +1,11 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { RotateCcw, Save } from 'lucide-react'
+import { ChevronDown, ChevronRight, RotateCcw, Save } from 'lucide-react'
 import { api } from '../api'
 import {
   Button,
   Card,
+  InfoNote,
   NumberInput,
   Overline,
   Segmented,
@@ -15,7 +16,17 @@ import {
 import { formatBytes, formatNumber, t } from '../i18n'
 import { searchParam, usePath } from '../router'
 import { run, useAppData, useCan } from '../state'
-import type { KvQuant, LoadPreset, MoeDirectIo, MoeOffloadMode, SplitMode, VramEstimate } from '../types'
+import type {
+  KvQuant,
+  LoadPreset,
+  MlxDistributedBackend,
+  MlxDistributedConfig,
+  MlxParallelStrategy,
+  MoeDirectIo,
+  MoeOffloadMode,
+  SplitMode,
+  VramEstimate,
+} from '../types'
 import { FitBadge } from './Models'
 import { TuneButton, TunePanel, useTuneStatus } from './Tune'
 
@@ -33,6 +44,25 @@ const DEFAULT_CACHE_REUSE = 256
 const DEFAULT_PROMPT_CACHE_MIB = 8192
 /** Starting value when the MTP draft length is set by hand. */
 const DEFAULT_DRAFT_MAX = 3
+const DEFAULT_MLX_CACHE_LIMIT_MIB = 4096
+const MLX_BACKENDS: MlxDistributedBackend[] = ['auto', 'ring', 'jaccl', 'jaccl_ring', 'mpi']
+
+function parseCommaList(raw: string): string[] {
+  return raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
+function defaultMlxDistributed(): MlxDistributedConfig {
+  return {
+    enabled: false,
+    backend: 'auto',
+    strategy: 'pipeline',
+    hosts: [],
+    hostfile: null,
+  }
+}
 
 /** Warnings for a context length: beyond the model's trained length, or above the preset's own limit. */
 export function contextWarnings(preset: LoadPreset, trained: number | null): string[] {
@@ -83,6 +113,7 @@ function Row({ label, hint, children }: { label: string; hint?: string; children
 function PresetStudio() {
   const { snapshot, config } = useAppData()
   const canOperate = useCan('operator')
+  const isAdmin = useCan('admin')
   const path = usePath()
   const queryTarget = searchParam('preset')
   const [target, setTarget] = useState<string>(() => queryTarget ?? DEFAULT_TARGET)
@@ -94,11 +125,24 @@ function PresetStudio() {
   const [preset, setPreset] = useState<LoadPreset>(saved)
   const savedJson = JSON.stringify(saved)
   useEffect(() => setPreset(JSON.parse(savedJson) as LoadPreset), [savedJson, target])
+  const [rpcDraft, setRpcDraft] = useState(() => (saved.rpc_servers ?? []).join(', '))
+  const [mlxHostsDraft, setMlxHostsDraft] = useState(() => (saved.mlx_distributed?.hosts ?? []).join(', '))
+  useEffect(() => {
+    setRpcDraft((saved.rpc_servers ?? []).join(', '))
+    setMlxHostsDraft((saved.mlx_distributed?.hosts ?? []).join(', '))
+  }, [savedJson, target])
+  const [mlxOpen, setMlxOpen] = useState(false)
   const dirty = JSON.stringify(preset) !== savedJson
   const hasOwn = target !== DEFAULT_TARGET && target in config.config.model_presets
   const set = <K extends keyof LoadPreset>(key: K, value: LoadPreset[K]) => setPreset((p) => ({ ...p, [key]: value }))
+  const setMlxDist = (patch: Partial<MlxDistributedConfig>) =>
+    setPreset((p) => ({
+      ...p,
+      mlx_distributed: { ...(p.mlx_distributed ?? defaultMlxDistributed()), ...patch },
+    }))
   const model = snapshot.models.find((m) => m.id === target)
   const engine = model?.engine ?? 'llama_cpp'
+  const showMlxExpanded = engine === 'mlx' || mlxOpen
   const maxLayers = model?.metadata?.block_count ?? 128
   const physical = snapshot.hardware.cpu_physical_cores
   const gpuCount = snapshot.hardware.gpus.filter((g) => !g.is_integrated).length
@@ -124,11 +168,13 @@ function PresetStudio() {
   const subtitle =
     engine === 'onnx'
       ? t('preset.subtitle.onnx')
-      : engine === 'whisper_cpp'
-      ? t('preset.subtitle.whisper_cpp')
-      : engine === 'stable_diffusion_cpp'
-        ? t('preset.subtitle.stable_diffusion_cpp')
-        : t('preset.subtitle')
+      : engine === 'mlx'
+        ? t('preset.subtitle.mlx')
+        : engine === 'whisper_cpp'
+          ? t('preset.subtitle.whisper_cpp')
+          : engine === 'stable_diffusion_cpp'
+            ? t('preset.subtitle.stable_diffusion_cpp')
+            : t('preset.subtitle')
 
   return (
     <Card
@@ -166,11 +212,18 @@ function PresetStudio() {
         {model && <div className="col-span-full"><Row label={t('preset.ready')} hint={t('preset.readyHint')}>
           <Toggle checked={!!(preset.keep_loaded && preset.load_on_startup)} onChange={v=>setPreset(p=>({...p,keep_loaded:v,load_on_startup:v}))} label={t('preset.readyToggle')}/>
         </Row></div>}
-        {((engine !== 'onnx' || model?.onnx?.family === 'kokoro' || model?.onnx?.family === 'parakeet_tdt') && snapshot.hardware.gpus.some(g => g.details?.cuda_uuid)) && <div className="col-span-full">
+        {((engine !== 'onnx' && engine !== 'mlx' || model?.onnx?.family === 'kokoro' || model?.onnx?.family === 'parakeet_tdt') && snapshot.hardware.gpus.some(g => g.details?.cuda_uuid)) && <div className="col-span-full">
           <Row label={t('preset.device')}><Select ariaLabel={t('preset.device')} value={preset.cuda_device ?? ''} onChange={v => set('cuda_device',v || null)}
             options={[{value:'',label:t('preset.autoDevice')},...snapshot.hardware.gpus.flatMap(g => g.details?.cuda_uuid ? [{value:g.details.cuda_uuid,label:g.index+' · '+g.name}]:[])]} /></Row>
         </div>}
-        {engine === 'onnx' ? (
+        {engine === 'mlx' ? (
+          <div className="col-span-full">
+            <Row label={t('preset.residency')} hint={t('preset.residencyHint')}>
+              <Toggle checked={preset.keep_loaded ?? false} onChange={(v) => set('keep_loaded', v)} label={t('preset.keepLoaded')} />
+              <Toggle checked={preset.load_on_startup ?? false} onChange={(v) => set('load_on_startup', v)} label={t('preset.loadOnStartup')} />
+            </Row>
+          </div>
+        ) : engine === 'onnx' ? (
           <>
             <div>
               <Row label={t('preset.residency')} hint={t('preset.residencyHint')}>
@@ -580,6 +633,145 @@ function PresetStudio() {
         </>
         )}
       </fieldset>
+      <div className="mt-5 border-t border-line-soft pt-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <Overline>{t('preset.multiPodTitle')}</Overline>
+          {engine !== 'mlx' && (
+            <button
+              type="button"
+              onClick={() => setMlxOpen((v) => !v)}
+              className="flex items-center gap-1 text-xs font-medium text-text-3 hover:text-text"
+            >
+              {mlxOpen ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+              {t('preset.mlxToggle')}
+            </button>
+          )}
+        </div>
+        {!isAdmin && (
+          <div className="mt-2">
+            <InfoNote tone="accent">{t('preset.multiPodAdminHint')}</InfoNote>
+          </div>
+        )}
+        <fieldset disabled={!canOperate} className="mt-2 grid grid-cols-1 gap-x-10 xl:grid-cols-2">
+          {engine !== 'mlx' && (
+            <div className="col-span-full">
+              <Row label={t('preset.rpcServers')} hint={t('preset.rpcServersHint')}>
+                <TextInput
+                  className="font-mono"
+                  aria-label={t('preset.rpcServers')}
+                  disabled={!isAdmin}
+                  placeholder={t('preset.rpcServersPlaceholder')}
+                  value={rpcDraft}
+                  onChange={(e) => {
+                    const raw = e.target.value
+                    setRpcDraft(raw)
+                    set('rpc_servers', parseCommaList(raw))
+                  }}
+                />
+              </Row>
+            </div>
+          )}
+          {showMlxExpanded && (
+            <>
+              <div>
+                <Row label={t('preset.mlxKvBits')}>
+                  <Segmented<string>
+                    ariaLabel={t('preset.mlxKvBits')}
+                    value={preset.mlx_kv_bits == null ? 'auto' : String(preset.mlx_kv_bits)}
+                    onChange={(v) => set('mlx_kv_bits', v === 'auto' ? null : Number(v))}
+                    options={[
+                      { value: 'auto', label: t('preset.mlxKvBitsAuto') },
+                      { value: '4', label: '4' },
+                      { value: '8', label: '8' },
+                    ]}
+                  />
+                </Row>
+                <Row label={t('preset.mlxCacheLimit')} hint={t('preset.mlxCacheLimitHint')}>
+                  <Toggle
+                    checked={preset.mlx_cache_limit_mib == null}
+                    onChange={(auto) => set('mlx_cache_limit_mib', auto ? null : DEFAULT_MLX_CACHE_LIMIT_MIB)}
+                    label={t('preset.auto')}
+                  />
+                  {preset.mlx_cache_limit_mib != null && (
+                    <NumberInput
+                      className="w-28"
+                      ariaLabel={t('preset.mlxCacheLimit')}
+                      value={preset.mlx_cache_limit_mib}
+                      min={0}
+                      max={1_048_576}
+                      onChange={(v) => set('mlx_cache_limit_mib', v)}
+                    />
+                  )}
+                </Row>
+              </div>
+              <div>
+                <Row label={t('preset.mlxDistributed')} hint={t('preset.mlxDistributedDesc')}>
+                  <Toggle
+                    checked={Boolean(preset.mlx_distributed?.enabled)}
+                    disabled={!isAdmin}
+                    onChange={(enabled) =>
+                      enabled
+                        ? setMlxDist({ enabled: true })
+                        : set('mlx_distributed', preset.mlx_distributed ? { ...preset.mlx_distributed, enabled: false } : null)
+                    }
+                    label={t('preset.mlxDistributed')}
+                  />
+                </Row>
+                {preset.mlx_distributed?.enabled && (
+                  <>
+                    <Row label={t('preset.mlxBackend')}>
+                      <Select<MlxDistributedBackend>
+                        ariaLabel={t('preset.mlxBackend')}
+                        className="w-40 font-mono"
+                        disabled={!isAdmin}
+                        value={preset.mlx_distributed.backend}
+                        onChange={(backend) => setMlxDist({ backend })}
+                        options={MLX_BACKENDS.map((b) => ({ value: b, label: t(`preset.mlxBackend.${b}`) }))}
+                      />
+                    </Row>
+                    <Row label={t('preset.mlxStrategy')}>
+                      <Segmented<MlxParallelStrategy>
+                        ariaLabel={t('preset.mlxStrategy')}
+                        disabled={!isAdmin}
+                        value={preset.mlx_distributed.strategy}
+                        onChange={(strategy) => setMlxDist({ strategy })}
+                        options={[
+                          { value: 'pipeline', label: t('preset.mlxStrategy.pipeline') },
+                          { value: 'tensor', label: t('preset.mlxStrategy.tensor') },
+                        ]}
+                      />
+                    </Row>
+                    <Row label={t('preset.mlxHosts')} hint={t('preset.mlxHostsHint')}>
+                      <TextInput
+                        className="font-mono"
+                        aria-label={t('preset.mlxHosts')}
+                        disabled={!isAdmin}
+                        placeholder={t('preset.mlxHostsPlaceholder')}
+                        value={mlxHostsDraft}
+                        onChange={(e) => {
+                          const raw = e.target.value
+                          setMlxHostsDraft(raw)
+                          setMlxDist({ hosts: parseCommaList(raw) })
+                        }}
+                      />
+                    </Row>
+                    <Row label={t('preset.mlxHostfile')}>
+                      <TextInput
+                        className="font-mono"
+                        aria-label={t('preset.mlxHostfile')}
+                        disabled={!isAdmin}
+                        placeholder={t('preset.mlxHostfilePlaceholder')}
+                        value={preset.mlx_distributed.hostfile ?? ''}
+                        onChange={(e) => setMlxDist({ hostfile: e.target.value.trim() || null })}
+                      />
+                    </Row>
+                  </>
+                )}
+              </div>
+            </>
+          )}
+        </fieldset>
+      </div>
       {tuneForTarget && <TunePanel status={tuneForTarget} canOperate={canOperate} />}
       {model && engine === 'llama_cpp' && estimate.data && <BudgetBar estimate={estimate.data} />}
     </Card>

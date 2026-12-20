@@ -38,7 +38,7 @@ import {
 import { formatBytes, formatCompact, formatDate, formatNumber, formatParams, t } from '../i18n'
 import { navigate } from '../router'
 import { errorMessage, run, toast, useAppData, useCan } from '../state'
-import type { Download, FitLevel, HfOption, HfRepo, HfRepoFile, LocalModel, VramEstimate } from '../types'
+import type { Download, FitLevel, HfOption, HfRepo, HfRepoFile, HfSearchFormat, LocalModel, VramEstimate } from '../types'
 import { ConvertPanel, isConvertActive } from './ConvertPanel'
 
 type Tab = 'library' | 'discover' | 'convert' | 'downloads'
@@ -48,10 +48,17 @@ export function ModelsView() {
   const canOperate = useCan('operator')
   const [tab, setTab] = useState<Tab>('library')
   const [convertModelId, setConvertModelId] = useState<string | null>(null)
+  const [convertHfRepo, setConvertHfRepo] = useState<string | null>(null)
   const active = snapshot.downloads.filter((d) => d.status === 'downloading' || d.status === 'queued' || d.status === 'verifying').length
   const converting = isConvertActive(snapshot.convert)
   const openQuantize = (modelId: string) => {
     setConvertModelId(modelId)
+    setConvertHfRepo(null)
+    setTab('convert')
+  }
+  const openConvertRepo = (repoId: string) => {
+    setConvertHfRepo(repoId)
+    setConvertModelId(null)
     setTab('convert')
   }
   return (
@@ -73,9 +80,13 @@ export function ModelsView() {
         />
       </div>
       {tab === 'library' && <Library onQuantize={openQuantize} />}
-      {tab === 'discover' && canOperate && <Discover onStarted={() => setTab('downloads')} />}
+      {tab === 'discover' && canOperate && <Discover onStarted={() => setTab('downloads')} onConvertRepo={openConvertRepo} />}
       {tab === 'convert' && canOperate && (
-        <ConvertPanel initialModelId={convertModelId} onDoneViewLibrary={() => setTab('library')} />
+        <ConvertPanel
+          initialModelId={convertModelId}
+          initialHfRepo={convertHfRepo}
+          onDoneViewLibrary={() => setTab('library')}
+        />
       )}
       {tab === 'downloads' && <Downloads downloads={snapshot.downloads} />}
     </div>
@@ -215,6 +226,7 @@ function Library({ onQuantize }: { onQuantize: (modelId: string) => void }) {
                         {(m.engine === 'whisper_cpp' || m.onnx?.task === 'transcription') && <Badge tone="accent">{t('models.stt')}</Badge>}
                         {(meta?.generates_audio || (m.engine === 'onnx' && m.onnx?.task !== 'transcription')) && <Badge tone="accent">{t('models.tts')}</Badge>}
                         {m.engine === 'onnx' && !onnxPrefersGpu(m) && <Badge title={t('models.cpuHint')}>{t('models.cpu')}</Badge>}
+                        {m.engine === 'mlx' && <Badge tone="violet">{t('models.mlx')}</Badge>}
                         {m.engine === 'stable_diffusion_cpp' && <Badge tone="violet">{t('models.image')}</Badge>}
                         {meta?.is_embedding_model && <Badge>{t('models.embedding')}</Badge>}
                         {(meta?.is_rerank_model || m.id.toLowerCase().includes('rerank')) && <Badge>{t('models.rerank')}</Badge>}
@@ -223,7 +235,18 @@ function Library({ onQuantize }: { onQuantize: (modelId: string) => void }) {
                           <Badge title={m.variant_of}>{t('models.variantOf', { model: m.variant_of.split('/').pop() ?? m.variant_of })}</Badge>
                         )}
                       </div>
-                      <div className="truncate font-mono text-xs text-text-3">{m.id}</div>
+                      <div className="flex flex-wrap items-center gap-x-2 truncate font-mono text-xs text-text-3">
+                        <span className="truncate">{m.id}</span>
+                        {m.engine === 'mlx' && (meta?.block_count || meta?.context_length) && (
+                          <span className="font-sans text-text-3">
+                            {meta.block_count && meta.context_length
+                              ? t('models.mlxMeta', { layers: meta.block_count, ctx: formatCompact(meta.context_length) })
+                              : meta.block_count
+                                ? t('models.mlxLayers', { layers: meta.block_count })
+                                : t('models.mlxContext', { ctx: formatCompact(meta.context_length ?? 0) })}
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="px-2 py-2.5 text-text-2">{meta?.architecture ?? (m.onnx ? onnxArchitecture(m) : '–')}</td>
                     <td className="tabular px-2 py-2.5 text-right text-text-2">{meta?.parameter_count ? formatParams(meta.parameter_count) : '–'}</td>
@@ -483,34 +506,36 @@ function recommendationScore(repo: HfRepo, best: RepoFit, hasToken: boolean, now
   return FIT_SCORE[best.fit] + trending + popularity + recency - derivativePenalty - accessPenalty
 }
 
-function Discover({ onStarted }: { onStarted: () => void }) {
+function Discover({ onStarted, onConvertRepo }: { onStarted: () => void; onConvertRepo: (repoId: string) => void }) {
   const { snapshot, config } = useAppData()
+  const [format, setFormat] = useState<HfSearchFormat>('gguf')
   const [query, setQuery] = useState('')
   const [submitted, setSubmitted] = useState('')
   const [repo, setRepo] = useState<string | null>(null)
   const [sort, setSort] = useState<HfSort>('trending')
   const [direction, setDirection] = useState<HfDirection>('desc')
+  const isSafetensors = format === 'safetensors'
   const search = useQuery({
-    queryKey: ['hf-search', submitted, sort, direction],
+    queryKey: ['hf-search', format, submitted, sort, direction],
     queryFn: () =>
       api.get<{ results: HfRepo[] }>(
-        `/api/hf/search?q=${encodeURIComponent(submitted)}&sort=${sort}&direction=${direction}`,
+        `/api/hf/search?q=${encodeURIComponent(submitted)}&format=${format}&sort=${sort}&direction=${direction}`,
       ),
     staleTime: 60_000,
   })
   const trending = useQuery({
-    queryKey: ['hf-search', '', 'trending', 'desc'],
-    queryFn: () => api.get<{ results: HfRepo[] }>('/api/hf/search?q=&sort=trending&direction=desc'),
+    queryKey: ['hf-search', format, '', 'trending', 'desc'],
+    queryFn: () => api.get<{ results: HfRepo[] }>(`/api/hf/search?q=&format=${format}&sort=trending&direction=desc`),
     staleTime: 60_000,
   })
   const popular = useQuery({
-    queryKey: ['hf-search', '', 'downloads', 'desc'],
-    queryFn: () => api.get<{ results: HfRepo[] }>('/api/hf/search?q=&sort=downloads&direction=desc'),
+    queryKey: ['hf-search', format, '', 'downloads', 'desc'],
+    queryFn: () => api.get<{ results: HfRepo[] }>(`/api/hf/search?q=&format=${format}&sort=downloads&direction=desc`),
     staleTime: 60_000,
   })
   const files = useQuery({
     queryKey: ['hf-files', repo],
-    enabled: repo != null,
+    enabled: repo != null && !isSafetensors,
     queryFn: () => api.get<{ files: HfOption[] }>(`/api/hf/files?repo=${encodeURIComponent(repo ?? '')}`),
   })
   const hw = snapshot.hardware
@@ -565,6 +590,36 @@ function Discover({ onStarted }: { onStarted: () => void }) {
     return picked
   }, [trending.data, popular.data, vram, ram, hasToken])
 
+  const safetensorsRecs = useMemo(() => {
+    if (!isSafetensors) return []
+    const now = Date.now()
+    const byId = new Map<string, HfRepo>()
+    for (const r of [...(popular.data?.results ?? []), ...(trending.data?.results ?? [])]) {
+      if (r.downloads < 100 && r.likes < 10) continue
+      if ((r.safetensors_count ?? 0) === 0 || (r.safetensors_total_bytes ?? 0) === 0) continue
+      if (r.tags.some((tag) => EXCLUDED_RECOMMENDATION_TAGS.has(tag.toLowerCase()))) continue
+      const existing = byId.get(r.id)
+      if (!existing || (existing.safetensors_total_bytes == null && r.safetensors_total_bytes != null)) {
+        byId.set(r.id, r)
+      }
+    }
+    const ranked = [...byId.values()].map((r) => {
+      const createdAge = repoAgeDays(r.created_at, now)
+      const recency = createdAge == null ? 0 : createdAge <= 14 ? 12 : createdAge <= 30 ? 8 : createdAge <= 90 ? 4 : 0
+      const trendingScore = Math.log10(Math.max(0, r.trending_score ?? 0) + 1) * 18
+      const popularity = Math.log10(r.downloads + 1) * 3 + Math.log10(r.likes + 1) * 4
+      const accessPenalty = r.gated && !hasToken ? 15 : 0
+      return {
+        repo: r,
+        score: trendingScore + popularity + recency - accessPenalty,
+        isNew: createdAge != null && createdAge <= 21,
+        isHot: (r.trending_score ?? 0) >= 50,
+      }
+    })
+    ranked.sort((a, b) => b.score - a.score || a.repo.id.localeCompare(b.repo.id))
+    return ranked.slice(0, 6)
+  }, [isSafetensors, trending.data, popular.data, hasToken])
+
   const download = (option: HfOption) =>
     run(() => api.post('/api/downloads', { option }), t('models.downloadStarted', { name: option.display_name })).then((ok) => ok && onStarted())
 
@@ -574,13 +629,19 @@ function Discover({ onStarted }: { onStarted: () => void }) {
     setRepo(null)
   }
 
+  const changeFormat = (next: HfSearchFormat) => {
+    if (next === format) return
+    setFormat(next)
+    setRepo(null)
+  }
+
   const downloadableFiles = files.data?.files.filter(
     (f) => !f.is_auxiliary || f.is_mmproj || f.is_draft || MTP_FILE.test(f.display_name),
   )
 
   return (
     <div className="flex flex-col gap-[0.875rem]">
-      {recommendations.length > 0 && (
+      {!isSafetensors && recommendations.length > 0 && (
         <Card
           title={t('discover.recommendations')}
           subtitle={t('discover.recommendationsSub')}
@@ -637,8 +698,75 @@ function Discover({ onStarted }: { onStarted: () => void }) {
           </div>
         </Card>
       )}
+      {isSafetensors && safetensorsRecs.length > 0 && (
+        <Card
+          title={t('discover.recommendations')}
+          subtitle={t('discover.subtitleSafetensors')}
+          bodyClassName="p-0"
+        >
+          <div className="grid gap-3 p-[1.125rem] md:grid-cols-3">
+            {safetensorsRecs.map(({ repo: r, isNew, isHot }) => (
+              <button
+                key={r.id}
+                onClick={() => setRepo(r.id)}
+                className={cx(
+                  'flex min-w-0 flex-col gap-3 rounded-lg border border-line-soft p-3 text-left hover:bg-hover',
+                  repo === r.id && 'border-accent/50 bg-raised',
+                )}
+              >
+                <div className="flex items-start gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <Sparkles className="size-3.5 shrink-0 text-accent" aria-hidden />
+                      <span className="truncate font-medium" title={r.id}>{r.id}</span>
+                    </div>
+                    <div className="mt-1 truncate font-mono text-xs text-text-3">
+                      {r.safetensors_count != null
+                        ? t('discover.safetensorsShards', { count: r.safetensors_count })
+                        : t('discover.formatSafetensors')}
+                    </div>
+                  </div>
+                  <Badge tone="accent">{t('discover.formatSafetensors')}</Badge>
+                </div>
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-text-3 whitespace-nowrap">
+                  <span className="tabular">
+                    {r.safetensors_total_bytes != null
+                      ? formatBytes(r.safetensors_total_bytes, 1)
+                      : t('discover.safetensorsNoSize')}
+                  </span>
+                  <span className="tabular flex items-center gap-1">
+                    <DownloadIcon className="size-3" aria-hidden /> {formatCompact(r.downloads)}
+                  </span>
+                  <span className="tabular flex items-center gap-1">
+                    <Heart className="size-3" aria-hidden /> {formatCompact(r.likes)}
+                  </span>
+                  <span className="flex items-center gap-1">
+                    <Clock className="size-3" aria-hidden />
+                    {r.last_modified ? formatDate(r.last_modified) : t('discover.dateUnknown')}
+                  </span>
+                </div>
+                {(isNew || isHot || r.gated) && (
+                  <div className="flex flex-wrap gap-1 self-start">
+                    {isHot && <Badge tone="violet">{t('discover.hot')}</Badge>}
+                    {isNew && <Badge tone="accent">{t('discover.new')}</Badge>}
+                    {r.gated && (
+                      <Badge tone="amber">
+                        <Lock className="size-3" aria-hidden /> {t('discover.gated')}
+                      </Badge>
+                    )}
+                  </div>
+                )}
+              </button>
+            ))}
+          </div>
+        </Card>
+      )}
       <div className="grid grid-cols-1 gap-[0.875rem] xl:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)]">
-        <Card title={t('discover.title')} subtitle={t('discover.subtitle')} bodyClassName="p-0">
+        <Card
+          title={t('discover.title')}
+          subtitle={isSafetensors ? t('discover.subtitleSafetensors') : t('discover.subtitle')}
+          bodyClassName="p-0"
+        >
           <form
             className="flex flex-wrap gap-2 border-b border-line-soft px-[1.125rem] py-3"
             onSubmit={(e) => {
@@ -678,6 +806,15 @@ function Discover({ onStarted }: { onStarted: () => void }) {
             </Button>
           </form>
           <div className="flex flex-wrap items-center gap-2 border-b border-line-soft px-[1.125rem] py-2">
+            <Segmented<HfSearchFormat>
+              ariaLabel={t('discover.format')}
+              value={format}
+              onChange={changeFormat}
+              options={[
+                { value: 'gguf', label: t('discover.formatGguf') },
+                { value: 'safetensors', label: t('discover.formatSafetensors') },
+              ]}
+            />
             <Select
               ariaLabel={t('discover.sort')}
               value={sort}
@@ -686,7 +823,7 @@ function Discover({ onStarted }: { onStarted: () => void }) {
                 setDirection(value === 'size' ? 'asc' : 'desc')
                 setRepo(null)
               }}
-              className="w-44"
+              className="w-40"
               options={[
                 { value: 'trending', label: t('discover.sortTrending') },
                 { value: 'downloads', label: t('discover.sortDownloads') },
@@ -715,11 +852,13 @@ function Discover({ onStarted }: { onStarted: () => void }) {
             </div>
           )}
           {search.isFetching && !search.data && <EmptyState title={t('common.loading')} />}
-          {search.data && search.data.results.length === 0 && <EmptyState title={t('discover.noResults')} />}
+          {search.data && search.data.results.length === 0 && (
+            <EmptyState title={isSafetensors ? t('discover.noResultsSafetensors') : t('discover.noResults')} />
+          )}
           <ul className="max-h-[35rem] overflow-y-auto">
             {search.data?.results.map((r) => {
-              const best = bestRepoFit(r, vram, ram)
-              const size = repoSize(r)
+              const best = isSafetensors ? null : bestRepoFit(r, vram, ram)
+              const size = isSafetensors ? (r.safetensors_total_bytes ?? null) : repoSize(r)
               return (
                 <li key={r.id}>
                   <button
@@ -739,15 +878,37 @@ function Discover({ onStarted }: { onStarted: () => void }) {
                             </Badge>
                           )}
                         </div>
-                        <div className="mt-0.5 truncate font-mono text-xs text-text-3" title={best?.file.display_name}>
-                          {best ? best.file.display_name : r.files_error ? t('discover.filesUnavailable') : t('discover.noFiles')}
-                        </div>
+                        {isSafetensors ? (
+                          <div className="mt-0.5 truncate font-mono text-xs text-text-3">
+                            {r.safetensors_count != null
+                              ? t('discover.safetensorsShards', { count: r.safetensors_count })
+                              : r.files_error
+                                ? t('discover.filesUnavailable')
+                                : t('discover.formatSafetensors')}
+                          </div>
+                        ) : (
+                          <div className="mt-0.5 truncate font-mono text-xs text-text-3" title={best?.file.display_name}>
+                            {best ? best.file.display_name : r.files_error ? t('discover.filesUnavailable') : t('discover.noFiles')}
+                          </div>
+                        )}
                       </div>
-                      {best ? best.cpu ? <CpuFitBadge /> : <FitBadge fit={best.fit} /> : <FitBadge fit="unknown" />}
+                      {isSafetensors ? (
+                        <Badge tone="accent">{t('discover.formatSafetensors')}</Badge>
+                      ) : best ? (
+                        best.cpu ? <CpuFitBadge /> : <FitBadge fit={best.fit} />
+                      ) : (
+                        <FitBadge fit="unknown" />
+                      )}
                     </div>
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-text-3">
                       <span className="tabular">
-                        {size == null ? t('discover.sizeUnknown') : t('discover.fromSize', { size: formatBytes(size, 1) })}
+                        {isSafetensors
+                          ? size == null
+                            ? t('discover.safetensorsNoSize')
+                            : formatBytes(size, 1)
+                          : size == null
+                            ? t('discover.sizeUnknown')
+                            : t('discover.fromSize', { size: formatBytes(size, 1) })}
                       </span>
                       <span className="flex items-center gap-1">
                         <Clock className="size-3" aria-hidden />
@@ -766,18 +927,81 @@ function Discover({ onStarted }: { onStarted: () => void }) {
             })}
           </ul>
         </Card>
-        <Card title={repo ?? t('discover.files')} subtitle={repo ? t('discover.filesSub') : undefined} bodyClassName="p-0">
+        <Card
+          title={repo ?? t('discover.files')}
+          subtitle={repo ? (isSafetensors ? t('discover.filesSubSafetensors') : t('discover.filesSub')) : undefined}
+          bodyClassName="p-0"
+        >
           {!repo && <EmptyState title={t('discover.pickRepo')} />}
-          {files.isFetching && <EmptyState title={t('common.loading')} />}
-          {files.isError && (
+          {repo && isSafetensors && selectedRepo && (
+            <div className="flex flex-col gap-4 p-[1.125rem]">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-mono text-sm font-semibold text-text">{selectedRepo.id}</span>
+                <Badge tone="accent">{t('discover.formatSafetensors')}</Badge>
+                {selectedRepo.gated && (
+                  <Badge tone="amber">
+                    <Lock className="size-3" aria-hidden /> {t('discover.gated')}
+                  </Badge>
+                )}
+              </div>
+              <p className="text-xs text-text-2">{t('discover.safetensorsSummary')}</p>
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+                <div className="rounded-md border border-line-soft bg-raised/30 p-3">
+                  <div className="text-[0.6562rem] font-semibold tracking-wider text-text-3 uppercase">
+                    {t('discover.safetensorsSize')}
+                  </div>
+                  <div className="tabular mt-1 text-base font-semibold text-text">
+                    {selectedRepo.safetensors_total_bytes != null
+                      ? formatBytes(selectedRepo.safetensors_total_bytes, 1)
+                      : t('discover.sizeUnknown')}
+                  </div>
+                </div>
+                <div className="rounded-md border border-line-soft bg-raised/30 p-3">
+                  <div className="text-[0.6562rem] font-semibold tracking-wider text-text-3 uppercase">
+                    {t('discover.safetensorsFiles')}
+                  </div>
+                  <div className="tabular mt-1 text-base font-semibold text-text">
+                    {selectedRepo.safetensors_count != null
+                      ? t('discover.safetensorsShards', { count: selectedRepo.safetensors_count })
+                      : '–'}
+                  </div>
+                </div>
+                <div className="rounded-md border border-line-soft bg-raised/30 p-3">
+                  <div className="text-[0.6562rem] font-semibold tracking-wider text-text-3 uppercase">
+                    {t('discover.safetensorsUpdated')}
+                  </div>
+                  <div className="mt-1 text-sm font-medium text-text">
+                    {selectedRepo.last_modified ? formatDate(selectedRepo.last_modified) : t('discover.dateUnknown')}
+                  </div>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-4 text-xs text-text-3">
+                <span className="tabular flex items-center gap-1">
+                  <DownloadIcon className="size-3.5" aria-hidden />
+                  {formatCompact(selectedRepo.downloads)} {t('discover.safetensorsDownloads')}
+                </span>
+                <span className="tabular flex items-center gap-1">
+                  <Heart className="size-3.5" aria-hidden />
+                  {formatCompact(selectedRepo.likes)} {t('discover.safetensorsLikes')}
+                </span>
+              </div>
+              <div className="border-t border-line-soft pt-4">
+                <Button variant="primary" onClick={() => onConvertRepo(selectedRepo.id)}>
+                  {t('discover.convertAction')}
+                </Button>
+              </div>
+            </div>
+          )}
+          {repo && !isSafetensors && files.isFetching && <EmptyState title={t('common.loading')} />}
+          {repo && !isSafetensors && files.isError && (
             <div className="p-[1.125rem]">
               <ErrorNote>{errorMessage(files.error)}</ErrorNote>
             </div>
           )}
-          {downloadableFiles && !files.isFetching && downloadableFiles.length === 0 && (
+          {repo && !isSafetensors && downloadableFiles && !files.isFetching && downloadableFiles.length === 0 && (
             <EmptyState title={t('discover.noFiles')} />
           )}
-          {downloadableFiles && downloadableFiles.length > 0 && !files.isFetching && (
+          {repo && !isSafetensors && downloadableFiles && downloadableFiles.length > 0 && !files.isFetching && (
             <ul>
               {downloadableFiles.map((f) => (
                 <li key={f.display_name} className="flex items-center gap-3 border-b border-line-soft px-[1.125rem] py-2.5 last:border-0">

@@ -5,11 +5,20 @@ use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Order, Rect,
     RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
-use enif_core::{AppConfig, LocalModel, ModelEngine, format_bytes};
-use enif_hf::{DownloadStatus, DownloadTaskInfo, HfGgufOption, HfRepoSummary};
+use enif_core::{
+    AppConfig, ConversionKind, ImatrixConfig, LocalModel, MlxQuantConfig, ModelEngine,
+    QuantPlanEstimate, QuantRecipe, SafetensorsOutType, SafetensorsSource, format_bytes,
+};
+use enif_hf::{
+    DownloadStatus, DownloadTaskInfo, HfGgufOption, HfRepoSearchResult, HfRepoSummary,
+    HfSafetensorsRepoInfo, HfSearchDirection, HfSearchFormat, HfSearchSort,
+};
 use enif_hw::HardwareSnapshot;
-use enif_runtime::{LoadedSlotInfo, RuntimeBinary, SlotStatus};
+use enif_runtime::{
+    ConverterInstallStatus, ConverterToolsStatus, LoadedSlotInfo, RuntimeBinary, SlotStatus,
+};
 use enif_server::RequestLogEntry;
+use enif_server::converter::{ConvertJobStatus, ConvertRequest};
 
 use crate::backend::{BackendBridge, BackendCommand, BackendEvent};
 use crate::frame;
@@ -55,6 +64,7 @@ pub enum ModelsSubTab {
     Local,
     Discover,
     Downloads,
+    Convert,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,13 +122,46 @@ pub struct EnifApp {
 
     // Hugging Face Discover state
     pub hf_query: String,
+    pub hf_format: HfSearchFormat,
+    pub hf_sort: HfSearchSort,
+    pub hf_direction: HfSearchDirection,
     pub hf_searching: bool,
     pub hf_error: Option<String>,
     pub hf_results: Vec<HfRepoSummary>,
+    pub hf_detailed_results: Vec<HfRepoSearchResult>,
     pub hf_selected_repo: Option<String>,
     pub hf_loading_files: bool,
     pub hf_selected_files: Vec<HfGgufOption>,
     pub downloads: Vec<DownloadTaskInfo>,
+
+    // Model Converter state
+    pub converter_tools: Option<ConverterToolsStatus>,
+    pub converter_install: ConverterInstallStatus,
+    pub convert_job: Option<ConvertJobStatus>,
+    pub convert_mode: ConversionKind,
+    pub convert_model_id: String,
+    pub convert_source_local: bool,
+    pub convert_hf_repo: String,
+    pub convert_hf_revision: String,
+    pub convert_local_dir: String,
+    pub convert_out_type: SafetensorsOutType,
+    pub convert_quantize_after: bool,
+    pub convert_recipe: QuantRecipe,
+    pub convert_quant: String,
+    pub convert_imatrix: bool,
+    pub convert_calibration_file: String,
+    pub convert_mlx_bits: u8,
+    pub convert_mlx_group_size: u32,
+    pub convert_output_name: String,
+    pub convert_delete_source: bool,
+    pub convert_keep_intermediate: bool,
+    pub convert_keep_source: bool,
+    pub convert_allow_requantize: bool,
+    pub convert_hf_info: Option<HfSafetensorsRepoInfo>,
+    pub convert_hf_error: Option<String>,
+    pub convert_hf_loading: bool,
+    pub convert_plan: Option<QuantPlanEstimate>,
+    pub convert_plan_error: Option<String>,
 
     // Secondary Playground state
     pub playground_model: Option<String>,
@@ -192,13 +235,44 @@ impl EnifApp {
             local_model_filter: String::new(),
             selected_preset_target: None,
             hf_query: String::new(),
+            hf_format: HfSearchFormat::Gguf,
+            hf_sort: HfSearchSort::Downloads,
+            hf_direction: HfSearchDirection::Desc,
             hf_searching: false,
             hf_error: None,
             hf_results: Vec::new(),
+            hf_detailed_results: Vec::new(),
             hf_selected_repo: None,
             hf_loading_files: false,
             hf_selected_files: Vec::new(),
             downloads: Vec::new(),
+            converter_tools: None,
+            converter_install: ConverterInstallStatus::default(),
+            convert_job: None,
+            convert_mode: ConversionKind::QuantizeGguf,
+            convert_model_id: String::new(),
+            convert_source_local: false,
+            convert_hf_repo: String::new(),
+            convert_hf_revision: String::new(),
+            convert_local_dir: String::new(),
+            convert_out_type: SafetensorsOutType::Q8_0,
+            convert_quantize_after: true,
+            convert_recipe: QuantRecipe::FitServer,
+            convert_quant: "Q4_K_M".to_string(),
+            convert_imatrix: false,
+            convert_calibration_file: String::new(),
+            convert_mlx_bits: 4,
+            convert_mlx_group_size: 64,
+            convert_output_name: String::new(),
+            convert_delete_source: false,
+            convert_keep_intermediate: false,
+            convert_keep_source: false,
+            convert_allow_requantize: false,
+            convert_hf_info: None,
+            convert_hf_error: None,
+            convert_hf_loading: false,
+            convert_plan: None,
+            convert_plan_error: None,
             playground_model: None,
             playground_system_prompt: "You are a concise, helpful assistant.".into(),
             playground_temperature: 0.7,
@@ -315,10 +389,139 @@ impl EnifApp {
         });
     }
 
-    pub fn trigger_hf_search(&mut self) {
+    pub fn trigger_hf_search_detailed(&mut self) {
         self.hf_searching = true;
         self.hf_error = None;
-        self.send(BackendCommand::SearchHf(self.hf_query.clone()));
+        self.send(BackendCommand::SearchHfDetailed {
+            query: self.hf_query.clone(),
+            format: self.hf_format,
+            sort: self.hf_sort,
+            direction: self.hf_direction,
+            limit: 20,
+        });
+    }
+
+    pub fn has_active_convert(&self) -> bool {
+        self.convert_job
+            .as_ref()
+            .is_some_and(|j| !j.phase.is_terminal())
+    }
+
+    pub fn build_convert_request(&self) -> Option<ConvertRequest> {
+        let output_name = {
+            let trimmed = self.convert_output_name.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        let calibration_file = {
+            let trimmed = self.convert_calibration_file.trim();
+            (!trimmed.is_empty()).then(|| std::path::PathBuf::from(trimmed))
+        };
+        let imatrix = ImatrixConfig {
+            enabled: self.convert_imatrix,
+            calibration_text: None,
+            calibration_file,
+            chunks: None,
+            ctx_size: None,
+        };
+        let quant = (self.convert_recipe != QuantRecipe::FitServer
+            && !self.convert_quant.trim().is_empty())
+        .then(|| self.convert_quant.trim().to_string());
+
+        match self.convert_mode {
+            ConversionKind::QuantizeGguf => {
+                let model_id = self.convert_model_id.trim();
+                if model_id.is_empty() {
+                    return None;
+                }
+                Some(ConvertRequest {
+                    kind: ConversionKind::QuantizeGguf,
+                    model_id: Some(model_id.to_string()),
+                    source: None,
+                    out_type: self.convert_out_type,
+                    quantize_after: false,
+                    recipe: self.convert_recipe,
+                    quant,
+                    tensor_type_rules: Vec::new(),
+                    imatrix,
+                    mlx: MlxQuantConfig::default(),
+                    threads: None,
+                    allow_requantize: self.convert_allow_requantize,
+                    delete_source: self.convert_delete_source,
+                    keep_intermediate: false,
+                    keep_source_download: false,
+                    output_name,
+                })
+            }
+            ConversionKind::SafetensorsToGguf | ConversionKind::SafetensorsToMlx => {
+                let source = if self.convert_source_local {
+                    let dir = self.convert_local_dir.trim();
+                    if dir.is_empty() {
+                        return None;
+                    }
+                    SafetensorsSource::LocalDir {
+                        path: std::path::PathBuf::from(dir),
+                    }
+                } else {
+                    let repo = self.convert_hf_repo.trim();
+                    if repo.is_empty() {
+                        return None;
+                    }
+                    let rev = self.convert_hf_revision.trim();
+                    SafetensorsSource::HuggingFace {
+                        repo_id: repo.to_string(),
+                        revision: (!rev.is_empty()).then(|| rev.to_string()),
+                    }
+                };
+                Some(ConvertRequest {
+                    kind: self.convert_mode,
+                    model_id: None,
+                    source: Some(source),
+                    out_type: self.convert_out_type,
+                    quantize_after: self.convert_mode == ConversionKind::SafetensorsToGguf
+                        && self.convert_quantize_after,
+                    recipe: self.convert_recipe,
+                    quant,
+                    tensor_type_rules: Vec::new(),
+                    imatrix,
+                    mlx: MlxQuantConfig {
+                        bits: self.convert_mlx_bits,
+                        group_size: self.convert_mlx_group_size,
+                        dtype: None,
+                    },
+                    threads: None,
+                    allow_requantize: self.convert_allow_requantize,
+                    delete_source: false,
+                    keep_intermediate: self.convert_keep_intermediate,
+                    keep_source_download: self.convert_keep_source,
+                    output_name,
+                })
+            }
+        }
+    }
+
+    pub fn open_convert_for_model(&mut self, model_id: String) {
+        self.convert_mode = ConversionKind::QuantizeGguf;
+        self.convert_model_id = model_id;
+        self.convert_plan = None;
+        self.convert_plan_error = None;
+        self.models_subtab = ModelsSubTab::Convert;
+    }
+
+    pub fn open_convert_for_hf(&mut self, repo_id: String) {
+        self.convert_mode = ConversionKind::SafetensorsToGguf;
+        self.convert_source_local = false;
+        self.convert_hf_repo = repo_id.clone();
+        self.convert_hf_revision.clear();
+        self.convert_hf_info = None;
+        self.convert_hf_error = None;
+        self.convert_hf_loading = true;
+        self.convert_plan = None;
+        self.convert_plan_error = None;
+        self.models_subtab = ModelsSubTab::Convert;
+        self.send(BackendCommand::InspectConvertHf {
+            repo: repo_id,
+            revision: None,
+        });
     }
 
     pub fn select_hf_repo(&mut self, repo_id: String) {
@@ -474,11 +677,12 @@ impl EnifApp {
                 BackendEvent::RequestLogsUpdated(logs) => {
                     self.request_logs = logs;
                 }
-                BackendEvent::HfSearchResults(res) => {
+                BackendEvent::HfSearchDetailedResults(res) => {
                     self.hf_searching = false;
                     match res {
                         Ok(list) => {
-                            self.hf_results = list;
+                            self.hf_results = list.iter().map(|r| r.repo.clone()).collect();
+                            self.hf_detailed_results = list;
                             self.hf_error = None;
                         }
                         Err(err) => {
@@ -498,6 +702,38 @@ impl EnifApp {
                 BackendEvent::DownloadsUpdated(list) => {
                     self.downloads = list;
                 }
+                BackendEvent::ConverterToolsUpdated(tools) => {
+                    self.converter_tools = Some(*tools);
+                }
+                BackendEvent::ConverterInstallUpdated(status) => {
+                    self.converter_install = status;
+                }
+                BackendEvent::ConvertJobUpdated(job) => {
+                    self.convert_job = job;
+                }
+                BackendEvent::ConvertHfInspected(res) => {
+                    self.convert_hf_loading = false;
+                    match res {
+                        Ok(info) => {
+                            self.convert_hf_info = Some(info);
+                            self.convert_hf_error = None;
+                        }
+                        Err(err) => {
+                            self.convert_hf_info = None;
+                            self.convert_hf_error = Some(err);
+                        }
+                    }
+                }
+                BackendEvent::ConvertPlanEstimated(res) => match res {
+                    Ok(plan) => {
+                        self.convert_plan = Some(plan);
+                        self.convert_plan_error = None;
+                    }
+                    Err(err) => {
+                        self.convert_plan = None;
+                        self.convert_plan_error = Some(err);
+                    }
+                },
                 BackendEvent::PlaygroundImage(data) => self.playground_image = Some(data),
                 BackendEvent::PlaygroundDelta(delta) => {
                     if let Some(last) = self.playground_messages.last_mut()

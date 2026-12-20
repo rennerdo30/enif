@@ -3,12 +3,20 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use enif_core::{AppConfig, BackendPreference, LoadPreset, LocalModel, ModelEngine};
-use enif_hf::{DownloadTaskInfo, HfGgufOption, HfRepoSummary};
+use enif_core::{
+    AppConfig, BackendPreference, LoadPreset, LocalModel, ModelEngine, QuantPlanEstimate,
+};
+use enif_hf::{
+    DownloadTaskInfo, HfGgufOption, HfRepoSearchResult, HfSafetensorsRepoInfo, HfSearchDirection,
+    HfSearchFormat, HfSearchSort,
+};
 use enif_hw::HardwareSnapshot;
-use enif_runtime::{LoadedSlotInfo, RuntimeBinary, SchedulerSnapshot};
+use enif_runtime::{
+    ConverterInstallStatus, ConverterToolKind, ConverterToolsStatus, LoadedSlotInfo, RuntimeBinary,
+    SchedulerSnapshot,
+};
 use enif_server::auth::AuthService;
-use enif_server::converter::ConvertPhase;
+use enif_server::converter::{ConvertJobStatus, ConvertPhase, ConvertRequest};
 use enif_server::{ControlEvent, Controller, ControllerOptions, RequestLogEntry};
 use futures_util::StreamExt;
 use tokio::sync::mpsc;
@@ -45,12 +53,17 @@ pub enum BackendEvent {
     },
     RequestLogsUpdated(Vec<RequestLogEntry>),
     SchedulerUpdated(SchedulerSnapshot),
-    HfSearchResults(Result<Vec<HfRepoSummary>, String>),
+    HfSearchDetailedResults(Result<Vec<HfRepoSearchResult>, String>),
     HfRepoFiles {
         repo_id: String,
         result: Result<Vec<HfGgufOption>, String>,
     },
     DownloadsUpdated(Vec<DownloadTaskInfo>),
+    ConverterToolsUpdated(Box<ConverterToolsStatus>),
+    ConverterInstallUpdated(ConverterInstallStatus),
+    ConvertJobUpdated(Option<ConvertJobStatus>),
+    ConvertHfInspected(Result<HfSafetensorsRepoInfo, String>),
+    ConvertPlanEstimated(Result<QuantPlanEstimate, String>),
     Statistics(
         Box<enif_server::usage::StatsReport>,
         Vec<(u64, String, String)>,
@@ -92,8 +105,23 @@ pub enum BackendCommand {
     UnloadModel(String),
     UnloadAll,
     ClearRequestLogs,
-    SearchHf(String),
+    SearchHfDetailed {
+        query: String,
+        format: HfSearchFormat,
+        sort: HfSearchSort,
+        direction: HfSearchDirection,
+        #[allow(dead_code)]
+        limit: usize,
+    },
     FetchHfFiles(String),
+    InstallConverterTool(ConverterToolKind),
+    InspectConvertHf {
+        repo: String,
+        revision: Option<String>,
+    },
+    PlanConvert(Box<ConvertRequest>),
+    StartConvert(Box<ConvertRequest>),
+    CancelConvert,
     StartDownload(Box<HfGgufOption>),
     PauseDownload(uuid::Uuid),
     ResumeDownload(uuid::Uuid),
@@ -200,16 +228,17 @@ impl EventMapper {
             // Runtime-install failures already surface through RuntimeInstalled(Err).
             ControlEvent::Scheduler(snapshot) => BackendEvent::SchedulerUpdated(snapshot),
             ControlEvent::Cluster(view) => BackendEvent::Cluster(view),
-            ControlEvent::ConverterTools(_) => return,
+            ControlEvent::ConverterTools(tools) => {
+                BackendEvent::ConverterToolsUpdated(Box::new(tools))
+            }
             ControlEvent::ConverterInstall(status) => {
-                if let Some(err) = status.error {
-                    BackendEvent::Toast {
+                if let Some(err) = status.error.clone() {
+                    let _ = self.event_tx.send(BackendEvent::Toast {
                         message: format!("Converter install failed: {err}"),
                         is_error: true,
-                    }
-                } else {
-                    return;
+                    });
                 }
+                BackendEvent::ConverterInstallUpdated(status)
             }
             ControlEvent::Convert(status) => {
                 let key = (status.id.to_string(), status.phase);
@@ -228,16 +257,22 @@ impl EventMapper {
                             false,
                         ),
                         ConvertPhase::Failed => {
-                            let err = status.error.unwrap_or_else(|| "unknown error".to_string());
+                            let err = status
+                                .error
+                                .clone()
+                                .unwrap_or_else(|| "unknown error".to_string());
                             (format!("Conversion failed: {err}"), true)
                         }
-                        _ => return,
+                        _ => (String::new(), false),
                     };
-                    self.last_convert_toast = Some(key);
-                    BackendEvent::Toast { message, is_error }
-                } else {
-                    return;
+                    if !message.is_empty() {
+                        self.last_convert_toast = Some(key);
+                        let _ = self
+                            .event_tx
+                            .send(BackendEvent::Toast { message, is_error });
+                    }
                 }
+                BackendEvent::ConvertJobUpdated(Some(status))
             }
             ControlEvent::ConfigChanged => return,
         };
@@ -272,6 +307,13 @@ impl BackendBridge {
                     let _ = event_tx.send(BackendEvent::LocalModelsUpdated(snapshot.models));
                     let _ = event_tx.send(BackendEvent::RuntimeDiscovered(snapshot.runtime));
                     let _ = event_tx.send(BackendEvent::RuntimesDiscovered(snapshot.runtimes));
+                    let _ = event_tx.send(BackendEvent::ConverterToolsUpdated(Box::new(
+                        snapshot.converter_tools,
+                    )));
+                    let _ = event_tx.send(BackendEvent::ConverterInstallUpdated(
+                        snapshot.converter_install,
+                    ));
+                    let _ = event_tx.send(BackendEvent::ConvertJobUpdated(snapshot.convert));
 
                     {
                         let mut mapper = EventMapper {
@@ -388,12 +430,20 @@ async fn handle_command(
         }
         BackendCommand::UnloadAll => controller.unload_all().await,
         BackendCommand::ClearRequestLogs => controller.clear_logs(),
-        BackendCommand::SearchHf(query) => {
+        BackendCommand::SearchHfDetailed {
+            query,
+            format,
+            sort,
+            direction,
+            limit: _,
+        } => {
             let controller = controller.clone();
             let event_tx = event_tx.clone();
             tokio::spawn(async move {
-                let res = controller.search_hf(&query).await;
-                let _ = event_tx.send(BackendEvent::HfSearchResults(res));
+                let res = controller
+                    .search_hf_detailed(&query, format, sort, direction)
+                    .await;
+                let _ = event_tx.send(BackendEvent::HfSearchDetailedResults(res));
             });
         }
         BackendCommand::FetchHfFiles(repo_id) => {
@@ -403,6 +453,69 @@ async fn handle_command(
                 let result = controller.hf_files(&repo_id).await;
                 let _ = event_tx.send(BackendEvent::HfRepoFiles { repo_id, result });
             });
+        }
+        BackendCommand::InstallConverterTool(kind) => {
+            let controller = controller.clone();
+            let event_tx = event_tx.clone();
+            tokio::spawn(async move {
+                match controller.install_converter_tool(kind).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let _ = event_tx.send(BackendEvent::Toast {
+                            message: "A converter tool installation is already running".to_string(),
+                            is_error: true,
+                        });
+                    }
+                    Err(err) => {
+                        let _ = event_tx.send(BackendEvent::Toast {
+                            message: format!("Converter install failed: {err}"),
+                            is_error: true,
+                        });
+                    }
+                }
+            });
+        }
+        BackendCommand::InspectConvertHf { repo, revision } => {
+            let controller = controller.clone();
+            let event_tx = event_tx.clone();
+            tokio::spawn(async move {
+                let res = controller
+                    .inspect_safetensors_repo(&repo, revision.as_deref())
+                    .await;
+                let _ = event_tx.send(BackendEvent::ConvertHfInspected(res));
+            });
+        }
+        BackendCommand::PlanConvert(req) => {
+            let controller = controller.clone();
+            let event_tx = event_tx.clone();
+            tokio::spawn(async move {
+                let res = controller
+                    .converter()
+                    .plan(&controller, &req)
+                    .await
+                    .map_err(|e| e.to_string());
+                let _ = event_tx.send(BackendEvent::ConvertPlanEstimated(res));
+            });
+        }
+        BackendCommand::StartConvert(req) => {
+            let controller = controller.clone();
+            let event_tx = event_tx.clone();
+            tokio::spawn(async move {
+                match controller.converter().start(controller.clone(), *req).await {
+                    Ok(status) => {
+                        let _ = event_tx.send(BackendEvent::ConvertJobUpdated(Some(status)));
+                    }
+                    Err(err) => {
+                        let _ = event_tx.send(BackendEvent::Toast {
+                            message: format!("Conversion failed to start: {err}"),
+                            is_error: true,
+                        });
+                    }
+                }
+            });
+        }
+        BackendCommand::CancelConvert => {
+            controller.converter().cancel(controller);
         }
         BackendCommand::StartDownload(option) => {
             controller.start_download(*option).await;

@@ -15,7 +15,7 @@ use enif_core::{
 };
 use enif_hf::{
     DownloadManager, DownloadStatus, DownloadTaskInfo, HfClient, HfGgufOption, HfRepoSearchResult,
-    HfRepoSummary, HfSearchDirection, HfSearchFormat, HfSearchSort,
+    HfRepoSummary, HfSafetensorsRepoInfo, HfSearchDirection, HfSearchFormat, HfSearchSort,
 };
 use enif_hw::{HardwareMonitor, HardwareSnapshot};
 use enif_runtime::{
@@ -924,6 +924,17 @@ impl Controller {
     pub async fn hf_files(&self, repo_id: &str) -> Result<Vec<HfGgufOption>, String> {
         self.hf_client()
             .list_gguf_files(repo_id)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn inspect_safetensors_repo(
+        &self,
+        repo_id: &str,
+        revision: Option<&str>,
+    ) -> Result<HfSafetensorsRepoInfo, String> {
+        self.hf_client()
+            .inspect_safetensors_repo(repo_id, revision)
             .await
             .map_err(|e| e.to_string())
     }

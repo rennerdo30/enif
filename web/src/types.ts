@@ -83,7 +83,20 @@ export interface Hardware {
   recommended_backend: Backend
 }
 
-export type ModelEngine = 'llama_cpp' | 'whisper_cpp' | 'stable_diffusion_cpp' | 'onnx'
+export type ModelEngine = 'llama_cpp' | 'whisper_cpp' | 'stable_diffusion_cpp' | 'onnx' | 'mlx'
+
+export type HfSearchFormat = 'gguf' | 'safetensors'
+
+export type MlxDistributedBackend = 'auto' | 'ring' | 'jaccl' | 'jaccl_ring' | 'mpi'
+export type MlxParallelStrategy = 'pipeline' | 'tensor'
+
+export interface MlxDistributedConfig {
+  enabled: boolean
+  backend: MlxDistributedBackend
+  strategy: MlxParallelStrategy
+  hosts: string[]
+  hostfile?: string | null
+}
 
 export type RuntimeChannel = 'official' | 'enif_fork'
 
@@ -215,6 +228,10 @@ export interface LoadPreset {
   moe_pin_mib?: number | null
   moe_pin_warmup?: number | null
   moe_expert_stats?: boolean
+  mlx_kv_bits?: number | null
+  mlx_cache_limit_mib?: number | null
+  mlx_distributed?: MlxDistributedConfig | null
+  rpc_servers?: string[]
   extra_args: string[]
 }
 
@@ -372,7 +389,11 @@ export interface HfRepo {
   gated: boolean
   files: HfRepoFile[]
   files_error: boolean
+  safetensors_total_bytes?: number | null
+  safetensors_count?: number | null
 }
+
+export type HfRepoSearchResult = HfRepo
 
 export interface HfOption {
   repo_id: string
@@ -433,6 +454,7 @@ export interface QuantPlanEstimate {
 
 export interface HfSafetensorsRepoInfo {
   repo_id: string
+  revision?: string
   files: { rfilename: string; size: number; sha256: string | null }[]
   total_bytes: number
   safetensors_count: number
@@ -555,6 +577,16 @@ export interface ClusterNode {
   scheduler: SchedulerSnapshot
   models: NodeModel[]
   forwarding: number
+  converter_tools?: ConverterToolsStatus | null
+}
+
+export type NodeView = ClusterNode
+
+export interface ClusterConfig {
+  accept_replicas: boolean
+  enabled: boolean
+  serve_locally: boolean
+  allow_worker_registration?: boolean
 }
 
 export interface ClusterView {
@@ -563,6 +595,7 @@ export interface ClusterView {
   transfers: Record<string, string>
   enabled: boolean
   serve_locally: boolean
+  allow_worker_registration?: boolean
   nodes: ClusterNode[]
 }
 

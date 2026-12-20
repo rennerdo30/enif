@@ -59,10 +59,30 @@ function safeJson(text: string): unknown {
   }
 }
 
+function nodeQuery(node?: string | null): string {
+  const n = node?.trim()
+  return n ? `?node=${encodeURIComponent(n)}` : ''
+}
+
 export const api = {
   get: <T>(path: string) => request<T>('GET', path),
   post: <T>(path: string, body?: unknown) => request<T>('POST', path, body ?? {}),
   put: <T>(path: string, body: unknown) => request<T>('PUT', path, body),
   patch: <T>(path: string, body: unknown) => request<T>('PATCH', path, body),
   del: <T>(path: string) => request<T>('DELETE', path),
+  convertTools: <T>(node?: string | null) => request<T>('GET', `/api/convert/tools${nodeQuery(node)}`),
+  convertStatus: <T>(node?: string | null) => request<T>('GET', `/api/convert${nodeQuery(node)}`),
+  convertPlan: <T>(body: Record<string, unknown>, node?: string | null) => {
+    const n = node?.trim()
+    return request<T>('POST', '/api/convert/plan', n ? { ...body, node: n } : body)
+  },
+  convertStart: <T>(body: Record<string, unknown>, node?: string | null) => {
+    const n = node?.trim()
+    return request<T>('POST', '/api/convert', n ? { ...body, node: n } : body)
+  },
+  convertCancel: <T>(node?: string | null) => request<T>('DELETE', `/api/convert${nodeQuery(node)}`),
+  installConvertTool: <T>(kind: string, node?: string | null) => {
+    const n = node?.trim()
+    return request<T>('POST', '/api/convert/tools/install', n ? { kind, node: n } : { kind })
+  },
 }

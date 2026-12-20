@@ -4,7 +4,7 @@ import { api } from '../api'
 import { Badge, Button, Card, EmptyState, ErrorNote, Field, InfoNote, Meter, Modal, Select, StatusDot, TextInput, Toggle } from '../components/ui'
 import { formatBytes, formatNumber, t } from '../i18n'
 import { errorMessage, run, toast, useAppData, useCan } from '../state'
-import type { ClusterNode, Hardware, NodeHealth, SchedulerSnapshot } from '../types'
+import type { ClusterNode, ConverterToolsStatus, Hardware, NodeHealth, SchedulerSnapshot } from '../types'
 
 const MAX_MODEL_BADGES = 3
 const VRAM_WARN_SHARE = 0.9
@@ -28,6 +28,16 @@ interface Row {
   scheduler: SchedulerSnapshot
   modelCount: number
   node: ClusterNode | null
+  converterTools: ConverterToolsStatus | null | undefined
+}
+
+function capabilityChips(tools: ConverterToolsStatus | null | undefined): string[] {
+  if (!tools) return []
+  const out: string[] = []
+  if (tools.mlx_converter?.installed) out.push(t('cluster.capMlx'))
+  if (tools.gguf_converter?.installed) out.push(t('cluster.capGguf'))
+  if (tools.llama_quantize) out.push(t('cluster.capQuantize'))
+  return out
 }
 
 export function ClusterView() {
@@ -36,8 +46,18 @@ export function ClusterView() {
   const cluster = snapshot.cluster
   const [adding, setAdding] = useState(false)
 
-  const setSettings = (patch: Partial<{ enabled: boolean; serve_locally: boolean; accept_replicas: boolean }>) =>
-    run(() => api.put('/api/cluster', { enabled: cluster.enabled, serve_locally: cluster.serve_locally, ...patch }))
+  const setSettings = (
+    patch: Partial<{ enabled: boolean; serve_locally: boolean; accept_replicas: boolean; allow_worker_registration: boolean }>,
+  ) =>
+    run(() =>
+      api.put('/api/cluster', {
+        enabled: cluster.enabled,
+        serve_locally: cluster.serve_locally,
+        accept_replicas: cluster.accept_replicas,
+        allow_worker_registration: Boolean(cluster.allow_worker_registration),
+        ...patch,
+      }),
+    )
 
   const rows: Row[] = [
     {
@@ -51,6 +71,7 @@ export function ClusterView() {
       scheduler: snapshot.scheduler,
       modelCount: snapshot.models.length,
       node: null,
+      converterTools: snapshot.converter_tools,
     },
     ...cluster.nodes.map((n) => ({
       key: n.name,
@@ -63,6 +84,7 @@ export function ClusterView() {
       scheduler: n.scheduler,
       modelCount: n.models.length,
       node: n,
+      converterTools: n.converter_tools,
     })),
   ]
   const online = cluster.nodes.filter((n) => n.health === 'online').length
@@ -75,7 +97,7 @@ export function ClusterView() {
       </div>
 
       <Card>
-        <div className="grid gap-4 md:grid-cols-3">
+        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
           <Toggle
             checked={cluster.enabled}
             disabled={!isAdmin}
@@ -90,9 +112,20 @@ export function ClusterView() {
             label={t('cluster.serveLocally')}
             description={t('cluster.serveLocallyDesc')}
           />
-          <Toggle checked={cluster.accept_replicas} disabled={!isAdmin}
+          <Toggle
+            checked={cluster.accept_replicas}
+            disabled={!isAdmin}
             onChange={(accept_replicas) => setSettings({ accept_replicas })}
-            label={t('cluster.receive')} description={t('cluster.receiveDesc')} />
+            label={t('cluster.receive')}
+            description={t('cluster.receiveDesc')}
+          />
+          <Toggle
+            checked={Boolean(cluster.allow_worker_registration)}
+            disabled={!isAdmin}
+            onChange={(allow_worker_registration) => setSettings({ allow_worker_registration })}
+            label={t('cluster.allowRegistration')}
+            description={t('cluster.allowRegistrationDesc')}
+          />
         </div>
       </Card>
 
@@ -122,6 +155,7 @@ export function ClusterView() {
                 <th className="px-2 py-2 font-semibold">{t('cluster.colGpus')}</th>
                 <th className="px-2 py-2 font-semibold">{t('cluster.colVram')}</th>
                 <th className="px-2 py-2 font-semibold">{t('cluster.colLoaded')}</th>
+                <th className="px-2 py-2 font-semibold">{t('cluster.colCapabilities')}</th>
                 <th className="px-2 py-2 font-semibold">{t('cluster.colLoad')}</th>
                 <th className="px-2 py-2 text-right font-semibold">{t('cluster.colLatency')}</th>
                 {isAdmin && (
@@ -260,6 +294,22 @@ function NodeRow({ row, isAdmin, dimmed }: { row: Row; isAdmin: boolean; dimmed:
           </div>
         )}
         {reachable && <div className="mt-1 text-xs text-text-3">{t('cluster.models', { count: row.modelCount })}</div>}
+      </td>
+      <td className="px-2 py-2.5">
+        {(() => {
+          const caps = capabilityChips(row.converterTools)
+          return caps.length > 0 ? (
+            <div className="flex flex-wrap gap-1">
+              {caps.map((cap) => (
+                <Badge key={cap} tone={cap === t('cluster.capMlx') ? 'violet' : 'neutral'}>
+                  {cap}
+                </Badge>
+              ))}
+            </div>
+          ) : (
+            <span className="text-text-3">–</span>
+          )
+        })()}
       </td>
       <td className="px-2 py-2.5">
         {!reachable ? (

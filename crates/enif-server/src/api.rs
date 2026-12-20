@@ -1623,6 +1623,8 @@ async fn cluster_view(
 #[derive(Deserialize)]
 struct ClusterSettings {
     accept_replicas: Option<bool>,
+    #[serde(default)]
+    allow_worker_registration: Option<bool>,
     enabled: bool,
     serve_locally: bool,
 }
@@ -1636,6 +1638,9 @@ async fn cluster_settings(
     let mut cfg = c.config().await;
     if let Some(accept) = req.accept_replicas {
         cfg.cluster.accept_replicas = accept;
+    }
+    if let Some(allow_register) = req.allow_worker_registration {
+        cfg.cluster.allow_worker_registration = allow_register;
     }
     cfg.cluster.enabled = req.enabled;
     cfg.cluster.serve_locally = req.serve_locally;

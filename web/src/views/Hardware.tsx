@@ -389,28 +389,37 @@ const COMPANION_ENGINES: { engine: Exclude<ModelEngine, 'llama_cpp'>; short: str
   { engine: 'whisper_cpp', short: 'whisper.cpp' },
   { engine: 'stable_diffusion_cpp', short: 'stable-diffusion.cpp' },
   { engine: 'onnx', short: 'ONNX Runtime' },
+  { engine: 'mlx', short: 'MLX' },
 ]
+
+function isAppleSiliconHost(os: string, arch: string): boolean {
+  const o = os.toLowerCase()
+  const a = arch.toLowerCase()
+  return (o === 'macos' || o === 'darwin') && (a === 'aarch64' || a === 'arm64')
+}
 
 function CompanionEnginesCard({ backend }: { backend: Backend }) {
   const { snapshot, config } = useAppData()
   const isAdmin = useCan('admin')
   const install = snapshot.runtime_install
   const pct = install.total > 0 ? (install.downloaded / install.total) * 100 : 0
+  const mlxSupported = isAppleSiliconHost(snapshot.hardware.os, snapshot.hardware.arch)
   const installEngine = (engine: Exclude<ModelEngine, 'llama_cpp'>) =>
     run(async () => {
-      if (backend !== config.config.backend_preference) {
+      if (engine !== 'mlx' && backend !== config.config.backend_preference) {
         await api.put('/api/config', {
           config: { ...config.config, backend_preference: backend },
           secrets: {},
         })
       }
-      await api.post('/api/runtime/install', { engine, backend })
+      await api.post('/api/runtime/install', { engine, backend: engine === 'mlx' ? 'metal' : backend })
     })
   return (
     <Card title={t('runtime.enginesTitle')} subtitle={t('runtime.enginesSubtitle')}>
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
+      <div className="grid grid-cols-1 gap-6 sm:grid-cols-2">
         {COMPANION_ENGINES.map(({ engine, short }) => {
           const bin = snapshot.runtimes?.[engine]
+          const unsupported = engine === 'mlx' && !mlxSupported
           const installingThis = install.active && install.engine === engine
           const errorThis = !install.active && install.engine === engine ? install.error : null
           const backendLabel = bin
@@ -423,10 +432,16 @@ function CompanionEnginesCard({ backend }: { backend: Backend }) {
             <div key={engine} className="flex min-w-0 flex-col gap-3 rounded-md border border-line-soft bg-raised/30 p-4">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-sm font-semibold">{t(`runtime.engine.${engine}`)}</span>
-                <Badge tone={bin ? 'green' : 'amber'}>{bin ? t('runtime.ready') : t('runtime.missing')}</Badge>
+                {unsupported ? (
+                  <Badge tone="neutral">{t('runtime.mlxUnsupported')}</Badge>
+                ) : (
+                  <Badge tone={bin ? 'green' : 'amber'}>{bin ? t('runtime.ready') : t('runtime.missing')}</Badge>
+                )}
               </div>
               <p className="text-xs text-text-3">{t(`runtime.engine.${engine}.hint`)}</p>
-              {bin ? (
+              {unsupported ? (
+                <p className="text-xs text-text-3">{t('runtime.mlxUnsupportedHint')}</p>
+              ) : bin ? (
                 <>
                   <div className="flex flex-wrap items-center gap-2">
                     {backendLabel && <Badge tone="accent">{backendLabel}</Badge>}
@@ -452,7 +467,7 @@ function CompanionEnginesCard({ backend }: { backend: Backend }) {
                 </div>
               )}
               {errorThis && <ErrorNote>{errorThis}</ErrorNote>}
-              {isAdmin && (
+              {isAdmin && !unsupported && (
                 <div className="mt-auto flex flex-wrap gap-2 pt-1">
                   <Button
                     size="sm"

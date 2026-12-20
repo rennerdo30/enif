@@ -5,27 +5,31 @@ use eframe::egui::{
     Align, Align2, CornerRadius, Layout, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
 };
 use enif_core::{
-    BackendPreference, KvCacheQuant, LoadPreset, ModelEngine, MoeDirectIoMode, MoeOffloadMode,
-    RopeScaling, SplitMode, VramEstimate, estimate_model_vram, estimate_vram_fit, format_bytes,
+    BackendPreference, KvCacheQuant, LoadPreset, MlxDistributedBackend, MlxDistributedConfig,
+    MlxParallelStrategy, ModelEngine, MoeDirectIoMode, MoeOffloadMode, RopeScaling, SplitMode,
+    VramEstimate, estimate_model_vram, estimate_vram_fit, format_bytes,
 };
+use enif_runtime::ConverterToolKind;
 
 use super::{fit_color, fit_soft, short_model_name};
 use crate::app::EnifApp;
+use crate::backend::BackendCommand;
 use crate::theme::{
     alpha, metrics, mono_font, overline, p, regular, regular_font, semibold_font, type_scale,
 };
 use crate::widgets::{
-    Btn, FieldOpts, IconKind, PAGE_HEADER_H, button, dropdown, menu_item, page_header,
+    Btn, FieldOpts, IconKind, PAGE_HEADER_H, button, dropdown, hairline, menu_item, page_header,
     paint_progress, paint_text_fit, panel_at, panel_header, place, segmented_h, slider,
     stepper_u32, tag, tag_outline, text_field, toggle, vline,
 };
 
 const DEVICES_H: f32 = 132.0;
 const RUNTIME_H: f32 = 122.0;
-const COMPANIONS_H: f32 = 158.0;
+const COMPANIONS_H: f32 = 266.0;
+const CONVERTER_H: f32 = 178.0;
 const PROP_ROW_H: f32 = 36.0;
 const BUDGET_H: f32 = 104.0;
-const STUDIO_MIN_H: f32 = 490.0;
+const STUDIO_MIN_H: f32 = 560.0;
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const BUDGET_SCALE_PAD: f64 = 1.08;
 
@@ -56,6 +60,15 @@ pub fn draw(app: &mut EnifApp, ui: &mut Ui) {
         vec2(w, COMPANIONS_H),
     );
     panel_at(ui, comp, |ui| draw_companion_engines(app, ui));
+    let conv = Rect::from_min_size(
+        pos2(origin.x, comp.bottom() + metrics::GAP),
+        vec2(w, CONVERTER_H),
+    );
+    panel_at(ui, conv, |ui| draw_converter_tools(app, ui));
+    ui.advance_cursor_after_rect(Rect::from_min_max(
+        origin,
+        pos2(origin.x + w, conv.bottom()),
+    ));
 }
 
 pub fn draw_presets(app: &mut EnifApp, ui: &mut Ui) {
@@ -572,37 +585,56 @@ fn draw_companion_engines(app: &mut EnifApp, ui: &mut Ui) {
             "Speech-to-text",
             "whisper.cpp",
             "/v1/audio/transcriptions · /v1/audio/translations",
+            true,
         ),
         (
             ModelEngine::StableDiffusionCpp,
             "Image generation",
             "stable-diffusion.cpp",
             "/v1/images/generations · /v1/images/edits",
+            true,
         ),
         (
             ModelEngine::Onnx,
             "Speech & audio (ONNX)",
             "ONNX Runtime",
             "/v1/audio/speech · /v1/audio/transcriptions",
+            true,
+        ),
+        (
+            ModelEngine::Mlx,
+            "Apple Silicon MLX",
+            "mlx_lm.server",
+            "/v1/chat/completions · /v1/completions",
+            enif_runtime::is_mlx_supported(),
         ),
     ];
 
     let area = ui.available_rect_before_wrap();
-    let gap = 36.0;
-    let columns = specs.len() as f32;
-    let col_w = (area.width() - gap * (columns - 1.0)) / columns;
-    for i in 1..specs.len() {
-        vline(
-            ui.painter(),
-            area.left() + i as f32 * (col_w + gap) - gap / 2.0,
-            area.top() + 2.0,
-            area.bottom() - 2.0,
-        );
-    }
+    let col_gap = 36.0;
+    let row_gap = 18.0;
+    let col_w = (area.width() - col_gap) / 2.0;
+    let row_h = (area.height() - row_gap) / 2.0;
+    vline(
+        ui.painter(),
+        area.left() + col_w + col_gap / 2.0,
+        area.top() + 2.0,
+        area.bottom() - 2.0,
+    );
+    ui.painter().line_segment(
+        [
+            pos2(area.left(), area.top() + row_h + row_gap / 2.0),
+            pos2(area.right(), area.top() + row_h + row_gap / 2.0),
+        ],
+        Stroke::new(1.0, pal.line_soft),
+    );
 
-    for (idx, (engine, title, sub, routes)) in specs.into_iter().enumerate() {
-        let x = area.left() + idx as f32 * (col_w + gap);
-        let col_rect = Rect::from_min_size(pos2(x, area.top()), vec2(col_w, area.height()));
+    for (idx, (engine, title, sub, routes, supported)) in specs.into_iter().enumerate() {
+        let col = idx % 2;
+        let row = idx / 2;
+        let x = area.left() + col as f32 * (col_w + col_gap);
+        let y = area.top() + row as f32 * (row_h + row_gap);
+        let col_rect = Rect::from_min_size(pos2(x, y), vec2(col_w, row_h));
         let installed = app.runtime_for(engine).cloned();
         let installing_this = app
             .runtime_install_progress
@@ -637,6 +669,8 @@ fn draw_companion_engines(app: &mut EnifApp, ui: &mut Ui) {
                             bin.backend.short_name().to_uppercase()
                         };
                         tag(ui, &backend_badge, pal.accent, pal.accent_soft);
+                    } else if !supported {
+                        tag_outline(ui, "Apple Silicon macOS only");
                     } else {
                         tag(ui, "NOT INSTALLED", pal.amber, pal.amber_soft);
                     }
@@ -652,7 +686,13 @@ fn draw_companion_engines(app: &mut EnifApp, ui: &mut Ui) {
                         .display()
                         .to_string()
                 })
-                .unwrap_or_else(|| routes.to_string());
+                .unwrap_or_else(|| {
+                    if !supported {
+                        "MLX runtime requires macOS on Apple Silicon (arm64)".to_string()
+                    } else {
+                        routes.to_string()
+                    }
+                });
             let (pr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
             paint_text_fit(
                 ui.painter(),
@@ -688,7 +728,7 @@ fn draw_companion_engines(app: &mut EnifApp, ui: &mut Ui) {
                         } else {
                             format!("Install {sub}")
                         };
-                        ui.add_enabled_ui(!any_installing, |ui| {
+                        ui.add_enabled_ui(supported && !any_installing, |ui| {
                             if button(
                                 ui,
                                 if installed.is_some() {
@@ -720,7 +760,8 @@ fn draw_companion_engines(app: &mut EnifApp, ui: &mut Ui) {
                         } else {
                             "Custom binary…"
                         };
-                        if button(ui, Btn::Ghost, Some(IconKind::Folder), custom_lbl).clicked()
+                        if supported
+                            && button(ui, Btn::Ghost, Some(IconKind::Folder), custom_lbl).clicked()
                             && let Some(path) = rfd::FileDialog::new().pick_file()
                         {
                             match engine {
@@ -748,6 +789,177 @@ fn draw_companion_engines(app: &mut EnifApp, ui: &mut Ui) {
                 });
             }
         });
+    }
+}
+
+fn draw_converter_tools(app: &mut EnifApp, ui: &mut Ui) {
+    let pal = p();
+    panel_header(
+        ui,
+        "Conversion & quantization tools",
+        Some("Local GGUF re-quantization, importance matrices, and Safetensors converters"),
+        |_| {},
+    );
+    ui.add_space(10.0);
+
+    let area = ui.available_rect_before_wrap();
+    let col_gap = 36.0;
+    let col_w = (area.width() - col_gap) / 2.0;
+    let left = Rect::from_min_size(area.min, vec2(col_w, area.height()));
+    let right = Rect::from_min_max(pos2(left.right() + col_gap, area.top()), area.max);
+    vline(
+        ui.painter(),
+        left.right() + col_gap / 2.0,
+        area.top() + 2.0,
+        area.bottom() - 2.0,
+    );
+
+    let tools = app.converter_tools.clone();
+    let install = app.converter_install.clone();
+    let installing_busy = install.active;
+    let mut trigger_install: Option<ConverterToolKind> = None;
+
+    place(ui, left, Layout::top_down(Align::Min), |ui| {
+        ui.label(overline("llama.cpp binaries"));
+        ui.add_space(6.0);
+        for (name, path) in [
+            (
+                "llama-quantize",
+                tools.as_ref().and_then(|t| t.llama_quantize.as_deref()),
+            ),
+            (
+                "llama-imatrix",
+                tools.as_ref().and_then(|t| t.llama_imatrix.as_deref()),
+            ),
+        ] {
+            ui.horizontal(|ui| {
+                ui.label(
+                    eframe::egui::RichText::new(name)
+                        .font(mono_font(type_scale::LABEL))
+                        .color(pal.text),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if path.is_some() {
+                        tag(ui, "READY", pal.green, pal.green_soft);
+                    } else {
+                        tag(ui, "NOT FOUND", pal.amber, pal.amber_soft);
+                    }
+                });
+            });
+            let detail = path
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "Bundled with llama.cpp runtime install".to_string());
+            let (pr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
+            paint_text_fit(
+                ui.painter(),
+                pr.left_center(),
+                Align2::LEFT_CENTER,
+                &detail,
+                mono_font(type_scale::CAPTION - 0.5),
+                if path.is_some() {
+                    pal.text_2
+                } else {
+                    pal.text_3
+                },
+                pr.width(),
+            );
+            ui.add_space(6.0);
+        }
+    });
+
+    place(ui, right, Layout::top_down(Align::Min), |ui| {
+        let gguf_status = tools.as_ref().map(|t| &t.gguf_converter);
+        let mlx_status = tools.as_ref().map(|t| &t.mlx_converter);
+        let mlx_supported = enif_runtime::is_mlx_supported();
+
+        // GGUF Converter row.
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(
+                eframe::egui::RichText::new("GGUF Converter")
+                    .font(semibold_font(type_scale::BODY))
+                    .color(pal.text),
+            );
+            if let Some(st) = gguf_status
+                && st.installed
+            {
+                tag(ui, "READY", pal.green, pal.green_soft);
+                if let Some(ver) = &st.version {
+                    tag_outline(ui, ver);
+                }
+            } else {
+                tag(ui, "NOT INSTALLED", pal.amber, pal.amber_soft);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let lbl = if gguf_status.is_some_and(|s| s.installed) {
+                    "Reinstall"
+                } else {
+                    "Install"
+                };
+                ui.add_enabled_ui(!installing_busy, |ui| {
+                    if button(ui, Btn::Secondary, Some(IconKind::Download), lbl).clicked() {
+                        trigger_install = Some(ConverterToolKind::GgufConverter);
+                    }
+                });
+            });
+        });
+        ui.add_space(8.0);
+
+        // MLX Converter row.
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(
+                eframe::egui::RichText::new("MLX Converter")
+                    .font(semibold_font(type_scale::BODY))
+                    .color(pal.text),
+            );
+            if !mlx_supported {
+                tag_outline(ui, "Apple Silicon macOS only");
+            } else if let Some(st) = mlx_status
+                && st.installed
+            {
+                tag(ui, "READY", pal.green, pal.green_soft);
+                if let Some(ver) = &st.version {
+                    tag_outline(ui, ver);
+                }
+            } else {
+                tag(ui, "NOT INSTALLED", pal.amber, pal.amber_soft);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if mlx_supported {
+                    let lbl = if mlx_status.is_some_and(|s| s.installed) {
+                        "Reinstall"
+                    } else {
+                        "Install"
+                    };
+                    ui.add_enabled_ui(!installing_busy, |ui| {
+                        if button(ui, Btn::Secondary, Some(IconKind::Download), lbl).clicked() {
+                            trigger_install = Some(ConverterToolKind::MlxConverter);
+                        }
+                    });
+                }
+            });
+        });
+
+        if install.active {
+            ui.add_space(10.0);
+            ui.label(regular(&install.message, type_scale::CAPTION, pal.accent));
+            ui.add_space(4.0);
+            let frac = (install.total > 0)
+                .then(|| (install.downloaded as f32 / install.total as f32).clamp(0.0, 1.0));
+            let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+            paint_progress(ui, bar, frac, pal.accent, pal.line_soft);
+        } else if let Some(err) = &install.error {
+            ui.add_space(8.0);
+            ui.label(regular(err, type_scale::CAPTION, pal.red));
+        } else if !install.message.is_empty() {
+            ui.add_space(8.0);
+            ui.label(regular(&install.message, type_scale::CAPTION, pal.text_3));
+        }
+    });
+
+    if let Some(kind) = trigger_install {
+        app.send(BackendCommand::InstallConverterTool(kind));
     }
 }
 
@@ -1603,6 +1815,156 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.push_id((col, i), |ui| f(ui, preset));
             });
+        }
+    }
+
+    if matches!(target_engine, ModelEngine::LlamaCpp | ModelEngine::Mlx) {
+        ui.add_space(10.0);
+        hairline(ui);
+        ui.add_space(8.0);
+        ui.label(overline("Advanced / Distributed"));
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.label(regular("RPC servers", type_scale::LABEL, pal.text_2));
+            let mut rpc_txt = preset.rpc_servers.join(", ");
+            if text_field(
+                ui,
+                &mut rpc_txt,
+                "host:port, host2:port (llama.cpp --rpc)",
+                (ui.available_width() - 12.0).max(200.0),
+                FieldOpts {
+                    mono: true,
+                    height: Some(metrics::CONTROL_H_SM + 2.0),
+                    ..Default::default()
+                },
+            )
+            .changed()
+            {
+                preset.rpc_servers = rpc_txt
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect();
+            }
+        });
+        if target_engine == ModelEngine::Mlx {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                ui.label(regular("MLX KV bits", type_scale::LABEL, pal.text_2));
+                let mut kv_choice = preset.mlx_kv_bits.unwrap_or(0);
+                if segmented_h(
+                    ui,
+                    "mlx_kv_bits",
+                    &mut kv_choice,
+                    &[(0, "None"), (4, "4-bit"), (8, "8-bit")],
+                    metrics::CONTROL_H_SM,
+                ) {
+                    preset.mlx_kv_bits = (kv_choice != 0).then_some(kv_choice);
+                }
+                ui.label(regular("Cache limit (MiB)", type_scale::LABEL, pal.text_2));
+                let mut auto_cache = preset.mlx_cache_limit_mib.is_none();
+                if toggle(ui, &mut auto_cache, "Auto").changed() {
+                    preset.mlx_cache_limit_mib = if auto_cache { None } else { Some(4096) };
+                }
+                if let Some(mib) = preset.mlx_cache_limit_mib.as_mut() {
+                    stepper_u32(ui, "mlx_cache_mib", mib, (256, 131_072), 256, "", 104.0);
+                }
+            });
+            ui.add_space(8.0);
+            let mut dist_on = preset.mlx_distributed.as_ref().is_some_and(|d| d.enabled);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                if toggle(ui, &mut dist_on, "MLX distributed (mlx.launch)").changed() {
+                    let dist = preset
+                        .mlx_distributed
+                        .get_or_insert_with(MlxDistributedConfig::default);
+                    dist.enabled = dist_on;
+                }
+                if dist_on {
+                    let dist = preset
+                        .mlx_distributed
+                        .get_or_insert_with(MlxDistributedConfig::default);
+                    segmented_h(
+                        ui,
+                        "mlx_dist_backend",
+                        &mut dist.backend,
+                        &[
+                            (MlxDistributedBackend::Auto, "Auto"),
+                            (MlxDistributedBackend::Ring, "ring"),
+                            (MlxDistributedBackend::Jaccl, "jaccl"),
+                            (MlxDistributedBackend::JacclRing, "jaccl-ring"),
+                            (MlxDistributedBackend::Mpi, "mpi"),
+                        ],
+                        metrics::CONTROL_H_SM,
+                    );
+                    segmented_h(
+                        ui,
+                        "mlx_dist_strategy",
+                        &mut dist.strategy,
+                        &[
+                            (MlxParallelStrategy::Pipeline, "Pipeline"),
+                            (MlxParallelStrategy::Tensor, "Tensor"),
+                        ],
+                        metrics::CONTROL_H_SM,
+                    );
+                }
+            });
+            if dist_on {
+                let dist = preset
+                    .mlx_distributed
+                    .get_or_insert_with(MlxDistributedConfig::default);
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.label(regular("Hosts", type_scale::LABEL, pal.text_2));
+                    let mut hosts_txt = dist.hosts.join(", ");
+                    if text_field(
+                        ui,
+                        &mut hosts_txt,
+                        "mac1.local, mac2.local",
+                        240.0,
+                        FieldOpts {
+                            mono: true,
+                            height: Some(metrics::CONTROL_H_SM + 2.0),
+                            ..Default::default()
+                        },
+                    )
+                    .changed()
+                    {
+                        dist.hosts = hosts_txt
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .collect();
+                    }
+                    ui.label(regular("Hostfile", type_scale::LABEL, pal.text_2));
+                    let mut hf_txt = dist
+                        .hostfile
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default();
+                    if text_field(
+                        ui,
+                        &mut hf_txt,
+                        "Optional path to hostfile",
+                        (ui.available_width() - 12.0).max(160.0),
+                        FieldOpts {
+                            mono: true,
+                            height: Some(metrics::CONTROL_H_SM + 2.0),
+                            ..Default::default()
+                        },
+                    )
+                    .changed()
+                    {
+                        let t = hf_txt.trim();
+                        dist.hostfile = (!t.is_empty()).then(|| std::path::PathBuf::from(t));
+                    }
+                });
+            }
         }
     }
 
