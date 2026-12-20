@@ -502,22 +502,23 @@ const en = {
   'discover.title': 'Hugging Face Hub',
   'discover.subtitle': 'GGUF repositories',
   'discover.search': 'Search',
+  'discover.clear': 'Clear search',
   'discover.placeholder': 'e.g. Qwen3 Coder, Llama 3.3 70B',
-  'discover.prompt': 'Search for a model to see its GGUF files',
   'discover.noResults': 'No GGUF repositories found',
   'discover.gated': 'Gated',
   'discover.files': 'Files',
   'discover.filesSub': 'quantizations with estimated fit on this server',
   'discover.pickRepo': 'Pick a repository on the left',
   'discover.projector': 'Vision projector',
-  'discover.draft': 'MTP draft',
+  'discover.draft': 'Draft model',
   'discover.parts': { one: '{count} part', other: '{count} parts' },
   'discover.download': 'Download',
   'discover.recommendations': 'Recommended for this server',
-  'discover.recommendationsSub': 'Hot models ranked for this server',
+  'discover.recommendationsSub': 'Trending and popular models that fit this server',
   'discover.new': 'New',
   'discover.hot': 'Hot',
   'discover.sort': 'Sort by',
+  'discover.sortTrending': 'Trending',
   'discover.sortDownloads': 'Downloads',
   'discover.sortLikes': 'Likes',
   'discover.sortModified': 'Last modified',
@@ -1061,5 +1062,6 @@ export function formatTime(iso: string): string {
 }
 
 export function formatDate(iso: string): string {
-  return dateFormat.format(new Date(iso))
+  const date = new Date(iso)
+  return Number.isNaN(date.getTime()) ? iso : dateFormat.format(date)
 }

@@ -350,6 +350,7 @@ export interface HfRepoFile {
   total_bytes: number
   part_count: number
   is_mmproj: boolean
+  is_draft: boolean
   is_auxiliary: boolean
 }
 
@@ -358,6 +359,7 @@ export interface HfRepo {
   author: string
   downloads: number
   likes: number
+  trending_score: number | null
   last_modified: string | null
   created_at: string | null
   tags: string[]
@@ -373,6 +375,7 @@ export interface HfOption {
   total_bytes: number
   parts: { rfilename: string; size: number; sha256: string | null }[]
   is_mmproj: boolean
+  is_draft: boolean
   is_auxiliary: boolean
 }
 

@@ -719,6 +719,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             author: "bartowski".into(),
             downloads: 412_300,
             likes: 648,
+            trending_score: None,
             last_modified: Some("2026-11-12".into()),
             created_at: None,
             tags: vec!["gguf".into()],
@@ -729,6 +730,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             author: "unsloth".into(),
             downloads: 298_400,
             likes: 512,
+            trending_score: None,
             last_modified: Some("2026-11-28".into()),
             created_at: None,
             tags: vec!["gguf".into()],
@@ -739,6 +741,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             author: "bartowski".into(),
             downloads: 184_900,
             likes: 329,
+            trending_score: None,
             last_modified: Some("2026-12-01".into()),
             created_at: None,
             tags: vec!["gguf".into()],
@@ -758,6 +761,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
                 sha256: None,
             }],
             is_mmproj: false,
+            is_draft: false,
             is_auxiliary: false,
         },
         HfGgufOption {
@@ -771,6 +775,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
                 sha256: None,
             }],
             is_mmproj: false,
+            is_draft: false,
             is_auxiliary: false,
         },
         HfGgufOption {
@@ -784,6 +789,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
                 sha256: None,
             }],
             is_mmproj: false,
+            is_draft: false,
             is_auxiliary: false,
         },
     ];
