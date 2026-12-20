@@ -12,6 +12,7 @@ pub mod converter;
 mod forward;
 mod realtime;
 mod replication;
+mod responses;
 mod speech;
 pub use checks::silent_wav;
 pub use speech::wav_seconds;
@@ -1916,6 +1917,389 @@ mod tests {
         assert!(w2.enabled);
         assert_eq!(w2.api_key.as_deref(), Some("worker-gen-key"));
 
+        controller.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn responses_api_streaming_stateful_chaining_and_client_isolation() {
+        use axum::extract::State;
+        use axum::response::IntoResponse;
+        use axum::routing::post;
+        use enif_core::{ProviderConfig, ProviderKind};
+
+        let seen_bodies: Arc<std::sync::Mutex<Vec<Value>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mock_app = axum::Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(
+                    |State(seen): State<Arc<std::sync::Mutex<Vec<Value>>>>,
+                     axum::Json(b): axum::Json<Value>| async move {
+                        seen.lock().expect("seen").push(b.clone());
+                        let last = b["messages"]
+                            .as_array()
+                            .and_then(|m| m.last())
+                            .and_then(|m| m.get("content"))
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        let stream = b["stream"].as_bool().unwrap_or(false);
+                        if last == "fail-stream" {
+                            let body = format!(
+                                "data: {}\n\ndata: [DONE]\n\n",
+                                serde_json::json!({ "error": { "message": "upstream blew up" } })
+                            );
+                            return ([("content-type", "text/event-stream")], body).into_response();
+                        }
+                        if last == "call-tool" && stream {
+                            let chunks = vec![
+                                serde_json::json!({ "id": "c", "model": b["model"], "choices": [{ "index": 0, "delta": { "tool_calls": [{ "index": 0, "id": "call_42", "type": "function", "function": { "name": "get_weather", "arguments": "{\"city\":" } }] } }] }),
+                                serde_json::json!({ "id": "c", "model": b["model"], "choices": [{ "index": 0, "delta": { "tool_calls": [{ "index": 0, "function": { "arguments": "\"Tokyo\"}" } }] } }] }),
+                                serde_json::json!({ "id": "c", "model": b["model"], "choices": [], "usage": { "prompt_tokens": 11, "completion_tokens": 6 } }),
+                            ];
+                            let body = format!(
+                                "{}data: [DONE]\n\n",
+                                chunks
+                                    .iter()
+                                    .map(|c| format!("data: {c}\n\n"))
+                                    .collect::<String>()
+                            );
+                            return ([("content-type", "text/event-stream")], body).into_response();
+                        }
+                        if stream {
+                            let chunks = vec![
+                                serde_json::json!({ "id": "c", "model": b["model"], "choices": [{ "index": 0, "delta": { "reasoning_content": "plan." } }] }),
+                                serde_json::json!({ "id": "c", "model": b["model"], "choices": [{ "index": 0, "delta": { "content": "Hel" } }] }),
+                                serde_json::json!({ "id": "c", "model": b["model"], "choices": [{ "index": 0, "delta": { "content": "lo 🚀" } }] }),
+                                serde_json::json!({ "id": "c", "model": b["model"], "choices": [], "usage": { "prompt_tokens": 8, "completion_tokens": 4 } }),
+                            ];
+                            let body = format!(
+                                "{}data: [DONE]\n\n",
+                                chunks
+                                    .iter()
+                                    .map(|c| format!("data: {c}\n\n"))
+                                    .collect::<String>()
+                            );
+                            return ([("content-type", "text/event-stream")], body).into_response();
+                        }
+                        axum::Json(serde_json::json!({
+                            "id": "chat_1",
+                            "object": "chat.completion",
+                            "model": b["model"],
+                            "choices": [{
+                                "index": 0,
+                                "finish_reason": "stop",
+                                "message": { "role": "assistant", "content": format!("echo:{last}") }
+                            }],
+                            "usage": { "prompt_tokens": 6, "completion_tokens": 3 }
+                        }))
+                        .into_response()
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&seen_bodies));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let mock_url = format!("http://{}/v1", listener.local_addr().expect("addr"));
+        let mock_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let mut cfg = AppConfig::default();
+        cfg.server.port = 0;
+        cfg.auth.require_api_key = true;
+        cfg.providers = vec![ProviderConfig {
+            name: "oai".into(),
+            kind: ProviderKind::OpenAi,
+            base_url: mock_url,
+            api_key: Some("pk".into()),
+            ..ProviderConfig::default()
+        }];
+        let (auth, dir) = temp_auth();
+        let (_, key_alice) = auth
+            .write(|d| Ok(d.create_api_key("alice", auth::store::KeyScope::Inference, None, None)))
+            .expect("alice key");
+        let (_, key_bob) = auth
+            .write(|d| Ok(d.create_api_key("bob", auth::store::KeyScope::Inference, None, None)))
+            .expect("bob key");
+        let controller = Controller::new(
+            cfg,
+            auth,
+            ControllerOptions {
+                persist_config: false,
+            },
+        );
+        let endpoint = controller.start_gateway(None).await.expect("gateway");
+        let client = reqwest::Client::new();
+
+        // 1. Streaming text + reasoning response (stored by default).
+        let sse_text = client
+            .post(format!("{endpoint}/responses"))
+            .bearer_auth(&key_alice)
+            .json(&serde_json::json!({
+                "model": "oai/m",
+                "instructions": "Be brief",
+                "input": "turn one",
+                "stream": true
+            }))
+            .send()
+            .await
+            .expect("stream text")
+            .text()
+            .await
+            .expect("body");
+        let mut parser = translate::SseParser::default();
+        let mut events = parser.feed(sse_text.as_bytes());
+        events.extend(parser.finish());
+        let event_names: Vec<&str> = events.iter().filter_map(|e| e.event.as_deref()).collect();
+        for required in [
+            "response.created",
+            "response.in_progress",
+            "response.output_item.added",
+            "response.reasoning_text.delta",
+            "response.content_part.added",
+            "response.output_text.delta",
+            "response.output_text.done",
+            "response.content_part.done",
+            "response.output_item.done",
+            "response.completed",
+        ] {
+            assert!(
+                event_names.contains(&required),
+                "missing {required}: {event_names:?}"
+            );
+        }
+        let completed = events
+            .iter()
+            .find(|e| e.event.as_deref() == Some("response.completed"))
+            .unwrap()
+            .parse_json()
+            .unwrap();
+        let r1_id = completed["response"]["id"].as_str().unwrap().to_string();
+        assert_eq!(completed["response"]["output_text"], "Hello 🚀");
+        assert_eq!(completed["response"]["usage"]["input_tokens"], 8);
+        assert_eq!(completed["response"]["usage"]["output_tokens"], 4);
+
+        // 2. Streaming function_call tool deltas.
+        let tool_sse = client
+            .post(format!("{endpoint}/responses"))
+            .bearer_auth(&key_alice)
+            .json(&serde_json::json!({
+                "model": "oai/m",
+                "input": "call-tool",
+                "stream": true
+            }))
+            .send()
+            .await
+            .expect("stream tool")
+            .text()
+            .await
+            .expect("body");
+        let mut parser = translate::SseParser::default();
+        let mut tool_events = parser.feed(tool_sse.as_bytes());
+        tool_events.extend(parser.finish());
+        assert!(
+            tool_events
+                .iter()
+                .any(|e| e.event.as_deref() == Some("response.function_call_arguments.delta"))
+        );
+        let args_done = tool_events
+            .iter()
+            .find(|e| e.event.as_deref() == Some("response.function_call_arguments.done"))
+            .unwrap()
+            .parse_json()
+            .unwrap();
+        assert_eq!(args_done["name"], "get_weather");
+        assert_eq!(args_done["arguments"], "{\"city\":\"Tokyo\"}");
+
+        // 3. Streaming error emits response.failed and does not store.
+        let err_sse = client
+            .post(format!("{endpoint}/responses"))
+            .bearer_auth(&key_alice)
+            .json(&serde_json::json!({
+                "model": "oai/m",
+                "input": "fail-stream",
+                "stream": true
+            }))
+            .send()
+            .await
+            .expect("stream err")
+            .text()
+            .await
+            .expect("body");
+        assert!(err_sse.contains("event: response.failed"), "{err_sse}");
+        assert!(err_sse.contains("upstream blew up"), "{err_sse}");
+        assert!(!err_sse.contains("event: response.completed"), "{err_sse}");
+
+        // 4. Multi-turn chaining via previous_response_id.
+        let r2_resp: Value = client
+            .post(format!("{endpoint}/responses"))
+            .bearer_auth(&key_alice)
+            .json(&serde_json::json!({
+                "model": "oai/m",
+                "previous_response_id": r1_id,
+                "input": "turn two"
+            }))
+            .send()
+            .await
+            .expect("turn 2")
+            .json()
+            .await
+            .expect("json");
+        let r2_id = r2_resp["id"].as_str().unwrap().to_string();
+        assert_eq!(r2_resp["previous_response_id"], r1_id);
+        assert_eq!(r2_resp["output_text"], "echo:turn two");
+        {
+            let seen = seen_bodies.lock().expect("seen");
+            let turn2_sent = seen.last().unwrap();
+            let msgs = turn2_sent["messages"].as_array().unwrap();
+            assert_eq!(
+                msgs[0],
+                serde_json::json!({ "role": "system", "content": "Be brief" })
+            );
+            assert_eq!(
+                msgs[1],
+                serde_json::json!({ "role": "user", "content": "turn one" })
+            );
+            assert_eq!(
+                msgs[2],
+                serde_json::json!({ "role": "assistant", "content": "Hello 🚀" })
+            );
+            assert_eq!(
+                msgs[3],
+                serde_json::json!({ "role": "user", "content": "turn two" })
+            );
+        }
+
+        // 5. Client isolation: bob gets 404 on alice's response for GET, chaining, and DELETE.
+        let bob_get = client
+            .get(format!("{endpoint}/responses/{r1_id}"))
+            .bearer_auth(&key_bob)
+            .send()
+            .await
+            .expect("bob get");
+        assert_eq!(bob_get.status(), 404);
+        let bob_chain = client
+            .post(format!("{endpoint}/responses"))
+            .bearer_auth(&key_bob)
+            .json(&serde_json::json!({
+                "model": "oai/m",
+                "previous_response_id": r1_id,
+                "input": "hijack"
+            }))
+            .send()
+            .await
+            .expect("bob chain");
+        assert_eq!(bob_chain.status(), 404);
+        let bob_del = client
+            .delete(format!("{endpoint}/responses/{r1_id}"))
+            .bearer_auth(&key_bob)
+            .send()
+            .await
+            .expect("bob del");
+        assert_eq!(bob_del.status(), 404);
+
+        // 6. store: false is not persisted.
+        let ephemeral: Value = client
+            .post(format!("{endpoint}/responses"))
+            .bearer_auth(&key_alice)
+            .json(&serde_json::json!({
+                "model": "oai/m",
+                "input": "forget me",
+                "store": false
+            }))
+            .send()
+            .await
+            .expect("ephemeral")
+            .json()
+            .await
+            .expect("json");
+        let eph_id = ephemeral["id"].as_str().unwrap();
+        let eph_get = client
+            .get(format!("{endpoint}/responses/{eph_id}"))
+            .bearer_auth(&key_alice)
+            .send()
+            .await
+            .expect("eph get");
+        assert_eq!(eph_get.status(), 404);
+
+        // 7. GET and DELETE by owner succeed; subsequent GET returns 404.
+        let alice_get = client
+            .get(format!("{endpoint}/responses/{r2_id}"))
+            .bearer_auth(&key_alice)
+            .send()
+            .await
+            .expect("alice get");
+        assert_eq!(alice_get.status(), 200);
+        let fetched: Value = alice_get.json().await.expect("json");
+        assert_eq!(fetched["id"], r2_id);
+        assert_eq!(fetched["output_text"], "echo:turn two");
+
+        let alice_del = client
+            .delete(format!("{endpoint}/responses/{r2_id}"))
+            .bearer_auth(&key_alice)
+            .send()
+            .await
+            .expect("alice del");
+        assert_eq!(alice_del.status(), 200);
+        let del_body: Value = alice_del.json().await.expect("json");
+        assert_eq!(del_body["deleted"], true);
+        let after_del = client
+            .get(format!("{endpoint}/responses/{r2_id}"))
+            .bearer_auth(&key_alice)
+            .send()
+            .await
+            .expect("after del");
+        assert_eq!(after_del.status(), 404);
+
+        // 8. Richer request mapping reaches upstream chat completion body.
+        let rich = client
+            .post(format!("{endpoint}/responses"))
+            .bearer_auth(&key_alice)
+            .json(&serde_json::json!({
+                "model": "oai/m",
+                "input": [
+                    { "role": "developer", "content": [{ "type": "input_text", "text": "Dev rule" }] },
+                    { "role": "user", "content": [
+                        { "type": "input_text", "text": "Describe" },
+                        { "type": "input_image", "image_url": "https://example.com/a.png" }
+                    ]},
+                    { "role": "assistant", "content": [{ "type": "output_text", "text": "Prev" }] },
+                    { "role": "user", "content": "Next" }
+                ],
+                "top_p": 0.75,
+                "tool_choice": { "type": "function", "name": "lookup" },
+                "text": { "format": { "type": "json_object" } }
+            }))
+            .send()
+            .await
+            .expect("rich");
+        assert_eq!(rich.status(), 200);
+        {
+            let seen = seen_bodies.lock().expect("seen");
+            let sent = seen.last().unwrap();
+            assert_eq!(sent["top_p"], 0.75);
+            assert_eq!(
+                sent["response_format"],
+                serde_json::json!({ "type": "json_object" })
+            );
+            assert_eq!(
+                sent["tool_choice"],
+                serde_json::json!({ "type": "function", "function": { "name": "lookup" } })
+            );
+            assert_eq!(sent["messages"][0]["role"], "developer");
+            assert_eq!(sent["messages"][1]["content"][1]["type"], "image_url");
+            assert_eq!(
+                sent["messages"][1]["content"][1]["image_url"]["url"],
+                "https://example.com/a.png"
+            );
+            assert_eq!(
+                sent["messages"][2]["content"][0],
+                serde_json::json!({ "type": "text", "text": "Prev" })
+            );
+        }
+
+        mock_task.abort();
         controller.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);
     }

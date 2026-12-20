@@ -29,6 +29,7 @@ use uuid::Uuid;
 use crate::auth::{AuthError, AuthService, AuthSource, ClientInfo, Principal};
 use crate::cluster::{self, Candidate, ClusterManager, NodeModel, Route};
 use crate::forward::{self, Endpoint, InferenceCall, MultipartPart, UploadBody, UploadCall};
+use crate::responses::ResponsesStore;
 use crate::usage::UsageStore;
 
 const MAX_REQUEST_LOGS: usize = 250;
@@ -171,6 +172,7 @@ pub struct ServerState {
     pub auth: Arc<AuthService>,
     pub cluster: ClusterManager,
     pub usage: UsageStore,
+    pub responses: ResponsesStore,
 }
 
 impl ServerState {
@@ -204,6 +206,7 @@ impl ServerState {
             auth,
             cluster: ClusterManager::new(),
             usage: UsageStore::in_memory(),
+            responses: ResponsesStore::new(),
         }
     }
 
@@ -331,7 +334,11 @@ pub fn inference_routes(state: ServerState) -> Router {
         .route("/v1/realtime", get(crate::realtime::handle_realtime))
         .route("/v1/images/generations", post(handle_images_generations))
         .route("/v1/images/edits", post(handle_images_edits))
-        .route("/v1/responses", post(handle_responses_shim))
+        .route("/v1/responses", post(crate::responses::handle_create))
+        .route(
+            "/v1/responses/{id}",
+            get(crate::responses::handle_get).delete(crate::responses::handle_delete),
+        )
         .route("/v1/messages", post(handle_anthropic_messages))
         .route(
             "/v1/messages/count_tokens",
@@ -881,132 +888,6 @@ async fn handle_anthropic_messages(
 async fn handle_anthropic_count_tokens(Json(payload): Json<Value>) -> Json<Value> {
     let openai = crate::translate::anthropic::request_to_openai(&payload);
     Json(json!({ "input_tokens": forward::estimate_prompt_tokens(&openai) }))
-}
-
-/// OpenAI `/v1/responses` compatibility shim mapped onto chat completions (non-streaming).
-async fn handle_responses_shim(
-    State(state): State<ServerState>,
-    Extension(client): Extension<RequestClient>,
-    Json(payload): Json<Value>,
-) -> Response {
-    let model = payload
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let mut messages = Vec::new();
-    if let Some(inst) = payload.get("instructions").and_then(Value::as_str) {
-        messages.push(json!({ "role": "system", "content": inst }));
-    }
-    match payload.get("input") {
-        Some(Value::String(s)) => messages.push(json!({ "role": "user", "content": s })),
-        Some(Value::Array(items)) => {
-            for item in items {
-                if item["type"] == "function_call" {
-                    let tool = json!({"type":"function","id":item["call_id"],
-                        "function":{"name":item["name"],"arguments":item["arguments"]}});
-                    if let Some(calls) = messages
-                        .last_mut()
-                        .and_then(|m| m.get_mut("tool_calls"))
-                        .and_then(Value::as_array_mut)
-                    {
-                        calls.push(tool);
-                    } else {
-                        messages
-                            .push(json!({"role":"assistant","content":null,"tool_calls":[tool]}));
-                    }
-                    continue;
-                }
-                if item["type"] == "function_call_output" {
-                    messages.push(json!({"role":"tool","tool_call_id":item["call_id"],"content":item["output"]}));
-                    continue;
-                }
-                if let Some(role) = item.get("role").and_then(Value::as_str)
-                    && let Some(content) = item.get("content")
-                {
-                    messages.push(json!({ "role": role, "content": content }));
-                }
-            }
-        }
-        _ => {}
-    }
-    let mut chat_body = json!({ "model": model, "messages": messages, "stream": false });
-    if let Some(effort) = payload
-        .pointer("/reasoning/effort")
-        .or_else(|| payload.get("reasoning_effort"))
-    {
-        chat_body["reasoning_effort"] = effort.clone();
-    }
-    if let Some(tools) = payload["tools"].as_array() {
-        chat_body["tools"] = Value::Array(
-            tools
-                .iter()
-                .map(|tool| {
-                    if tool["type"] == "function" && tool.get("function").is_none() {
-                        let mut function = tool.clone();
-                        if let Some(obj) = function.as_object_mut() {
-                            obj.remove("type");
-                        }
-                        json!({"type":"function","function":function})
-                    } else {
-                        tool.clone()
-                    }
-                })
-                .collect(),
-        );
-    }
-    if let Some(t) = payload.get("temperature") {
-        chat_body["temperature"] = t.clone();
-    }
-    if let Some(m) = payload.get("max_output_tokens") {
-        chat_body["max_tokens"] = m.clone();
-    }
-    let call = InferenceCall::openai("/v1/responses", Endpoint::Chat, chat_body, client.0);
-    let resp = forward::run(&state, call).await;
-    if !resp.status().is_success() {
-        return resp;
-    }
-    let status = resp.status();
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap_or_default();
-    let body: Value = serde_json::from_slice(&bytes).unwrap_or_default();
-    let text = body
-        .pointer("/choices/0/message/content")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let input = body
-        .pointer("/usage/prompt_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let output = body
-        .pointer("/usage/completion_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let mut items = Vec::new();
-    if let Some(calls) = body
-        .pointer("/choices/0/message/tool_calls")
-        .and_then(Value::as_array)
-    {
-        for call in calls {
-            items.push(json!({"type":"function_call","status":"completed","id":format!("fc_{}",Uuid::new_v4().simple()),
-                "call_id":call["id"],"name":call["function"]["name"],"arguments":call["function"]["arguments"]}));
-        }
-    }
-    if !text.is_empty() || items.is_empty() {
-        items.insert(0,json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}));
-    }
-    let out = json!({
-        "id": format!("resp_{}", Uuid::new_v4().simple()),
-        "object": "response",
-        "created_at": Utc::now().timestamp(),
-        "status": "completed",
-        "model": body.get("model").cloned().unwrap_or_else(|| json!(model)),
-        "output": items,
-        "output_text": text,
-        "usage": { "input_tokens": input, "output_tokens": output, "total_tokens": input + output }
-    });
-    (status, Json(out)).into_response()
 }
 
 /// Where a request is sent: a local `llama-server` slot (holding a scheduler lease) or a cluster
