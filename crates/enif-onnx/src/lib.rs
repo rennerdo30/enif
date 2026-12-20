@@ -15,6 +15,7 @@ pub mod english;
 pub mod german;
 mod server;
 pub mod tiny_voca;
+pub mod vad;
 mod voices;
 pub mod wav;
 

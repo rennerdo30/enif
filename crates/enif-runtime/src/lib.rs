@@ -11,9 +11,10 @@ pub use backend::{
 };
 pub use installer::{
     InstallError, RuntimeBinary, RuntimeCapabilities, RuntimeSource, discover_all_runtimes,
-    discover_runtime, discover_runtime_for, install_engine_runtime, install_llama_cpp,
-    install_onnx_runtime, onnx_library_name, probe_capabilities, resolve_onnx_cli_path,
-    rollback_engine_runtime, rollback_runtime, server_binary_name,
+    discover_runtime, discover_runtime_for, discover_silero_vad, ensure_silero_vad,
+    install_engine_runtime, install_llama_cpp, install_onnx_runtime, onnx_library_name,
+    probe_capabilities, resolve_onnx_cli_path, rollback_engine_runtime, rollback_runtime,
+    server_binary_name, silero_vad_path,
 };
 pub use manager::{
     LoadedSlotInfo, RuntimeError, RuntimeManager, SlotStatus, VramBreakdown,

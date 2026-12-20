@@ -19,6 +19,9 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
+use enif_core::ModelEngine;
+use enif_onnx::vad::SileroVad;
+use enif_runtime::{discover_runtime_for, discover_silero_vad};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -37,9 +40,18 @@ const TRANSCRIPTION_RATE: u32 = 16_000;
 /// The tool voice clients offer for handing a question to their chat model.
 const CHAT_TOOL: &str = "generate_chat_completion";
 const FRAME_MS: u32 = 20;
+/// Frame duration of Silero VAD (512 samples at 16 kHz = 32 ms).
+const SILERO_FRAME_MS: u32 = 32;
 const MS_PER_SEC: u32 = 1_000;
 /// Frames above the speech level before a turn starts (filters clicks).
 const START_FRAMES: u32 = 3;
+/// Consecutive Silero frames (64 ms) above threshold before a turn starts.
+const SILERO_START_FRAMES: u32 = 2;
+/// Default OpenAI Realtime `turn_detection.threshold` for Silero VAD.
+const DEFAULT_VAD_THRESHOLD: f32 = 0.5;
+/// Hysteresis margin below `threshold` that keeps an active turn open across mid-word dips.
+const VAD_HYSTERESIS: f32 = 0.15;
+const MIN_CONTINUE_THRESHOLD: f32 = 0.1;
 /// Shortest voiced part of a turn worth transcribing; shorter turns are noise.
 const MIN_VOICED_MS: u32 = 250;
 /// Turns end at this length even without a pause.
@@ -106,11 +118,15 @@ fn same_origin(origin: &str, host: Option<&str>) -> bool {
     host.is_some_and(|h| h.eq_ignore_ascii_case(authority))
 }
 
-/// Voice activity detection on 16-bit PCM: an energy gate over an adaptive noise floor.
+/// Voice activity detection on 16-bit PCM: neural Silero VAD when available, or an adaptive
+/// RMS energy gate fallback.
 struct Vad {
     rate: u32,
+    threshold: f32,
     silence_ms: u32,
     prefix_ms: u32,
+    silero: Option<SileroVad>,
+    last_prob: f32,
     partial: Vec<i16>,
     noise: f32,
     above: u32,
@@ -119,7 +135,7 @@ struct Vad {
     speaking: bool,
     prefix: VecDeque<i16>,
     turn: Vec<i16>,
-    /// Level of each frame of the current turn.
+    /// Level of each frame of the current turn (RMS mode only).
     loudness: Vec<f32>,
     /// Samples received so far, for the audio clock of the events.
     clock: u64,
@@ -142,8 +158,11 @@ impl Vad {
     fn new(rate: u32) -> Self {
         Self {
             rate,
+            threshold: DEFAULT_VAD_THRESHOLD,
             silence_ms: DEFAULT_SILENCE_MS,
             prefix_ms: DEFAULT_PREFIX_MS,
+            silero: None,
+            last_prob: 0.0,
             partial: Vec::new(),
             noise: INITIAL_NOISE_RMS,
             above: 0,
@@ -158,8 +177,37 @@ impl Vad {
         }
     }
 
+    fn with_silero(rate: u32, vad: SileroVad) -> Self {
+        Self {
+            silero: Some(vad),
+            ..Self::new(rate)
+        }
+    }
+
+    fn frame_ms(&self) -> u32 {
+        if self.silero.is_some() {
+            SILERO_FRAME_MS
+        } else {
+            FRAME_MS
+        }
+    }
+
+    fn start_frames(&self) -> u32 {
+        if self.silero.is_some() {
+            SILERO_START_FRAMES
+        } else {
+            START_FRAMES
+        }
+    }
+
     fn frame_len(&self) -> usize {
-        (self.rate * FRAME_MS / MS_PER_SEC) as usize
+        (self.rate * self.frame_ms() / MS_PER_SEC) as usize
+    }
+
+    fn continue_threshold(&self) -> f32 {
+        (self.threshold - VAD_HYSTERESIS)
+            .max(MIN_CONTINUE_THRESHOLD)
+            .min(self.threshold)
     }
 
     fn ms(&self, samples: u64) -> u64 {
@@ -170,14 +218,26 @@ impl Vad {
         u64::from(self.rate) * u64::from(ms) / u64::from(MS_PER_SEC)
     }
 
-    /// Sets the pause that ends a turn and the audio kept before it, within sane limits.
-    fn configure(&mut self, silence_ms: Option<u64>, prefix_ms: Option<u64>) {
+    /// Sets the pause that ends a turn, the audio kept before it, and the speech threshold,
+    /// within sane limits.
+    fn configure(
+        &mut self,
+        silence_ms: Option<u64>,
+        prefix_ms: Option<u64>,
+        threshold: Option<f32>,
+    ) {
         let clamp = |v: u64, max: u32| u32::try_from(v).unwrap_or(max).min(max);
+        let min_silence = self.frame_ms();
         if let Some(ms) = silence_ms {
-            self.silence_ms = clamp(ms, MAX_SILENCE_MS).max(FRAME_MS);
+            self.silence_ms = clamp(ms, MAX_SILENCE_MS).max(min_silence);
         }
         if let Some(ms) = prefix_ms {
             self.prefix_ms = clamp(ms, MAX_PREFIX_MS);
+        }
+        if let Some(t) = threshold
+            && t.is_finite()
+        {
+            self.threshold = t.clamp(0.0, 1.0);
         }
     }
 
@@ -195,6 +255,22 @@ impl Vad {
     }
 
     fn frame(&mut self, frame: &[i16]) -> Option<VadEvent> {
+        if let Some(silero) = self.silero.as_mut() {
+            let prob = match silero.push_pcm16(frame, self.rate) {
+                Ok(probs) if !probs.is_empty() => {
+                    let p = probs.into_iter().fold(0.0f32, f32::max);
+                    self.last_prob = p;
+                    p
+                }
+                Ok(_) => self.last_prob,
+                Err(err) => {
+                    tracing::warn!("silero vad inference failed: {err}");
+                    0.0
+                }
+            };
+            return self.step_prob(frame, prob);
+        }
+
         let rms = (frame
             .iter()
             .map(|&s| (f32::from(s) / 32_768.0).powi(2))
@@ -202,19 +278,36 @@ impl Vad {
             / frame.len() as f32)
             .sqrt();
         let loud = rms > MIN_SPEECH_RMS.max(self.noise * NOISE_RATIO);
+        self.step(frame, loud, Some(rms))
+    }
+
+    /// Advances the VAD state machine using a Silero speech probability (`0.0..=1.0`) with
+    /// start/continue hysteresis.
+    fn step_prob(&mut self, frame: &[i16], prob: f32) -> Option<VadEvent> {
+        let active_threshold = if self.speaking {
+            self.continue_threshold()
+        } else {
+            self.threshold
+        };
+        self.step(frame, prob >= active_threshold, None)
+    }
+
+    fn step(&mut self, frame: &[i16], speech: bool, rms: Option<f32>) -> Option<VadEvent> {
+        let frame_ms = self.frame_ms();
+        let start_frames = self.start_frames();
         let frame_start = self.clock;
         self.clock += frame.len() as u64;
         if !self.speaking {
-            if !loud {
+            if !speech && let Some(rms) = rms {
                 self.noise += (rms - self.noise) * NOISE_ADAPT;
             }
-            self.above = if loud { self.above + 1 } else { 0 };
+            self.above = if speech { self.above + 1 } else { 0 };
             self.prefix.extend(frame.iter().copied());
-            let keep = self.samples(self.prefix_ms + START_FRAMES * FRAME_MS) as usize;
+            let keep = self.samples(self.prefix_ms + start_frames * frame_ms) as usize;
             while self.prefix.len() > keep {
                 self.prefix.pop_front();
             }
-            if self.above >= START_FRAMES {
+            if self.above >= start_frames {
                 self.speaking = true;
                 self.voiced_frames = self.above;
                 self.silent_frames = 0;
@@ -230,21 +323,27 @@ impl Vad {
             return None;
         }
         self.turn.extend_from_slice(frame);
-        self.loudness.push(rms);
-        if loud {
+        if let Some(rms) = rms {
+            self.loudness.push(rms);
+        }
+        if speech {
             self.voiced_frames += 1;
             self.silent_frames = 0;
         } else {
             self.silent_frames += 1;
         }
         let long = self.ms(self.turn.len() as u64) >= u64::from(MAX_TURN_MS);
-        if self.silent_frames * FRAME_MS >= self.silence_ms || long {
+        if self.silent_frames * frame_ms >= self.silence_ms || long {
             self.speaking = false;
             self.above = 0;
-            let mut voiced_ms = self.voiced_frames * FRAME_MS;
-            if long && self.silent_frames == 0 {
-                // No pause in the longest turn: a louder background (a fan, a radio), not a
-                // speaker. Its median level becomes the new noise floor and nothing is sent.
+            self.last_prob = 0.0;
+            if let Some(silero) = self.silero.as_mut() {
+                silero.reset();
+            }
+            let mut voiced_ms = self.voiced_frames * frame_ms;
+            if rms.is_some() && long && self.silent_frames == 0 {
+                // No pause in the longest turn (RMS mode): a louder background (a fan, a radio),
+                // not a speaker. Its median level becomes the new noise floor and nothing is sent.
                 self.loudness.sort_by(f32::total_cmp);
                 if let Some(&median) = self.loudness.get(self.loudness.len() / 2) {
                     self.noise = median;
@@ -271,7 +370,11 @@ impl Vad {
     fn take(&mut self) -> Vec<i16> {
         self.speaking = false;
         self.above = 0;
+        self.last_prob = 0.0;
         self.partial.clear();
+        if let Some(silero) = self.silero.as_mut() {
+            silero.reset();
+        }
         if self.turn.is_empty() {
             self.prefix.drain(..).collect()
         } else {
@@ -418,6 +521,26 @@ struct Session {
 }
 
 impl Session {
+    async fn new(speech_model: String, state: &ServerState) -> Self {
+        let vad = init_session_vad(state).await;
+        Self {
+            speech_model,
+            transcription_model: String::new(),
+            language: None,
+            voice: None,
+            turn_detection: true,
+            tools: Vec::new(),
+            tool_choice: json!("auto"),
+            instructions: String::new(),
+            vad,
+            items: HashMap::new(),
+            last_item: None,
+            turn_item: None,
+            responses: HashMap::new(),
+            response_task: None,
+        }
+    }
+
     fn has_chat_tool(&self) -> bool {
         self.tool_choice != json!("none")
             && self
@@ -441,6 +564,7 @@ impl Session {
                     "turn_detection": if self.turn_detection {
                         json!({
                             "type": "server_vad",
+                            "threshold": self.vad.threshold,
                             "silence_duration_ms": self.vad.silence_ms,
                             "prefix_padding_ms": self.vad.prefix_ms,
                             "create_response": false,
@@ -477,6 +601,7 @@ impl Session {
             self.vad.configure(
                 td["silence_duration_ms"].as_u64(),
                 td["prefix_padding_ms"].as_u64(),
+                td["threshold"].as_f64().map(|t| t as f32),
             );
         }
         if let Some(v) = s["audio"]["output"]["voice"].as_str() {
@@ -487,6 +612,40 @@ impl Session {
         }
         if !s["tool_choice"].is_null() {
             self.tool_choice = s["tool_choice"].clone();
+        }
+    }
+}
+
+/// Initializes neural Silero VAD when both the ONNX Runtime library and managed Silero model are
+/// present; otherwise falls back cleanly to the adaptive RMS energy gate.
+async fn init_session_vad(state: &ServerState) -> Vad {
+    let (ort_lib, model_path) = {
+        let cfg = state.config.read().await;
+        let hw = state.hardware.read().await;
+        let ort = discover_runtime_for(ModelEngine::Onnx, &cfg, &hw).and_then(|rt| rt.library_path);
+        let vad = discover_silero_vad(&cfg.runtime_dir);
+        (ort, vad)
+    };
+    let (Some(ort_lib), Some(model_path)) = (ort_lib, model_path) else {
+        tracing::debug!("realtime: Silero VAD not installed; using RMS energy gate");
+        return Vad::new(WIRE_RATE);
+    };
+    match tokio::task::spawn_blocking(move || SileroVad::load(&ort_lib, &model_path)).await {
+        Ok(Ok(silero)) => {
+            tracing::info!("realtime: using Silero neural VAD");
+            Vad::with_silero(WIRE_RATE, silero)
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(
+                "realtime: failed to load Silero VAD ({err}); falling back to RMS energy gate"
+            );
+            Vad::new(WIRE_RATE)
+        }
+        Err(err) => {
+            tracing::warn!(
+                "realtime: Silero VAD loader task failed ({err}); falling back to RMS energy gate"
+            );
+            Vad::new(WIRE_RATE)
         }
     }
 }
@@ -527,22 +686,7 @@ async fn run(socket: WebSocket, state: ServerState, client: Option<String>, mode
         }
     });
     let session_id = new_id("sess");
-    let session: Shared = Arc::new(Mutex::new(Session {
-        speech_model: model,
-        transcription_model: String::new(),
-        language: None,
-        voice: None,
-        turn_detection: true,
-        tools: Vec::new(),
-        tool_choice: json!("auto"),
-        instructions: String::new(),
-        vad: Vad::new(WIRE_RATE),
-        items: HashMap::new(),
-        last_item: None,
-        turn_item: None,
-        responses: HashMap::new(),
-        response_task: None,
-    }));
+    let session: Shared = Arc::new(Mutex::new(Session::new(model, &state).await));
     tracing::info!(
         client = client.as_deref().unwrap_or("-"),
         "realtime voice session opened"
@@ -1196,16 +1340,160 @@ mod tests {
     #[test]
     fn client_limits_are_clamped() {
         let mut vad = Vad::new(WIRE_RATE);
-        vad.configure(Some(u64::MAX), Some(u64::from(u32::MAX)));
+        vad.configure(Some(u64::MAX), Some(u64::from(u32::MAX)), Some(2.5));
         assert_eq!(
             (vad.silence_ms, vad.prefix_ms),
             (MAX_SILENCE_MS, MAX_PREFIX_MS)
         );
-        vad.configure(Some(0), None);
+        assert_eq!(vad.threshold, 1.0);
+        vad.configure(Some(0), None, Some(-0.5));
         assert_eq!(vad.silence_ms, FRAME_MS);
+        assert_eq!(vad.threshold, 0.0);
+        // NaN threshold is ignored.
+        vad.configure(None, None, Some(0.6));
+        vad.configure(None, None, Some(f32::NAN));
+        assert!((vad.threshold - 0.6).abs() < 1e-6);
         // A huge manual turn is cut at the longest turn.
         vad.append_manual(&vec![0; WIRE_RATE as usize * 40]);
         assert_eq!(vad.take().len(), WIRE_RATE as usize * 30);
+    }
+
+    #[test]
+    fn vad_probability_hysteresis_keeps_mid_word_dips_alive() {
+        let mut vad = Vad::new(WIRE_RATE);
+        vad.configure(Some(100), Some(40), Some(0.5));
+        assert!((vad.continue_threshold() - 0.35).abs() < 1e-6);
+
+        let frame = vec![1_000i16; vad.frame_len()];
+        // Below threshold (even above continue threshold) does not start speech.
+        for _ in 0..5 {
+            assert!(vad.step_prob(&frame, 0.40).is_none());
+        }
+        // Single spike (keyboard click) does not start speech.
+        assert!(vad.step_prob(&frame, 0.90).is_none());
+        assert!(vad.step_prob(&frame, 0.10).is_none());
+
+        // Consecutive frames >= threshold start a turn.
+        let mut started = false;
+        for _ in 0..START_FRAMES {
+            if matches!(vad.step_prob(&frame, 0.75), Some(VadEvent::Started { .. })) {
+                started = true;
+            }
+        }
+        assert!(started, "turn must start once threshold is met");
+
+        // Mid-word dip to 0.40 (>= continue_threshold 0.35, < threshold 0.50) must NOT end turn.
+        for _ in 0..10 {
+            assert!(vad.step_prob(&frame, 0.40).is_none());
+        }
+        assert!(vad.speaking);
+
+        // Dropping below continue_threshold for silence_ms ends the turn.
+        let mut stopped = None;
+        for _ in 0..10 {
+            if let Some(ev) = vad.step_prob(&frame, 0.10) {
+                stopped = Some(ev);
+                break;
+            }
+        }
+        assert!(matches!(stopped, Some(VadEvent::Stopped { voiced_ms, .. }) if voiced_ms > 0));
+    }
+
+    #[test]
+    fn session_update_configures_turn_detection_threshold() {
+        let mut s = session();
+        assert!((s.vad.threshold - DEFAULT_VAD_THRESHOLD).abs() < 1e-6);
+        s.update(&json!({
+            "audio": {
+                "input": {
+                    "turn_detection": {
+                        "type": "server_vad",
+                        "threshold": 0.72,
+                        "silence_duration_ms": 800,
+                        "prefix_padding_ms": 250
+                    }
+                }
+            }
+        }));
+        assert!((s.vad.threshold - 0.72).abs() < 1e-5);
+        assert_eq!(s.vad.silence_ms, 800);
+        assert_eq!(s.vad.prefix_ms, 250);
+        let desc = s.describe("sess_test");
+        let td = &desc["audio"]["input"]["turn_detection"];
+        assert!((td["threshold"].as_f64().unwrap() - 0.72).abs() < 1e-4);
+        assert_eq!(td["silence_duration_ms"], 800);
+        assert_eq!(td["prefix_padding_ms"], 250);
+    }
+
+    #[test]
+    fn live_realtime_vad_with_silero_rejects_noise_and_segments_speech() {
+        let (Ok(ort_lib), Ok(model_path)) = (
+            std::env::var("ENIF_ORT_LIB"),
+            std::env::var("ENIF_SILERO_VAD_MODEL"),
+        ) else {
+            return;
+        };
+        let silero = SileroVad::load(
+            std::path::Path::new(&ort_lib),
+            std::path::Path::new(&model_path),
+        )
+        .expect("load Silero VAD");
+        let mut vad = Vad::with_silero(WIRE_RATE, silero);
+
+        // (a) Pure silence and white noise must trigger 0 events.
+        let silence = vec![0i16; WIRE_RATE as usize * 2];
+        assert!(vad.push(&silence).is_empty(), "silence must not trigger");
+
+        let mut seed: u64 = 0xD1B5_4A32_D192_ED03;
+        let noise: Vec<i16> = (0..WIRE_RATE as usize * 2)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                ((seed as i64 % 3200) - 1600) as i16
+            })
+            .collect();
+        assert!(vad.push(&noise).is_empty(), "white noise must not trigger");
+
+        // (b) Real speech WAV surrounded by silence emits Started + Stopped with speech audio.
+        if let Ok(wav_path) = std::env::var("ENIF_SILERO_TEST_WAV") {
+            let wav_bytes = std::fs::read(&wav_path).expect("read test wav");
+            let pcm = audio::read_wav(&wav_bytes).expect("parse test wav");
+            let pcm_wire = audio::resample(&pcm, WIRE_RATE);
+
+            let mut events = Vec::new();
+            events.extend(vad.push(&vec![0i16; WIRE_RATE as usize / 2]));
+            for chunk in pcm_wire.samples.chunks(480) {
+                events.extend(vad.push(chunk));
+            }
+            events.extend(vad.push(&vec![0i16; WIRE_RATE as usize]));
+
+            assert!(
+                events.iter().any(|e| matches!(e, VadEvent::Started { .. })),
+                "expected SpeechStarted in {events:?}"
+            );
+            let stopped = events.iter().find_map(|e| match e {
+                VadEvent::Stopped {
+                    audio, voiced_ms, ..
+                } => Some((audio.len(), *voiced_ms)),
+                _ => None,
+            });
+            let (audio_len, voiced_ms) = stopped.expect("expected SpeechStopped");
+            assert!(
+                voiced_ms >= MIN_VOICED_MS,
+                "voiced_ms too short: {voiced_ms}"
+            );
+            assert!(
+                audio_len >= WIRE_RATE as usize,
+                "captured audio too short: {audio_len} samples"
+            );
+            eprintln!(
+                "realtime Silero VAD: {} events, captured {} samples ({:.2}s), voiced_ms={voiced_ms}",
+                events.len(),
+                audio_len,
+                audio_len as f64 / f64::from(WIRE_RATE)
+            );
+        }
     }
 
     #[test]

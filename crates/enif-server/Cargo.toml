@@ -17,6 +17,7 @@ chrono.workspace = true
 enif-core.workspace = true
 enif-hf.workspace = true
 enif-hw.workspace = true
+enif-onnx.workspace = true
 enif-runtime.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
