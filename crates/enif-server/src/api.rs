@@ -110,6 +110,7 @@ pub fn routes(controller: Controller) -> Router {
         .route("/api/variants", post(add_variant))
         .route("/api/variants/{*id}", delete(remove_variant))
         .route("/api/cluster/replicas", post(receive_replica))
+        .route("/api/cluster/register", post(register_worker))
         .route("/api/cluster/nodes", post(add_node))
         .route(
             "/api/cluster/nodes/{name}",
@@ -1647,7 +1648,72 @@ async fn cluster_settings(
         if req.enabled { "on" } else { "off" },
         req.serve_locally
     );
-    Ok(ok())
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct RegisterWorkerRequest {
+    name: String,
+    url: String,
+    #[serde(default)]
+    api_key: Option<String>,
+}
+
+async fn register_worker(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Json(req): Json<RegisterWorkerRequest>,
+) -> ApiResult<Json<Value>> {
+    p.require(Role::Operator)?;
+    let mut cfg = c.config().await;
+    if !cfg.cluster.allow_worker_registration {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "Worker self-registration is disabled on this server",
+        ));
+    }
+    let name = req.name.trim().to_string();
+    let url = req.url.trim().trim_end_matches('/').to_string();
+    validate_node(&name, &url)?;
+    let req_key = req
+        .api_key
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty());
+    let env_key = std::env::var("ENIF_CLUSTER_API_KEY")
+        .ok()
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty());
+    if let Some(existing) = cfg
+        .cluster
+        .nodes
+        .iter_mut()
+        .find(|n| n.name.eq_ignore_ascii_case(&name))
+    {
+        existing.name = name.clone();
+        existing.url = url.clone();
+        existing.enabled = true;
+        if let Some(key) = req_key {
+            existing.api_key = Some(key);
+        } else if existing.api_key.is_none() {
+            existing.api_key = env_key;
+        }
+    } else {
+        cfg.cluster.nodes.push(enif_core::ClusterNode {
+            replicate: Vec::new(),
+            name: name.clone(),
+            url: url.clone(),
+            api_key: req_key.or(env_key),
+            enabled: true,
+        });
+    }
+    c.update_config(cfg)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    tracing::info!(
+        "'{}' registered cluster worker '{name}' ({url})",
+        p.username
+    );
+    Ok(Json(json!({ "ok": true, "name": name, "url": url })))
 }
 
 #[derive(Deserialize)]

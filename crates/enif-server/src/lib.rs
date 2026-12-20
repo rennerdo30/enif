@@ -37,6 +37,7 @@ pub use control::{
 };
 pub use gateway::{
     EnifStatusResponse, LoadModelRequest, RequestLogEntry, ServerState, UnloadModelRequest,
+    health_routes,
 };
 
 #[derive(Debug, Error)]
@@ -128,6 +129,42 @@ pub async fn start_server(
     });
 
     tracing::info!("Enif listening on http://{bound_addr} (OpenAI-compatible API at /v1)");
+    Ok(ServerHandle {
+        bound_addr,
+        shutdown_tx: Some(shutdown_tx),
+    })
+}
+
+/// Starts a companion unauthenticated health listener serving only `/ping` and `/health`.
+pub async fn start_health_server(
+    state: ServerState,
+    host: &str,
+    port: u16,
+) -> Result<ServerHandle, ServerError> {
+    let addr_str = format!("{host}:{port}");
+    let listener = TcpListener::bind(&addr_str)
+        .await
+        .map_err(|source| ServerError::Bind {
+            addr: addr_str.clone(),
+            source,
+        })?;
+    let bound_addr = listener.local_addr().map_err(|source| ServerError::Bind {
+        addr: addr_str,
+        source,
+    })?;
+
+    let app = health_routes(state);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let server = axum::serve(listener, app).with_graceful_shutdown(async {
+            let _ = shutdown_rx.await;
+        });
+        if let Err(err) = server.await {
+            tracing::error!("Enif health server exited with error: {err}");
+        }
+    });
+
+    tracing::info!("Enif health listener on http://{bound_addr} (/ping, /health)");
     Ok(ServerHandle {
         bound_addr,
         shutdown_tx: Some(shutdown_tx),
@@ -1669,6 +1706,205 @@ mod tests {
 
         poller.abort();
         worker_task.abort();
+        controller.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn ping_reflects_startup_state_on_main_and_health_listener() {
+        let mut cfg = AppConfig::default();
+        cfg.server.port = 0;
+        let (auth, dir) = temp_auth();
+        let controller = Controller::new(
+            cfg,
+            auth,
+            ControllerOptions {
+                persist_config: false,
+            },
+        );
+        controller.state().set_startup_ready(false);
+        let endpoint = controller.start_gateway(None).await.expect("gateway");
+        let base = endpoint.trim_end_matches("/v1").to_string();
+        let health_handle = start_health_server(controller.state().clone(), "127.0.0.1", 0)
+            .await
+            .expect("health listener");
+        let health_base = format!("http://{}", health_handle.bound_addr);
+        let client = reqwest::Client::new();
+
+        for target in [&base, &health_base] {
+            let initializing = client
+                .get(format!("{target}/ping"))
+                .send()
+                .await
+                .expect("ping init");
+            assert_eq!(initializing.status(), 204);
+            assert!(initializing.bytes().await.expect("body").is_empty());
+
+            let health = client
+                .get(format!("{target}/health"))
+                .send()
+                .await
+                .expect("health");
+            assert_eq!(health.status(), 200);
+        }
+
+        controller.state().set_startup_ready(true);
+        for target in [&base, &health_base] {
+            let ready = client
+                .get(format!("{target}/ping"))
+                .send()
+                .await
+                .expect("ping ready");
+            assert_eq!(ready.status(), 200);
+            let body: Value = ready.json().await.expect("json");
+            assert_eq!(body["status"], "healthy");
+        }
+
+        controller.state().set_startup_failed(true);
+        for target in [&base, &health_base] {
+            let failed = client
+                .get(format!("{target}/ping"))
+                .send()
+                .await
+                .expect("ping failed");
+            assert_eq!(failed.status(), 503);
+            let body: Value = failed.json().await.expect("json");
+            assert_eq!(body["status"], "error");
+        }
+
+        health_handle.stop();
+        controller.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn cluster_register_enforces_flag_role_validation_and_idempotent_upsert() {
+        let mut cfg = AppConfig::default();
+        cfg.server.port = 0;
+        let (auth, dir) = temp_auth();
+        let (_, viewer_key) = auth
+            .write(|d| Ok(d.create_api_key("viewer", auth::store::KeyScope::Viewer, None, None)))
+            .expect("viewer key");
+        let (_, operator_key) = auth
+            .write(|d| {
+                Ok(d.create_api_key("operator", auth::store::KeyScope::Operator, None, None))
+            })
+            .expect("operator key");
+        let controller = Controller::new(
+            cfg,
+            auth,
+            ControllerOptions {
+                persist_config: false,
+            },
+        );
+        let endpoint = controller.start_gateway(None).await.expect("gateway");
+        let base = endpoint.trim_end_matches("/v1").to_string();
+        let client = reqwest::Client::new();
+
+        // Disabled by default -> 403 for operator.
+        let disabled = client
+            .post(format!("{base}/api/cluster/register"))
+            .bearer_auth(&operator_key)
+            .json(&serde_json::json!({ "name": "worker-1", "url": "http://10.0.0.2:1234" }))
+            .send()
+            .await
+            .expect("disabled");
+        assert_eq!(disabled.status(), 403);
+
+        // Enable registration and seed a node with replicate entries.
+        let mut cfg = controller.config().await;
+        cfg.cluster.allow_worker_registration = true;
+        cfg.cluster.nodes.push(enif_core::ClusterNode {
+            replicate: vec!["model-a".into()],
+            name: "worker-1".into(),
+            url: "http://10.0.0.2:1234".into(),
+            api_key: Some("existing-secret".into()),
+            enabled: false,
+        });
+        controller.update_config(cfg).await.expect("config");
+
+        // Viewer -> 403.
+        let viewer = client
+            .post(format!("{base}/api/cluster/register"))
+            .bearer_auth(&viewer_key)
+            .json(&serde_json::json!({ "name": "worker-2", "url": "http://10.0.0.3:1234" }))
+            .send()
+            .await
+            .expect("viewer");
+        assert_eq!(viewer.status(), 403);
+
+        // Invalid name / URL -> 400.
+        let bad_name = client
+            .post(format!("{base}/api/cluster/register"))
+            .bearer_auth(&operator_key)
+            .json(&serde_json::json!({ "name": "bad name!", "url": "http://10.0.0.3:1234" }))
+            .send()
+            .await
+            .expect("bad name");
+        assert_eq!(bad_name.status(), 400);
+
+        let bad_url = client
+            .post(format!("{base}/api/cluster/register"))
+            .bearer_auth(&operator_key)
+            .json(&serde_json::json!({ "name": "worker-2", "url": "ftp://10.0.0.3:1234" }))
+            .send()
+            .await
+            .expect("bad url");
+        assert_eq!(bad_url.status(), 400);
+
+        // Idempotent upsert preserves replicate and existing api_key when omitted.
+        let upsert = client
+            .post(format!("{base}/api/cluster/register"))
+            .bearer_auth(&operator_key)
+            .json(&serde_json::json!({ "name": "worker-1", "url": "http://10.0.0.9:1234/" }))
+            .send()
+            .await
+            .expect("upsert");
+        assert_eq!(upsert.status(), 200);
+        let body: Value = upsert.json().await.expect("json");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["name"], "worker-1");
+        assert_eq!(body["url"], "http://10.0.0.9:1234");
+        assert!(body.get("api_key").is_none());
+
+        // New worker registration with api_key stores it without echoing it.
+        let added = client
+            .post(format!("{base}/api/cluster/register"))
+            .bearer_auth(&operator_key)
+            .json(&serde_json::json!({
+                "name": "worker-2",
+                "url": "http://10.0.0.3:1234/",
+                "api_key": "worker-gen-key"
+            }))
+            .send()
+            .await
+            .expect("added");
+        assert_eq!(added.status(), 200);
+        let body: Value = added.json().await.expect("json");
+        assert!(body.get("api_key").is_none());
+
+        let updated_cfg = controller.config().await;
+        assert_eq!(updated_cfg.cluster.nodes.len(), 2);
+        let w1 = updated_cfg
+            .cluster
+            .nodes
+            .iter()
+            .find(|n| n.name == "worker-1")
+            .unwrap();
+        assert!(w1.enabled);
+        assert_eq!(w1.url, "http://10.0.0.9:1234");
+        assert_eq!(w1.replicate, vec!["model-a"]);
+        assert_eq!(w1.api_key.as_deref(), Some("existing-secret"));
+
+        let w2 = updated_cfg
+            .cluster
+            .nodes
+            .iter()
+            .find(|n| n.name == "worker-2")
+            .unwrap();
+        assert!(w2.enabled);
+        assert_eq!(w2.api_key.as_deref(), Some("worker-gen-key"));
+
         controller.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);
     }

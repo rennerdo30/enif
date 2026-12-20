@@ -1,0 +1,36 @@
+# Enif deployment on a Lambda Labs GPU instance.
+#
+#   export ENIF_BOOTSTRAP_ADMIN_PASSWORD='change-me-long-password'
+#   export ENIF_BOOTSTRAP_API_KEY='enif-change-me'
+#   docker compose -f deploy/lambda/docker-compose.yml up -d
+#
+# Put a TLS reverse proxy (Caddy/nginx/Traefik) in front of port 1234 before exposing publicly.
+
+services:
+  enif:
+    image: ghcr.io/rennerdo30/enif:cuda
+    restart: unless-stopped
+    ports:
+      - "1234:1234"
+    volumes:
+      - enif-data:/var/lib/enif
+    environment:
+      ENIF_MODE: serve
+      ENIF_HOME: /var/lib/enif
+      ENIF_AUTO_RUNTIME: cuda
+      ENIF_BOOTSTRAP_ADMIN_USER: "${ENIF_BOOTSTRAP_ADMIN_USER:-admin}"
+      ENIF_BOOTSTRAP_ADMIN_PASSWORD: "${ENIF_BOOTSTRAP_ADMIN_PASSWORD:-}"
+      ENIF_BOOTSTRAP_API_KEY: "${ENIF_BOOTSTRAP_API_KEY:-}"
+      ENIF_BOOTSTRAP_MODELS: "${ENIF_BOOTSTRAP_MODELS:-}"
+      ENIF_PRELOAD_MODEL: "${ENIF_PRELOAD_MODEL:-}"
+      HF_TOKEN: "${HF_TOKEN:-}"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+volumes:
+  enif-data:

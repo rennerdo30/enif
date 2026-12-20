@@ -481,8 +481,9 @@ CORS applies only to `/v1`. `/enif`, `/api` and `/health` never send CORS header
 | Method | Path | Auth | Response |
 |---|---|---|---|
 | `GET` | `/health` | None | `{"status":"ok","service":"enif"}` |
+| `GET` | `/ping` | None | Readiness probe for serverless load balancers (also served on `PORT_HEALTH` when set): `204` while starting/preloading, `200` when ready, `503` on startup failure |
 
-`/health` only says that the HTTP server answers. For runtime, GPU and model state use [`GET /enif/status`](#get-enifstatus) with a viewer key.
+`/health` only says that the HTTP server answers. `/ping` tracks startup and optional `ENIF_PRELOAD_MODEL` completion for load-balancing serverless platforms (see [Cloud deployment](cloud-deployment.md)). For runtime, GPU and model state use [`GET /enif/status`](#get-enifstatus) with a viewer key.
 
 ```bash
 curl -fsS $ENIF/health
@@ -632,6 +633,7 @@ The web UI is built entirely on these routes, so anything the UI can do is scrip
 | `GET` | `/api/cluster` | viewer |
 | `PUT` | `/api/cluster` | admin |
 | `POST` | `/api/cluster/nodes` | admin |
+| `POST` | `/api/cluster/register` | operator (requires `allow_worker_registration = true`) |
 | `PATCH` | `/api/cluster/nodes/{name}` | admin |
 | `DELETE` | `/api/cluster/nodes/{name}` | admin |
 | `POST` | `/api/cluster/test` | admin |
@@ -1103,6 +1105,12 @@ Body: `{"enabled": true, "serve_locally": false}` (both required). `serve_locall
 All return `{"ok": true}`; `404` for unknown names. Names in the path are matched ignoring case.
 
 Set `replicate` in a node PATCH to replace its list of base model IDs (up to 512). An empty list disables future copies. A URL change clears the previous selection.
+
+#### POST /api/cluster/register
+
+Allows worker nodes on a private network (for example RunPod Instant Clusters) to self-register with the primary. Requires an **Operator** or **Admin** credential (`Authorization: Bearer <key>`) and `cluster.allow_worker_registration = true` (or `ENIF_CLUSTER_ALLOW_REGISTER=true`, auto-enabled when `ENIF_INSTANT_CLUSTER_MODE=cluster` and `NODE_RANK=0`).
+
+Body: `{"name": "node-1", "url": "http://10.0.0.2:1234", "api_key": "enif_..."}` (`api_key` is optional; if omitted, the master falls back to `ENIF_CLUSTER_API_KEY`). Re-registering an existing name updates its URL and re-enables it idempotently, returning `{"ok": true, "name": "...", "url": "..."}`. See [Cloud deployment](cloud-deployment.md#4-instant-clusters-private-ens1-network).
 
 #### POST /api/cluster/replicas
 

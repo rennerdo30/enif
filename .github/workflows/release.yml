@@ -286,11 +286,23 @@ jobs:
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           v="${RELEASE_TAG#v}"
           case "$RELEASE_TAG" in
-            *-*) cuda="$image:$v-cuda"; cpu="$image:$v-cpu" ;;
-            *) cuda="$image:$v-cuda,$image:cuda"; cpu="$image:$v-cpu,$image:cpu,$image:latest" ;;
+            *-*)
+              cuda="$image:$v-cuda"
+              cpu="$image:$v-cpu"
+              rocm="$image:$v-rocm"
+              runpod_serverless="$image:$v-runpod-serverless"
+              ;;
+            *)
+              cuda="$image:$v-cuda,$image:cuda"
+              cpu="$image:$v-cpu,$image:cpu,$image:latest"
+              rocm="$image:$v-rocm,$image:rocm"
+              runpod_serverless="$image:$v-runpod-serverless,$image:runpod-serverless"
+              ;;
           esac
           echo "cuda=$cuda" >> "$GITHUB_OUTPUT"
           echo "cpu=$cpu" >> "$GITHUB_OUTPUT"
+          echo "rocm=$rocm" >> "$GITHUB_OUTPUT"
+          echo "runpod_serverless=$runpod_serverless" >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -302,11 +314,27 @@ jobs:
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
+          target: rocm
+          platforms: linux/amd64
+          build-args: ENIF_BIN=prebuilt
+          push: true
+          tags: ${{ steps.tags.outputs.rocm }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
           target: cpu
           platforms: linux/amd64,linux/arm64
           build-args: ENIF_BIN=prebuilt
           push: true
           tags: ${{ steps.tags.outputs.cpu }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: runpod-serverless
+          platforms: linux/amd64
+          build-args: ENIF_BIN=prebuilt
+          push: true
+          tags: ${{ steps.tags.outputs.runpod_serverless }}
 
   draft:
     name: assemble release draft
@@ -341,7 +369,7 @@ jobs:
             echo "**Install:**"
             echo "- **Windows:** run \`enif-$version-setup.exe\` (per-user install, no admin rights required) or unpack \`enif-$version-windows-x64.zip\` for a portable copy."
             echo "- **Linux servers (one line):** \`curl -fsSL https://raw.githubusercontent.com/${GH_REPO}/main/install.sh | sudo sh -s -- --system\` installs a systemd service with the web UI on port 1234; drop \`sudo\` and \`--system\` to install for the current user only."
-            echo "- **Docker:** \`ghcr.io/${GH_REPO}:$version-cuda\` (NVIDIA) or \`:$version-cpu\`; see \`docker-compose.yml\`."
+            echo "- **Docker:** \`ghcr.io/${GH_REPO}:$version-cuda\` (NVIDIA), \`:$version-rocm\` (AMD ROCm), \`:$version-cpu\`, or \`:$version-runpod-serverless\`; see \`docker-compose.yml\` and \`docs/cloud-deployment.md\`."
             echo "- **macOS / Linux desktop:** unpack the matching \`.tar.gz\` archive (includes both \`enif-gui\` and \`enif\` CLI)."
             echo
             echo "Installed Windows copies check GitHub Releases daily and verify downloads against \`SHA256SUMS.txt\` before installing."

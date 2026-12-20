@@ -29,7 +29,8 @@ enif/
 │   └── enif-gui       # Cross-platform desktop UI (eframe/egui) + headless screenshot harness
 ├── web/               # Browser management UI (React/Vite/TypeScript/Tailwind), embedded via rust-embed
 ├── install.sh         # One-line Linux/macOS installer (user or systemd system install)
-├── Dockerfile         # `cuda` / `cpu` server images
+├── Dockerfile         # `cuda` / `rocm` / `cpu` / `runpod-serverless` server images
+├── deploy/            # RunPod, Vast.ai, Modal, and Lambda Labs deployment templates
 └── docs/
     ├── SPEC.md
     └── README.md      # Documentation index (installation, guides, CLI, configuration and API reference)
@@ -91,8 +92,8 @@ An ONNX file contains only the network. Its tokenizer/text front end, input and 
 - **Kokoro & Parakeet TDT adapters:** `OnnxFamily::Kokoro` (speech, GPU-capable) and `OnnxFamily::ParakeetTdt` (transcription, GPU-capable) are wired into `enif-core`, VRAM estimation, and scheduler placement; family detection and inference adapters follow next.
 - **Audio output:** No `mp3`/`opus`/`aac`/`flac` encoding and no streamed audio yet; clients receive `wav` or `pcm`.
 
-### Planned: MLX engine on Apple Silicon (not implemented)
-On macOS, GPU inference currently goes through llama.cpp's Metal backend (GGUF only). MLX-format models (`config.json` + MLX-quantized `.safetensors`) cannot be loaded yet. The intended design follows the existing engine pattern rather than a new API layer:
+### MLX engine on Apple Silicon (status)
+On macOS, GGUF models use llama.cpp's Metal backend, and `enif convert mlx` converts Safetensors checkpoints into quantized MLX directories (`config.json` + MLX-quantized `.safetensors`). Native MLX serving via a supervised child process (`mlx_lm.server` proxied behind `/v1`) follows the same engine pattern as `llama-server`, `whisper-server`, and `sd-server`:
 
 - **Child process, proxied by the gateway:** `mlx_lm.server` already exposes an OpenAI-compatible API. Enif would launch one process per loaded model on a loopback port, health-check it, capture its logs and forward `/v1` requests to it, exactly as with `llama-server`, `whisper-server` and `sd-server`.
 - **New pieces:** a `ModelEngine` variant, MLX folder detection in the scanner and Hugging Face downloads, launch-argument mapping from `LoadPreset` (context, KV size, port), and a managed Python environment for the MLX package (the main packaging cost, since it is not a single binary).
@@ -114,6 +115,7 @@ The `axum` server is the single entry point for all local/LAN clients (`http://1
 | `POST /v1/responses` | OpenAI Responses API compatibility shim mapped to chat completions |
 | `POST /v1/messages` | Anthropic Messages API compatibility shim mapped to chat completions |
 | `GET /health` | Unauthenticated liveness check |
+| `GET /ping` | Unauthenticated readiness check for serverless load balancers (`204` while loading, `200` ready, `503` failed) |
 | `GET /enif/status`, `GET /enif/logs` | Hardware, slots, scheduler queue, runtime; request log (viewer) |
 | `POST /enif/models/load`, `POST /enif/models/unload` | Control plane endpoints for the `enif` CLI (operator) |
 | `/api/*` | Management REST API and `GET /api/events` server-sent event stream for the web UI |

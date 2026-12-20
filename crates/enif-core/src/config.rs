@@ -833,6 +833,9 @@ pub struct ClusterConfig {
     pub enabled: bool,
     /// Also run models on this server's own GPUs (otherwise it only routes).
     pub serve_locally: bool,
+    /// Allow authenticated operators/workers to self-register via `POST /api/cluster/register`.
+    #[serde(default)]
+    pub allow_worker_registration: bool,
     pub nodes: Vec<ClusterNode>,
 }
 
@@ -842,6 +845,7 @@ impl Default for ClusterConfig {
             enabled: false,
             serve_locally: true,
             accept_replicas: false,
+            allow_worker_registration: false,
             nodes: Vec::new(),
         }
     }

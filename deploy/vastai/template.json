@@ -1,0 +1,25 @@
+{
+  "name": "enif",
+  "image": "ghcr.io/rennerdo30/enif:cuda",
+  "tag": "cuda",
+  "disk": 60,
+  "ports": [
+    "1234"
+  ],
+  "volumes": [
+    "/var/lib/enif"
+  ],
+  "env": {
+    "ENIF_MODE": "serve",
+    "ENIF_HOME": "/var/lib/enif",
+    "ENIF_AUTO_RUNTIME": "cuda",
+    "ENIF_BOOTSTRAP_ADMIN_USER": "admin",
+    "ENIF_BOOTSTRAP_ADMIN_PASSWORD": "",
+    "ENIF_BOOTSTRAP_API_KEY": "",
+    "ENIF_BOOTSTRAP_MODELS": "",
+    "ENIF_PRELOAD_MODEL": "",
+    "HF_TOKEN": ""
+  },
+  "onstart": "",
+  "readme": "Vast.ai Docker template for Enif. Set ENIF_BOOTSTRAP_ADMIN_PASSWORD and ENIF_BOOTSTRAP_API_KEY before exposing port 1234."
+}

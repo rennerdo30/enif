@@ -21,6 +21,7 @@ Enif serves models from your own hardware. A shared scheduler manages language m
 | [Connecting clients](clients.md) | connect SDKs, Open WebUI, LangChain or coding agents such as Claude Code |
 | [Providers and routing](providers-and-routing.md) | use cloud APIs next to local models and define model names with fallbacks |
 | [Cluster](cluster.md) | route requests and copy selected models between GPU servers |
+| [Cloud deployment](cloud-deployment.md) | deploy Enif on RunPod, Vast.ai, Modal, Lambda Labs, and multi-pod clusters |
 | [Security](security.md) | set up accounts, roles, API keys, single sign-on and HTTPS |
 | [Operations](operations.md) | find files and logs, run the service, monitor, back up and upgrade |
 | [Web UI](web-ui.md) | find your way around the browser interface |

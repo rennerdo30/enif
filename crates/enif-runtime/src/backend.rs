@@ -486,6 +486,23 @@ impl InferenceBackend for LlamaServerBackend {
             env.push(("LLAMA_MOE_CACHE_DIRECT_IO".to_string(), dio_val.to_string()));
         }
 
+        if !has_flag(&preset.extra_args, "--rpc") {
+            let valid_rpc: Vec<&str> = preset
+                .rpc_servers
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| {
+                    !s.is_empty()
+                        && !s.starts_with('-')
+                        && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+                })
+                .collect();
+            if !valid_rpc.is_empty() {
+                args.push("--rpc".to_string());
+                args.push(valid_rpc.join(","));
+            }
+        }
+
         for extra in &preset.extra_args {
             if !extra.trim().is_empty() {
                 args.push(extra.clone());
@@ -1536,5 +1553,49 @@ mod tests {
                 .any(|w| w == ["--hostfile", "/etc/enif/jaccl.json"])
         );
         assert!(!jaccl.args.contains(&"--pipeline".to_string()));
+    }
+
+    #[test]
+    fn rpc_servers_are_validated_and_joined() {
+        let backend = LlamaServerBackend::new(BackendPreference::Cuda);
+        let model = moe_model();
+        let preset = LoadPreset {
+            rpc_servers: vec![
+                " 10.0.0.2:50052 ".into(),
+                "".into(),
+                "   ".into(),
+                "--evil".into(),
+                "-h".into(),
+                "10.0.0.3:50052 --inject".into(),
+                "10.0.0.4:50052\nfoo".into(),
+                "10.0.0.5:50052\0".into(),
+                "gpu-2.local:50052".into(),
+            ],
+            ..LoadPreset::default()
+        };
+        let spec = backend.build_launch_spec(&model, &preset, 8080, 16 * GIB, 32 * GIB);
+        assert!(has_pair(
+            &spec.args,
+            "--rpc",
+            "10.0.0.2:50052,gpu-2.local:50052"
+        ));
+
+        let all_invalid = LoadPreset {
+            rpc_servers: vec!["--flag".into(), "bad host:50052".into(), "  ".into()],
+            ..LoadPreset::default()
+        };
+        let spec = backend.build_launch_spec(&model, &all_invalid, 8080, 16 * GIB, 32 * GIB);
+        assert!(!spec.args.iter().any(|a| a == "--rpc"));
+
+        let extra_override = LoadPreset {
+            rpc_servers: vec!["10.0.0.2:50052".into()],
+            extra_args: vec!["--rpc=10.0.0.9:50052".into()],
+            ..LoadPreset::default()
+        };
+        let spec = backend.build_launch_spec(&model, &extra_override, 8080, 16 * GIB, 32 * GIB);
+        assert_eq!(
+            spec.args.iter().filter(|a| a.starts_with("--rpc")).count(),
+            1
+        );
     }
 }

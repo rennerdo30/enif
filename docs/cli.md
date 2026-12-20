@@ -20,6 +20,7 @@ The same `enif` binary is the server (`enif serve`) and the client for it. Some 
 | [`pull`](#enif-pull) | Downloads a GGUF model from Hugging Face | No (tells a running server to rescan) | Operator for the rescan |
 | [`hw`](#enif-hw) | Shows CPUs, RAM, GPUs and the recommended backend | No | - |
 | [`health`](#enif-health) | Exits 0 when the server answers | Yes | None |
+| [`rpc-worker`](#enif-rpc-worker) | Runs a `llama.cpp` RPC worker to share GPU VRAM with a primary server | No | - |
 | [`runtime`](#enif-runtime) | Shows, installs or rolls back llama.cpp | No | - |
 | [`user`](#enif-user) | Manages accounts | No (a running server picks up changes) | File access |
 | [`apikey`](#enif-apikey) | Manages API keys | No (a running server picks up changes) | File access |
@@ -354,12 +355,12 @@ enif quantize qwen3-30b-a3b-Q8_0 --quant IQ4_XS --recipe smart-moe-dynamic --ima
 Converts Hugging Face or server-local Safetensors checkpoints to GGUF or MLX format on the running server, and manages optional converter toolchains.
 
 ```text
-enif convert gguf <SOURCE> [--local] [--out-type <q8_0|bf16|f16|f32>]
+enif convert gguf <SOURCE> [--local] [--revision <REV>] [--out-type <q8_0|bf16|f16|f32>]
                   [--quant <QUANT>] [--recipe <fit-server|standard|smart-moe-dynamic>]
                   [--imatrix] [--calibration-file <PATH>] [--threads <N>]
                   [--keep-intermediate] [--keep-source] [--output <NAME>] [--plan]
 
-enif convert mlx <SOURCE> [--local] [--bits <2|3|4|6|8>] [--group-size <32|64|128>]
+enif convert mlx <SOURCE> [--local] [--revision <REV>] [--bits <2|3|4|6|8>] [--group-size <32|64|128>]
                  [--dtype <float16|bfloat16|float32>] [--keep-source] [--output <NAME>] [--plan]
 
 enif convert status
@@ -368,8 +369,8 @@ enif convert tools
 enif convert install <gguf|mlx>
 ```
 
-- `gguf` converts a Safetensors repository (or local directory with `--local`, Admin only) using `uv` and `convert_hf_to_gguf.py`. When `--quant` or `--recipe` is set, the intermediate GGUF is quantized afterward and removed unless `--keep-intermediate` is passed.
-- `mlx` converts a Safetensors checkpoint into a quantized MLX directory using `uv` and `mlx-lm`. Available on Apple Silicon macOS only.
+- `gguf` converts a Safetensors repository (or local directory with `--local`, Admin only) using `uv` and `convert_hf_to_gguf.py`. Pass `--revision <REV>` to pin a Hugging Face branch, tag, or commit. When `--quant` or `--recipe` is set, the intermediate GGUF is quantized afterward and removed unless `--keep-intermediate` is passed.
+- `mlx` converts a Safetensors checkpoint into a quantized MLX directory using `uv` and `mlx-lm` (supports `--revision <REV>` for Hub sources). Available on Apple Silicon macOS only.
 - `status`, `stop`, `tools` and `install` inspect or cancel the active job, list installed converter tools, and install the `gguf` or `mlx` toolchain (Admin only).
 
 ```bash
@@ -378,6 +379,22 @@ enif convert install gguf
 enif convert gguf Qwen/Qwen2.5-7B-Instruct --quant Q4_K_M --imatrix
 enif convert mlx Qwen/Qwen2.5-7B-Instruct --bits 4 --group-size 64
 ```
+
+## enif rpc-worker
+
+Starts a `llama.cpp` RPC worker process (`rpc-server`) so a remote Enif primary can split a single large model across this machine's GPU VRAM.
+
+```text
+enif rpc-worker [--host <HOST>] [--port <PORT>] [--mem-mib <MIB>]
+```
+
+| Flag | Environment variable (Docker) | Default | Meaning |
+|---|---|---|---|
+| `--host <HOST>` | `ENIF_RPC_HOST` | `0.0.0.0` | Address to bind (use a private network/VPN interface such as `ens1`) |
+| `--port <PORT>` | `ENIF_RPC_PORT` | `50052` | TCP port for RPC traffic |
+| `--mem-mib <MIB>` | `ENIF_RPC_MEM_MIB` | auto | Optional VRAM cap in MiB exposed to the primary |
+
+> **Security:** RPC workers have no built-in authentication or encryption. Never expose port `50052` to the public internet. See [Cloud deployment](cloud-deployment.md#combining-multiple-pods-cluster-routing-vs---rpc).
 
 ## enif search
 

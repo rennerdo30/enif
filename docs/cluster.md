@@ -212,6 +212,11 @@ Routing presets and provider models configured on the master follow. Presets and
 
 A routing-only master is also a good place for routing presets and external providers, because those run on the master in either setup.
 
+## Automatic worker registration and RPC VRAM merging
+
+- **Self-registration (`POST /api/cluster/register`):** Cloud workers on a private network (for example RunPod Instant Clusters over `ens1`) can register themselves with the primary instead of requiring manual **Add node** steps. See [Cloud deployment](cloud-deployment.md#4-instant-clusters-private-ens1-network).
+- **Combining VRAM across machines (`enif rpc-worker`):** To run a single model larger than any one machine's GPUs, start secondary machines with `enif rpc-worker --host <private-ip> --port 50052` (`ENIF_MODE=rpc-worker` in Docker) and attach them to the primary. Keep RPC workers strictly on a private network or VPN; never expose port `50052` publicly.
+
 ## Security
 
 - Traffic between master and workers carries prompts, answers and the worker key in plain text unless you use HTTPS. Keep workers on a private network or VPN, or put a TLS reverse proxy in front of each worker and use `https://` node addresses. See [Security](security.md).

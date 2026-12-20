@@ -1,0 +1,21 @@
+{
+  "name": "enif-serverless-queue",
+  "imageName": "ghcr.io/rennerdo30/enif:runpod-serverless",
+  "dockerArgs": "",
+  "containerDiskInGb": 50,
+  "volumeInGb": 0,
+  "ports": "",
+  "env": [
+    { "key": "ENIF_MODE", "value": "runpod-serverless" },
+    { "key": "ENIF_AUTO_RUNTIME", "value": "cuda" },
+    { "key": "ENIF_INTERNAL_PORT", "value": "1234" },
+    { "key": "ENIF_SERVERLESS_CONCURRENCY", "value": "1" },
+    { "key": "ENIF_BOOTSTRAP_ADMIN_USER", "value": "admin" },
+    { "key": "ENIF_BOOTSTRAP_ADMIN_PASSWORD", "value": "" },
+    { "key": "ENIF_BOOTSTRAP_API_KEY", "value": "" },
+    { "key": "ENIF_BOOTSTRAP_MODELS", "value": "" },
+    { "key": "ENIF_PRELOAD_MODEL", "value": "" },
+    { "key": "HF_TOKEN", "value": "" }
+  ],
+  "readme": "RunPod Queue-Based Serverless worker. Starts local enif serve on loopback, waits for GET /ping == 200, then runs the OpenAI-compatible RunPod queue handler."
+}

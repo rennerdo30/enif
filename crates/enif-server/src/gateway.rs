@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -166,6 +166,8 @@ pub struct ServerState {
     pub logs: Arc<Mutex<VecDeque<RequestLogEntry>>>,
     pub log_tx: broadcast::Sender<RequestLogEntry>,
     pub idle_ttl_secs: Arc<AtomicU64>,
+    pub startup_ready: Arc<AtomicBool>,
+    pub startup_failed: Arc<AtomicBool>,
     pub auth: Arc<AuthService>,
     pub cluster: ClusterManager,
     pub usage: UsageStore,
@@ -197,10 +199,35 @@ impl ServerState {
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_REQUEST_LOGS))),
             log_tx,
             idle_ttl_secs: ttl,
+            startup_ready: Arc::new(AtomicBool::new(true)),
+            startup_failed: Arc::new(AtomicBool::new(false)),
             auth,
             cluster: ClusterManager::new(),
             usage: UsageStore::in_memory(),
         }
+    }
+
+    pub fn set_startup_ready(&self, ready: bool) {
+        self.startup_ready.store(ready, Ordering::Release);
+    }
+
+    pub fn set_startup_failed(&self, failed: bool) {
+        self.startup_failed.store(failed, Ordering::Release);
+    }
+
+    /// Readiness response for RunPod load-balancing serverless and container probes.
+    pub fn ping_response(&self) -> Response {
+        if self.startup_failed.load(Ordering::Acquire) {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "status": "error" })),
+            )
+                .into_response();
+        }
+        if !self.startup_ready.load(Ordering::Acquire) {
+            return StatusCode::NO_CONTENT.into_response();
+        }
+        (StatusCode::OK, Json(json!({ "status": "healthy" }))).into_response()
     }
 
     pub fn record_log(&self, entry: RequestLogEntry) {
@@ -333,6 +360,15 @@ pub fn control_routes(state: ServerState) -> Router {
             control_auth_middleware,
         ))
         .route("/health", get(handle_health))
+        .route("/ping", get(handle_ping))
+        .with_state(state)
+}
+
+/// Minimal unauthenticated health listener (`/ping` and `/health`) for dedicated health ports.
+pub fn health_routes(state: ServerState) -> Router {
+    Router::new()
+        .route("/ping", get(handle_ping))
+        .route("/health", get(handle_health))
         .with_state(state)
 }
 
@@ -412,6 +448,10 @@ async fn control_auth_middleware(
 
 async fn handle_health() -> Json<Value> {
     Json(json!({ "status": "ok", "service": "enif" }))
+}
+
+async fn handle_ping(State(state): State<ServerState>) -> Response {
+    state.ping_response()
 }
 
 async fn handle_status(State(state): State<ServerState>) -> Json<EnifStatusResponse> {

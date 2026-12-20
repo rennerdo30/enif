@@ -238,13 +238,17 @@ curl -fsSL https://raw.githubusercontent.com/rennerdo30/enif/main/install.sh | s
 | Tag | Platforms | Contents |
 |---|---|---|
 | `<version>-cuda` (e.g. `0.2.0-cuda`) | linux/amd64 | NVIDIA image based on `nvidia/cuda:12.9.2-runtime-ubuntu24.04` |
+| `<version>-rocm` | linux/amd64 | AMD ROCm image based on `ubuntu:24.04` (`ENIF_AUTO_RUNTIME=rocm`) |
 | `<version>-cpu` | linux/amd64, linux/arm64 | CPU-only image based on `debian:trixie-slim` |
+| `<version>-runpod-serverless` | linux/amd64 | RunPod Queue-Based Serverless worker (CUDA + Python handler) |
 | `cuda` | linux/amd64 | Newest stable release, NVIDIA |
+| `rocm` | linux/amd64 | Newest stable release, AMD ROCm |
 | `cpu`, `latest` | linux/amd64, linux/arm64 | Newest stable release, CPU only |
+| `runpod-serverless` | linux/amd64 | Newest stable release, RunPod Queue-Based Serverless |
 
-Pre-releases (versions such as `0.2.0-beta.1`) are published only under their version tags; `cuda`, `cpu` and `latest` move with stable releases only. Pin a version tag in production so a pull never changes your Enif version unexpectedly.
+Pre-releases (versions such as `0.2.0-beta.1`) are published only under their version tags; `cuda`, `rocm`, `cpu`, `runpod-serverless` and `latest` move with stable releases only. Pin a version tag in production so a pull never changes your Enif version unexpectedly.
 
-The CUDA image needs the NVIDIA Container Toolkit on the host and a driver recent enough for CUDA 12.9. There are no AMD or Intel GPU images.
+The CUDA image needs the NVIDIA Container Toolkit on the host and a driver recent enough for CUDA 12.9. For RunPod, Vast.ai, Modal, Lambda Labs, and multi-pod Instant Cluster deployments, see [Cloud deployment](cloud-deployment.md).
 
 ### docker run
 
@@ -322,8 +326,9 @@ services:
 
 | Variable | Default in image | Meaning |
 |---|---|---|
-| `ENIF_HOME` | `/var/lib/enif` | Data folder for config, accounts, models, runtimes and logs |
-| `ENIF_AUTO_RUNTIME` | `cuda` (CUDA image), `cpu` (CPU image) | Runtime the entrypoint installs on first start: `cuda`, `vulkan`, `rocm`, `cpu`, or `off` to skip. It only installs when no runtime is found; it never updates an existing one. |
+| `ENIF_MODE` | `serve` | Container mode: `serve`, `runpod-lb`, `runpod-serverless`, or `rpc-worker` (see [Cloud deployment](cloud-deployment.md)) |
+| `ENIF_HOME` | `/var/lib/enif` (auto `/workspace/enif` on RunPod pods) | Data folder for config, accounts, models, runtimes and logs |
+| `ENIF_AUTO_RUNTIME` | `cuda` (CUDA/serverless), `rocm` (ROCm), `cpu` (CPU) | Runtime the entrypoint installs on first start: `cuda`, `vulkan`, `rocm`, `cpu`, or `off` to skip. It only installs when no runtime is found; it never updates an existing one. |
 | `ENIF_OIDC_CLIENT_SECRET` | unset | Client secret for single sign-on; overrides the value in `config.toml` (see [Security](security.md#single-sign-on-with-openid-connect)) |
 | `NVIDIA_VISIBLE_DEVICES`, `NVIDIA_DRIVER_CAPABILITIES` | `all`, `compute,utility` (CUDA image) | Which GPUs and driver features the NVIDIA runtime exposes |
 

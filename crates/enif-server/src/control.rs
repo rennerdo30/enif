@@ -137,6 +137,7 @@ struct Inner {
     downloads: DownloadManager,
     monitor: Arc<Mutex<HardwareMonitor>>,
     gateway: tokio::sync::Mutex<Option<ServerHandle>>,
+    health_gateway: tokio::sync::Mutex<Option<ServerHandle>>,
     gateway_status: Mutex<GatewayStatus>,
     install: Mutex<RuntimeInstallStatus>,
     converter: Converter,
@@ -165,6 +166,56 @@ fn newly_resident(previous: &AppConfig, cfg: &AppConfig) -> Vec<String> {
                 .then(|| id.clone())
         })
         .collect()
+}
+
+fn resolve_health_port(
+    enif_health_port: Option<&str>,
+    port_health: Option<&str>,
+    configured_port: u16,
+    bound_port: u16,
+) -> Option<u16> {
+    let raw = enif_health_port
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| port_health.map(str::trim).filter(|s| !s.is_empty()))?;
+    let port: u16 = raw.parse().ok()?;
+    if port == 0 || port == configured_port || port == bound_port {
+        return None;
+    }
+    Some(port)
+}
+
+fn resolve_health_port_from_env(configured_port: u16, bound_port: u16) -> Option<u16> {
+    let enif_hp = std::env::var("ENIF_HEALTH_PORT").ok();
+    let hp = std::env::var("PORT_HEALTH").ok();
+    resolve_health_port(
+        enif_hp.as_deref(),
+        hp.as_deref(),
+        configured_port,
+        bound_port,
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn resolve_health_port_filters_invalid_zero_and_same_port() {
+    assert_eq!(resolve_health_port(None, None, 1234, 1234), None);
+    assert_eq!(resolve_health_port(Some("0"), None, 1234, 1234), None);
+    assert_eq!(resolve_health_port(Some("abc"), None, 1234, 1234), None);
+    assert_eq!(resolve_health_port(Some("1234"), None, 1234, 1234), None);
+    assert_eq!(resolve_health_port(Some("4321"), None, 0, 4321), None);
+    assert_eq!(
+        resolve_health_port(None, Some("8081"), 1234, 1234),
+        Some(8081)
+    );
+    assert_eq!(
+        resolve_health_port(Some("9090"), Some("8081"), 1234, 1234),
+        Some(9090)
+    );
+    assert_eq!(
+        resolve_health_port(Some("  "), Some("8081"), 1234, 1234),
+        Some(8081)
+    );
 }
 
 #[cfg(test)]
@@ -229,6 +280,7 @@ impl Controller {
                 downloads,
                 monitor,
                 gateway: tokio::sync::Mutex::new(None),
+                health_gateway: tokio::sync::Mutex::new(None),
                 gateway_status: Mutex::new(GatewayStatus::default()),
                 install: Mutex::new(RuntimeInstallStatus::default()),
                 converter: Converter::default(),
@@ -581,6 +633,10 @@ impl Controller {
         }
         let cfg = self.config().await;
         let mut gateway = self.inner.gateway.lock().await;
+        let mut health_gateway = self.inner.health_gateway.lock().await;
+        if let Some(handle) = health_gateway.take() {
+            handle.stop();
+        }
         if let Some(handle) = gateway.take() {
             handle.stop();
         }
@@ -598,8 +654,27 @@ impl Controller {
         .await
         {
             Ok(handle) => {
+                let bound_port = handle.bound_addr.port();
                 let endpoint = format!("http://{}/v1", handle.bound_addr);
                 *gateway = Some(handle);
+                if let Some(health_port) = resolve_health_port_from_env(cfg.server.port, bound_port)
+                {
+                    match crate::start_health_server(
+                        self.state().clone(),
+                        &cfg.server.host,
+                        health_port,
+                    )
+                    .await
+                    {
+                        Ok(h) => *health_gateway = Some(h),
+                        Err(err) => {
+                            tracing::warn!(
+                                "Failed to bind companion health port {}:{health_port}: {err}",
+                                cfg.server.host
+                            );
+                        }
+                    }
+                }
                 self.set_gateway_status(GatewayStatus {
                     running: true,
                     endpoint: Some(endpoint.clone()),
@@ -631,6 +706,9 @@ impl Controller {
     }
 
     pub async fn stop_gateway(&self) {
+        if let Some(handle) = self.inner.health_gateway.lock().await.take() {
+            handle.stop();
+        }
         if let Some(handle) = self.inner.gateway.lock().await.take() {
             handle.stop();
         }

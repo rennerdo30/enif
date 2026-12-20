@@ -1,0 +1,23 @@
+{
+  "name": "enif-serverless-lb",
+  "imageName": "ghcr.io/rennerdo30/enif:cuda",
+  "dockerArgs": "",
+  "containerDiskInGb": 50,
+  "volumeInGb": 0,
+  "ports": "8000/http",
+  "env": [
+    { "key": "ENIF_MODE", "value": "runpod-lb" },
+    { "key": "ENIF_AUTO_RUNTIME", "value": "cuda" },
+    { "key": "PORT", "value": "8000" },
+    { "key": "PORT_HEALTH", "value": "8000" },
+    { "key": "ENIF_BOOTSTRAP_ADMIN_USER", "value": "admin" },
+    { "key": "ENIF_BOOTSTRAP_ADMIN_PASSWORD", "value": "" },
+    { "key": "ENIF_BOOTSTRAP_API_KEY", "value": "" },
+    { "key": "ENIF_BOOTSTRAP_MODELS", "value": "" },
+    { "key": "ENIF_PRELOAD_MODEL", "value": "" },
+    { "key": "HF_TOKEN", "value": "" }
+  ],
+  "healthCheckPath": "/ping",
+  "healthCheckPort": 8000,
+  "readme": "RunPod Load-Balancing Serverless worker. GET /ping returns 204 while starting/preloading, 200 when ready, and 503 on startup failure."
+}

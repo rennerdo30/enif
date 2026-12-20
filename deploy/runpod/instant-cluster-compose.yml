@@ -1,0 +1,92 @@
+# Reference Compose file for multi-node Enif deployments on a private network (e.g. RunPod Instant Cluster `ens1`).
+#
+# Two modes are shown:
+#   - Default profile (`cluster`): primary + independent worker routing.
+#   - `rpc` profile (`--profile rpc`): primary + llama.cpp RPC worker merging VRAM across nodes.
+#
+# SECURITY: Never expose port 50052 (RPC worker) to the public internet. Bind it to a private interface/VPN only.
+
+services:
+  enif-primary:
+    image: ghcr.io/rennerdo30/enif:cuda
+    restart: unless-stopped
+    ports:
+      - "1234:1234"
+    volumes:
+      - enif-primary-data:/var/lib/enif
+    environment:
+      ENIF_MODE: serve
+      ENIF_AUTO_RUNTIME: cuda
+      ENIF_BOOTSTRAP_ADMIN_USER: admin
+      ENIF_BOOTSTRAP_ADMIN_PASSWORD: "${ENIF_BOOTSTRAP_ADMIN_PASSWORD:-}"
+      ENIF_BOOTSTRAP_API_KEY: "${ENIF_BOOTSTRAP_API_KEY:-}"
+      ENIF_BOOTSTRAP_MODELS: "${ENIF_BOOTSTRAP_MODELS:-}"
+      ENIF_PRELOAD_MODEL: "${ENIF_PRELOAD_MODEL:-}"
+      HF_TOKEN: "${HF_TOKEN:-}"
+    networks:
+      - enif-private
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  enif-worker-1:
+    image: ghcr.io/rennerdo30/enif:cuda
+    profiles: ["cluster"]
+    restart: unless-stopped
+    expose:
+      - "1234"
+    volumes:
+      - enif-worker-data:/var/lib/enif
+    environment:
+      ENIF_MODE: serve
+      ENIF_AUTO_RUNTIME: cuda
+      ENIF_BOOTSTRAP_API_KEY: "${ENIF_BOOTSTRAP_API_KEY:-}"
+      ENIF_BOOTSTRAP_MODELS: "${ENIF_BOOTSTRAP_MODELS:-}"
+      HF_TOKEN: "${HF_TOKEN:-}"
+    networks:
+      - enif-private
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  enif-rpc-worker-1:
+    image: ghcr.io/rennerdo30/enif:cuda
+    profiles: ["rpc"]
+    restart: unless-stopped
+    expose:
+      - "50052"
+    volumes:
+      - enif-rpc-data:/var/lib/enif
+    environment:
+      ENIF_MODE: rpc-worker
+      ENIF_AUTO_RUNTIME: cuda
+      ENIF_RPC_HOST: "0.0.0.0"
+      ENIF_RPC_PORT: "50052"
+      # Optional VRAM limit in MiB:
+      # ENIF_RPC_MEM_MIB: "20480"
+    networks:
+      - enif-private
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+networks:
+  enif-private:
+    driver: bridge
+
+volumes:
+  enif-primary-data:
+  enif-worker-data:
+  enif-rpc-data:

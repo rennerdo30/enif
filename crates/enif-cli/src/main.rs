@@ -9,13 +9,16 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use enif_core::{
-    AppConfig, BackendPreference, KvCacheQuant, ModelEngine, MoeDirectIoMode, MoeOffloadMode,
+    AppConfig, BackendPreference, KvCacheQuant, ModelEngine, MoeDirectIoMode, MoeOffloadMode, Role,
     RuntimeChannel, estimate_model_vram, format_bytes, format_params, scan_model_directories,
 };
 use enif_hf::{HfClient, download_option_blocking};
 use enif_hw::detect_hardware;
-use enif_runtime::{discover_all_runtimes, install_engine_runtime, rollback_engine_runtime};
+use enif_runtime::{
+    discover_all_runtimes, discover_runtime, install_engine_runtime, rollback_engine_runtime,
+};
 use enif_server::auth::AuthService;
+use enif_server::auth::store::KeyScope;
 use enif_server::{Controller, ControllerOptions, EnifStatusResponse};
 use tracing_subscriber::Layer as _;
 use tracing_subscriber::layer::SubscriberExt;
@@ -66,6 +69,16 @@ enum Commands {
         /// Optional model ID to pre-load on startup.
         #[arg(long)]
         model: Option<String>,
+    },
+    /// Run a llama.cpp RPC worker for combining GPU VRAM across pods or machines.
+    RpcWorker {
+        #[arg(long, default_value = "0.0.0.0")]
+        host: String,
+        #[arg(long, default_value_t = 50052)]
+        port: u16,
+        /// Memory limit in MiB passed to `rpc-server -m` (optional).
+        #[arg(long)]
+        mem_mib: Option<u64>,
     },
     /// List locally available GGUF models with metadata and VRAM fit.
     Ls {
@@ -479,11 +492,24 @@ async fn run(
             model,
         } => {
             let file_server = config.server.clone();
-            if let Some(h) = host {
-                config.server.host = h;
-            }
+            let port_env = non_empty_env("PORT");
+            let env_host = non_empty_env("ENIF_HOST");
+            let runpod_pod_id = non_empty_env("RUNPOD_POD_ID");
+
+            config.server.host = resolve_serve_host(
+                host.as_deref(),
+                env_host.as_deref(),
+                runpod_pod_id.as_deref(),
+                port_env.as_deref(),
+                &config.server.host,
+            );
             if let Some(p) = port {
                 config.server.port = p;
+            } else if let Some(raw) = &port_env {
+                match raw.parse::<u16>().ok().filter(|p| *p > 0) {
+                    Some(p) => config.server.port = p,
+                    None => tracing::warn!("Ignoring invalid PORT env var value '{raw}'"),
+                }
             }
             if let Some(c) = cors {
                 config.server.cors_enabled = c;
@@ -498,6 +524,65 @@ async fn run(
                 config.server.idle_ttl_secs = t;
             }
 
+            if let Some(v) = non_empty_env("ENIF_CLUSTER_ENABLED").and_then(|s| parse_bool_env(&s))
+            {
+                config.cluster.enabled = v;
+            }
+            if let Some(v) =
+                non_empty_env("ENIF_CLUSTER_SERVE_LOCALLY").and_then(|s| parse_bool_env(&s))
+            {
+                config.cluster.serve_locally = v;
+            }
+            if let Some(v) =
+                non_empty_env("ENIF_CLUSTER_ALLOW_REGISTER").and_then(|s| parse_bool_env(&s))
+            {
+                config.cluster.allow_worker_registration = v;
+            }
+
+            let cluster_api_key = non_empty_env("ENIF_CLUSTER_API_KEY");
+            let bootstrap_api_key = non_empty_env("ENIF_BOOTSTRAP_API_KEY");
+
+            if let Some(peers_raw) = non_empty_env("ENIF_CLUSTER_PEERS") {
+                let peers = parse_cluster_peers(&peers_raw);
+                merge_cluster_peers(
+                    &mut config.cluster.nodes,
+                    &peers,
+                    cluster_api_key.as_deref(),
+                );
+            }
+
+            let instant = resolve_instant_cluster(
+                non_empty_env("ENIF_INSTANT_CLUSTER_MODE").as_deref(),
+                non_empty_env("NODE_RANK").as_deref(),
+                non_empty_env("PRIMARY_ADDR").as_deref(),
+                non_empty_env("NODE_ADDR").as_deref(),
+                config.server.port,
+            );
+            let mut rank = 0u32;
+            if let Some(ref ic) = instant {
+                rank = ic.rank;
+                if ic.is_primary {
+                    config.cluster.enabled = true;
+                    config.cluster.allow_worker_registration = true;
+                    tracing::info!(
+                        "RunPod Instant Cluster primary detected (rank=0); enabled cluster mode and worker registration"
+                    );
+                } else {
+                    tracing::info!("RunPod Instant Cluster worker detected (rank={})", ic.rank);
+                }
+            }
+
+            let master_url = non_empty_env("ENIF_CLUSTER_MASTER_URL")
+                .map(|u| u.trim_end_matches('/').to_string())
+                .or_else(|| instant.as_ref().and_then(|ic| ic.master_url.clone()));
+            let advertise_url = non_empty_env("ENIF_ADVERTISE_URL")
+                .map(|u| u.trim_end_matches('/').to_string())
+                .or_else(|| instant.as_ref().and_then(|ic| ic.advertise_url.clone()));
+            let bootstrap_models = non_empty_env("ENIF_BOOTSTRAP_MODELS")
+                .map(|s| parse_bootstrap_models(&s))
+                .unwrap_or_default();
+            let preload_model = model.or_else(|| non_empty_env("ENIF_PRELOAD_MODEL"));
+
             let auth = Arc::new(AuthService::open_default());
             if auth.is_locked() {
                 return Err(format!(
@@ -506,6 +591,35 @@ async fn run(
                 )
                 .into());
             }
+
+            if let (Some(admin_user), Some(admin_pass)) = (
+                non_empty_env("ENIF_BOOTSTRAP_ADMIN_USER"),
+                non_empty_env("ENIF_BOOTSTRAP_ADMIN_PASSWORD"),
+            ) && !auth.has_users()
+            {
+                match auth.write(|d| d.create_user(&admin_user, Some(&admin_pass), Role::Admin)) {
+                    Ok(user) => {
+                        tracing::info!("Bootstrapped admin account '{}'", user.username);
+                    }
+                    Err(err) => {
+                        return Err(format!(
+                            "failed to bootstrap admin account '{admin_user}': {err}"
+                        )
+                        .into());
+                    }
+                }
+            }
+            if let Some(ref secret) = bootstrap_api_key {
+                match auth.write(|d| Ok(d.ensure_api_key("bootstrap", secret, KeyScope::Operator)))
+                {
+                    Ok(true) => tracing::info!("Bootstrapped API key 'bootstrap'"),
+                    Ok(false) => {}
+                    Err(err) => {
+                        return Err(format!("failed to bootstrap API key: {err}").into());
+                    }
+                }
+            }
+
             let controller = Controller::new(
                 config.clone(),
                 Arc::clone(&auth),
@@ -542,6 +656,11 @@ async fn run(
                 config.models_dir.display()
             );
 
+            let needs_bootstrap = !bootstrap_models.is_empty() || preload_model.is_some();
+            if needs_bootstrap {
+                controller.state().set_startup_ready(false);
+            }
+
             let mut log_rx = controller.state().log_tx.subscribe();
             let endpoint = controller.start_gateway(None).await?;
             let base = endpoint.trim_end_matches("/v1");
@@ -561,14 +680,46 @@ async fn run(
                 tracing::warn!("First-run setup token: {token}");
             }
 
-            if let Some(m_query) = model {
-                // Same matching as `/v1`: the exact id, or a part that matches exactly one model.
-                println!("Pre-loading model '{m_query}'...");
-                match controller.load_model(&m_query, None).await {
-                    Ok(slot) => println!("Loaded '{}'.", slot.model_id),
-                    Err(err) => eprintln!("warning: startup model '{m_query}' not loaded: {err}"),
-                }
-            }
+            let bootstrap_task = if needs_bootstrap {
+                let ctrl = controller.clone();
+                let hf_token = config.hf_token.clone();
+                let models_dir = config.models_dir.clone();
+                Some(tokio::spawn(async move {
+                    if let Err(err) = run_startup_bootstrap(
+                        ctrl.clone(),
+                        hf_token,
+                        models_dir,
+                        bootstrap_models,
+                        preload_model,
+                    )
+                    .await
+                    {
+                        tracing::error!("Startup bootstrap failed: {err}");
+                        ctrl.state().set_startup_failed(true);
+                    } else {
+                        ctrl.state().set_startup_ready(true);
+                        tracing::info!("Startup bootstrap complete; /ping is now healthy");
+                    }
+                }))
+            } else {
+                None
+            };
+
+            let register_task = if let (Some(master), Some(advertise)) = (master_url, advertise_url)
+            {
+                let raw_name = non_empty_env("ENIF_NODE_NAME")
+                    .or(runpod_pod_id)
+                    .or_else(|| non_empty_env("HOSTNAME"))
+                    .or_else(|| non_empty_env("COMPUTERNAME"))
+                    .unwrap_or_else(|| format!("node-{rank}"));
+                let node_name = sanitize_node_name(&raw_name, rank);
+                let reg_key = cluster_api_key.or(bootstrap_api_key);
+                Some(tokio::spawn(async move {
+                    self_register_with_backoff(master, node_name, advertise, reg_key).await;
+                }))
+            } else {
+                None
+            };
 
             tokio::spawn(async move {
                 while let Ok(entry) = log_rx.recv().await {
@@ -601,11 +752,54 @@ async fn run(
 
             println!("Press Ctrl+C to stop the server and release VRAM.");
             wait_for_shutdown_signal().await;
+            if let Some(task) = bootstrap_task {
+                task.abort();
+            }
+            if let Some(task) = register_task {
+                task.abort();
+            }
             println!(
                 "
 Shutting down Enif server..."
             );
             controller.shutdown().await;
+            Ok(())
+        }
+
+        Commands::RpcWorker {
+            host,
+            port,
+            mem_mib,
+        } => {
+            let hw = detect_hardware();
+            let bin = discover_rpc_server(&config, &hw).ok_or(
+                "Could not find `rpc-server` next to the discovered llama-server binary or on PATH",
+            )?;
+            tracing::info!("Starting RPC worker: {} -H {host} -p {port}", bin.display());
+            let mut cmd = tokio::process::Command::new(&bin);
+            cmd.arg("-H").arg(&host).arg("-p").arg(port.to_string());
+            if let Some(mib) = mem_mib {
+                cmd.arg("-m").arg(mib.to_string());
+            }
+            cmd.stdin(std::process::Stdio::inherit())
+                .stdout(std::process::Stdio::inherit())
+                .stderr(std::process::Stdio::inherit());
+            let mut child = cmd
+                .spawn()
+                .map_err(|err| format!("failed to start rpc-server at {}: {err}", bin.display()))?;
+            tokio::select! {
+                status = child.wait() => {
+                    let status = status?;
+                    if !status.success() {
+                        return Err(format!("rpc-server exited with status {status}").into());
+                    }
+                }
+                _ = wait_for_shutdown_signal() => {
+                    tracing::info!("Stopping RPC worker...");
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                }
+            }
             Ok(())
         }
 
@@ -900,30 +1094,13 @@ Shutting down Enif server..."
                 .into());
             }
 
-            let chosen = if let Some(q) = quant {
-                let q_up = q.to_ascii_uppercase();
-                candidates
-                    .iter()
-                    .find(|o| {
-                        o.quant
-                            .as_deref()
-                            .is_some_and(|oq| oq.eq_ignore_ascii_case(&q_up))
-                            || o.display_name.to_ascii_uppercase().contains(&q_up)
-                    })
-                    .cloned()
-                    .ok_or_else(|| format!("Quantization '{q}' not found in '{repo}'"))?
-            } else {
-                // Default preference order: Q4_K_M -> Q5_K_M -> Q6_K -> Q8_0 -> first available.
-                ["Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0"]
-                    .iter()
-                    .find_map(|pref| {
-                        candidates
-                            .iter()
-                            .find(|o| o.quant.as_deref() == Some(*pref))
-                            .cloned()
-                    })
-                    .unwrap_or_else(|| candidates[0].clone())
-            };
+            let chosen =
+                select_hf_option(&candidates, quant.as_deref()).ok_or_else(|| {
+                    match quant.as_deref() {
+                        Some(q) => format!("Quantization '{q}' not found in '{repo}'"),
+                        None => format!("No usable model option found in '{repo}'"),
+                    }
+                })?;
 
             let fit = chosen.estimate_fit(
                 &config.default_preset,
@@ -1173,5 +1350,536 @@ fn truncate_col(s: &str, max: usize) -> String {
         let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
         out.push('…');
         out
+    }
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_bool_env(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn resolve_serve_host(
+    cli_host: Option<&str>,
+    env_host: Option<&str>,
+    runpod_pod_id: Option<&str>,
+    port_env: Option<&str>,
+    default_host: &str,
+) -> String {
+    if let Some(h) = cli_host.map(str::trim).filter(|s| !s.is_empty()) {
+        return h.to_string();
+    }
+    if let Some(h) = env_host.map(str::trim).filter(|s| !s.is_empty()) {
+        return h.to_string();
+    }
+    if runpod_pod_id.is_some_and(|s| !s.trim().is_empty())
+        || port_env.is_some_and(|s| !s.trim().is_empty())
+    {
+        return "0.0.0.0".to_string();
+    }
+    default_host.to_string()
+}
+
+fn parse_cluster_peers(raw: &str) -> Vec<(String, String)> {
+    raw.split(',')
+        .filter_map(|entry| {
+            let (name, url) = entry.trim().split_once('=')?;
+            let name = name.trim();
+            let url = url.trim().trim_end_matches('/');
+            if name.is_empty() || url.is_empty() {
+                return None;
+            }
+            Some((name.to_string(), url.to_string()))
+        })
+        .collect()
+}
+
+fn merge_cluster_peers(
+    nodes: &mut Vec<enif_core::ClusterNode>,
+    peers: &[(String, String)],
+    api_key: Option<&str>,
+) {
+    let key = api_key.map(str::trim).filter(|k| !k.is_empty());
+    for (name, url) in peers {
+        if let Some(existing) = nodes.iter_mut().find(|n| n.name.eq_ignore_ascii_case(name)) {
+            existing.url = url.clone();
+            existing.enabled = true;
+            if let Some(k) = key {
+                existing.api_key = Some(k.to_string());
+            }
+        } else {
+            nodes.push(enif_core::ClusterNode {
+                replicate: Vec::new(),
+                name: name.clone(),
+                url: url.clone(),
+                api_key: key.map(ToOwned::to_owned),
+                enabled: true,
+            });
+        }
+    }
+}
+
+fn parse_bootstrap_model_spec(raw: &str) -> Option<(String, Option<String>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.split_once(':') {
+        Some((repo, quant)) => {
+            let repo = repo.trim();
+            if repo.is_empty() {
+                return None;
+            }
+            let quant = quant.trim();
+            let quant = (!quant.is_empty()).then(|| quant.to_string());
+            Some((repo.to_string(), quant))
+        }
+        None => Some((trimmed.to_string(), None)),
+    }
+}
+
+fn parse_bootstrap_models(raw: &str) -> Vec<(String, Option<String>)> {
+    raw.split(',')
+        .filter_map(parse_bootstrap_model_spec)
+        .collect()
+}
+
+fn format_http_url(addr: &str, port: u16) -> String {
+    let trimmed = addr.trim().trim_end_matches('/');
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return trimmed.to_string();
+    }
+    if trimmed.contains(':') && !trimmed.starts_with('[') {
+        format!("http://[{trimmed}]:{port}")
+    } else {
+        format!("http://{trimmed}:{port}")
+    }
+}
+
+fn sanitize_node_name(raw: &str, rank: u32) -> String {
+    let clean: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(48)
+        .collect();
+    if clean.is_empty() {
+        format!("node-{rank}")
+    } else {
+        clean
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InstantClusterEnv {
+    is_primary: bool,
+    rank: u32,
+    master_url: Option<String>,
+    advertise_url: Option<String>,
+}
+
+fn resolve_instant_cluster(
+    mode: Option<&str>,
+    rank_raw: Option<&str>,
+    primary_addr: Option<&str>,
+    node_addr: Option<&str>,
+    port: u16,
+) -> Option<InstantClusterEnv> {
+    if !mode.is_some_and(|m| m.trim().eq_ignore_ascii_case("cluster")) {
+        return None;
+    }
+    let primary = primary_addr.map(str::trim).filter(|s| !s.is_empty())?;
+    let rank: u32 = rank_raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|r| r.parse().ok())
+        .unwrap_or(0);
+    let advertise_url = node_addr
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|a| format_http_url(a, port));
+    if rank == 0 {
+        Some(InstantClusterEnv {
+            is_primary: true,
+            rank,
+            master_url: None,
+            advertise_url,
+        })
+    } else {
+        Some(InstantClusterEnv {
+            is_primary: false,
+            rank,
+            master_url: Some(format_http_url(primary, port)),
+            advertise_url,
+        })
+    }
+}
+
+fn select_hf_option(
+    candidates: &[enif_hf::HfGgufOption],
+    quant: Option<&str>,
+) -> Option<enif_hf::HfGgufOption> {
+    if candidates.is_empty() {
+        return None;
+    }
+    if let Some(q) = quant {
+        let q_up = q.to_ascii_uppercase();
+        return candidates
+            .iter()
+            .find(|o| {
+                o.quant
+                    .as_deref()
+                    .is_some_and(|oq| oq.eq_ignore_ascii_case(&q_up))
+                    || o.display_name.to_ascii_uppercase().contains(&q_up)
+            })
+            .cloned();
+    }
+    // Default preference order: Q4_K_M -> Q5_K_M -> Q6_K -> Q8_0 -> first available.
+    ["Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0"]
+        .iter()
+        .find_map(|pref| {
+            candidates
+                .iter()
+                .find(|o| o.quant.as_deref() == Some(*pref))
+                .cloned()
+        })
+        .or_else(|| candidates.first().cloned())
+}
+
+fn discover_rpc_server(config: &AppConfig, hw: &enif_hw::HardwareSnapshot) -> Option<PathBuf> {
+    let bin_name = if cfg!(windows) {
+        "rpc-server.exe"
+    } else {
+        "rpc-server"
+    };
+    if let Some(llama) = discover_runtime(config, hw) {
+        let mut dir_opt = llama.path.parent();
+        for _ in 0..3 {
+            let Some(dir) = dir_opt else { break };
+            let candidate = dir.join(bin_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+            dir_opt = dir.parent();
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(bin_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+async fn run_startup_bootstrap(
+    controller: Controller,
+    hf_token: Option<String>,
+    models_dir: PathBuf,
+    bootstrap_models: Vec<(String, Option<String>)>,
+    preload_model: Option<String>,
+) -> Result<(), String> {
+    if !bootstrap_models.is_empty() {
+        let client = HfClient::new(hf_token);
+        for (repo, quant) in bootstrap_models {
+            let already_present = {
+                let models = controller.state().models.read().await;
+                models.iter().any(|m| {
+                    let repo_match = m
+                        .source_repo
+                        .as_deref()
+                        .is_some_and(|r| r.eq_ignore_ascii_case(&repo));
+                    if !repo_match {
+                        return false;
+                    }
+                    match quant.as_deref() {
+                        Some(q) => {
+                            let q_up = q.to_ascii_uppercase();
+                            m.quant
+                                .as_deref()
+                                .is_some_and(|mq| mq.eq_ignore_ascii_case(&q_up))
+                                || m.id.to_ascii_uppercase().contains(&q_up)
+                        }
+                        None => true,
+                    }
+                })
+            };
+            if already_present {
+                tracing::info!("Bootstrap model '{repo}' already present locally; skipping");
+                continue;
+            }
+            tracing::info!("Downloading bootstrap model '{repo}' ({quant:?})...");
+            let options = client
+                .list_gguf_files(&repo)
+                .await
+                .map_err(|e| format!("failed to inspect '{repo}': {e}"))?;
+            let candidates: Vec<_> = options
+                .into_iter()
+                .filter(|o| !o.is_mmproj && !o.is_auxiliary)
+                .collect();
+            let chosen =
+                select_hf_option(&candidates, quant.as_deref()).ok_or_else(|| {
+                    match quant.as_deref() {
+                        Some(q) => format!("quantization '{q}' not found in '{repo}'"),
+                        None => format!("no .gguf or ONNX speech models found in '{repo}'"),
+                    }
+                })?;
+            download_option_blocking(&client, &chosen, &models_dir, |_done, _total, _speed| {})
+                .await
+                .map_err(|e| format!("failed to download '{repo}': {e}"))?;
+            controller.rescan_models().await;
+            tracing::info!(
+                "Downloaded bootstrap model '{repo}' ({})",
+                chosen.display_name
+            );
+        }
+    }
+
+    if let Some(m_query) = preload_model {
+        tracing::info!("Pre-loading model '{m_query}'...");
+        let slot = controller
+            .load_model(&m_query, None)
+            .await
+            .map_err(|err| format!("startup model '{m_query}' failed to load: {err}"))?;
+        tracing::info!("Pre-loaded '{}'", slot.model_id);
+    }
+
+    Ok(())
+}
+
+async fn self_register_with_backoff(
+    master_url: String,
+    node_name: String,
+    advertise_url: String,
+    api_key: Option<String>,
+) {
+    let endpoint = format!("{}/api/cluster/register", master_url.trim_end_matches('/'));
+    let client = match control_client(api_key.as_deref()) {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::warn!("Cannot create HTTP client for cluster registration: {err}");
+            return;
+        }
+    };
+    let mut payload = serde_json::json!({
+        "name": node_name,
+        "url": advertise_url,
+    });
+    if let Some(key) = api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+        payload["api_key"] = serde_json::Value::String(key.to_string());
+    }
+    let mut delay = std::time::Duration::from_secs(1);
+    let max_delay = std::time::Duration::from_secs(30);
+    loop {
+        match client
+            .post(&endpoint)
+            .timeout(std::time::Duration::from_secs(10))
+            .json(&payload)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                tracing::info!(
+                    "Registered worker '{node_name}' ({advertise_url}) with master {master_url}"
+                );
+                return;
+            }
+            Ok(resp) => {
+                tracing::warn!(
+                    "Worker registration at {endpoint} returned {}; retrying in {}s",
+                    resp.status(),
+                    delay.as_secs()
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "Worker registration at {endpoint} failed ({err}); retrying in {}s",
+                    delay.as_secs()
+                );
+            }
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(max_delay);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_bool_env_values() {
+        for v in ["1", "true", "TRUE", "yes", " Yes ", "on"] {
+            assert_eq!(parse_bool_env(v), Some(true), "{v}");
+        }
+        for v in ["0", "false", "FALSE", "no", " No ", "off"] {
+            assert_eq!(parse_bool_env(v), Some(false), "{v}");
+        }
+        for v in ["", "maybe", "2"] {
+            assert_eq!(parse_bool_env(v), None, "{v}");
+        }
+    }
+
+    #[test]
+    fn parses_cluster_peers_and_merges_preserving_replicate() {
+        let peers = parse_cluster_peers(
+            " gpu-2 = http://10.0.0.2:1234/ , invalid, =http://x, gpu-3=https://gpu3:8080 ",
+        );
+        assert_eq!(
+            peers,
+            vec![
+                ("gpu-2".into(), "http://10.0.0.2:1234".into()),
+                ("gpu-3".into(), "https://gpu3:8080".into()),
+            ]
+        );
+        let mut nodes = vec![enif_core::ClusterNode {
+            replicate: vec!["model-a".into()],
+            name: "gpu-2".into(),
+            url: "http://old:1234".into(),
+            api_key: Some("old-key".into()),
+            enabled: false,
+        }];
+        merge_cluster_peers(&mut nodes, &peers, Some("shared-key"));
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].url, "http://10.0.0.2:1234");
+        assert_eq!(nodes[0].replicate, vec!["model-a"]);
+        assert_eq!(nodes[0].api_key.as_deref(), Some("shared-key"));
+        assert!(nodes[0].enabled);
+        assert_eq!(nodes[1].name, "gpu-3");
+        assert_eq!(nodes[1].api_key.as_deref(), Some("shared-key"));
+    }
+
+    #[test]
+    fn parses_bootstrap_model_specs() {
+        assert_eq!(
+            parse_bootstrap_model_spec("bartowski/Llama-3.2-3B-Instruct-GGUF:Q4_K_M"),
+            Some((
+                "bartowski/Llama-3.2-3B-Instruct-GGUF".into(),
+                Some("Q4_K_M".into())
+            ))
+        );
+        assert_eq!(
+            parse_bootstrap_model_spec(" org/repo "),
+            Some(("org/repo".into(), None))
+        );
+        assert_eq!(
+            parse_bootstrap_model_spec("org/repo : "),
+            Some(("org/repo".into(), None))
+        );
+        assert_eq!(parse_bootstrap_model_spec("   "), None);
+        assert_eq!(parse_bootstrap_model_spec(":Q4_K_M"), None);
+        assert_eq!(
+            parse_bootstrap_models("org/a:Q4_K_M, , org/b"),
+            vec![
+                ("org/a".into(), Some("Q4_K_M".into())),
+                ("org/b".into(), None)
+            ]
+        );
+    }
+
+    #[test]
+    fn resolves_instant_cluster_env_and_serve_host() {
+        assert_eq!(
+            resolve_instant_cluster(None, Some("0"), Some("10.0.0.1"), Some("10.0.0.1"), 8080),
+            None
+        );
+        assert_eq!(
+            resolve_instant_cluster(Some("cluster"), Some("0"), None, Some("10.0.0.1"), 8080),
+            None
+        );
+        let primary = resolve_instant_cluster(
+            Some("CLUSTER"),
+            None,
+            Some("10.0.0.1"),
+            Some("10.0.0.1"),
+            8080,
+        )
+        .unwrap();
+        assert!(primary.is_primary);
+        assert_eq!(primary.rank, 0);
+        assert_eq!(primary.master_url, None);
+
+        let worker = resolve_instant_cluster(
+            Some("cluster"),
+            Some("2"),
+            Some("10.0.0.1"),
+            Some("10.0.0.3"),
+            8080,
+        )
+        .unwrap();
+        assert!(!worker.is_primary);
+        assert_eq!(worker.rank, 2);
+        assert_eq!(worker.master_url.as_deref(), Some("http://10.0.0.1:8080"));
+        assert_eq!(
+            worker.advertise_url.as_deref(),
+            Some("http://10.0.0.3:8080")
+        );
+
+        let ipv6_worker = resolve_instant_cluster(
+            Some("cluster"),
+            Some("1"),
+            Some("fd00::1"),
+            Some("fd00::2"),
+            1234,
+        )
+        .unwrap();
+        assert_eq!(
+            ipv6_worker.master_url.as_deref(),
+            Some("http://[fd00::1]:1234")
+        );
+        assert_eq!(
+            ipv6_worker.advertise_url.as_deref(),
+            Some("http://[fd00::2]:1234")
+        );
+
+        assert_eq!(
+            resolve_serve_host(
+                Some("127.0.0.1"),
+                Some("0.0.0.0"),
+                Some("pod"),
+                Some("8000"),
+                "::"
+            ),
+            "127.0.0.1"
+        );
+        assert_eq!(
+            resolve_serve_host(
+                None,
+                Some("10.0.0.5"),
+                Some("pod"),
+                Some("8000"),
+                "127.0.0.1"
+            ),
+            "10.0.0.5"
+        );
+        assert_eq!(
+            resolve_serve_host(None, None, Some("pod-123"), None, "127.0.0.1"),
+            "0.0.0.0"
+        );
+        assert_eq!(
+            resolve_serve_host(None, None, None, Some("8080"), "127.0.0.1"),
+            "0.0.0.0"
+        );
+        assert_eq!(
+            resolve_serve_host(None, None, None, None, "127.0.0.1"),
+            "127.0.0.1"
+        );
     }
 }
