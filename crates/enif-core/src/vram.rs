@@ -269,7 +269,7 @@ pub fn distributed_node_count(engine: ModelEngine, preset: &LoadPreset) -> u32 {
                 return 1;
             };
             let host_count = dist.hosts.iter().filter(|h| !h.trim().is_empty()).count();
-            let count = if host_count > 0 {
+            let count = if host_count > 1 {
                 host_count
             } else if let Some(path) = dist.hostfile.as_ref()
                 && let Ok(file) = std::fs::File::open(path)
@@ -296,12 +296,17 @@ pub fn distributed_node_count(engine: ModelEngine, preset: &LoadPreset) -> u32 {
                             .count()
                     }
                 } else {
-                    2
+                    1
                 }
             } else {
-                2
+                // Matches `MlxServerBackend` single-node fallback when <=1 host and no valid hostfile.
+                1
             };
-            count.clamp(2, 256) as u32
+            if count <= 1 {
+                1
+            } else {
+                count.clamp(2, 256) as u32
+            }
         }
         _ => 1,
     }
@@ -779,10 +784,13 @@ pub fn estimate_model_vram(
                     local_vram_required_bytes: None,
                 }
             } else {
-                // GPU-capable ONNX model (Kokoro, Parakeet TDT): weights + activations/arenas
-                // (`total_bytes * 2 + 256 MiB`).
-                let weights = model.total_bytes;
-                let compute = model.total_bytes.saturating_add(256 * MIB);
+                // GPU-capable ONNX model (Kokoro, Parakeet TDT): weights + activations/arenas per parallel session copy.
+                let parallel = u64::from(preset.onnx_parallel());
+                let weights = model.total_bytes.saturating_mul(parallel);
+                let compute = model
+                    .total_bytes
+                    .saturating_add(256 * MIB)
+                    .saturating_mul(parallel);
                 let total = weights.saturating_add(compute);
                 let fit = if available_vram_bytes > 0 && total <= available_vram_bytes {
                     VramFitLevel::FullGpu

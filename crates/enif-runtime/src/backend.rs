@@ -51,6 +51,8 @@ pub enum LaunchNote {
     MoePinUnsupported,
     /// Hot-expert pinning started in online warmup mode because no saved expert profile exists yet.
     MoePinWarmup,
+    /// MLX KV cache quantization (`--kv-bits`) disables continuous batching in `mlx_lm.server`.
+    MlxKvQuantDisablesBatching,
 }
 
 /// Draft tokens per step when some experts run from system RAM. Every rejected draft costs a pass

@@ -507,6 +507,7 @@ impl EnifApp {
                         bits: self.convert_mlx_bits,
                         group_size: self.convert_mlx_group_size,
                         dtype: None,
+                        ..Default::default()
                     },
                     threads: None,
                     allow_requantize: self.convert_allow_requantize,

@@ -372,10 +372,24 @@ pub struct LoadPreset {
     /// Record per-layer MoE expert selection counts (`--moe-expert-stats <file>`, Enif fork) so
     /// future loads can preload hot experts immediately. Automatically active when `moe_pin_mib > 0`.
     pub moe_expert_stats: bool,
-    /// MLX KV cache quantization bits (`--kv-bits` on `mlx_lm.server`, e.g. 4 or 8).
+    /// MLX KV cache quantization bits (`--kv-bits` on `mlx_lm.server`, e.g. 2, 3, 4, 6, or 8).
     pub mlx_kv_bits: Option<u8>,
+    /// MLX KV cache quantization group size (`--kv-group-size` on `mlx_lm.server`).
+    pub mlx_kv_group_size: Option<u32>,
     /// MLX Metal buffer cache limit in MiB (`mx.set_cache_limit`).
     pub mlx_cache_limit_mib: Option<u32>,
+    /// Optional LoRA adapter directory (`--adapter-path` on `mlx_lm.server`).
+    pub mlx_adapter_path: Option<PathBuf>,
+    /// Optional speculative decoding draft model directory (`--draft-model` on `mlx_lm.server`).
+    pub mlx_draft_model: Option<PathBuf>,
+    /// Maximum entries kept in MLX prompt cache (`--prompt-cache-size`).
+    pub mlx_prompt_cache_size: Option<u32>,
+    /// Maximum RAM/memory budget in MiB for MLX prompt cache (`--prompt-cache-bytes`).
+    pub mlx_prompt_cache_bytes_mib: Option<u32>,
+    /// Allow custom Python code when loading MLX tokenizers/models (`--trust-remote-code`).
+    pub mlx_trust_remote_code: bool,
+    /// Optional custom chat template override (`--chat-template` on `mlx_lm.server`).
+    pub mlx_chat_template: Option<String>,
     /// Optional multi-node MLX distributed serving config (`mlx.launch`).
     pub mlx_distributed: Option<MlxDistributedConfig>,
     /// Remote RPC worker addresses for distributed `llama-server --rpc`.
@@ -465,7 +479,14 @@ impl Default for LoadPreset {
             moe_pin_warmup: None,
             moe_expert_stats: false,
             mlx_kv_bits: None,
+            mlx_kv_group_size: None,
             mlx_cache_limit_mib: None,
+            mlx_adapter_path: None,
+            mlx_draft_model: None,
+            mlx_prompt_cache_size: None,
+            mlx_prompt_cache_bytes_mib: None,
+            mlx_trust_remote_code: false,
+            mlx_chat_template: None,
             mlx_distributed: None,
             rpc_servers: Vec::new(),
             distributed_vram_mib: None,
@@ -545,6 +566,9 @@ pub struct ServerConfig {
     pub queue_timeout_secs: u64,
     /// Maximum number of requests waiting for a model swap; further requests get 429.
     pub max_queue_length: usize,
+    /// Optional per-client queue limit (`None` defaults to half of `max_queue_length`; `Some(0)` disables).
+    #[serde(default)]
+    pub max_queue_per_client: Option<usize>,
 }
 
 impl Default for ServerConfig {
@@ -565,6 +589,7 @@ impl Default for ServerConfig {
             reserve_mib_per_gpu: 0,
             queue_timeout_secs: 300,
             max_queue_length: 128,
+            max_queue_per_client: None,
         }
     }
 }

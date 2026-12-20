@@ -800,6 +800,7 @@ fn preset_pills(
             LaunchNote::MoreCacheCheckpoints => {}
             LaunchNote::MoePinUnsupported => v.push("Pin skipped".into()),
             LaunchNote::MoePinWarmup => v.push("Pin warmup".into()),
+            LaunchNote::MlxKvQuantDisablesBatching => v.push("MLX KV quant (no batching)".into()),
         }
     }
     v

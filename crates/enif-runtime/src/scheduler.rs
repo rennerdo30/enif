@@ -71,12 +71,20 @@ pub struct ScheduledModel {
     pub vram_bytes: u64,
     #[serde(default)]
     pub pinned: bool,
+    #[serde(default)]
+    pub cpu_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueuedRequest {
     pub model_id: String,
     pub waiting_ms: u64,
+    #[serde(default)]
+    pub position: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_wait_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -799,6 +807,7 @@ impl Scheduler {
                 in_flight: e.in_flight,
                 vram_bytes: e.vram_bytes,
                 pinned: e.pinned,
+                cpu_only: e.cpu_only,
                 placement: e.placement.clone(),
             })
             .collect();
@@ -808,10 +817,14 @@ impl Scheduler {
             queue: st
                 .queue
                 .iter()
-                .map(|t| QueuedRequest {
+                .enumerate()
+                .map(|(idx, t)| QueuedRequest {
                     model_id: t.model_id.clone(),
                     waiting_ms: u64::try_from(now.duration_since(t.enqueued).as_millis())
                         .unwrap_or(u64::MAX),
+                    position: idx + 1,
+                    estimated_wait_ms: None,
+                    client: None,
                 })
                 .collect(),
             vram_budget_bytes: st.limits.vram_budget,

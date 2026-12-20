@@ -105,7 +105,8 @@ impl OnnxFamily {
     pub fn languages(self) -> &'static [&'static str] {
         match self {
             Self::TinyVocaGerman => &["de"],
-            Self::TinyVocaEnglish | Self::Kokoro => &["en"],
+            Self::TinyVocaEnglish => &["en"],
+            Self::Kokoro => &["en", "es", "fr", "it", "pt"],
             Self::ParakeetTdt => &[
                 "en", "bg", "hr", "cs", "da", "nl", "et", "fi", "fr", "de", "el", "hu", "it", "lv",
                 "lt", "mt", "pl", "pt", "ro", "sk", "sl", "es", "sv", "ru", "uk",

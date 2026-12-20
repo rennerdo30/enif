@@ -698,6 +698,7 @@ mod tests {
                 in_flight: 2,
                 vram_bytes: 20 * GIB,
                 pinned: false,
+                cpu_only: false,
             }],
             queue: Vec::new(),
             vram_budget_bytes: Some(22 * GIB),

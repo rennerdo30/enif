@@ -114,39 +114,80 @@ pub struct TensorTypeOverride {
     pub quant_type: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Quantization parameters for converting Safetensors checkpoints to MLX format.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MlxQuantConfig {
+    /// When `false`, writes unquantized FP16/BF16/FP32 MLX weights (omits `-q`).
+    #[serde(default = "default_true")]
+    pub quantize: bool,
     pub bits: u8,
     pub group_size: u32,
     pub dtype: Option<String>,
+    /// Optional quantization mode (`affine`, `mxfp4`, `nvfp4`, `mxfp8`).
+    pub q_mode: Option<String>,
+    /// Optional mixed-precision predicate (`mixed_2_6`, `mixed_3_4`, `mixed_3_6`, `mixed_4_6`).
+    pub quant_predicate: Option<String>,
+    /// Pass `--trust-remote-code` to `mlx_lm.convert`.
+    pub trust_remote_code: bool,
 }
 
 impl Default for MlxQuantConfig {
     fn default() -> Self {
         Self {
+            quantize: true,
             bits: 4,
             group_size: 64,
             dtype: None,
+            q_mode: None,
+            quant_predicate: None,
+            trust_remote_code: false,
         }
     }
 }
 
 impl MlxQuantConfig {
-    /// Validates bit width, group size, and optional floating-point dtype.
+    /// Validates bit width, group size, quantization mode/predicate, and optional floating-point dtype.
     pub fn validate(&self) -> Result<(), String> {
-        if !matches!(self.bits, 2 | 3 | 4 | 6 | 8) {
-            return Err(format!(
-                "Unsupported MLX bits value {} (expected 2, 3, 4, 6, or 8)",
-                self.bits
-            ));
-        }
-        if !matches!(self.group_size, 32 | 64 | 128) {
-            return Err(format!(
-                "Unsupported MLX group_size {} (expected 32, 64, or 128)",
-                self.group_size
-            ));
+        if self.quantize {
+            if !matches!(self.bits, 2 | 3 | 4 | 6 | 8) {
+                return Err(format!(
+                    "Unsupported MLX bits value {} (expected 2, 3, 4, 6, or 8)",
+                    self.bits
+                ));
+            }
+            if !matches!(self.group_size, 32 | 64 | 128) {
+                return Err(format!(
+                    "Unsupported MLX group_size {} (expected 32, 64, or 128)",
+                    self.group_size
+                ));
+            }
+            if let Some(mode) = &self.q_mode {
+                let valid = matches!(
+                    mode.to_ascii_lowercase().as_str(),
+                    "affine" | "mxfp4" | "nvfp4" | "mxfp8"
+                );
+                if !valid {
+                    return Err(format!(
+                        "Unsupported MLX q_mode '{mode}' (expected affine, mxfp4, nvfp4, or mxfp8)"
+                    ));
+                }
+            }
+            if let Some(pred) = &self.quant_predicate {
+                let valid = matches!(
+                    pred.to_ascii_lowercase().as_str(),
+                    "mixed_2_6" | "mixed_3_4" | "mixed_3_6" | "mixed_4_6"
+                );
+                if !valid {
+                    return Err(format!(
+                        "Unsupported MLX quant_predicate '{pred}' (expected mixed_2_6, mixed_3_4, mixed_3_6, or mixed_4_6)"
+                    ));
+                }
+            }
         }
         if let Some(dtype) = &self.dtype {
             let valid = matches!(
@@ -781,6 +822,7 @@ mod tests {
                     bits,
                     group_size,
                     dtype: Some("bfloat16".into()),
+                    ..Default::default()
                 };
                 assert!(cfg.validate().is_ok());
             }
@@ -1129,6 +1171,7 @@ mod tests {
             bits: 4,
             group_size: 64,
             dtype: Some("float16".into()),
+            ..Default::default()
         };
         let mlx_plan = estimate_safetensors_plan(
             16 * GIB,
@@ -1155,6 +1198,7 @@ mod tests {
             bits: 7,
             group_size: 64,
             dtype: None,
+            ..Default::default()
         };
         let bad_plan = estimate_safetensors_plan(
             4 * GIB,

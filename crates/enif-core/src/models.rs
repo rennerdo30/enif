@@ -179,11 +179,14 @@ impl LocalModel {
     }
 
     /// Whether an ONNX model should run on GPU for `preset` and the installed ONNX runtime `backend`.
+    /// On Windows, `Vulkan` maps to the DirectML execution provider (AMD / Intel / NVIDIA GPUs).
     pub fn onnx_uses_gpu(&self, preset: &LoadPreset, backend: BackendPreference) -> bool {
+        let ep_ok = matches!(backend, BackendPreference::Cuda | BackendPreference::Metal)
+            || (cfg!(target_os = "windows") && backend == BackendPreference::Vulkan);
         self.engine == ModelEngine::Onnx
             && self.onnx.as_ref().is_some_and(OnnxSpeechModel::prefers_gpu)
             && preset.gpu_layers != Some(0)
-            && matches!(backend, BackendPreference::Cuda | BackendPreference::Metal)
+            && ep_ok
     }
 
     pub fn supports_vision(&self) -> bool {
@@ -488,7 +491,9 @@ struct MlxDirInfo {
     block_count: Option<u32>,
     head_count: Option<u32>,
     head_count_kv: Option<u32>,
+    head_dim: Option<u32>,
     embedding_length: Option<u32>,
+    supports_vision: bool,
 }
 
 fn inspect_mlx_dir(dir: &Path) -> Option<MlxDirInfo> {
@@ -583,6 +588,22 @@ fn inspect_mlx_dir(dir: &Path) -> Option<MlxDirInfo> {
         })
     };
 
+    let has_vision_config = obj.get("vision_config").is_some_and(|v| v.is_object());
+    let model_type_lc = model_type.to_ascii_lowercase();
+    let supports_vision = has_vision_config
+        || model_type_lc.contains("vl")
+        || model_type_lc.contains("llava")
+        || model_type_lc.contains("pixtral")
+        || obj
+            .get("architectures")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| {
+                arr.iter().filter_map(|v| v.as_str()).any(|a| {
+                    let lc = a.to_ascii_lowercase();
+                    lc.contains("forconditionalgeneration") || lc.contains("vision")
+                })
+            });
+
     Some(MlxDirInfo {
         model_type,
         quant,
@@ -590,7 +611,9 @@ fn inspect_mlx_dir(dir: &Path) -> Option<MlxDirInfo> {
         block_count: u32_nested("num_hidden_layers"),
         head_count: u32_nested("num_attention_heads"),
         head_count_kv: u32_nested("num_key_value_heads"),
+        head_dim: u32_nested("head_dim"),
         embedding_length: u32_nested("hidden_size"),
+        supports_vision,
     })
 }
 
@@ -621,7 +644,9 @@ pub fn scan_model_directories(dirs: &[PathBuf]) -> Vec<LocalModel> {
                     return true;
                 }
                 let name = e.file_name().to_string_lossy();
-                !name.starts_with(".enif-incoming-") && !name.starts_with(".enif-convert-")
+                !name.starts_with(".enif-incoming-")
+                    && !name.starts_with(".enif-convert-")
+                    && name != "hf-sources"
             })
             .flatten()
         {
@@ -899,8 +924,8 @@ pub fn scan_model_directories(dirs: &[PathBuf]) -> Vec<LocalModel> {
             attention_head_count: info.head_count,
             attention_head_count_kv: info.head_count_kv,
             feed_forward_length: None,
-            attention_key_length: None,
-            attention_value_length: None,
+            attention_key_length: info.head_dim,
+            attention_value_length: info.head_dim,
             expert_count: None,
             expert_used_count: None,
             expert_feed_forward_length: None,
@@ -910,7 +935,7 @@ pub fn scan_model_directories(dirs: &[PathBuf]) -> Vec<LocalModel> {
             parameter_count: None,
             is_embedding_model: false,
             is_rerank_model: false,
-            supports_vision: false,
+            supports_vision: info.supports_vision,
             has_chat_template: dir.join("tokenizer_config.json").is_file()
                 || dir.join("chat_template.jinja").is_file(),
             split_count: None,
