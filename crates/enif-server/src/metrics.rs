@@ -74,6 +74,7 @@ pub fn escape_label_value(value: &str) -> String {
         match ch {
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
             '"' => out.push_str("\\\""),
             other => out.push(other),
         }

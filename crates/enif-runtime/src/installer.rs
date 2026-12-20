@@ -1372,8 +1372,16 @@ fn extract_directml_nupkg(
             "directml.dll" => "DirectML.dll",
             _ => continue,
         };
+        const MAX_DIRECTML_DLL_BYTES: u64 = 512 * 1024 * 1024;
         let out_path = dest_dir.join(target_name);
-        write_entry(&out_path, &mut entry, None)?;
+        let mut limited = (&mut entry).take(MAX_DIRECTML_DLL_BYTES + 1);
+        write_entry(&out_path, &mut limited, None)?;
+        if std::fs::metadata(&out_path)?.len() > MAX_DIRECTML_DLL_BYTES {
+            let _ = std::fs::remove_file(&out_path);
+            return Err(InstallError::Archive(format!(
+                "{target_name} exceeded {MAX_DIRECTML_DLL_BYTES} bytes uncompressed limit"
+            )));
+        }
         extracted.push(out_path);
     }
 

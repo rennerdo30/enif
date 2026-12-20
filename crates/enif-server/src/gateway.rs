@@ -415,6 +415,10 @@ async fn inference_auth_middleware(
             .auth
             .authenticate(req.method(), req.headers(), &client, &cfg)
             .map(|p| p.filter(|p| p.source != AuthSource::LocalTrust));
+        if state.auth.has_pending_last_used() {
+            let auth = Arc::clone(&state.auth);
+            tokio::task::spawn_blocking(move || auth.flush_pending_last_used());
+        }
         // Statistics group requests by account or key, falling back to the client address.
         let label = |p: Option<&Principal>| {
             RequestClient(Some(

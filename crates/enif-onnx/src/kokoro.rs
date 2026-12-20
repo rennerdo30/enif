@@ -533,8 +533,14 @@ pub fn parse_voice_blend(spec: &str) -> Result<Vec<(String, f32)>, EngineError> 
     if trimmed.is_empty() {
         return Err(EngineError::BadRequest("voice name cannot be empty".into()));
     }
+    const MAX_VOICE_BLEND_COMPONENTS: usize = 8;
     let mut parts: Vec<(String, f32)> = Vec::new();
     for raw in trimmed.split('+') {
+        if parts.len() >= MAX_VOICE_BLEND_COMPONENTS {
+            return Err(EngineError::BadRequest(format!(
+                "voice blend supports at most {MAX_VOICE_BLEND_COMPONENTS} voices"
+            )));
+        }
         let item = raw.trim();
         if item.is_empty() {
             return Err(EngineError::BadRequest(format!(

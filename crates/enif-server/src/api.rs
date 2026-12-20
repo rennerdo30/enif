@@ -906,6 +906,7 @@ async fn start_tune(
         .map_err(|e| {
             let status = match e {
                 TuneError::ModelNotFound(_) => StatusCode::NOT_FOUND,
+                TuneError::UnsupportedEngine(_) => StatusCode::BAD_REQUEST,
                 _ => StatusCode::CONFLICT,
             };
             ApiError::new(status, e.to_string())
@@ -1593,6 +1594,16 @@ async fn create_key(
     if req.name.trim().is_empty() {
         return Err(ApiError::bad_request("Give the key a name"));
     }
+    if req.rate_limit_rpm == Some(0) {
+        return Err(ApiError::bad_request(
+            "rate_limit_rpm must be at least 1 (omit or pass null for unlimited)",
+        ));
+    }
+    if req.rate_limit_tpm == Some(0) {
+        return Err(ApiError::bad_request(
+            "rate_limit_tpm must be at least 1 (omit or pass null for unlimited)",
+        ));
+    }
     let allowed_models = normalize_allowed_models(&req.allowed_models)?;
     let expires_at = req
         .expires_in_days
@@ -1624,6 +1635,16 @@ async fn update_key(
     p.require(Role::Admin)?;
     if req.name.as_deref().is_some_and(|n| n.trim().is_empty()) {
         return Err(ApiError::bad_request("Key name must not be empty"));
+    }
+    if req.rate_limit_rpm == Some(Some(0)) {
+        return Err(ApiError::bad_request(
+            "rate_limit_rpm must be at least 1 (pass null for unlimited)",
+        ));
+    }
+    if req.rate_limit_tpm == Some(Some(0)) {
+        return Err(ApiError::bad_request(
+            "rate_limit_tpm must be at least 1 (pass null for unlimited)",
+        ));
     }
     let key = c.auth().write(|d| {
         d.update_api_key(

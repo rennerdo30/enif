@@ -892,6 +892,11 @@ pub fn decode_audio_to_16k(
 
 /// Hard cap on decoded 16 kHz mono samples (2 hours = 115,200,000 samples).
 const MAX_DECODED_SAMPLES: usize = (SAMPLE_RATE as usize) * 7_200;
+/// Hard cap on raw pre-resample mono f32 samples buffered in memory (~256 MiB) to stop
+/// high-sample-rate decompression bombs (e.g. 384 kHz compressed silence).
+const MAX_SOURCE_SAMPLES: usize = 64 * 1024 * 1024;
+/// Maximum consecutive corrupt/reset frames tolerated before aborting decode.
+const MAX_CONSECUTIVE_DECODE_ERRORS: usize = 64;
 const MIN_AUDIO_RATE: u32 = 8_000;
 const MAX_AUDIO_RATE: u32 = 384_000;
 
@@ -1006,6 +1011,7 @@ pub(crate) fn decode_via_symphonia(
     let mut mono: Vec<f32> = Vec::new();
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
 
+    let mut consecutive_errors = 0usize;
     loop {
         let packet = match format.next_packet() {
             Ok(p) => p,
@@ -1025,12 +1031,27 @@ pub(crate) fn decode_via_symphonia(
             continue;
         }
         let decoded = match decoder.decode(&packet) {
-            Ok(d) => d,
+            Ok(d) => {
+                consecutive_errors = 0;
+                d
+            }
             Err(SymphoniaError::DecodeError(msg)) => {
+                consecutive_errors += 1;
+                if consecutive_errors >= MAX_CONSECUTIVE_DECODE_ERRORS {
+                    return Err(EngineError::BadRequest(format!(
+                        "audio stream exceeded {MAX_CONSECUTIVE_DECODE_ERRORS} consecutive decode errors: {msg}"
+                    )));
+                }
                 tracing::debug!("skipping corrupt audio frame: {msg}");
                 continue;
             }
             Err(SymphoniaError::ResetRequired) => {
+                consecutive_errors += 1;
+                if consecutive_errors >= MAX_CONSECUTIVE_DECODE_ERRORS {
+                    return Err(EngineError::BadRequest(
+                        "audio stream repeatedly requested decoder reset".into(),
+                    ));
+                }
                 decoder.reset();
                 continue;
             }
@@ -1042,6 +1063,12 @@ pub(crate) fn decode_via_symphonia(
         };
         let spec = *decoded.spec();
         let rate = sample_rate.get_or_insert(spec.rate);
+        if spec.rate != *rate {
+            return Err(EngineError::BadRequest(format!(
+                "mid-stream sample rate change from {rate} Hz to {} Hz is not supported",
+                spec.rate
+            )));
+        }
         if !(*rate >= MIN_AUDIO_RATE && *rate <= MAX_AUDIO_RATE) {
             return Err(EngineError::BadRequest(format!(
                 "unsupported audio sample rate {rate} Hz (expected {MIN_AUDIO_RATE}..={MAX_AUDIO_RATE} Hz)"
@@ -1052,7 +1079,13 @@ pub(crate) fn decode_via_symphonia(
         if frames == 0 {
             continue;
         }
-        check_decoded_cap(mono.len().saturating_add(frames), *rate)?;
+        let next_len = mono.len().saturating_add(frames);
+        if next_len > MAX_SOURCE_SAMPLES {
+            return Err(EngineError::BadRequest(
+                "decoded audio exceeds the 256 MiB memory limit".into(),
+            ));
+        }
+        check_decoded_cap(next_len, *rate)?;
 
         let buf = sample_buf
             .get_or_insert_with(|| SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));

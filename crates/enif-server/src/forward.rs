@@ -583,7 +583,7 @@ fn openai_body_for_engine(
             model
         };
         obj.insert("model".into(), json!(wire_model));
-        if call.stream && call.endpoint == Endpoint::Chat {
+        if call.stream && matches!(call.endpoint, Endpoint::Chat | Endpoint::Completions) {
             obj.entry("stream_options")
                 .or_insert_with(|| json!({ "include_usage": true }));
         }
@@ -940,6 +940,15 @@ pub async fn run(state: &ServerState, mut call: InferenceCall) -> Response {
         let more = i + 1 < targets.len();
         if i > 0 {
             log.previous_targets.push(targets[i - 1].clone());
+        }
+        if let Some(policy) = &call.key_policy
+            && !policy.allows_model(target)
+        {
+            last = (
+                StatusCode::FORBIDDEN,
+                format!("This API key is not allowed to use target model '{target}'"),
+            );
+            continue;
         }
         let destination = find_provider(&cfg, target, local_exact(target));
         log.provider = destination
@@ -1499,6 +1508,15 @@ pub async fn run_upload_with_policy(
         let more = i + 1 < targets.len();
         if i > 0 {
             log.previous_targets.push(targets[i - 1].clone());
+        }
+        if let Some(policy) = &key_policy
+            && !policy.allows_model(target)
+        {
+            last = (
+                StatusCode::FORBIDDEN,
+                format!("This API key is not allowed to use target model '{target}'"),
+            );
+            continue;
         }
         let destination = find_provider(&cfg, target, local_exact(target));
         log.provider = destination

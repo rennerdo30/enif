@@ -420,6 +420,7 @@ pub struct AuthService {
     setup_token: Mutex<Option<String>>,
     login_failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
     last_used_flush: Mutex<HashMap<Uuid, Instant>>,
+    pending_last_used: Mutex<HashMap<Uuid, chrono::DateTime<Utc>>>,
     oidc: oidc::OidcClient,
     /// Set when the store file could not be read: nothing is written (so accounts on disk are
     /// never overwritten), first-run setup and loopback trust are disabled.
@@ -468,6 +469,7 @@ impl AuthService {
             setup_token: Mutex::new(setup_token),
             login_failures: Mutex::new(HashMap::new()),
             last_used_flush: Mutex::new(HashMap::new()),
+            pending_last_used: Mutex::new(HashMap::new()),
             local_token: Mutex::new(None),
             oidc: oidc::OidcClient::new(),
             locked: false,
@@ -493,6 +495,7 @@ impl AuthService {
                 setup_token: Mutex::new(None),
                 login_failures: Mutex::new(HashMap::new()),
                 last_used_flush: Mutex::new(HashMap::new()),
+                pending_last_used: Mutex::new(HashMap::new()),
                 local_token: Mutex::new(None),
                 oidc: oidc::OidcClient::new(),
                 locked: true,
@@ -716,13 +719,54 @@ impl AuthService {
         };
         if should_write {
             let now = Utc::now();
-            let _ = self.write(|d| {
-                if let Some(k) = d.api_keys.iter_mut().find(|k| k.id == key_id) {
-                    k.last_used_at = Some(now);
-                }
-                Ok(())
-            });
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let mut pending = self
+                    .pending_last_used
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                pending.insert(key_id, now);
+            } else {
+                let _ = self.write(|d| {
+                    if let Some(k) = d.api_keys.iter_mut().find(|k| k.id == key_id) {
+                        k.last_used_at = Some(now);
+                    }
+                    Ok(())
+                });
+            }
         }
+    }
+
+    /// Flushes queued `ApiKey.last_used_at` updates to disk (safe to run via `spawn_blocking`).
+    pub(crate) fn flush_pending_last_used(&self) {
+        if self.locked {
+            return;
+        }
+        let batch: Vec<(Uuid, chrono::DateTime<Utc>)> = {
+            let mut pending = self
+                .pending_last_used
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if pending.is_empty() {
+                return;
+            }
+            pending.drain().collect()
+        };
+        let _ = self.write(|d| {
+            for (id, at) in batch {
+                if let Some(k) = d.api_keys.iter_mut().find(|k| k.id == id) {
+                    k.last_used_at = Some(at);
+                }
+            }
+            Ok(())
+        });
+    }
+
+    pub(crate) fn has_pending_last_used(&self) -> bool {
+        !self
+            .pending_last_used
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty()
     }
 
     fn session_principal(&self, cookie: &str) -> Option<Principal> {

@@ -105,6 +105,8 @@ impl CancelSignal {
 
     async fn cancelled(&self) {
         let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if self.is_cancelled() {
             return;
         }
@@ -122,6 +124,7 @@ pub(crate) struct RealtimeQuery {
 pub(crate) async fn handle_realtime(
     State(state): State<ServerState>,
     Extension(client): Extension<RequestClient>,
+    Extension(key_policy): Extension<crate::gateway::KeyPolicy>,
     Query(query): Query<RealtimeQuery>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
@@ -140,6 +143,41 @@ pub(crate) async fn handle_realtime(
             "Realtime connections from other web pages are not allowed.",
         )
             .into_response();
+    }
+    if let Some(policy) = &key_policy.0 {
+        if !policy.allows_model(&query.model) {
+            return (
+                StatusCode::FORBIDDEN,
+                axum::Json(crate::translate::openai_error_body(
+                    &format!(
+                        "This API key is not allowed to use model '{}'",
+                        query.model.trim()
+                    ),
+                    "permission_error",
+                    StatusCode::FORBIDDEN.as_u16(),
+                )),
+            )
+                .into_response();
+        }
+        if let Err(retry_after) = state.rate_limiter.check_and_record_request(
+            policy.id,
+            policy.rate_limit_rpm,
+            policy.rate_limit_tpm,
+        ) {
+            let mut resp = (
+                StatusCode::TOO_MANY_REQUESTS,
+                axum::Json(crate::translate::openai_error_body(
+                    "Rate limit exceeded; retry later",
+                    "rate_limit_error",
+                    StatusCode::TOO_MANY_REQUESTS.as_u16(),
+                )),
+            )
+                .into_response();
+            if let Ok(val) = axum::http::HeaderValue::from_str(&retry_after.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, val);
+            }
+            return resp;
+        }
     }
     ws.max_message_size(MAX_INPUT_BYTES)
         .on_upgrade(move |socket| run(socket, state, client.0, query.model))
