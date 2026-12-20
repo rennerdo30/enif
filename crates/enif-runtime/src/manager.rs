@@ -67,7 +67,7 @@ pub enum RuntimeError {
     )]
     EngineNotInstalled(&'static str, &'static str),
     #[error(
-        "No `enif` CLI binary found next to the desktop app or on PATH. Keep `enif` alongside `enif-gui` to run built-in ONNX models."
+        "No `enif` CLI binary found next to the desktop app or on PATH. Keep `enif` alongside `enif-gui` to run ONNX models."
     )]
     OnnxCliMissing,
     #[error(
@@ -142,6 +142,11 @@ pub struct VramBreakdown {
 impl LoadedSlotInfo {
     pub fn upstream_base_url(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// True when this slot runs strictly on CPU and occupies neither VRAM nor a GPU slot.
+    pub fn is_cpu_only(&self) -> bool {
+        self.engine == ModelEngine::Onnx && self.backend == BackendPreference::Cpu
     }
 }
 
@@ -363,11 +368,22 @@ impl RuntimeManager {
         let engine = model.engine;
         let runtime = discover_runtime_for(engine, config, hw).ok_or_else(|| match engine {
             ModelEngine::LlamaCpp => RuntimeError::RuntimeNotInstalled,
-            ModelEngine::Onnx => RuntimeError::OnnxCliMissing,
+            ModelEngine::Onnx if crate::installer::resolve_onnx_cli_path().is_none() => {
+                RuntimeError::OnnxCliMissing
+            }
+            ModelEngine::Onnx => RuntimeError::EngineNotInstalled("ONNX Runtime", "onnx"),
             _ => RuntimeError::EngineNotInstalled(engine.binary_name(), engine.short_name()),
         })?;
+        let slot_backend =
+            if engine == ModelEngine::Onnx && !model.onnx_uses_gpu(&preset, runtime.backend) {
+                BackendPreference::Cpu
+            } else {
+                runtime.backend
+            };
         let mut visible = hw.clone();
-        if let Some(uuid) = &preset.cuda_device {
+        if let Some(uuid) = &preset.cuda_device
+            && slot_backend != BackendPreference::Cpu
+        {
             visible
                 .gpus
                 .retain(|g| g.details.cuda_uuid.as_ref() == Some(uuid));
@@ -398,13 +414,19 @@ impl RuntimeManager {
                 .build_launch_spec(model, &preset, port, available_vram, hw.ram_available_bytes),
             ModelEngine::StableDiffusionCpp => SdServerBackend::new(runtime.backend)
                 .build_launch_spec(model, &preset, port, available_vram, hw.ram_available_bytes),
-            ModelEngine::Onnx => OnnxBackend.build_launch_spec(
-                model,
-                &preset,
-                port,
-                available_vram,
-                hw.ram_available_bytes,
-            ),
+            ModelEngine::Onnx => {
+                let lib_path = runtime
+                    .library_path
+                    .clone()
+                    .ok_or(RuntimeError::EngineNotInstalled("ONNX Runtime", "onnx"))?;
+                OnnxBackend::new(runtime.backend, lib_path).build_launch_spec(
+                    model,
+                    &preset,
+                    port,
+                    available_vram,
+                    hw.ram_available_bytes,
+                )
+            }
         };
         if spec.args.iter().any(|a| a == "--moe-expert-stats") {
             let _ = std::fs::create_dir_all(&stats_dir);
@@ -414,19 +436,21 @@ impl RuntimeManager {
                 "Spawning {} for '{}' on 127.0.0.1:{port} ({:?}, MoE: {summary})",
                 runtime.path.display(),
                 model.id,
-                runtime.backend
+                slot_backend
             );
         } else {
             tracing::info!(
                 "Spawning {} for '{}' on 127.0.0.1:{port} ({:?})",
                 runtime.path.display(),
                 model.id,
-                runtime.backend
+                slot_backend
             );
         }
 
         let mut cmd = Command::new(&runtime.path);
-        if let Some(uuid) = &preset.cuda_device {
+        if let Some(uuid) = &preset.cuda_device
+            && slot_backend != BackendPreference::Cpu
+        {
             cmd.env("CUDA_VISIBLE_DEVICES", uuid);
         }
         cmd.args(&spec.args)
@@ -473,12 +497,13 @@ impl RuntimeManager {
         let (planned_vram_bytes, vram_breakdown) = slot_vram_plan(
             model,
             &preset,
+            slot_backend,
             &spec,
             available_vram,
             hw.ram_available_bytes,
         );
         let estimated_vram_bytes = self
-            .learned_vram(&model.id, runtime.backend, &preset)
+            .learned_vram(&model.id, slot_backend, &preset)
             .unwrap_or(planned_vram_bytes);
 
         let now = Utc::now();
@@ -490,7 +515,7 @@ impl RuntimeManager {
             port,
             pid,
             engine,
-            backend: runtime.backend,
+            backend: slot_backend,
             preset: preset.clone(),
             moe_plan: spec.moe_plan,
             launch_notes: spec.notes,
@@ -603,7 +628,9 @@ pub fn estimate_slot_vram_bytes(
     available_vram_bytes: u64,
     available_ram_bytes: u64,
 ) -> u64 {
-    if backend == BackendPreference::Cpu {
+    if backend == BackendPreference::Cpu
+        || (model.engine == ModelEngine::Onnx && !model.onnx_uses_gpu(preset, backend))
+    {
         return 0;
     }
     let spec = LlamaServerBackend::new(backend).build_launch_spec(
@@ -616,6 +643,7 @@ pub fn estimate_slot_vram_bytes(
     slot_vram_plan(
         model,
         preset,
+        backend,
         &spec,
         available_vram_bytes,
         available_ram_bytes,
@@ -636,11 +664,24 @@ fn draft_vram_bytes(model: &LocalModel, speculative: bool) -> u64 {
 fn slot_vram_plan(
     model: &LocalModel,
     preset: &LoadPreset,
+    backend: BackendPreference,
     spec: &LaunchSpec,
     available_vram_bytes: u64,
     available_ram_bytes: u64,
 ) -> (u64, VramBreakdown) {
     if model.engine != ModelEngine::LlamaCpp {
+        if backend == BackendPreference::Cpu
+            || (model.engine == ModelEngine::Onnx && !model.onnx_uses_gpu(preset, backend))
+        {
+            return (
+                0,
+                VramBreakdown {
+                    weights_bytes: 0,
+                    kv_cache_bytes: 0,
+                    compute_bytes: 0,
+                },
+            );
+        }
         let plan = enif_core::estimate_model_vram(
             model,
             preset,

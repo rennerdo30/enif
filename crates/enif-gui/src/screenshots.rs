@@ -464,6 +464,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
     onnx.engine = ModelEngine::Onnx;
     onnx.onnx = Some(enif_core::OnnxSpeechModel {
         family: enif_core::OnnxFamily::TinyVocaGerman,
+        task: enif_core::OnnxTask::Speech,
         voices: vec!["F2".into(), "M2".into()],
         sample_rate: 24_000,
         accent: true,
@@ -813,6 +814,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
     let llama_bin = runtime_installed.then(|| RuntimeBinary {
         engine: ModelEngine::LlamaCpp,
         path: PathBuf::from("runtime/vulkan/enif-b1/llama-server.exe"),
+        library_path: None,
         backend: BackendPreference::Vulkan,
         version: Some("enif-b1".into()),
         source: RuntimeSource::Managed,
@@ -827,6 +829,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             RuntimeBinary {
                 engine: ModelEngine::WhisperCpp,
                 path: PathBuf::from("runtime/whisper/vulkan/b5907/whisper-server.exe"),
+                library_path: None,
                 backend: BackendPreference::Vulkan,
                 version: Some("b5907".into()),
                 source: RuntimeSource::Managed,
@@ -838,10 +841,13 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             ModelEngine::Onnx,
             RuntimeBinary {
                 engine: ModelEngine::Onnx,
-                path: PathBuf::from("enif-gui.exe"),
+                path: PathBuf::from("enif.exe"),
+                library_path: Some(PathBuf::from(
+                    "runtime/onnx/cpu/v1.32.0/onnxruntime-win-x64-1.32.0/lib/onnxruntime.dll",
+                )),
                 backend: BackendPreference::Cpu,
-                version: Some(enif_core::onnx::ONNX_RUNTIME_VERSION.into()),
-                source: RuntimeSource::BuiltIn,
+                version: Some("v1.32.0".into()),
+                source: RuntimeSource::Managed,
                 channel: None,
                 capabilities: Default::default(),
             },
@@ -851,6 +857,7 @@ fn fixture_app(nav: NavTab, models_subtab: ModelsSubTab, runtime_installed: bool
             RuntimeBinary {
                 engine: ModelEngine::StableDiffusionCpp,
                 path: PathBuf::from("runtime/sd/vulkan/master-1243/sd-server.exe"),
+                library_path: None,
                 backend: BackendPreference::Vulkan,
                 version: Some("master-1243".into()),
                 source: RuntimeSource::Managed,

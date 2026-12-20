@@ -18,7 +18,7 @@ Used by:
 Other components (not Rust crates)
 ================================================================================
 
-ONNX Runtime 1.31 (statically linked; Enif's built-in ONNX speech engine)
+ONNX Runtime (downloaded separately and loaded dynamically at runtime for Enif's ONNX engine)
 https://github.com/microsoft/onnxruntime
 Copyright (c) Microsoft Corporation. Licensed under the MIT License:
 
@@ -40,9 +40,9 @@ Copyright (c) Microsoft Corporation. Licensed under the MIT License:
   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
   SOFTWARE.
 
-ONNX Runtime contains third-party components under their own permissive
-licenses, listed in its ThirdPartyNotices.txt:
-https://github.com/microsoft/onnxruntime/blob/v1.31.0/ThirdPartyNotices.txt
+When you install ONNX Runtime via Enif, the downloaded release archive includes
+Microsoft's ThirdPartyNotices.txt for any bundled third-party components:
+https://github.com/microsoft/onnxruntime/blob/main/ThirdPartyNotices.txt
 
 German text front end of apptor-tiny-tts (crates/enif-onnx/src/german and
 crates/enif-onnx/data): a Rust port of the tinyvoca front end (normalize_de.py,

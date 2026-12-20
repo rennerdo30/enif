@@ -581,9 +581,9 @@ fn draw_companion_engines(app: &mut EnifApp, ui: &mut Ui) {
         ),
         (
             ModelEngine::Onnx,
-            "Text-to-speech (CPU)",
+            "Speech & audio (ONNX)",
             "ONNX Runtime",
-            "/v1/audio/speech · voice calls",
+            "/v1/audio/speech · /v1/audio/transcriptions",
         ),
     ];
 
@@ -629,39 +629,37 @@ fn draw_companion_engines(app: &mut EnifApp, ui: &mut Ui) {
                         if let Some(ver) = &bin.version {
                             tag_outline(ui, ver);
                         }
-                        tag(
-                            ui,
-                            &bin.backend.short_name().to_uppercase(),
-                            pal.accent,
-                            pal.accent_soft,
-                        );
-                    } else if engine.is_built_in() {
-                        tag(ui, "CLI MISSING", pal.amber, pal.amber_soft);
+                        let backend_badge = if engine == ModelEngine::Onnx
+                            && bin.backend == BackendPreference::Metal
+                        {
+                            "COREML".to_string()
+                        } else {
+                            bin.backend.short_name().to_uppercase()
+                        };
+                        tag(ui, &backend_badge, pal.accent, pal.accent_soft);
                     } else {
                         tag(ui, "NOT INSTALLED", pal.amber, pal.amber_soft);
                     }
                 });
             });
             ui.add_space(4.0);
-            let detail = if engine.is_built_in() {
-                if installed.is_some() {
-                    format!("Built into Enif · {sub} · {routes}")
-                } else {
-                    "Place enif beside enif-gui or on PATH".to_string()
-                }
-            } else {
-                installed
-                    .as_ref()
-                    .map(|b| b.path.display().to_string())
-                    .unwrap_or_else(|| routes.to_string())
-            };
+            let detail = installed
+                .as_ref()
+                .map(|b| {
+                    b.library_path
+                        .as_deref()
+                        .unwrap_or(b.path.as_path())
+                        .display()
+                        .to_string()
+                })
+                .unwrap_or_else(|| routes.to_string());
             let (pr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
             paint_text_fit(
                 ui.painter(),
                 pr.left_center(),
                 Align2::LEFT_CENTER,
                 &detail,
-                if installed.is_some() && !engine.is_built_in() {
+                if installed.is_some() {
                     mono_font(type_scale::CAPTION)
                 } else {
                     regular_font(type_scale::CAPTION)
@@ -674,9 +672,7 @@ fn draw_companion_engines(app: &mut EnifApp, ui: &mut Ui) {
                 pr.width(),
             );
             ui.add_space(8.0);
-            if engine.is_built_in() {
-                // Nothing to install or update: it ships with Enif.
-            } else if let Some((_, done, total, msg)) = installing_this {
+            if let Some((_, done, total, msg)) = installing_this {
                 ui.label(regular(msg, type_scale::CAPTION, pal.accent));
                 ui.add_space(4.0);
                 let frac = (total > 0).then(|| (done as f32 / total as f32).clamp(0.0, 1.0));
@@ -707,9 +703,24 @@ fn draw_companion_engines(app: &mut EnifApp, ui: &mut Ui) {
                             {
                                 app.start_auto_install_engine(engine);
                             }
+                            if let Some(bin) = installed
+                                .as_ref()
+                                .filter(|b| b.source == enif_runtime::RuntimeSource::Managed)
+                                && button(ui, Btn::Ghost, Some(IconKind::Refresh), "Rollback")
+                                    .clicked()
+                            {
+                                app.send(crate::backend::BackendCommand::RollbackRuntime {
+                                    engine,
+                                    backend: bin.backend,
+                                });
+                            }
                         });
-                        if button(ui, Btn::Ghost, Some(IconKind::Folder), "Custom binary…")
-                            .clicked()
+                        let custom_lbl = if engine == ModelEngine::Onnx {
+                            "Custom library…"
+                        } else {
+                            "Custom binary…"
+                        };
+                        if button(ui, Btn::Ghost, Some(IconKind::Folder), custom_lbl).clicked()
                             && let Some(path) = rfd::FileDialog::new().pick_file()
                         {
                             match engine {
@@ -721,7 +732,11 @@ fn draw_companion_engines(app: &mut EnifApp, ui: &mut Ui) {
                                     app.config.custom_sd_server_path = Some(path);
                                     app.push_toast("Using custom sd-server binary", false);
                                 }
-                                ModelEngine::LlamaCpp | ModelEngine::Onnx => {}
+                                ModelEngine::Onnx => {
+                                    app.config.custom_onnx_runtime_path = Some(path);
+                                    app.push_toast("Using custom ONNX Runtime library", false);
+                                }
+                                ModelEngine::LlamaCpp => {}
                             }
                             app.save_config();
                         }
@@ -961,68 +976,86 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
                 ),
             ],
         ),
-        ModelEngine::Onnx => (
-            vec![(
+        ModelEngine::Onnx => {
+            let prefers_gpu = target_model
+                .as_ref()
+                .and_then(|m| m.onnx.as_ref())
+                .is_some_and(enif_core::OnnxSpeechModel::prefers_gpu);
+            let mut left: Rows = vec![(
                 "Residency",
                 Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
                     ui.spacing_mut().item_spacing.x = 16.0;
                     toggle(ui, &mut preset.keep_loaded, "Keep loaded (pin)");
                     toggle(ui, &mut preset.load_on_startup, "Load on startup");
                 }),
-            )],
-            vec![
-                (
-                    "CPU threads",
-                    Box::new(move |ui: &mut Ui, preset: &mut LoadPreset| {
-                        let mut auto = preset.threads.is_none();
-                        if toggle(ui, &mut auto, "Auto").changed() {
-                            preset.threads = if auto {
-                                None
-                            } else {
-                                Some(enif_core::config::ONNX_DEFAULT_THREADS)
-                            };
-                        }
-                        if let Some(t) = preset.threads.as_mut() {
-                            stepper_u32(ui, "threads", t, (1, 64), 1, "", 104.0);
-                        } else {
-                            ui.label(
-                                eframe::egui::RichText::new(format!(
-                                    "{} per request",
-                                    enif_core::config::ONNX_DEFAULT_THREADS
-                                ))
-                                .font(regular_font(type_scale::LABEL))
-                                .color(pal.text_3),
-                            );
+            )];
+            if prefers_gpu {
+                left.push((
+                    "GPU offload",
+                    Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
+                        let mut use_gpu = preset.gpu_layers != Some(0);
+                        if toggle(ui, &mut use_gpu, "Use GPU acceleration").changed() {
+                            preset.gpu_layers = if use_gpu { None } else { Some(0) };
                         }
                     }),
-                ),
-                (
-                    "Parallel requests",
-                    Box::new(move |ui: &mut Ui, preset: &mut LoadPreset| {
-                        let mut auto = preset.parallel_slots.is_none();
-                        if toggle(ui, &mut auto, "Auto").changed() {
-                            preset.parallel_slots = if auto {
-                                None
+                ));
+            }
+            (
+                left,
+                vec![
+                    (
+                        "CPU threads",
+                        Box::new(move |ui: &mut Ui, preset: &mut LoadPreset| {
+                            let mut auto = preset.threads.is_none();
+                            if toggle(ui, &mut auto, "Auto").changed() {
+                                preset.threads = if auto {
+                                    None
+                                } else {
+                                    Some(enif_core::config::ONNX_DEFAULT_THREADS)
+                                };
+                            }
+                            if let Some(t) = preset.threads.as_mut() {
+                                stepper_u32(ui, "threads", t, (1, 64), 1, "", 104.0);
                             } else {
-                                Some(enif_core::config::ONNX_DEFAULT_PARALLEL)
-                            };
-                        }
-                        if let Some(n) = preset.parallel_slots.as_mut() {
-                            stepper_u32(ui, "parallel", n, (1, 16), 1, "", 104.0);
-                        } else {
-                            ui.label(
-                                eframe::egui::RichText::new(format!(
-                                    "{} at once",
-                                    enif_core::config::ONNX_DEFAULT_PARALLEL
-                                ))
-                                .font(regular_font(type_scale::LABEL))
-                                .color(pal.text_3),
-                            );
-                        }
-                    }),
-                ),
-            ],
-        ),
+                                ui.label(
+                                    eframe::egui::RichText::new(format!(
+                                        "{} per request",
+                                        enif_core::config::ONNX_DEFAULT_THREADS
+                                    ))
+                                    .font(regular_font(type_scale::LABEL))
+                                    .color(pal.text_3),
+                                );
+                            }
+                        }),
+                    ),
+                    (
+                        "Parallel requests",
+                        Box::new(move |ui: &mut Ui, preset: &mut LoadPreset| {
+                            let mut auto = preset.parallel_slots.is_none();
+                            if toggle(ui, &mut auto, "Auto").changed() {
+                                preset.parallel_slots = if auto {
+                                    None
+                                } else {
+                                    Some(enif_core::config::ONNX_DEFAULT_PARALLEL)
+                                };
+                            }
+                            if let Some(n) = preset.parallel_slots.as_mut() {
+                                stepper_u32(ui, "parallel", n, (1, 16), 1, "", 104.0);
+                            } else {
+                                ui.label(
+                                    eframe::egui::RichText::new(format!(
+                                        "{} at once",
+                                        enif_core::config::ONNX_DEFAULT_PARALLEL
+                                    ))
+                                    .font(regular_font(type_scale::LABEL))
+                                    .color(pal.text_3),
+                                );
+                            }
+                        }),
+                    ),
+                ],
+            )
+        }
         ModelEngine::StableDiffusionCpp => (
             vec![
                 (

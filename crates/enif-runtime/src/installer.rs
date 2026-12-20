@@ -65,6 +65,9 @@ pub struct RuntimeBinary {
     #[serde(default)]
     pub engine: ModelEngine,
     pub path: PathBuf,
+    /// Dynamically loaded shared library for engines that load a runtime dylib (e.g. `onnxruntime.dll`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library_path: Option<PathBuf>,
     pub backend: BackendPreference,
     pub version: Option<String>,
     pub source: RuntimeSource,
@@ -164,6 +167,16 @@ pub fn server_binary_name() -> &'static str {
     }
 }
 
+pub fn onnx_library_name() -> &'static str {
+    if cfg!(windows) {
+        "onnxruntime.dll"
+    } else if cfg!(target_os = "macos") {
+        "libonnxruntime.dylib"
+    } else {
+        "libonnxruntime.so"
+    }
+}
+
 /// Discovers the best available `llama-server` binary (convenience wrapper over `discover_runtime_for`).
 pub fn discover_runtime(config: &AppConfig, hw: &HardwareSnapshot) -> Option<RuntimeBinary> {
     discover_runtime_for(ModelEngine::LlamaCpp, config, hw)
@@ -192,19 +205,157 @@ fn engine_runtime_root(runtime_dir: &Path, engine: ModelEngine) -> PathBuf {
     }
 }
 
-/// The CLI hosts the built-in ONNX engine for both desktop and headless sessions.
-fn built_in_onnx_runtime() -> Option<RuntimeBinary> {
+/// Resolves the `enif` CLI binary that hosts `enif onnx-serve` for both desktop and headless sessions.
+pub fn resolve_onnx_cli_path() -> Option<PathBuf> {
     let current = std::env::current_exe().ok()?;
-    let path = resolve_built_in_onnx_path(&current, std::env::var_os("PATH").as_deref())?;
+    resolve_built_in_onnx_path(&current, std::env::var_os("PATH").as_deref())
+}
+
+fn onnx_preferred_backend(resolved: BackendPreference) -> BackendPreference {
+    match resolved {
+        BackendPreference::Cuda | BackendPreference::Metal => resolved,
+        _ => BackendPreference::Cpu,
+    }
+}
+
+fn find_onnx_library(dir: &Path) -> Option<PathBuf> {
+    let primary = onnx_library_name();
+    if let Some(found) = find_binary_recursive(dir, primary, 4) {
+        return Some(found);
+    }
+    #[cfg(unix)]
+    {
+        find_onnx_versioned_library(dir, 4)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn find_onnx_versioned_library(dir: &Path, depth: usize) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut subdirs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            subdirs.push(path);
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let is_ort = if cfg!(target_os = "macos") {
+            name.starts_with("libonnxruntime.") && name.ends_with(".dylib")
+        } else {
+            name.starts_with("libonnxruntime.so.")
+        };
+        if is_ort {
+            return Some(path);
+        }
+    }
+    if depth == 0 {
+        return None;
+    }
+    for sub in subdirs {
+        if let Some(found) = find_onnx_versioned_library(&sub, depth - 1) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_managed_onnx(
+    engine_root: &Path,
+    backend: BackendPreference,
+    cli: &Path,
+) -> Option<RuntimeBinary> {
+    let dir = engine_root.join(backend.short_name());
+    if !dir.is_dir() {
+        return None;
+    }
+    let meta = read_meta(&dir);
+    let lib = meta
+        .as_ref()
+        .map(|m| dir.join(&m.tag))
+        .filter(|d| d.is_dir())
+        .and_then(|d| find_onnx_library(&d))
+        .or_else(|| find_onnx_library(&dir))?;
+    let version = meta.map(|m| m.tag);
     Some(RuntimeBinary {
         engine: ModelEngine::Onnx,
-        path,
-        backend: BackendPreference::Cpu,
-        version: Some(enif_core::onnx::ONNX_RUNTIME_VERSION.to_string()),
-        source: RuntimeSource::BuiltIn,
+        path: cli.to_path_buf(),
+        library_path: Some(lib),
+        backend,
+        version,
+        source: RuntimeSource::Managed,
         channel: None,
         capabilities: RuntimeCapabilities::default(),
     })
+}
+
+fn discover_onnx_runtime_with(
+    cli: PathBuf,
+    config: &AppConfig,
+    hw: &HardwareSnapshot,
+    ort_dylib_env: Option<&OsStr>,
+) -> Option<RuntimeBinary> {
+    let resolved = onnx_preferred_backend(hw.resolve_backend(config.backend_preference));
+
+    if let Some(custom) = config.custom_onnx_runtime_path.as_ref()
+        && custom.is_file()
+    {
+        return Some(RuntimeBinary {
+            engine: ModelEngine::Onnx,
+            path: cli,
+            library_path: Some(custom.clone()),
+            backend: resolved,
+            version: None,
+            source: RuntimeSource::Custom,
+            channel: None,
+            capabilities: RuntimeCapabilities::default(),
+        });
+    }
+
+    let root = engine_runtime_root(&config.runtime_dir, ModelEngine::Onnx);
+    if let Some(found) = find_managed_onnx(&root, resolved, &cli) {
+        return Some(found);
+    }
+
+    for candidate in [
+        BackendPreference::Cuda,
+        BackendPreference::Metal,
+        BackendPreference::Cpu,
+        BackendPreference::Vulkan,
+        BackendPreference::Rocm,
+    ] {
+        if candidate != resolved
+            && let Some(found) = find_managed_onnx(&root, candidate, &cli)
+        {
+            return Some(found);
+        }
+    }
+
+    if let Some(env_val) = ort_dylib_env
+        && !env_val.is_empty()
+    {
+        let lib = PathBuf::from(env_val);
+        if lib.is_file() {
+            return Some(RuntimeBinary {
+                engine: ModelEngine::Onnx,
+                path: cli,
+                library_path: Some(lib),
+                backend: resolved,
+                version: None,
+                source: RuntimeSource::SystemPath,
+                channel: None,
+                capabilities: RuntimeCapabilities::default(),
+            });
+        }
+    }
+
+    None
 }
 
 fn is_gui_binary(path: &Path) -> bool {
@@ -220,7 +371,7 @@ fn resolve_built_in_onnx_path(current_exe: &Path, path_env: Option<&OsStr>) -> O
     }
 
     // Prefer the matching CLI shipped in the desktop package (next to the link or its canonical target).
-    // The GUI executable itself does not link ONNX Runtime and cannot serve `onnx-serve`.
+    // The GUI executable itself does not host `onnx-serve`.
     let cli = if cfg!(windows) { "enif.exe" } else { "enif" };
     let sibling = current_exe.with_file_name(cli);
     if sibling.is_file() {
@@ -235,18 +386,24 @@ fn resolve_built_in_onnx_path(current_exe: &Path, path_env: Option<&OsStr>) -> O
     find_on_path(cli, path_env)
 }
 
-/// Resolves the CLI for ONNX. For external engines, searches in this order:
+/// Resolves an engine runtime in this order:
 /// 1. Explicit custom path in `AppConfig`
-/// 2. Managed binary inside `<engine_root>/<resolved_backend>/`
+/// 2. Managed install inside `<engine_root>/<resolved_backend>/`
 /// 3. Any other managed backend inside `<engine_root>/`
-/// 4. Engine server binary on system `PATH`
+/// 4. System `PATH` (or `ORT_DYLIB_PATH` for ONNX Runtime)
 pub fn discover_runtime_for(
     engine: ModelEngine,
     config: &AppConfig,
     hw: &HardwareSnapshot,
 ) -> Option<RuntimeBinary> {
-    if engine.is_built_in() {
-        return built_in_onnx_runtime();
+    if engine == ModelEngine::Onnx {
+        let cli = resolve_onnx_cli_path()?;
+        return discover_onnx_runtime_with(
+            cli,
+            config,
+            hw,
+            std::env::var_os("ORT_DYLIB_PATH").as_deref(),
+        );
     }
     let resolved = hw.resolve_backend(config.backend_preference);
     let custom_path = match engine {
@@ -267,6 +424,7 @@ pub fn discover_runtime_for(
                 RuntimeCapabilities::default()
             },
             path: custom.clone(),
+            library_path: None,
             backend: resolved,
             version: None,
             source: RuntimeSource::Custom,
@@ -304,6 +462,7 @@ pub fn discover_runtime_for(
                 RuntimeCapabilities::default()
             },
             path: path_bin,
+            library_path: None,
             backend: resolved,
             version: None,
             source: RuntimeSource::SystemPath,
@@ -351,6 +510,7 @@ fn find_managed_in_engine(
             RuntimeCapabilities::default()
         },
         path: exe,
+        library_path: None,
         backend,
         version,
         source: RuntimeSource::Managed,
@@ -678,6 +838,7 @@ where
         engine: ModelEngine::LlamaCpp,
         capabilities: probe_capabilities(&exe),
         path: exe,
+        library_path: None,
         backend,
         version: Some(release.tag_name.clone()),
         source: RuntimeSource::Managed,
@@ -685,8 +846,7 @@ where
     })
 }
 
-/// Installs the requested engine (`llama.cpp`, `whisper.cpp`, or `stable-diffusion.cpp`). The built-in
-/// ONNX engine needs only the Enif CLI.
+/// Installs the requested engine (`llama.cpp`, `whisper.cpp`, `stable-diffusion.cpp`, or `ONNX Runtime`).
 pub async fn install_engine_runtime<F>(
     engine: ModelEngine,
     backend: BackendPreference,
@@ -699,11 +859,7 @@ where
     F: FnMut(u64, u64, &str),
 {
     match engine {
-        ModelEngine::Onnx => built_in_onnx_runtime().ok_or_else(|| {
-            InstallError::Io(std::io::Error::other(
-                "ONNX requires the Enif CLI. Place enif beside enif-gui or on PATH.",
-            ))
-        }),
+        ModelEngine::Onnx => install_onnx_runtime(backend, runtime_dir, build, on_progress).await,
         ModelEngine::LlamaCpp => {
             install_llama_cpp(backend, runtime_dir, channel, build, on_progress).await
         }
@@ -730,6 +886,225 @@ where
             .await
         }
     }
+}
+
+/// Verifies an installed ONNX Runtime library by running `<enif> onnx-serve --ort-lib <lib> --check`.
+async fn verify_onnx_library(cli: &Path, lib: &Path) -> Result<(), InstallError> {
+    let mut cmd = tokio::process::Command::new(cli);
+    cmd.arg(enif_core::onnx::CHILD_COMMAND)
+        .args(enif_core::onnx::OnnxServeArgs::check(lib.to_path_buf()).to_args())
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    if let Some(lib_dir) = lib.parent() {
+        let var = if cfg!(target_os = "macos") {
+            "DYLD_LIBRARY_PATH"
+        } else {
+            "LD_LIBRARY_PATH"
+        };
+        let mut paths = vec![lib_dir.to_path_buf()];
+        if let Some(existing) = std::env::var_os(var) {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            cmd.env(var, joined);
+        }
+    }
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = match tokio::time::timeout(VERIFY_TIMEOUT, cmd.output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(err)) => return Err(InstallError::Verify(err.to_string())),
+        Err(_) => {
+            return Err(InstallError::Verify(
+                "onnx-serve --check did not finish".into(),
+            ));
+        }
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if output.status.success() && stdout.contains("onnxruntime ok") {
+        return Ok(());
+    }
+    let text = format!("{stderr}\n{stdout}");
+    let lower = text.to_ascii_lowercase();
+    let has_glibc_err = text.contains("GLIBC_") || text.contains("GLIBCXX_");
+    let has_loader_err = has_glibc_err
+        || lower.contains("error while loading shared libraries")
+        || lower.contains("cannot open shared object")
+        || lower.contains("dyld:")
+        || lower.contains("library not loaded")
+        || lower.contains("could not find module");
+    let detail: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(VERIFY_ERROR_LINES)
+        .collect();
+    let hint = if has_glibc_err {
+        " This ONNX Runtime build needs a newer C/C++ runtime library (glibc/libstdc++) than this system has."
+    } else if has_loader_err {
+        " A shared library dependency is missing (for CUDA builds: CUDA 12/13 runtime and cuDNN, or switch to CPU)."
+    } else {
+        ""
+    };
+    let summary = if detail.is_empty() {
+        format!("exited with {}", output.status)
+    } else {
+        detail.join(" / ")
+    };
+    Err(InstallError::Verify(format!("{summary}.{hint}")))
+}
+
+/// Downloads, extracts, verifies and activates an official `microsoft/onnxruntime` shared-library
+/// release for this OS, architecture, and backend.
+pub async fn install_onnx_runtime<F>(
+    backend: BackendPreference,
+    runtime_dir: &Path,
+    build: Option<&str>,
+    mut on_progress: F,
+) -> Result<RuntimeBinary, InstallError>
+where
+    F: FnMut(u64, u64, &str),
+{
+    let cli = resolve_onnx_cli_path().ok_or_else(|| {
+        InstallError::Io(std::io::Error::other(
+            "ONNX Runtime requires the `enif` CLI binary beside `enif-gui` or on PATH.",
+        ))
+    })?;
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+    let build = build.map(str::trim).filter(|b| !b.is_empty());
+    if let Some(tag) = build
+        && !valid_tag(tag)
+    {
+        return Err(InstallError::Archive(format!("Invalid build name '{tag}'")));
+    }
+
+    let http = reqwest::Client::builder()
+        .user_agent(concat!("enif/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(15))
+        .build()?;
+
+    let url = match build {
+        Some(tag) => {
+            format!("https://api.github.com/repos/microsoft/onnxruntime/releases/tags/{tag}")
+        }
+        None => "https://api.github.com/repos/microsoft/onnxruntime/releases/latest".to_string(),
+    };
+    on_progress(0, 0, "Fetching ONNX Runtime release from GitHub...");
+    let resp = http
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(InstallError::ApiStatus(code, body));
+    }
+    let release: GhRelease = resp.json().await?;
+    if !valid_tag(&release.tag_name) {
+        return Err(InstallError::Archive(format!(
+            "Unexpected release tag '{}'",
+            release.tag_name
+        )));
+    }
+
+    let (asset, effective_backend) = select_onnx_asset(&release.assets, os, arch, backend)
+        .ok_or(InstallError::NoMatchingAsset { os, arch, backend })?;
+    let asset_name = asset.name.clone();
+    let asset_url = asset.browser_download_url.clone();
+    let asset_size = asset.size;
+
+    if effective_backend != backend {
+        tracing::warn!(
+            "ONNX Runtime {} has no {} build for {os}/{arch}; installing {} build ({})",
+            release.tag_name,
+            backend.label(),
+            effective_backend.label(),
+            asset_name
+        );
+    }
+
+    let root = engine_runtime_root(runtime_dir, ModelEngine::Onnx);
+    let backend_dir = root.join(effective_backend.short_name());
+    tokio::fs::create_dir_all(&backend_dir).await?;
+    let archive_path = backend_dir.join(&asset_name);
+    let label = format!("Downloading {asset_name} ({})...", release.tag_name);
+    download(
+        &http,
+        &asset_url,
+        &archive_path,
+        asset_size,
+        &label,
+        &mut on_progress,
+    )
+    .await?;
+
+    let build_dir = backend_dir.join(&release.tag_name);
+    if build_dir.exists() {
+        let _ = tokio::fs::remove_dir_all(&build_dir).await;
+    }
+    tokio::fs::create_dir_all(&build_dir).await?;
+
+    on_progress(1, 1, "Extracting ONNX Runtime libraries...");
+    let archive_clone = archive_path.clone();
+    let dest_clone = build_dir.clone();
+    let extracted =
+        tokio::task::spawn_blocking(move || extract_archive(&archive_clone, &dest_clone))
+            .await
+            .map_err(|e| InstallError::Archive(e.to_string()));
+    let _ = tokio::fs::remove_file(&archive_path).await;
+    if let Err(err) = extracted.and_then(|r| r) {
+        let _ = tokio::fs::remove_dir_all(&build_dir).await;
+        return Err(err);
+    }
+
+    let lib_name = onnx_library_name();
+    let lib = find_onnx_library(&build_dir).ok_or_else(|| {
+        let _ = std::fs::remove_dir_all(&build_dir);
+        InstallError::Archive(format!("{lib_name} not found inside {asset_name}"))
+    })?;
+
+    on_progress(1, 1, "Verifying ONNX Runtime library...");
+    if let Err(err) = verify_onnx_library(&cli, &lib).await {
+        let _ = tokio::fs::remove_dir_all(&build_dir).await;
+        return Err(err);
+    }
+
+    let old = read_meta(&backend_dir);
+    let previous = old
+        .as_ref()
+        .map(|m| m.tag.clone())
+        .filter(|t| *t != release.tag_name && backend_dir.join(t).is_dir());
+    let meta = RuntimeMeta {
+        tag: release.tag_name.clone(),
+        backend: effective_backend,
+        asset: asset_name,
+        channel: RuntimeChannel::Official,
+        previous: previous.clone(),
+    };
+    write_meta(&backend_dir, &meta)?;
+    prune_builds(
+        &backend_dir,
+        &[Some(release.tag_name.as_str()), previous.as_deref()],
+    );
+
+    on_progress(1, 1, "ONNX Runtime installed.");
+    Ok(RuntimeBinary {
+        engine: ModelEngine::Onnx,
+        path: cli,
+        library_path: Some(lib),
+        backend: effective_backend,
+        version: Some(release.tag_name),
+        source: RuntimeSource::Managed,
+        channel: None,
+        capabilities: RuntimeCapabilities::default(),
+    })
 }
 
 fn classify_companion_help_output(
@@ -1036,6 +1411,7 @@ where
         engine,
         capabilities: RuntimeCapabilities::default(),
         path: exe,
+        library_path: None,
         backend: effective_backend,
         version: Some(release.tag_name.clone()),
         source: RuntimeSource::Managed,
@@ -1319,6 +1695,80 @@ fn select_sd_asset<'a>(
     }
 }
 
+fn select_onnx_asset<'a>(
+    assets: &'a [GhAsset],
+    os: &str,
+    arch: &str,
+    backend: BackendPreference,
+) -> Option<(&'a GhAsset, BackendPreference)> {
+    let find = |pred: &dyn Fn(&str) -> bool| -> Option<&'a GhAsset> {
+        assets.iter().find(|a| {
+            let n = a.name.to_ascii_lowercase();
+            n.starts_with("onnxruntime-")
+                && is_archive_name(&n)
+                && !n.contains("training")
+                && !n.contains("static")
+                && !n.contains("arm64x")
+                && pred(&n)
+        })
+    };
+    let is_gpu = |n: &str| n.contains("-gpu");
+    match (os, arch) {
+        ("windows", "x86_64") => {
+            let gpu_pick = if backend == BackendPreference::Cuda {
+                find(&|n| n.starts_with("onnxruntime-win-x64-gpu_cuda12-") && n.ends_with(".zip"))
+                    .or_else(|| {
+                        find(&|n| {
+                            n.starts_with("onnxruntime-win-x64-gpu_cuda13-") && n.ends_with(".zip")
+                        })
+                    })
+                    .or_else(|| {
+                        find(&|n| n.starts_with("onnxruntime-win-x64-gpu-") && n.ends_with(".zip"))
+                    })
+                    .map(|a| (a, BackendPreference::Cuda))
+            } else {
+                None
+            };
+            gpu_pick.or_else(|| {
+                find(&|n| {
+                    n.starts_with("onnxruntime-win-x64-") && !is_gpu(n) && n.ends_with(".zip")
+                })
+                .map(|a| (a, BackendPreference::Cpu))
+            })
+        }
+        ("windows", "aarch64") => {
+            find(&|n| n.starts_with("onnxruntime-win-arm64-") && !is_gpu(n) && n.ends_with(".zip"))
+                .map(|a| (a, BackendPreference::Cpu))
+        }
+        ("linux", "x86_64") => {
+            let gpu_pick = if backend == BackendPreference::Cuda {
+                find(&|n| n.starts_with("onnxruntime-linux-x64-gpu_cuda12-"))
+                    .or_else(|| find(&|n| n.starts_with("onnxruntime-linux-x64-gpu_cuda13-")))
+                    .or_else(|| find(&|n| n.starts_with("onnxruntime-linux-x64-gpu-")))
+                    .map(|a| (a, BackendPreference::Cuda))
+            } else {
+                None
+            };
+            gpu_pick.or_else(|| {
+                find(&|n| n.starts_with("onnxruntime-linux-x64-") && !is_gpu(n))
+                    .map(|a| (a, BackendPreference::Cpu))
+            })
+        }
+        ("linux", "aarch64") => {
+            find(&|n| n.starts_with("onnxruntime-linux-aarch64-") && !is_gpu(n))
+                .map(|a| (a, BackendPreference::Cpu))
+        }
+        ("macos", "aarch64") => find(&|n| n.starts_with("onnxruntime-osx-arm64-") && !is_gpu(n))
+            .map(|a| (a, BackendPreference::Metal)),
+        ("macos", "x86_64") => find(&|n| {
+            (n.starts_with("onnxruntime-osx-x86_64-") || n.starts_with("onnxruntime-osx-x64-"))
+                && !is_gpu(n)
+        })
+        .map(|a| (a, BackendPreference::Cpu)),
+        _ => None,
+    }
+}
+
 /// Copies the files of an extracted companion archive (flattened) into `dest`.
 fn merge_libraries(from: &Path, dest: &Path) -> Result<(), InstallError> {
     let mut stack = vec![from.to_path_buf()];
@@ -1356,8 +1806,13 @@ fn prune_builds(backend_dir: &Path, keep: &[Option<&str>]) {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let is_build =
-            path.is_dir() && name.starts_with('b') && name[1..].chars().all(|c| c.is_ascii_digit());
+        let is_build = path.is_dir()
+            && !name.starts_with('.')
+            && ((name.starts_with('b') && name[1..].chars().all(|c| c.is_ascii_digit()))
+                || (name.starts_with('v')
+                    && name[1..].chars().next().is_some_and(|c| c.is_ascii_digit()))
+                || name.starts_with("enif-")
+                || name.starts_with("master-"));
         if is_build
             && !keep.contains(&Some(name))
             && let Err(err) = std::fs::remove_dir_all(&path)
@@ -1367,14 +1822,45 @@ fn prune_builds(backend_dir: &Path, keep: &[Option<&str>]) {
     }
 }
 
-/// Switches back to the build that was active before the last install.
+/// Switches back to the llama.cpp build that was active before the last install.
 pub fn rollback_runtime(
     runtime_dir: &Path,
     backend: BackendPreference,
 ) -> Result<String, InstallError> {
-    let backend_dir = runtime_dir.join(backend.short_name());
+    rollback_engine_runtime(ModelEngine::LlamaCpp, runtime_dir, backend)
+}
+
+/// Switches back to the build of `engine` that was active before the last install.
+pub fn rollback_engine_runtime(
+    engine: ModelEngine,
+    runtime_dir: &Path,
+    backend: BackendPreference,
+) -> Result<String, InstallError> {
+    let root = engine_runtime_root(runtime_dir, engine);
+    let backend_dir = {
+        let preferred = root.join(backend.short_name());
+        if read_meta(&preferred).is_some() {
+            preferred
+        } else {
+            // Companion engines can fall back (e.g. Vulkan -> CPU for ONNX); locate the installed one.
+            [
+                BackendPreference::Cuda,
+                BackendPreference::Metal,
+                BackendPreference::Vulkan,
+                BackendPreference::Rocm,
+                BackendPreference::Cpu,
+            ]
+            .into_iter()
+            .map(|b| root.join(b.short_name()))
+            .find(|d| read_meta(d).is_some())
+            .unwrap_or(preferred)
+        }
+    };
     let meta = read_meta(&backend_dir).ok_or_else(|| {
-        InstallError::Archive("No managed runtime is installed for this backend".into())
+        InstallError::Archive(format!(
+            "No managed {} runtime is installed for this backend",
+            engine.label()
+        ))
     })?;
     let previous = meta
         .previous
@@ -2185,5 +2671,182 @@ mod tests {
         let missing_dll =
             classify_companion_help_output(false, "exit code: 0xc0000135", "", "").unwrap_err();
         assert!(missing_dll.contains("0xc0000135"), "{missing_dll}");
+    }
+
+    #[test]
+    fn selects_onnx_release_assets() {
+        let mk = |names: &[&str]| -> Vec<GhAsset> {
+            names
+                .iter()
+                .map(|name| GhAsset {
+                    name: (*name).to_string(),
+                    browser_download_url: format!("https://example.invalid/{name}"),
+                    size: 1000,
+                })
+                .collect()
+        };
+        let ort_assets = mk(&[
+            "onnxruntime-linux-aarch64-1.32.0.tgz",
+            "onnxruntime-linux-x64-1.32.0.tgz",
+            "onnxruntime-linux-x64-gpu_cuda12-1.32.0.tgz",
+            "onnxruntime-linux-x64-gpu_cuda13-1.32.0.tgz",
+            "onnxruntime-osx-arm64-1.32.0.tgz",
+            "onnxruntime-win-arm64-1.32.0.zip",
+            "onnxruntime-win-arm64x-1.32.0.zip",
+            "onnxruntime-win-x64-1.32.0.zip",
+            "onnxruntime-win-x64-gpu_cuda12-1.32.0.zip",
+            "onnxruntime-win-x64-gpu_cuda13-1.32.0.zip",
+        ]);
+        assert_eq!(
+            select_onnx_asset(&ort_assets, "windows", "x86_64", BackendPreference::Cuda)
+                .map(|(a, b)| (a.name.as_str(), b)),
+            Some((
+                "onnxruntime-win-x64-gpu_cuda12-1.32.0.zip",
+                BackendPreference::Cuda
+            ))
+        );
+        assert_eq!(
+            select_onnx_asset(&ort_assets, "windows", "x86_64", BackendPreference::Cpu)
+                .map(|(a, b)| (a.name.as_str(), b)),
+            Some(("onnxruntime-win-x64-1.32.0.zip", BackendPreference::Cpu))
+        );
+        assert_eq!(
+            select_onnx_asset(&ort_assets, "windows", "x86_64", BackendPreference::Vulkan)
+                .map(|(a, b)| (a.name.as_str(), b)),
+            Some(("onnxruntime-win-x64-1.32.0.zip", BackendPreference::Cpu))
+        );
+        assert_eq!(
+            select_onnx_asset(&ort_assets, "windows", "aarch64", BackendPreference::Cpu)
+                .map(|(a, b)| (a.name.as_str(), b)),
+            Some(("onnxruntime-win-arm64-1.32.0.zip", BackendPreference::Cpu))
+        );
+        assert_eq!(
+            select_onnx_asset(&ort_assets, "linux", "x86_64", BackendPreference::Cuda)
+                .map(|(a, b)| (a.name.as_str(), b)),
+            Some((
+                "onnxruntime-linux-x64-gpu_cuda12-1.32.0.tgz",
+                BackendPreference::Cuda
+            ))
+        );
+        assert_eq!(
+            select_onnx_asset(&ort_assets, "linux", "x86_64", BackendPreference::Cpu)
+                .map(|(a, b)| (a.name.as_str(), b)),
+            Some(("onnxruntime-linux-x64-1.32.0.tgz", BackendPreference::Cpu))
+        );
+        assert_eq!(
+            select_onnx_asset(&ort_assets, "linux", "aarch64", BackendPreference::Cpu)
+                .map(|(a, b)| (a.name.as_str(), b)),
+            Some((
+                "onnxruntime-linux-aarch64-1.32.0.tgz",
+                BackendPreference::Cpu
+            ))
+        );
+        assert_eq!(
+            select_onnx_asset(&ort_assets, "macos", "aarch64", BackendPreference::Metal)
+                .map(|(a, b)| (a.name.as_str(), b)),
+            Some(("onnxruntime-osx-arm64-1.32.0.tgz", BackendPreference::Metal))
+        );
+        // Falls back to cuda13 when cuda12 is absent.
+        let cuda13_only = mk(&[
+            "onnxruntime-linux-x64-1.32.0.tgz",
+            "onnxruntime-linux-x64-gpu_cuda13-1.32.0.tgz",
+        ]);
+        assert_eq!(
+            select_onnx_asset(&cuda13_only, "linux", "x86_64", BackendPreference::Cuda)
+                .map(|(a, b)| (a.name.as_str(), b)),
+            Some((
+                "onnxruntime-linux-x64-gpu_cuda13-1.32.0.tgz",
+                BackendPreference::Cuda
+            ))
+        );
+    }
+
+    #[test]
+    fn discovers_and_rolls_back_managed_onnx_runtime() {
+        let root = std::env::temp_dir().join(format!("enif-onnx-mgr-{}", uuid_like()));
+        let cli = root.join(ModelEngine::Onnx.binary_name());
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&cli, b"cli").unwrap();
+        let hw = HardwareSnapshot {
+            os: std::env::consts::OS.into(),
+            arch: std::env::consts::ARCH.into(),
+            cpu_brand: "Test CPU".into(),
+            cpu_physical_cores: 4,
+            cpu_logical_cores: 8,
+            cpu_usage_percent: 0.0,
+            cpu_details: Default::default(),
+            ram_total_bytes: 16 * 1024 * 1024 * 1024,
+            ram_used_bytes: 0,
+            ram_available_bytes: 16 * 1024 * 1024 * 1024,
+            gpus: Vec::new(),
+            recommended_backend: BackendPreference::Cpu,
+        };
+        let mut cfg = AppConfig {
+            runtime_dir: root.join("runtime"),
+            ..AppConfig::default()
+        };
+
+        // Nothing installed yet.
+        assert!(discover_onnx_runtime_with(cli.clone(), &cfg, &hw, None).is_none());
+
+        // ORT_DYLIB_PATH fallback.
+        let env_lib = root.join("env").join(onnx_library_name());
+        std::fs::create_dir_all(env_lib.parent().unwrap()).unwrap();
+        std::fs::write(&env_lib, b"env").unwrap();
+        let found =
+            discover_onnx_runtime_with(cli.clone(), &cfg, &hw, Some(env_lib.as_os_str())).unwrap();
+        assert_eq!(found.source, RuntimeSource::SystemPath);
+        assert_eq!(found.library_path.as_deref(), Some(env_lib.as_path()));
+
+        // Managed builds (v1.31.0 and v1.32.0) beat ORT_DYLIB_PATH and support rollback.
+        let backend_dir = cfg.runtime_dir.join("onnx").join("cpu");
+        for tag in ["v1.31.0", "v1.32.0"] {
+            let lib_dir = backend_dir.join(tag).join("onnxruntime").join("lib");
+            std::fs::create_dir_all(&lib_dir).unwrap();
+            std::fs::write(lib_dir.join(onnx_library_name()), tag).unwrap();
+        }
+        write_meta(
+            &backend_dir,
+            &RuntimeMeta {
+                tag: "v1.32.0".into(),
+                backend: BackendPreference::Cpu,
+                asset: "ort.zip".into(),
+                channel: RuntimeChannel::Official,
+                previous: Some("v1.31.0".into()),
+            },
+        )
+        .unwrap();
+
+        let found =
+            discover_onnx_runtime_with(cli.clone(), &cfg, &hw, Some(env_lib.as_os_str())).unwrap();
+        assert_eq!(found.source, RuntimeSource::Managed);
+        assert_eq!(found.version.as_deref(), Some("v1.32.0"));
+        assert_eq!(
+            std::fs::read_to_string(found.library_path.unwrap()).unwrap(),
+            "v1.32.0"
+        );
+
+        assert_eq!(
+            rollback_engine_runtime(ModelEngine::Onnx, &cfg.runtime_dir, BackendPreference::Cpu)
+                .unwrap(),
+            "v1.31.0"
+        );
+        let found = discover_onnx_runtime_with(cli.clone(), &cfg, &hw, None).unwrap();
+        assert_eq!(found.version.as_deref(), Some("v1.31.0"));
+        assert_eq!(
+            std::fs::read_to_string(found.library_path.unwrap()).unwrap(),
+            "v1.31.0"
+        );
+
+        // Custom path overrides managed.
+        let custom_lib = root.join("custom").join(onnx_library_name());
+        std::fs::create_dir_all(custom_lib.parent().unwrap()).unwrap();
+        std::fs::write(&custom_lib, b"custom").unwrap();
+        cfg.custom_onnx_runtime_path = Some(custom_lib.clone());
+        let found = discover_onnx_runtime_with(cli, &cfg, &hw, None).unwrap();
+        assert_eq!(found.source, RuntimeSource::Custom);
+        assert_eq!(found.library_path.as_deref(), Some(custom_lib.as_path()));
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

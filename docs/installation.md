@@ -99,7 +99,7 @@ This writes `~/Library/LaunchAgents/dev.rennerdo30.enif.plist`, starts the serve
 
 ## Linux desktop archive
 
-`enif-<version>-linux-x86_64.tar.gz` contains `enif-gui` and `enif` for systems with glibc 2.39 or newer (Ubuntu 24.04+, Debian 13+). Keep the two binaries together for ONNX speech support. Unpack the archive and run `./enif-gui`, or let the install script do it:
+`enif-<version>-linux-x86_64.tar.gz` contains `enif-gui` and `enif` for systems with glibc 2.35 or newer (Ubuntu 22.04+, Debian 12+). Keep the two binaries together for ONNX support. Unpack the archive and run `./enif-gui`, or let the install script do it:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/rennerdo30/enif/main/install.sh | sh -s -- --gui
@@ -119,7 +119,7 @@ curl -fsSL https://raw.githubusercontent.com/rennerdo30/enif/main/install.sh | s
 curl -fsSL https://raw.githubusercontent.com/rennerdo30/enif/main/install.sh | sh
 ```
 
-Requirements: Linux on x86_64 or aarch64 with glibc 2.39 or newer, `curl` or `wget`, `sha256sum` or `shasum`, `tar`, and for `--system` root and systemd. On older distributions, use the [Docker image](#docker). The host only needs GPU drivers: for NVIDIA that is the driver, no CUDA toolkit (see [CUDA libraries](#cuda-libraries)).
+Requirements: Linux on x86_64 or aarch64 with glibc 2.35 or newer, `curl` or `wget`, `sha256sum` or `shasum`, `tar`, and for `--system` root and systemd. On older distributions, use the [Docker image](#docker). The host only needs GPU drivers: for NVIDIA that is the driver, no CUDA toolkit (see [CUDA libraries](#cuda-libraries)).
 
 ### System-wide or user install
 
@@ -434,7 +434,7 @@ or use **Hardware & Runtime → Roll back** in the web UI. Rolling back again sw
 
 ### glibc and older distributions
 
-Native Enif releases need glibc 2.39 or newer (Ubuntu 24.04+, Debian 13+). On older distributions, run the server and web UI with [Docker](#docker). The CUDA image includes Ubuntu 24.04 and the CPU image includes Debian 13.
+Native Enif releases need glibc 2.35 or newer (Ubuntu 22.04+, Debian 12+). On older distributions, run the server and web UI with [Docker](#docker). The CUDA image includes Ubuntu 24.04 and the CPU image includes Debian 13 (both also include `libstdc++6` for dynamically loaded runtimes such as ONNX Runtime).
 
 If Enif starts but verification reports that the downloaded llama.cpp build needs a newer C library, you can also build llama.cpp locally and [use your own `llama-server`](#using-your-own-llama-server).
 

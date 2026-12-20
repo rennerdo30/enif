@@ -356,11 +356,11 @@ The ggml-org GGUF conversions below were compared on one 16 GB GPU (Vulkan) with
 
 All three models are Apache-2.0. ZONOS3 Mini's model card states Apache-2.0, but its repository has no licence file.
 
-### CPU speech models (built-in ONNX engine)
+### ONNX speech & audio models (managed ONNX Runtime)
 
-Enif has an ONNX Runtime engine built in for small text-to-speech models that run on the CPU. Nothing has to be installed: the engine is part of the Enif executable, and Enif starts it as a separate process per model (`enif onnx-serve`), so the scheduler loads, health-checks, logs and stops it like any other engine.
+Enif supports a managed ONNX Runtime engine for speech and transcription models. Install the official ONNX Runtime shared library once from **Hardware & Runtime** or via `enif runtime install --engine onnx` (or point `custom_onnx_runtime_path` / `ORT_DYLIB_PATH` at an existing `onnxruntime` library). Enif downloads the matching CPU, NVIDIA CUDA (Windows/Linux x64), or Apple CoreML (macOS Apple Silicon) release from `microsoft/onnxruntime`, verifies it with `enif onnx-serve --ort-lib <lib> --check`, and runs each loaded model in its own supervised child process (`enif onnx-serve`), with full health-checking, idle-unloading, pinning, and rollback support.
 
-These models need **no VRAM and take no GPU model slot**: they load next to your GPU models even when every slot (`max_loaded_models`) is in use, and they are never unloaded to make room for one. Idle unloading and **Always ready** work as for other models.
+Tiny CPU speech families (`tiny-voca`) always run on the CPU with **no VRAM and no GPU model slot**: they load next to your GPU models even when every slot (`max_loaded_models`) is in use, and are never evicted to make room for LLMs. Larger GPU-capable families (`Kokoro`, `Parakeet TDT`) automatically use CUDA or CoreML when a GPU-capable ONNX Runtime is installed (counting toward GPU slots and VRAM), and fall back to CPU with 0 VRAM when forced to CPU (`gpu_layers = 0`) or on a CPU-only runtime.
 
 Supported families:
 
@@ -391,9 +391,9 @@ A model whose required phonemizer or letter-to-sound companion is missing is not
 
 **Limitations.** The ONNX engine is not a general ONNX model loader:
 
-- It runs only the model families listed above. Other ONNX models (other text-to-speech families, speech-to-text, embeddings, language models) are not recognised and do not appear in the model list.
-- It runs on the CPU only. There is no GPU acceleration (CUDA, ROCm, DirectML, CoreML); for the supported models this is intentional, because they are faster on the CPU than the time a GPU round trip would cost.
-- It serves only `/v1/audio/speech`, and returns `wav` or raw `pcm`. Other formats such as `mp3` or `opus` and streamed audio are not available.
+- It runs only supported model families with dedicated front ends. Arbitrary unrecognised `.onnx` files do not appear in the model list.
+- GPU acceleration uses CUDA (NVIDIA on Windows/Linux x64), CoreML (Apple Silicon macOS), or DirectML (when a DirectML-enabled custom library is configured); tiny-voca models intentionally stay on CPU because they are faster there than GPU transfer overhead.
+- Speech endpoints return `wav` or raw `pcm`. Other formats such as `mp3` or `opus` and streamed audio are not available.
 
 ### Voices and languages
 

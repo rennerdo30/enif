@@ -336,11 +336,11 @@ impl EnifApp {
         });
     }
 
-    /// Ready models in GPU model slots (CPU-only ONNX models take none).
+    /// Ready models in GPU model slots (CPU-only ONNX slots take none).
     pub fn ready_slot_count(&self) -> usize {
         self.slots
             .iter()
-            .filter(|s| s.status == SlotStatus::Ready && !s.engine.is_cpu_only())
+            .filter(|s| s.status == SlotStatus::Ready && !s.is_cpu_only())
             .count()
     }
 

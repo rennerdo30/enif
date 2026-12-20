@@ -166,7 +166,7 @@ function PresetStudio() {
         {model && <div className="col-span-full"><Row label={t('preset.ready')} hint={t('preset.readyHint')}>
           <Toggle checked={!!(preset.keep_loaded && preset.load_on_startup)} onChange={v=>setPreset(p=>({...p,keep_loaded:v,load_on_startup:v}))} label={t('preset.readyToggle')}/>
         </Row></div>}
-        {engine !== 'onnx' && snapshot.hardware.gpus.some(g => g.details?.cuda_uuid) && <div className="col-span-full">
+        {((engine !== 'onnx' || model?.onnx?.family === 'kokoro' || model?.onnx?.family === 'parakeet_tdt') && snapshot.hardware.gpus.some(g => g.details?.cuda_uuid)) && <div className="col-span-full">
           <Row label={t('preset.device')}><Select ariaLabel={t('preset.device')} value={preset.cuda_device ?? ''} onChange={v => set('cuda_device',v || null)}
             options={[{value:'',label:t('preset.autoDevice')},...snapshot.hardware.gpus.flatMap(g => g.details?.cuda_uuid ? [{value:g.details.cuda_uuid,label:g.index+' · '+g.name}]:[])]} /></Row>
         </div>}
@@ -177,6 +177,11 @@ function PresetStudio() {
                 <Toggle checked={preset.keep_loaded ?? false} onChange={(v) => set('keep_loaded', v)} label={t('preset.keepLoaded')} />
                 <Toggle checked={preset.load_on_startup ?? false} onChange={(v) => set('load_on_startup', v)} label={t('preset.loadOnStartup')} />
               </Row>
+              {(model?.onnx?.family === 'kokoro' || model?.onnx?.family === 'parakeet_tdt') && (
+                <Row label={t('preset.gpuOffload')}>
+                  <Toggle checked={preset.gpu_layers !== 0} onChange={(on) => set('gpu_layers', on ? null : 0)} label={t('preset.whisperGpu')} />
+                </Row>
+              )}
             </div>
             <div>
               <Row label={t('preset.threads')} hint={t('preset.onnxThreadsHint')}>

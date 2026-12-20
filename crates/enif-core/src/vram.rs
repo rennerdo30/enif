@@ -639,29 +639,60 @@ pub fn estimate_model_vram(
     available_ram_bytes: u64,
 ) -> VramEstimate {
     match model.engine {
-        // CPU only: no VRAM. The RAM it needs (the ONNX files plus ONNX Runtime's working memory per
-        // parallel request) is reported as compute so the fit check can still refuse a full machine.
         ModelEngine::Onnx => {
-            let ram = model
-                .total_bytes
-                .saturating_mul(ONNX_RAM_FACTOR)
-                .saturating_mul(u64::from(preset.onnx_parallel()))
-                .max(ONNX_MIN_RAM);
-            VramEstimate {
-                weights_bytes: 0,
-                kv_cache_bytes: 0,
-                compute_overhead_bytes: 0,
-                total_required_bytes: 0,
-                available_vram_bytes,
-                available_ram_bytes,
-                fit: if available_ram_bytes == 0 || ram <= available_ram_bytes {
+            let prefers_gpu = model
+                .onnx
+                .as_ref()
+                .is_some_and(crate::onnx::OnnxSpeechModel::prefers_gpu);
+            let cpu_only = !prefers_gpu || preset.gpu_layers == Some(0);
+            if cpu_only {
+                // CPU-only ONNX model (tiny-voca, or GPU-capable model forced to CPU): 0 VRAM.
+                let ram = model
+                    .total_bytes
+                    .saturating_mul(ONNX_RAM_FACTOR)
+                    .saturating_mul(u64::from(preset.onnx_parallel()))
+                    .max(ONNX_MIN_RAM);
+                VramEstimate {
+                    weights_bytes: 0,
+                    kv_cache_bytes: 0,
+                    compute_overhead_bytes: 0,
+                    total_required_bytes: 0,
+                    available_vram_bytes,
+                    available_ram_bytes,
+                    fit: if available_ram_bytes == 0 || ram <= available_ram_bytes {
+                        VramFitLevel::FullGpu
+                    } else {
+                        VramFitLevel::TooLarge
+                    },
+                    recommended_gpu_layers: None,
+                    total_layers: None,
+                    moe_plan: None,
+                }
+            } else {
+                // GPU-capable ONNX model (Kokoro, Parakeet TDT): weights + activations/arenas
+                // (`total_bytes * 2 + 256 MiB`).
+                let weights = model.total_bytes;
+                let compute = model.total_bytes.saturating_add(256 * MIB);
+                let total = weights.saturating_add(compute);
+                let fit = if available_vram_bytes > 0 && total <= available_vram_bytes {
                     VramFitLevel::FullGpu
+                } else if total <= available_vram_bytes.saturating_add(available_ram_bytes) {
+                    VramFitLevel::PartialOffload
                 } else {
                     VramFitLevel::TooLarge
-                },
-                recommended_gpu_layers: None,
-                total_layers: None,
-                moe_plan: None,
+                };
+                VramEstimate {
+                    weights_bytes: weights,
+                    kv_cache_bytes: 0,
+                    compute_overhead_bytes: compute,
+                    total_required_bytes: total,
+                    available_vram_bytes,
+                    available_ram_bytes,
+                    fit,
+                    recommended_gpu_layers: None,
+                    total_layers: None,
+                    moe_plan: None,
+                }
             }
         }
         ModelEngine::LlamaCpp => estimate_vram_fit(

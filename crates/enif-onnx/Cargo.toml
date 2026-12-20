@@ -1,6 +1,6 @@
 [package]
 name = "enif-onnx"
-description = "Built-in ONNX Runtime engine for Enif: small CPU speech models served over a loopback HTTP API."
+description = "ONNX Runtime engine for Enif: dynamically loaded speech and transcription models served over a loopback HTTP API."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -894,13 +894,23 @@ impl Controller {
 
     /// Switches `backend` back to the llama.cpp build that was active before the last install.
     pub async fn rollback_runtime(&self, backend: BackendPreference) -> Result<String, String> {
+        self.rollback_engine_runtime(ModelEngine::LlamaCpp, backend)
+            .await
+    }
+
+    /// Switches `engine` / `backend` back to the build that was active before the last install.
+    pub async fn rollback_engine_runtime(
+        &self,
+        engine: ModelEngine,
+        backend: BackendPreference,
+    ) -> Result<String, String> {
         let cfg = self.config().await;
         let hw = self.state().hardware.read().await.clone();
         let resolved = hw.resolve_backend(match backend {
             BackendPreference::Auto => cfg.backend_preference,
             explicit => explicit,
         });
-        let tag = enif_runtime::rollback_runtime(&cfg.runtime_dir, resolved)
+        let tag = enif_runtime::rollback_engine_runtime(engine, &cfg.runtime_dir, resolved)
             .map_err(|e| e.to_string())?;
         self.emit(ControlEvent::Runtime(discover_runtime(&cfg, &hw)));
         self.emit(ControlEvent::Runtimes(discover_all_runtimes(&cfg, &hw)));
@@ -932,8 +942,9 @@ impl Controller {
             .await
     }
 
-    /// Downloads and installs the runtime for `engine` (`llama.cpp`, `whisper.cpp`, or
-    /// `stable-diffusion.cpp`) in the background. Returns `false` if an install is already running.
+    /// Downloads and installs the runtime for `engine` (`llama.cpp`, `whisper.cpp`,
+    /// `stable-diffusion.cpp`, or `ONNX Runtime`) in the background. Returns `false` if an
+    /// install is already running.
     pub async fn install_engine_runtime(
         &self,
         engine: ModelEngine,

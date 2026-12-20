@@ -94,6 +94,7 @@ export interface RuntimeCapabilities {
 export interface RuntimeBinary {
   engine?: ModelEngine
   path: string
+  library_path?: string | null
   backend: Backend
   source: 'custom' | 'managed' | 'system_path' | 'built_in'
   version: string | null
@@ -152,9 +153,12 @@ export interface LocalModel {
   onnx?: OnnxSpeechModel | null
 }
 
-/** ONNX speech model for the built-in ONNX engine. */
+export type OnnxTask = 'speech' | 'transcription'
+
+/** ONNX speech or transcription model for the managed ONNX Runtime engine. */
 export interface OnnxSpeechModel {
   family: string
+  task?: OnnxTask
   voices: string[]
   sample_rate: number
   accent: boolean
@@ -626,6 +630,9 @@ export interface AppConfig {
   extra_model_dirs: string[]
   runtime_dir: string
   custom_llama_server_path: string | null
+  custom_whisper_server_path?: string | null
+  custom_sd_server_path?: string | null
+  custom_onnx_runtime_path?: string | null
   runtime_channel?: RuntimeChannel
   runtime_build?: string | null
   backend_preference: Backend

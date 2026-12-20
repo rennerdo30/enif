@@ -266,7 +266,7 @@ fn draw_library(app: &mut EnifApp, ui: &mut Ui, h: f32) {
                         };
                         tags.push((moe_lbl, pal.violet, pal.violet_soft));
                     }
-                    if m.engine == enif_core::ModelEngine::WhisperCpp {
+                    if m.is_transcription() {
                         tags.push(("STT".into(), pal.accent, pal.accent_soft));
                     }
                     if m.is_speech() {
@@ -403,7 +403,9 @@ fn draw_library(app: &mut EnifApp, ui: &mut Ui, h: f32) {
                     } else {
                         fit_text(fit.fit)
                     };
-                    if m.engine.is_cpu_only() {
+                    if m.is_cpu_only()
+                        || (m.engine == ModelEngine::Onnx && preset.gpu_layers == Some(0))
+                    {
                         draw_cpu_fit(ui, pos2(gx, r.center().y), gw);
                     } else {
                         draw_fit_gauge(

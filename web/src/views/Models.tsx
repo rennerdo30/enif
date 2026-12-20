@@ -104,8 +104,26 @@ function CpuFitBadge() {
   return <Badge tone="green" title={t('models.cpuHint')}>{t('fit.cpu')}</Badge>
 }
 
+function onnxPrefersGpu(model: LocalModel): boolean {
+  const fam = model.onnx?.family
+  return fam === 'kokoro' || fam === 'parakeet_tdt'
+}
+
+function onnxArchitecture(model: LocalModel): string {
+  switch (model.onnx?.family) {
+    case 'kokoro':
+      return 'kokoro'
+    case 'parakeet_tdt':
+      return 'parakeet-tdt'
+    default:
+      return ONNX_ARCHITECTURE
+  }
+}
+
 function ModelFit({ model }: { model: LocalModel }) {
-  if (model.engine === 'onnx') return <CpuFitBadge />
+  const { config } = useAppData()
+  const preset = config.config.model_presets[model.id] ?? config.config.default_preset
+  if (model.engine === 'onnx' && (!onnxPrefersGpu(model) || preset.gpu_layers === 0)) return <CpuFitBadge />
   return <GpuModelFit model={model} />
 }
 
@@ -194,9 +212,9 @@ function Library({ onQuantize }: { onQuantize: (modelId: string) => void }) {
                         {slot && <Badge tone="green">{t('models.inMemory')}</Badge>}
                         {moe && <Badge tone="violet">{t('models.moe', { experts: meta?.expert_count ?? 0, active: meta?.expert_used_count ?? 0 })}</Badge>}
                         {!meta?.generates_audio && (meta?.supports_vision || m.mmproj_path != null) && <Badge tone="accent">{t('models.vision')}</Badge>}
-                        {m.engine === 'whisper_cpp' && <Badge tone="accent">{t('models.stt')}</Badge>}
-                        {(meta?.generates_audio || m.engine === 'onnx') && <Badge tone="accent">{t('models.tts')}</Badge>}
-                        {m.engine === 'onnx' && <Badge title={t('models.cpuHint')}>{t('models.cpu')}</Badge>}
+                        {(m.engine === 'whisper_cpp' || m.onnx?.task === 'transcription') && <Badge tone="accent">{t('models.stt')}</Badge>}
+                        {(meta?.generates_audio || (m.engine === 'onnx' && m.onnx?.task !== 'transcription')) && <Badge tone="accent">{t('models.tts')}</Badge>}
+                        {m.engine === 'onnx' && !onnxPrefersGpu(m) && <Badge title={t('models.cpuHint')}>{t('models.cpu')}</Badge>}
                         {m.engine === 'stable_diffusion_cpp' && <Badge tone="violet">{t('models.image')}</Badge>}
                         {meta?.is_embedding_model && <Badge>{t('models.embedding')}</Badge>}
                         {(meta?.is_rerank_model || m.id.toLowerCase().includes('rerank')) && <Badge>{t('models.rerank')}</Badge>}
@@ -207,7 +225,7 @@ function Library({ onQuantize }: { onQuantize: (modelId: string) => void }) {
                       </div>
                       <div className="truncate font-mono text-xs text-text-3">{m.id}</div>
                     </td>
-                    <td className="px-2 py-2.5 text-text-2">{meta?.architecture ?? (m.onnx ? ONNX_ARCHITECTURE : '–')}</td>
+                    <td className="px-2 py-2.5 text-text-2">{meta?.architecture ?? (m.onnx ? onnxArchitecture(m) : '–')}</td>
                     <td className="tabular px-2 py-2.5 text-right text-text-2">{meta?.parameter_count ? formatParams(meta.parameter_count) : '–'}</td>
                     <td className="px-2 py-2.5 font-mono text-xs text-text-2">{m.quant ?? '–'}</td>
                     <td className="tabular px-2 py-2.5 text-right text-text-2">{formatBytes(m.total_bytes, 1)}</td>

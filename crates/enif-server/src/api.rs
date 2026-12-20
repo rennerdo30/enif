@@ -1035,6 +1035,8 @@ async fn clear_usage_stats(
 
 #[derive(Deserialize)]
 struct RollbackRequest {
+    #[serde(default)]
+    engine: enif_core::ModelEngine,
     backend: BackendPreference,
 }
 
@@ -1045,10 +1047,14 @@ async fn rollback_runtime(
 ) -> ApiResult<Json<Value>> {
     p.require(Role::Admin)?;
     let tag = c
-        .rollback_runtime(req.backend)
+        .rollback_engine_runtime(req.engine, req.backend)
         .await
         .map_err(ApiError::bad_request)?;
-    tracing::info!("'{}' rolled the runtime back to {tag}", p.username);
+    tracing::info!(
+        "'{}' rolled {} runtime back to {tag}",
+        p.username,
+        req.engine.label()
+    );
     Ok(Json(json!({ "ok": true, "build": tag })))
 }
 

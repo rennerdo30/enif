@@ -6,9 +6,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use walkdir::WalkDir;
 
-use crate::config::ModelEngine;
+use crate::config::{BackendPreference, LoadPreset, ModelEngine};
 use crate::gguf::{GgufMetadata, infer_quant_from_filename, parse_gguf_file};
-use crate::onnx::{OnnxFamily, OnnxFileKind, OnnxSpeechModel, classify_onnx_file};
+use crate::onnx::{OnnxFamily, OnnxFileKind, OnnxSpeechModel, OnnxTask, classify_onnx_file};
 
 /// Companion weights paired automatically with a modular diffusion model (FLUX, SD3.5, Z-Image, …).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +93,8 @@ impl LocalModel {
         if let Some(onnx) = &self.onnx {
             return match onnx.family {
                 OnnxFamily::TinyVocaGerman | OnnxFamily::TinyVocaEnglish => "tiny-voca",
+                OnnxFamily::Kokoro => "kokoro",
+                OnnxFamily::ParakeetTdt => "parakeet-tdt",
             };
         }
         self.metadata
@@ -128,10 +130,11 @@ impl LocalModel {
         self.metadata.as_ref().and_then(|m| m.parameter_count)
     }
 
-    pub fn task(&self, preset: &crate::LoadPreset) -> &'static str {
+    pub fn task(&self, preset: &LoadPreset) -> &'static str {
         match self.engine {
             ModelEngine::WhisperCpp => "audio",
             ModelEngine::StableDiffusionCpp => "images",
+            _ if self.is_transcription() => "audio",
             _ if self.is_speech() => "speech",
             _ if self.is_rerank() || preset.reranking => "rerank",
             _ if self.is_embedding() || preset.embeddings => "embeddings",
@@ -148,9 +151,36 @@ impl LocalModel {
             || self.id.to_ascii_lowercase().contains("rerank")
     }
 
+    /// Speech-to-text transcription model (`whisper.cpp` or ONNX transcription families such as Parakeet TDT).
+    pub fn is_transcription(&self) -> bool {
+        self.engine == ModelEngine::WhisperCpp
+            || (self.engine == ModelEngine::Onnx
+                && self
+                    .onnx
+                    .as_ref()
+                    .is_some_and(|o| o.task == OnnxTask::Transcription))
+    }
+
     /// Text-to-speech model (llama.cpp TTS: its projector generates audio; ONNX speech models).
     pub fn is_speech(&self) -> bool {
-        self.onnx.is_some() || self.metadata.as_ref().is_some_and(|m| m.generates_audio)
+        self.onnx
+            .as_ref()
+            .is_some_and(|o| o.task == OnnxTask::Speech)
+            || self.metadata.as_ref().is_some_and(|m| m.generates_audio)
+    }
+
+    /// Whether this model always runs on the CPU regardless of hardware or preset (tiny ONNX speech models).
+    pub fn is_cpu_only(&self) -> bool {
+        self.engine == ModelEngine::Onnx
+            && !self.onnx.as_ref().is_some_and(OnnxSpeechModel::prefers_gpu)
+    }
+
+    /// Whether an ONNX model should run on GPU for `preset` and the installed ONNX runtime `backend`.
+    pub fn onnx_uses_gpu(&self, preset: &LoadPreset, backend: BackendPreference) -> bool {
+        self.engine == ModelEngine::Onnx
+            && self.onnx.as_ref().is_some_and(OnnxSpeechModel::prefers_gpu)
+            && preset.gpu_layers != Some(0)
+            && matches!(backend, BackendPreference::Cuda | BackendPreference::Metal)
     }
 
     pub fn supports_vision(&self) -> bool {

@@ -42,9 +42,9 @@ fancy-regex = "0.21.0"
 flate2 = "1.1.11"
 futures-util = "0.3.34"
 getrandom = "0.4.4"
-# ONNX Runtime 1.31, statically linked from the prebuilt binaries (no 2.0 stable release exists yet; the 1.x line
-# wraps ONNX Runtime 1.16 and lacks the opsets current models use).
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "api-31", "download-binaries", "tls-rustls", "tracing"] }
+# ONNX Runtime 1.31+, loaded dynamically at runtime (`load-dynamic`) with optional GPU execution
+# providers (CUDA, CoreML, DirectML).
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "api-31", "load-dynamic", "cuda", "coreml", "directml", "tracing"] }
 regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["form", "json", "multipart", "query", "rustls", "stream"] }
 rfd = "0.18.0"

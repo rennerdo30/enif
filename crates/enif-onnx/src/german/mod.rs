@@ -70,16 +70,22 @@ mod tests {
         }
     }
 
-    /// Needs the model files: `ENIF_ONNX_TEST_MODELS=<folder with apptor-g2p-de.onnx and .json>`.
+    /// Needs the model files (`ENIF_ONNX_TEST_MODELS=<folder with apptor-g2p-de.onnx and .json>`)
+    /// and ONNX Runtime dylib (`ENIF_ORT_LIB`).
     #[test]
     fn tokens_match_the_reference() {
         let Ok(dir) = std::env::var("ENIF_ONNX_TEST_MODELS") else {
             eprintln!("ENIF_ONNX_TEST_MODELS not set; skipped");
             return;
         };
+        let Ok(ort_lib) = std::env::var("ENIF_ORT_LIB") else {
+            eprintln!("ENIF_ORT_LIB not set; skipped");
+            return;
+        };
         let g2p_path = PathBuf::from(dir).join("apptor-g2p-de.onnx");
         let shared = g2p::G2pShared::load(&g2p_path).unwrap();
-        let sessions = crate::SessionFactory::new(1).unwrap();
+        let env = crate::init_ort(std::path::Path::new(&ort_lib)).unwrap();
+        let sessions = crate::SessionFactory::new(env, 1, crate::OnnxDevice::Cpu);
         let mut reader = G2p::new(shared, sessions.open_single_thread(&g2p_path).unwrap());
         // ids are not compared (they come from the model's own symbol list); symbols and stress are
         let ids = HashMap::new();
