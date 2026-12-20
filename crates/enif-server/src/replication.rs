@@ -17,7 +17,7 @@ const CHUNK: usize = 256 * 1024;
 const MAX_MANIFEST: usize = 128 * 1024;
 const MAX_MANIFEST_FILES: usize = 512;
 type Result<T> = std::result::Result<T, &'static str>;
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct Manifest {
     id: String,
     repo: Option<String>,
