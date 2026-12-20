@@ -89,6 +89,7 @@ pub fn draw(app: &mut EnifApp, ui: &mut Ui) {
 
     let active = app.active_download_count();
     let active_convert = app.has_active_convert();
+    let active_tune = app.has_active_tune();
     let tabs = [
         (
             ModelsSubTab::Local,
@@ -114,6 +115,15 @@ pub fn draw(app: &mut EnifApp, ui: &mut Ui) {
                 None
             },
         ),
+        (
+            ModelsSubTab::Tune,
+            "Auto-tune",
+            if active_tune {
+                Some(("running".to_string(), pal.accent))
+            } else {
+                None
+            },
+        ),
     ];
     tab_bar(ui, "models_tabs", &mut app.models_subtab, &tabs);
     ui.add_space(metrics::GAP + 2.0);
@@ -125,6 +135,7 @@ pub fn draw(app: &mut EnifApp, ui: &mut Ui) {
         ModelsSubTab::Discover => draw_discover(app, ui, avail_h),
         ModelsSubTab::Downloads => draw_downloads(app, ui, avail_h),
         ModelsSubTab::Convert => draw_convert(app, ui, avail_h),
+        ModelsSubTab::Tune => draw_tune_tab(app, ui, avail_h),
     }
 }
 
@@ -194,8 +205,8 @@ fn draw_library(app: &mut EnifApp, ui: &mut Ui, h: f32) {
         // Column layout: model (flex) | size | VRAM fit | actions.
         let w = ui.available_width();
         let size_w = 96.0;
-        let fit_w = (w * 0.25).clamp(190.0, 270.0);
-        let act_w = 220.0;
+        let fit_w = (w * 0.24).clamp(180.0, 260.0);
+        let act_w = 256.0;
         let name_w = w - size_w - fit_w - act_w;
         let head = ui.allocate_exact_size(vec2(w, 22.0), Sense::hover()).0;
         let painter = ui.painter().clone();
@@ -231,6 +242,7 @@ fn draw_library(app: &mut EnifApp, ui: &mut Ui, h: f32) {
         let mut load_id = None;
         let mut unload_id = None;
         let mut preset_id = None;
+        let mut tune_id = None;
         let mut convert_id = None;
         ScrollArea::vertical()
             .id_salt("library_rows")
@@ -505,6 +517,12 @@ fn draw_library(app: &mut EnifApp, ui: &mut Ui, h: f32) {
                         if icon_button(ui, IconKind::Sliders, "Edit load preset", 28.0).clicked() {
                             preset_id = Some(m.id.clone());
                         }
+                        if super::hardware::is_model_tunable(m, &preset, &app.hardware)
+                            && icon_button(ui, IconKind::Activity, "Auto-tune model", 28.0)
+                                .clicked()
+                        {
+                            tune_id = Some(m.id.clone());
+                        }
                         if m.engine == ModelEngine::LlamaCpp
                             && m.variant_of.is_none()
                             && icon_button(ui, IconKind::Zap, "Quantize model", 28.0).clicked()
@@ -524,9 +542,196 @@ fn draw_library(app: &mut EnifApp, ui: &mut Ui, h: f32) {
             app.selected_preset_target = Some(id);
             app.nav = NavTab::Presets;
         }
+        if let Some(id) = tune_id {
+            app.open_tune_for_model(&id);
+        }
         if let Some(id) = convert_id {
             app.open_convert_for_model(id);
         }
+    });
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Auto-tune tab
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn draw_tune_tab(app: &mut EnifApp, ui: &mut Ui, h: f32) {
+    let rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), h));
+    panel_at(ui, rect, |ui| {
+        let pal = p();
+        let tunable: Vec<_> = app
+            .local_models
+            .iter()
+            .filter(|m| {
+                let preset = app.config.preset_for(&m.id);
+                super::hardware::is_model_tunable(m, &preset, &app.hardware)
+            })
+            .cloned()
+            .collect();
+
+        if tunable.is_empty() {
+            panel_header(
+                ui,
+                "Auto-tune",
+                Some("Benchmark load settings and apply the fastest preset"),
+                |_| {},
+            );
+            ui.add_space(60.0);
+            empty_state(
+                ui,
+                IconKind::Activity,
+                "No tunable chat models installed",
+                "Download a GGUF chat model (or an MLX model on Apple Silicon) from Discover to run auto-tune.",
+            );
+            ui.add_space(14.0);
+            ui.vertical_centered(|ui| {
+                if button(ui, Btn::Primary, Some(IconKind::Search), "Discover models").clicked() {
+                    app.models_subtab = ModelsSubTab::Discover;
+                }
+            });
+            return;
+        }
+
+        let selected_id = app
+            .tune_model_id
+            .as_deref()
+            .filter(|id| tunable.iter().any(|m| m.id == *id))
+            .or_else(|| {
+                app.tune_status
+                    .as_ref()
+                    .map(|s| s.model_id.as_str())
+                    .filter(|id| tunable.iter().any(|m| m.id == *id))
+            })
+            .or_else(|| {
+                tunable
+                    .iter()
+                    .find(|m| slot_index(app, &m.id).is_some())
+                    .map(|m| m.id.as_str())
+            })
+            .unwrap_or_else(|| tunable[0].id.as_str())
+            .to_string();
+        app.tune_model_id = Some(selected_id.clone());
+        let selected_model = tunable
+            .iter()
+            .find(|m| m.id == selected_id)
+            .cloned()
+            .expect("selected tunable model exists");
+
+        let mut pick_id: Option<String> = None;
+        let mut open_preset = false;
+        panel_header(
+            ui,
+            "Auto-tune",
+            Some("Benchmark load settings and apply the fastest preset"),
+            |ui| {
+                if button_sm(ui, Btn::Ghost, Some(IconKind::Sliders), "Edit preset").clicked() {
+                    open_preset = true;
+                }
+                ui.add_space(6.0);
+                dropdown(ui, short_model_name(&selected_model.id), 300.0, |ui| {
+                    for m in &tunable {
+                        let meta = if m.engine == ModelEngine::Mlx {
+                            "MLX"
+                        } else if m.is_moe() {
+                            "MoE"
+                        } else {
+                            m.quant_display()
+                        };
+                        if menu_item(ui, short_model_name(&m.id), meta, m.id == selected_model.id)
+                            .clicked()
+                        {
+                            pick_id = Some(m.id.clone());
+                        }
+                    }
+                });
+                ui.label(regular("Model", type_scale::LABEL, pal.text_3));
+            },
+        );
+        if let Some(id) = pick_id {
+            app.tune_model_id = Some(id);
+        }
+        if open_preset {
+            app.selected_preset_target = Some(selected_model.id.clone());
+            app.nav = NavTab::Presets;
+            return;
+        }
+
+        ui.add_space(10.0);
+        ScrollArea::vertical()
+            .id_salt("tune_tab_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if let Some(active) = app
+                    .tune_status
+                    .as_ref()
+                    .filter(|s| s.phase == enif_server::tuner::TunePhase::Running)
+                    .filter(|s| s.model_id != selected_model.id)
+                {
+                    let active_id = active.model_id.clone();
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        tag(ui, "RUNNING", pal.amber, pal.amber_soft);
+                        ui.label(regular(
+                            format!("Auto-tune is currently running for {active_id}."),
+                            type_scale::LABEL,
+                            pal.text_2,
+                        ));
+                        if button_sm(ui, Btn::Ghost, None, "View active run").clicked() {
+                            app.tune_model_id = Some(active_id);
+                        }
+                    });
+                    ui.add_space(10.0);
+                }
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    ui.label(
+                        RichText::new(&selected_model.id)
+                            .font(mono_font(type_scale::LABEL))
+                            .color(pal.text_2),
+                    );
+                    if slot_index(app, &selected_model.id).is_some() {
+                        tag(ui, "LOADED", pal.green, pal.green_soft);
+                    }
+                    tag(
+                        ui,
+                        selected_model.quant_display(),
+                        pal.accent,
+                        pal.accent_soft,
+                    );
+                    if selected_model.engine == ModelEngine::Mlx {
+                        tag(ui, "MLX", pal.violet, pal.violet_soft);
+                    }
+                    if selected_model.is_moe() {
+                        let moe_lbl = match (
+                            selected_model.expert_count(),
+                            selected_model.expert_used_count(),
+                        ) {
+                            (Some(e), Some(a)) => format!("MOE {e}×{a}"),
+                            _ => "MOE".into(),
+                        };
+                        tag(ui, &moe_lbl, pal.violet, pal.violet_soft);
+                    }
+                    if let Some(ctx) = selected_model.context_length() {
+                        tag_outline(ui, &format!("{}K ctx", ctx / 1024));
+                    }
+                });
+                ui.add_space(12.0);
+                hairline(ui);
+                ui.add_space(12.0);
+
+                let tune_status = app.tune_status.clone();
+                let mut tune_cmd: Option<BackendCommand> = None;
+                super::hardware::draw_auto_tune(
+                    ui,
+                    &selected_model,
+                    tune_status.as_ref(),
+                    &mut tune_cmd,
+                );
+                if let Some(cmd) = tune_cmd {
+                    app.send(cmd);
+                }
+            });
     });
 }
 

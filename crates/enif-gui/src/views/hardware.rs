@@ -6,9 +6,10 @@ use eframe::egui::{
     Ui, pos2, vec2,
 };
 use enif_core::{
-    BackendPreference, KvCacheQuant, LoadPreset, MlxDistributedBackend, MlxDistributedConfig,
-    MlxParallelStrategy, ModelEngine, MoeDirectIoMode, MoeOffloadMode, RopeScaling,
-    SpeculativeMode, SplitMode, VramEstimate, estimate_model_vram, estimate_vram_fit, format_bytes,
+    BackendPreference, KvCacheQuant, LoadPreset, LocalModel, MlxDistributedBackend,
+    MlxDistributedConfig, MlxParallelStrategy, ModelEngine, MoeDirectIoMode, MoeOffloadMode,
+    RopeScaling, SpeculativeMode, SplitMode, VramEstimate, estimate_model_vram, estimate_vram_fit,
+    format_bytes,
 };
 use enif_runtime::ConverterToolKind;
 use enif_server::tuner::{TunePhase, TuneStatus, TuneStop, TuneTrial};
@@ -35,8 +36,110 @@ const DEFAULT_CONTEXT_WARNING: u32 = 65_536;
 const DEFAULT_DRAFT_MAX: u32 = 3;
 const DEFAULT_CACHE_REUSE: u32 = 256;
 const DEFAULT_PROMPT_CACHE_MIB: u32 = 8192;
+const MIN_CONTEXT_TOKENS: u32 = 512;
 const MAX_CONTEXT_TOKENS: u32 = 1_048_576;
+const CONTEXT_QUICK_PICKS: &[(u32, &str)] = &[
+    (4096, "4K"),
+    (8192, "8K"),
+    (16384, "16K"),
+    (32768, "32K"),
+    (65536, "64K"),
+    (131072, "128K"),
+    (262144, "256K"),
+    (524288, "512K"),
+    (1_048_576, "1M"),
+];
 const SAME_SPEED_THRESHOLD: f64 = 0.02;
+
+/// Mirrors server-side eligibility checks in `crates/enif-server/src/tuner.rs`.
+pub(crate) fn is_model_tunable(
+    model: &LocalModel,
+    preset: &LoadPreset,
+    hw: &enif_hw::HardwareSnapshot,
+) -> bool {
+    match model.engine {
+        ModelEngine::Mlx => hw.os == "macos" && hw.arch == "aarch64",
+        ModelEngine::LlamaCpp => {
+            !model.is_embedding()
+                && !preset.embeddings
+                && !model.is_rerank()
+                && !preset.reranking
+                && !model.is_speech()
+        }
+        ModelEngine::WhisperCpp | ModelEngine::StableDiffusionCpp | ModelEngine::Onnx => false,
+    }
+}
+
+fn format_ctx_short(tokens: u32) -> String {
+    if tokens == 1_048_576 {
+        "1M".to_string()
+    } else if tokens.is_multiple_of(1024) {
+        format!("{}K", tokens / 1024)
+    } else if tokens >= 1000 {
+        format!("{}K", (tokens + 500) / 1000)
+    } else {
+        tokens.to_string()
+    }
+}
+
+fn ctx_to_log2(tokens: u32) -> f64 {
+    f64::from(tokens.clamp(MIN_CONTEXT_TOKENS, MAX_CONTEXT_TOKENS)).log2()
+}
+
+fn log2_to_ctx(log_val: f64) -> u32 {
+    let raw = log_val.exp2();
+    if raw >= f64::from(MAX_CONTEXT_TOKENS - 8192) {
+        return MAX_CONTEXT_TOKENS;
+    }
+    let step = if raw < 8192.0 {
+        512.0
+    } else if raw < 32_768.0 {
+        1024.0
+    } else if raw < 131_072.0 {
+        4096.0
+    } else if raw < 524_288.0 {
+        8192.0
+    } else {
+        16_384.0
+    };
+    let snapped = (raw / step).round() * step;
+    (snapped as u32).clamp(MIN_CONTEXT_TOKENS, MAX_CONTEXT_TOKENS)
+}
+
+/// Parses plain token counts (`200000`, `1,048,576`) and suffix shorthand (`256k`, `1m`).
+fn parse_context_input(raw: &str) -> Option<u32> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, ',' | '_' | ' '))
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let value = if let Some(prefix) = cleaned.strip_suffix('m') {
+        let num = prefix.parse::<f64>().ok()?;
+        if !num.is_finite() || num <= 0.0 {
+            return None;
+        }
+        (num * 1_048_576.0).round()
+    } else if let Some(prefix) = cleaned.strip_suffix('k') {
+        let num = prefix.parse::<f64>().ok()?;
+        if !num.is_finite() || num <= 0.0 {
+            return None;
+        }
+        (num * 1024.0).round()
+    } else {
+        cleaned.parse::<f64>().ok()?
+    };
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    Some(
+        (value.round() as u64).clamp(u64::from(MIN_CONTEXT_TOKENS), u64::from(MAX_CONTEXT_TOKENS))
+            as u32,
+    )
+}
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const BUDGET_SCALE_PAD: f64 = 1.08;
 
@@ -1042,16 +1145,21 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
     let mut pick: Option<Option<String>> = None;
     let mut save = false;
     let mut reset = false;
+    let mut open_tune_id: Option<String> = None;
     let models: Vec<(String, bool)> = app
         .local_models
         .iter()
         .map(|m| (m.id.clone(), app.config.model_presets.contains_key(&m.id)))
         .collect();
     let current = app.selected_preset_target.clone();
-    let header_engine = current
+    let header_model = current
         .as_ref()
-        .and_then(|id| app.local_models.iter().find(|m| &m.id == id))
-        .map_or(ModelEngine::LlamaCpp, |m| m.engine);
+        .and_then(|id| app.local_models.iter().find(|m| &m.id == id));
+    let header_engine = header_model.map_or(ModelEngine::LlamaCpp, |m| m.engine);
+    let header_tunable = header_model.is_some_and(|m| {
+        let p = app.config.preset_for(&m.id);
+        is_model_tunable(m, &p, &app.hardware)
+    });
     let studio_subtitle = match header_engine {
         ModelEngine::WhisperCpp => "whisper-server launch parameters",
         ModelEngine::StableDiffusionCpp => "sd-server launch parameters",
@@ -1065,6 +1173,12 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
         }
         if button(ui, Btn::Ghost, Some(IconKind::Refresh), "Reset").clicked() {
             reset = true;
+        }
+        if header_tunable
+            && let Some(id) = current.as_ref()
+            && button(ui, Btn::Ghost, Some(IconKind::Activity), "Auto-tune").clicked()
+        {
+            open_tune_id = Some(id.clone());
         }
         ui.add_space(6.0);
         dropdown(ui, &target_label, 300.0, |ui| {
@@ -1100,6 +1214,10 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
             app.config.default_preset = LoadPreset::default();
         }
         app.save_config();
+    }
+    if let Some(id) = open_tune_id {
+        app.open_tune_for_model(&id);
+        return;
     }
     ui.add_space(10.0);
 
@@ -1159,6 +1277,17 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
             preset.load_on_startup = ready;
         }
     }
+    if target_engine == ModelEngine::LlamaCpp {
+        draw_context_length_strip(
+            ui,
+            preset,
+            target_model.as_ref().and_then(|m| m.context_length()),
+        );
+        ui.add_space(8.0);
+        hairline(ui);
+        ui.add_space(8.0);
+    }
+
     type RowFn<'a> = Box<dyn FnOnce(&mut Ui, &mut LoadPreset) + 'a>;
     type Rows<'a> = Vec<(&'static str, RowFn<'a>)>;
     let (left_rows, right_rows): (Rows, Rows) = match target_engine {
@@ -1683,27 +1812,6 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
                             ))
                             .font(mono_font(type_scale::LABEL))
                             .color(pal.text_2),
-                        );
-                    }),
-                ),
-                (
-                    "Context length",
-                    Box::new(|ui: &mut Ui, preset: &mut LoadPreset| {
-                        segmented_h(
-                            ui,
-                            "ctx",
-                            &mut preset.context_length,
-                            &[(4096, "4K"), (8192, "8K"), (16384, "16K"), (32768, "32K")],
-                            metrics::CONTROL_H_SM,
-                        );
-                        stepper_u32(
-                            ui,
-                            "ctx_n",
-                            &mut preset.context_length,
-                            (512, 262_144),
-                            512,
-                            "",
-                            112.0,
                         );
                     }),
                 ),
@@ -2233,15 +2341,7 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
                 };
             }
             if let Some(limit) = preset.context_warning_above.as_mut() {
-                stepper_u32(
-                    ui,
-                    "ctx_warn_above",
-                    limit,
-                    (512, MAX_CONTEXT_TOKENS),
-                    512,
-                    "",
-                    118.0,
-                );
+                context_number_field(ui, "ctx_warn_above", limit, 114.0);
                 ui.label(regular("tokens", type_scale::LABEL, pal.text_3));
             }
             if let Some(limit) = preset.context_warning_above
@@ -2524,18 +2624,119 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
 
     if let Some(model) = target_model
         .as_ref()
-        .filter(|m| m.engine == ModelEngine::LlamaCpp)
+        .filter(|m| is_model_tunable(m, preset, &app.hardware))
     {
         ui.add_space(10.0);
         hairline(ui);
         ui.add_space(10.0);
         let tune_status = app.tune_status.clone();
         let mut tune_cmd: Option<BackendCommand> = None;
-        draw_auto_tune(ui, model.id.as_str(), tune_status.as_ref(), &mut tune_cmd);
+        draw_auto_tune(ui, model, tune_status.as_ref(), &mut tune_cmd);
         if let Some(cmd) = tune_cmd {
             app.send(cmd);
         }
     }
+}
+
+fn context_number_field(ui: &mut Ui, key: &str, value: &mut u32, width: f32) {
+    let id = ui.scope_id().with(("ctx_num_input", key));
+    let mut draft = ui
+        .ctx()
+        .data(|d| d.get_temp::<String>(id))
+        .unwrap_or_else(|| value.to_string());
+    let resp = text_field(
+        ui,
+        &mut draft,
+        "200000 / 1m",
+        width,
+        FieldOpts {
+            mono: true,
+            height: Some(metrics::CONTROL_H_SM + 2.0),
+            ..Default::default()
+        },
+    );
+    if resp.changed() {
+        if let Some(parsed) = parse_context_input(&draft) {
+            *value = parsed;
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(id, draft));
+    } else if resp.lost_focus() {
+        if let Some(parsed) = parse_context_input(&draft) {
+            *value = parsed;
+        }
+        ui.ctx().data_mut(|d| d.remove::<String>(id));
+    } else if !resp.has_focus() {
+        ui.ctx().data_mut(|d| d.remove::<String>(id));
+    }
+}
+
+fn draw_context_length_strip(ui: &mut Ui, preset: &mut LoadPreset, native_ctx: Option<u32>) {
+    let pal = p();
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+        ui.label(regular("Context length", type_scale::BODY, pal.text_2));
+        segmented_h(
+            ui,
+            "ctx_quick",
+            &mut preset.context_length,
+            CONTEXT_QUICK_PICKS,
+            metrics::CONTROL_H_SM,
+        );
+        if let Some(native) = native_ctx
+            && (MIN_CONTEXT_TOKENS..=MAX_CONTEXT_TOKENS).contains(&native)
+            && !CONTEXT_QUICK_PICKS.iter().any(|(v, _)| *v == native)
+        {
+            let lbl = format!("Native ({})", format_ctx_short(native));
+            let kind = if preset.context_length == native {
+                Btn::Primary
+            } else {
+                Btn::Secondary
+            };
+            if button_sm(ui, kind, None, &lbl).clicked() {
+                preset.context_length = native;
+            }
+        }
+    });
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(10.0, 6.0);
+        let mut log_v = ctx_to_log2(preset.context_length);
+        let slider_w = (ui.available_width() - 230.0).clamp(180.0, 560.0);
+        if slider(
+            ui,
+            "ctx_log_slider",
+            &mut log_v,
+            f64::from(MIN_CONTEXT_TOKENS).log2(),
+            f64::from(MAX_CONTEXT_TOKENS).log2(),
+            0.01,
+            slider_w,
+        ) {
+            preset.context_length = log2_to_ctx(log_v);
+        }
+        context_number_field(ui, "ctx_exact", &mut preset.context_length, 114.0);
+        ui.label(regular("tokens", type_scale::CAPTION, pal.text_3));
+        if let Some(trained) = native_ctx
+            && preset.context_length > trained
+            && preset.rope_scaling == RopeScaling::None
+        {
+            tag(
+                ui,
+                &format!("Beyond native {}", format_ctx_short(trained)),
+                pal.amber,
+                pal.amber_soft,
+            );
+        }
+        if let Some(limit) = preset.context_warning_above
+            && preset.context_length > limit
+        {
+            tag(
+                ui,
+                &format!("Above warning {}", format_ctx_short(limit)),
+                pal.amber,
+                pal.amber_soft,
+            );
+        }
+    });
 }
 
 fn optional_f32_field(
@@ -2667,18 +2868,56 @@ fn format_tune_speed(value: Option<f64>, reference: Option<f64>) -> (String, Str
     (num, format!("{sign}{:.0}%", change * 100.0), change > 0.0)
 }
 
-fn draw_auto_tune(
+fn format_tune_mlx_kv(trial: &TuneTrial) -> String {
+    match trial.preset.mlx_kv_bits {
+        None => "Auto (f16)".into(),
+        Some(bits) => format!("{bits}-bit"),
+    }
+}
+
+fn format_tune_setting_tags(trial: &TuneTrial) -> Vec<String> {
+    let mut tags = Vec::new();
+    if !trial.preset.flash_attention {
+        tags.push("FA off".into());
+    }
+    if trial.preset.kv_cache_k != KvCacheQuant::F16 || trial.preset.kv_cache_v != KvCacheQuant::F16
+    {
+        let q = if trial.preset.kv_cache_k == trial.preset.kv_cache_v {
+            trial.preset.kv_cache_k.cli_value().to_string()
+        } else {
+            format!(
+                "{}/{}",
+                trial.preset.kv_cache_k.cli_value(),
+                trial.preset.kv_cache_v.cli_value()
+            )
+        };
+        tags.push(format!("KV {q}"));
+    }
+    match trial.preset.moe_direct_io {
+        MoeDirectIoMode::ForceOn => tags.push("DirectIO on".into()),
+        MoeDirectIoMode::ForceOff => tags.push("DirectIO off".into()),
+        MoeDirectIoMode::Auto => {}
+    }
+    if trial.preset.speculative == SpeculativeMode::Mtp {
+        tags.push("MTP on".into());
+    }
+    tags
+}
+
+pub(crate) fn draw_auto_tune(
     ui: &mut Ui,
-    model_id: &str,
+    model: &LocalModel,
     status: Option<&TuneStatus>,
     out_cmd: &mut Option<BackendCommand>,
 ) {
     let pal = p();
+    let model_id = model.id.as_str();
+    let is_mlx_model = model.engine == ModelEngine::Mlx;
     let any_running = status.is_some_and(|s| s.phase == TunePhase::Running);
     let active_for_model = status.filter(|s| s.model_id == model_id);
 
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.0;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(10.0, 6.0);
         ui.label(overline("Auto-tune"));
         if let Some(st) = active_for_model {
             let summary = match st.phase {
@@ -2705,11 +2944,12 @@ fn draw_auto_tune(
                 pal.amber,
             ));
         } else {
-            ui.label(regular(
-                "Sweeps micro-batch and MoE settings straight against llama-server while idle",
-                type_scale::CAPTION,
-                pal.text_3,
-            ));
+            let desc = if is_mlx_model {
+                "Sweeps unquantized, 8-bit, and 4-bit KV cache against mlx_lm.server while idle"
+            } else {
+                "Sweeps micro-batch, Flash Attention, KV quant, MoE offload/DirectIO, and MTP while idle"
+            };
+            ui.label(regular(desc, type_scale::CAPTION, pal.text_3));
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if active_for_model.is_some_and(|s| s.phase == TunePhase::Running) {
@@ -2751,20 +2991,30 @@ fn draw_auto_tune(
     }
 
     let running = st.phase == TunePhase::Running;
-    let show_moe = st.trials.iter().any(|t| t.moe_action.is_some());
+    let is_mlx = st.engine == ModelEngine::Mlx;
+    let show_moe = !is_mlx && st.trials.iter().any(|t| t.moe_action.is_some());
+    let show_settings = !is_mlx
+        && st
+            .trials
+            .iter()
+            .any(|t| !format_tune_setting_tags(t).is_empty());
     let reference = st
         .trials
         .iter()
         .find(|t| t.baseline && t.prefill_tps.is_some())
         .or_else(|| st.trials.iter().find(|t| t.prefill_tps.is_some()));
 
+    let cols = 4 + usize::from(show_settings) + if show_moe { 2 } else { 0 };
     ui.add_space(8.0);
     eframe::egui::Grid::new(ui.scope_id().with("auto_tune_trials"))
-        .num_columns(if show_moe { 6 } else { 4 })
-        .spacing(vec2(18.0, 6.0))
+        .num_columns(cols)
+        .spacing(vec2(16.0, 6.0))
         .striped(true)
         .show(ui, |ui| {
-            ui.label(overline("Micro-batch"));
+            ui.label(overline(if is_mlx { "KV cache" } else { "Micro-batch" }));
+            if show_settings {
+                ui.label(overline("Settings"));
+            }
             if show_moe {
                 ui.label(overline("Experts"));
                 ui.label(overline("Cache"));
@@ -2776,10 +3026,27 @@ fn draw_auto_tune(
 
             for (i, tr) in st.trials.iter().enumerate() {
                 ui.label(
-                    RichText::new(format!("{}", tr.preset.ubatch_size))
-                        .font(mono_font(type_scale::LABEL))
-                        .color(pal.text),
+                    RichText::new(if is_mlx {
+                        format_tune_mlx_kv(tr)
+                    } else {
+                        format!("{}", tr.preset.ubatch_size)
+                    })
+                    .font(mono_font(type_scale::LABEL))
+                    .color(pal.text),
                 );
+                if show_settings {
+                    let tags = format_tune_setting_tags(tr);
+                    if tags.is_empty() {
+                        ui.label(regular("–", type_scale::LABEL, pal.text_3));
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for lbl in tags {
+                                tag_outline(ui, &lbl);
+                            }
+                        });
+                    }
+                }
                 if show_moe {
                     ui.label(regular(
                         format_tune_experts(tr),
@@ -2872,8 +3139,13 @@ fn draw_auto_tune(
 
     if let Some(tokens) = reference.and_then(|r| r.prompt_tokens) {
         ui.add_space(6.0);
+        let engine_name = if is_mlx {
+            "mlx_lm.server"
+        } else {
+            "llama-server"
+        };
         ui.label(regular(
-            format!("Measured with a {tokens}-token prompt straight against llama-server."),
+            format!("Measured with a {tokens}-token prompt straight against {engine_name}."),
             type_scale::CAPTION,
             pal.text_3,
         ));

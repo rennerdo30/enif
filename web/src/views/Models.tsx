@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from 'react'
+import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import {
   ArrowUpDown,
@@ -6,6 +6,7 @@ import {
   Download as DownloadIcon,
   Eject,
   FolderInput,
+  Gauge,
   Heart,
   Lock,
   Pause,
@@ -36,21 +37,42 @@ import {
   cx,
 } from '../components/ui'
 import { formatBytes, formatCompact, formatDate, formatNumber, formatParams, t } from '../i18n'
-import { navigate } from '../router'
+import { navigate, searchParam, usePath } from '../router'
 import { errorMessage, run, toast, useAppData, useCan } from '../state'
 import type { Download, FitLevel, HfOption, HfRepo, HfRepoFile, LocalModel, VramEstimate } from '../types'
 import { ConvertPanel, isConvertActive } from './ConvertPanel'
+import { AutoTuneView, isModelTunable, useTuneStatus } from './Tune'
 
-type Tab = 'library' | 'discover' | 'convert' | 'downloads'
+type Tab = 'library' | 'discover' | 'convert' | 'tune' | 'downloads'
+
+function parseModelsTab(raw: string | null, canOperate: boolean): Tab {
+  if (raw === 'discover' && canOperate) return 'discover'
+  if (raw === 'convert' && canOperate) return 'convert'
+  if (raw === 'tune' && canOperate) return 'tune'
+  if (raw === 'downloads') return 'downloads'
+  return 'library'
+}
 
 export function ModelsView() {
   const { snapshot } = useAppData()
   const canOperate = useCan('operator')
-  const [tab, setTab] = useState<Tab>('library')
+  const path = usePath()
+  const queryTab = searchParam('tab')
+  const queryModel = searchParam('model')
+  const [tab, setTab] = useState<Tab>(() => parseModelsTab(queryTab, canOperate))
   const [convertModelId, setConvertModelId] = useState<string | null>(null)
   const [convertHfRepo, setConvertHfRepo] = useState<string | null>(null)
+  const [tuneModelId, setTuneModelId] = useState<string | null>(() => queryModel)
+  const tune = useTuneStatus()
+
+  useEffect(() => {
+    if (queryTab) setTab(parseModelsTab(queryTab, canOperate))
+    if (queryModel) setTuneModelId(queryModel)
+  }, [path, queryTab, queryModel, canOperate])
+
   const active = snapshot.downloads.filter((d) => d.status === 'downloading' || d.status === 'queued' || d.status === 'verifying').length
   const converting = isConvertActive(snapshot.convert)
+  const tuning = tune.data?.phase === 'running'
   const openQuantize = (modelId: string) => {
     setConvertModelId(modelId)
     setConvertHfRepo(null)
@@ -60,6 +82,10 @@ export function ModelsView() {
     setConvertHfRepo(repoId)
     setConvertModelId(null)
     setTab('convert')
+  }
+  const openTune = (modelId: string) => {
+    setTuneModelId(modelId)
+    setTab('tune')
   }
   return (
     <div className="mx-auto flex max-w-[93.75rem] flex-col gap-[0.875rem]">
@@ -75,17 +101,26 @@ export function ModelsView() {
             ...(canOperate
               ? [{ value: 'convert' as const, label: converting ? t('models.tabConvertActive') : t('models.tabConvert') }]
               : []),
+            ...(canOperate
+              ? [{ value: 'tune' as const, label: tuning ? t('models.tabTuneActive') : t('models.tabTune') }]
+              : []),
             { value: 'downloads', label: active ? t('models.tabDownloadsActive', { count: active }) : t('models.tabDownloads') },
           ]}
         />
       </div>
-      {tab === 'library' && <Library onQuantize={openQuantize} />}
+      {tab === 'library' && <Library onQuantize={openQuantize} onTune={openTune} />}
       {tab === 'discover' && canOperate && <Discover onStarted={() => setTab('downloads')} onConvertRepo={openConvertRepo} />}
       {tab === 'convert' && canOperate && (
         <ConvertPanel
           initialModelId={convertModelId}
           initialHfRepo={convertHfRepo}
           onDoneViewLibrary={() => setTab('library')}
+        />
+      )}
+      {tab === 'tune' && canOperate && (
+        <AutoTuneView
+          initialModelId={tuneModelId}
+          onOpenPreset={(modelId) => navigate(`/presets?preset=${encodeURIComponent(modelId)}`)}
         />
       )}
       {tab === 'downloads' && <Downloads downloads={snapshot.downloads} />}
@@ -150,7 +185,7 @@ function GpuModelFit({ model }: { model: LocalModel }) {
   return <FitBadge fit={data.fit} />
 }
 
-function Library({ onQuantize }: { onQuantize: (modelId: string) => void }) {
+function Library({ onQuantize, onTune }: { onQuantize: (modelId: string) => void; onTune: (modelId: string) => void }) {
   const { snapshot, config } = useAppData()
   const canOperate = useCan('operator')
   const isAdmin = useCan('admin')
@@ -266,6 +301,18 @@ function Library({ onQuantize }: { onQuantize: (modelId: string) => void }) {
                         >
                           <span className="sr-only">{t('models.preset')}</span>
                         </Button>
+                        {canOperate &&
+                          isModelTunable(m, config.config.model_presets[m.id] ?? config.config.default_preset, snapshot.hardware) && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              title={t('models.tune')}
+                              icon={<Gauge className="size-3.5" />}
+                              onClick={() => onTune(m.id)}
+                            >
+                              <span className="sr-only">{t('models.tune')}</span>
+                            </Button>
+                          )}
                         {canOperate && (m.engine ?? 'llama_cpp') === 'llama_cpp' && !m.variant_of && (
                           <Button
                             size="sm"

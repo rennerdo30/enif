@@ -305,7 +305,7 @@ Requests to providers are counted in [Statistics](#statistics), with cost when p
 
 ## Models
 
-`/models` has four tabs: **Library · N**, **Discover** (operators and admins), **Convert** (operators and admins) and **Downloads** (with the number of active downloads). The model library itself is explained in [Models](models.md).
+`/models` has five tabs: **Library · N**, **Discover** (operators and admins), **Convert** (operators and admins), **Auto-tune** (operators and admins) and **Downloads** (with the number of active downloads). The model library itself is explained in [Models](models.md).
 
 ### Library
 
@@ -320,6 +320,7 @@ The table lists every model Enif can serve from the models folder and the additi
 Row actions:
 
 - **Edit load preset** (slider icon) opens [Presets](#presets) with the preset studio set to this model.
+- **Auto-tune** (gauge icon, on tunable chat LLM and Apple Silicon MLX rows) opens **Models → Auto-tune** pre-selected for this model.
 - **Quantize** opens the **Convert** tab pre-filled with this local GGUF model.
 - **Load** / **Unload** (operators).
 - **Add a variant of this model** (admins, copy icon): a variant is the same file under its own name with its own load settings, for example a long-context or CPU-expert configuration. Enter the **Model name** clients will use (pre-filled with `<model-id>-variant`) and an optional **Display name**, then **Create variant**. The variant starts as a copy of the model's settings, and the preset studio opens for it.

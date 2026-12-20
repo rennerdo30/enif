@@ -97,7 +97,7 @@ The table lists every field with its `config.toml` name, default and the `llama-
 | Field | Default | `llama-server` argument |
 |---|---|---|
 | `gpu_layers` | unset (all layers) | `-ngl 999`, or `-ngl N`; always `-ngl 0` on the CPU backend |
-| `context_length` | `8192` | `-c N` (at least 512) |
+| `context_length` | `8192` | `-c N` (512 to 1,048,576 tokens) |
 | `flash_attention` | `true` | `-fa on` / `-fa off` |
 | `kv_cache_k`, `kv_cache_v` | `f16` | `--cache-type-k` / `--cache-type-v` (only when not `f16`) |
 | `batch_size` | `2048` | `-b N` (at least 64) |
@@ -389,7 +389,7 @@ Auto-tune finds faster load settings for one model by measuring them on your har
 
 ### Running it
 
-**Web UI:** in **Presets**, select the model and click **Auto-tune**, then **Start auto-tune**. The results table appears below the preset fields and fills in as trials finish. **Stop** ends the run.
+**Web UI & Desktop app:** open **Models → Auto-tune** (or click the **Auto-tune** gauge icon on a model row in **Library**, or **Auto-tune** in the **Presets** header), choose the model, and click **Start auto-tune**. The results table fills in as trials finish, with **Stop** to cancel early and **Apply** on each measured row.
 
 **CLI** (against a running server; uses the local admin token on the same machine, or `--api-key`):
 
@@ -409,10 +409,17 @@ A run takes about 5 to 15 minutes, depending on the model's load time.
 
 ### What it tries
 
+For **`llama.cpp` chat models** (embedding, reranking, speech, Whisper, ONNX, and Stable Diffusion models are rejected cleanly):
+
 1. **Baseline:** the model's saved preset, as it is.
 2. **Micro-batch sizes:** 512, 2048 and 4096 for MoE models; 512, 1024 and 2048 for dense models (the baseline's own size is skipped). The batch size is raised to at least the micro-batch.
-3. **Expert layers in RAM** (MoE models whose best trial so far kept the experts of N layers in RAM with `-ncmoe N`): N − 2, N + 2 and N + 4, starting from the best trial's settings.
-4. **Expert cache** (MoE models whose best trial so far kept experts in RAM): the best setting with its expert placement fixed and the expert cache switched: off if the best trial used a cache, otherwise a cache of a tenth of the expert weights in RAM (at least 512 MiB). The cache takes GPU memory, so this trial can fail when the placement already fills the GPU; that tells you there is no room for one.
+3. **Flash attention & KV cache quantization:** enables Flash Attention (`-fa on`) if the best trial had it off, and tries `Q8_0`/`Q8_0` KV cache quantization from an `F16`/`F16` baseline when context length is at least 16K, the model is MoE, or partial GPU offload is active.
+4. **Expert layers in RAM** (MoE models): scales layer steps with model depth (`max(2, block_count / 16)` and `max(4, block_count / 8)`) around `FirstNLayers(N)`, and steps down from `AllCpu` (`3/4` and `1/2` of `block_count`) on models with at least 4 layers.
+5. **Expert cache & hot-expert pinning** (MoE models keeping experts in RAM): toggles the expert GPU LRU cache (off vs. a tenth of host experts, at least 512 MiB) and hot-expert pinning when supported by the active `llama-server` binary.
+6. **MoE Direct I/O:** toggles `LLAMA_MOE_CACHE_DIRECT_IO` when offloading with an active GPU cache or pin.
+7. **MTP speculative decoding:** toggles `SpeculativeMode::Mtp` vs. `Off` when the model has an `mtp-*.gguf` draft file or embedded MTP heads and experts are not all in RAM (`AllCpu`).
+
+For **Apple Silicon MLX models** (macOS ARM64): sweeps unquantized (`Auto`), `8-bit`, and `4-bit` KV cache quantization against `mlx_lm.server` using streaming `/v1/chat/completions` (`model: "default_model"`) with distinct prompt seeds per run so prompt caching does not skew repeat measurements.
 
 Every trial after the baseline builds on the best result so far, so the number of trials is only known as the run goes ("Measuring: 3 of about 7 done").
 
@@ -455,6 +462,6 @@ Applying needs the Operator role; a preset with extra arguments different from t
 - **The server must be idle.** Auto-tune refuses to start while requests are running or queued, and stops as soon as other requests arrive (*Stopped because other requests arrived*). The scheduler may unload other idle models to make room for trials.
 - **The model is put back** afterwards: reloaded with its saved preset if it was loaded before the run, otherwise unloaded. Other models it displaced are not reloaded; they load again on their next request.
 - **One run at a time.** The status lives in memory and is gone after a server restart.
-- **It only varies micro-batch and MoE placement.** Context length, KV cache type, flash attention, threads, parallel slots and MTP stay as saved. Tune those yourself first, then run auto-tune.
+- **Scope.** Context length, threads and parallel slots stay as saved. Tune context length (up to 1M / `1,048,576` tokens with quick-picks, logarithmic slider, and direct entry) first, then run auto-tune.
 - **Single-stream measurement.** Results describe one request at a time on a synthetic prompt; throughput with many parallel users can rank differently.
 - **Variants tune separately.** Each variant has its own id and preset, so you can tune a long-context variant and a default variant of the same file independently.

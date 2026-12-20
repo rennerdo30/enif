@@ -13,8 +13,8 @@ import {
   TextInput,
   Toggle,
 } from '../components/ui'
-import { formatBytes, formatNumber, t } from '../i18n'
-import { searchParam, usePath } from '../router'
+import { formatBytes, formatCompact, formatNumber, t } from '../i18n'
+import { navigate, searchParam, usePath } from '../router'
 import { run, useAppData, useCan } from '../state'
 import type {
   KvQuant,
@@ -28,9 +28,10 @@ import type {
   VramEstimate,
 } from '../types'
 import { FitBadge } from './Models'
-import { TuneButton, TunePanel, useTuneStatus } from './Tune'
+import { isModelTunable, TuneButton, TunePanel, useTuneStatus } from './Tune'
 
-const CONTEXT_PRESETS = [4096, 8192, 16384, 32768, 65536, 131072]
+const CONTEXT_PRESETS = [4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576]
+const MIN_CONTEXT = 512
 const DEFAULT_TARGET = '__default__'
 /** Built-in ONNX engine defaults (Enif's `ONNX_DEFAULT_THREADS` / `ONNX_DEFAULT_PARALLEL`). */
 const ONNX_DEFAULT_THREADS = 4
@@ -38,6 +39,24 @@ const ONNX_DEFAULT_PARALLEL = 2
 const ONNX_MAX_PARALLEL = 16
 const MAX_CONTEXT = 1_048_576
 const DEFAULT_CONTEXT_WARNING = 65_536
+
+function formatContextChip(tokens: number): string {
+  if (tokens === 1_048_576) return '1M'
+  if (tokens % 1024 === 0) return `${tokens / 1024}K`
+  return `${Math.round(tokens / 1000)}K`
+}
+
+function ctxToLog(value: number): number {
+  const clamped = Math.min(MAX_CONTEXT, Math.max(MIN_CONTEXT, value))
+  return Math.log2(clamped)
+}
+
+function logToCtx(logVal: number): number {
+  const raw = Math.pow(2, logVal)
+  if (raw >= MAX_CONTEXT - 8192) return MAX_CONTEXT
+  const step = raw < 8192 ? 512 : raw < 32768 ? 1024 : raw < 131072 ? 4096 : raw < 524288 ? 8192 : 16384
+  return Math.min(MAX_CONTEXT, Math.max(MIN_CONTEXT, Math.round(raw / step) * step))
+}
 /** Smallest reusable chunk when cache reuse is switched on (llama.cpp's own presets use 256). */
 const DEFAULT_CACHE_REUSE = 256
 /** llama.cpp's default RAM for saved prompt caches, as the starting value when set by hand. */
@@ -204,7 +223,9 @@ function PresetStudio() {
           />
           {canOperate && (
             <>
-              {model && engine === 'llama_cpp' && <TuneButton modelId={model.id} modelName={model.display_name} running={tuneRunning} />}
+              {model && isModelTunable(model, preset, snapshot.hardware) && (
+                <TuneButton modelId={model.id} modelName={model.display_name} running={tuneRunning} />
+              )}
               <Button size="sm" variant="ghost" icon={<RotateCcw className="size-3.5" />} onClick={reset} disabled={target === DEFAULT_TARGET ? !dirty : !hasOwn}>
                 {t('preset.reset')}
               </Button>
@@ -216,6 +237,18 @@ function PresetStudio() {
         </>
       }
     >
+      {tuneRunning && tune.data && tune.data.model_id !== target && (
+        <div className="mb-3">
+          <InfoNote tone="amber">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span>{t('preset.tuneOtherRunning', { model: tune.data.model_id })}</span>
+              <Button size="sm" variant="ghost" onClick={() => navigate(`/models?tab=tune&model=${encodeURIComponent(tune.data!.model_id)}`)}>
+                {t('preset.openTune')}
+              </Button>
+            </div>
+          </InfoNote>
+        </div>
+      )}
       {target !== DEFAULT_TARGET && !hasOwn && <p className="mb-3 text-xs text-text-3">{t('preset.inherits')}</p>}
       <fieldset disabled={!canOperate} className="grid grid-cols-1 gap-x-10 xl:grid-cols-2">
         {model && <div className="col-span-full"><Row label={t('preset.ready')} hint={t('preset.readyHint')}>
@@ -375,6 +408,48 @@ function PresetStudio() {
           </>
         ) : (
         <>
+        <div className="col-span-full border-b border-line-soft pb-2 mb-2">
+          <Row label={t('preset.context')}>
+            <div className="flex w-full flex-col gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Segmented
+                  ariaLabel={t('preset.context')}
+                  value={CONTEXT_PRESETS.includes(preset.context_length) ? preset.context_length : 0}
+                  onChange={(v) => v && set('context_length', v)}
+                  options={CONTEXT_PRESETS.map((c) => ({ value: c, label: formatContextChip(c) }))}
+                />
+                {model?.metadata?.context_length != null &&
+                  model.metadata.context_length >= MIN_CONTEXT &&
+                  model.metadata.context_length <= MAX_CONTEXT &&
+                  !CONTEXT_PRESETS.includes(model.metadata.context_length) && (
+                    <Button
+                      size="sm"
+                      variant={preset.context_length === model.metadata.context_length ? 'primary' : 'secondary'}
+                      onClick={() => set('context_length', model.metadata!.context_length!)}
+                    >
+                      {t('preset.contextNative', { size: formatCompact(model.metadata.context_length) })}
+                    </Button>
+                  )}
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <input
+                  type="range"
+                  aria-label={t('preset.contextSlider')}
+                  min={Math.log2(MIN_CONTEXT)}
+                  max={Math.log2(MAX_CONTEXT)}
+                  step={0.01}
+                  value={ctxToLog(preset.context_length)}
+                  onChange={(e) => set('context_length', logToCtx(Number(e.target.value)))}
+                  className="min-w-[12rem] flex-1 accent-[var(--accent)]"
+                />
+                <NumberInput className="w-32" ariaLabel={t('preset.context')} value={preset.context_length} min={MIN_CONTEXT} max={MAX_CONTEXT} onChange={(v) => set('context_length', v)} />
+              </div>
+              {contextWarnings(preset, model?.metadata?.context_length ?? null).map((w) => (
+                <span key={w} className="text-xs text-amber">{w}</span>
+              ))}
+            </div>
+          </Row>
+        </div>
         <div>
           <Row label={t('preset.residency')} hint={t('preset.residencyHint')}>
             <Toggle checked={preset.keep_loaded ?? false} onChange={(v) => set('keep_loaded', v)} label={t('preset.keepLoaded')} />
@@ -385,18 +460,6 @@ function PresetStudio() {
             {preset.gpu_layers != null && (
               <NumberInput className="w-24" ariaLabel={t('preset.gpuOffload')} value={preset.gpu_layers} min={0} max={maxLayers} onChange={(v) => set('gpu_layers', v)} />
             )}
-          </Row>
-          <Row label={t('preset.context')}>
-            <Segmented
-              ariaLabel={t('preset.context')}
-              value={CONTEXT_PRESETS.includes(preset.context_length) ? preset.context_length : 0}
-              onChange={(v) => v && set('context_length', v)}
-              options={CONTEXT_PRESETS.map((c) => ({ value: c, label: `${c / 1024}K` }))}
-            />
-            <NumberInput className="w-28" ariaLabel={t('preset.context')} value={preset.context_length} min={512} max={MAX_CONTEXT} onChange={(v) => set('context_length', v)} />
-            {contextWarnings(preset, model?.metadata?.context_length ?? null).map((w) => (
-              <span key={w} className="basis-full text-xs text-amber">{w}</span>
-            ))}
           </Row>
           <Row label={t('preset.contextWarning')} hint={t('preset.contextWarningHint')}>
             <Toggle

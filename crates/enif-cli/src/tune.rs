@@ -3,7 +3,7 @@
 use std::error::Error;
 use std::time::Duration;
 
-use enif_core::MoeOffloadAction;
+use enif_core::{KvCacheQuant, ModelEngine, MoeDirectIoMode, MoeOffloadAction, SpeculativeMode};
 use enif_server::tuner::{TunePhase, TuneStatus, TuneStop, TuneTrial};
 
 use crate::unauthorized_hint;
@@ -88,10 +88,17 @@ async fn follow(http: &reqwest::Client, server: &str) -> CliResult<TuneStatus> {
     loop {
         tokio::select! {
             () = tokio::time::sleep(POLL_INTERVAL) => {}
-            _ = tokio::signal::ctrl_c(), if !stop_sent => {
-                println!("Stopping…");
-                send(http.delete(format!("{server}/api/tune")), "Stop").await?;
-                stop_sent = true;
+            _ = tokio::signal::ctrl_c() => {
+                if !stop_sent {
+                    println!("Stopping… (press Ctrl+C again to exit immediately)");
+                    send(http.delete(format!("{server}/api/tune")), "Stop").await?;
+                    stop_sent = true;
+                } else {
+                    println!("Exiting while the server finishes stopping.");
+                    return fetch(http, server)
+                        .await?
+                        .ok_or_else(|| "The auto-tune run disappeared (did the server restart?)".into());
+                }
             }
         }
         let status = fetch(http, server)
@@ -101,7 +108,14 @@ async fn follow(http: &reqwest::Client, server: &str) -> CliResult<TuneStatus> {
         while let Some(trial) = status.trials.get(printed).filter(|t| !t.running) {
             println!(
                 "{}",
-                trial_line(printed, status.planned, trial, reference, None)
+                trial_line(
+                    printed,
+                    status.planned,
+                    trial,
+                    status.engine,
+                    reference,
+                    None
+                )
             );
             printed += 1;
         }
@@ -137,8 +151,29 @@ fn change(value: f64, reference: Option<f64>) -> String {
     }
 }
 
-fn describe(trial: &TuneTrial) -> String {
+fn describe(trial: &TuneTrial, engine: ModelEngine) -> String {
+    if engine == ModelEngine::Mlx {
+        return match trial.preset.mlx_kv_bits {
+            None => "MLX KV f16 (auto)".into(),
+            Some(bits) => format!("MLX KV {bits}-bit"),
+        };
+    }
     let mut parts = vec![format!("micro-batch {}", trial.preset.ubatch_size)];
+    if !trial.preset.flash_attention {
+        parts.push("FA off".into());
+    }
+    if trial.preset.kv_cache_k != KvCacheQuant::F16 || trial.preset.kv_cache_v != KvCacheQuant::F16
+    {
+        if trial.preset.kv_cache_k == trial.preset.kv_cache_v {
+            parts.push(format!("KV {}", trial.preset.kv_cache_k.cli_value()));
+        } else {
+            parts.push(format!(
+                "KV {}/{}",
+                trial.preset.kv_cache_k.cli_value(),
+                trial.preset.kv_cache_v.cli_value()
+            ));
+        }
+    }
     match trial.moe_action {
         Some(MoeOffloadAction::None) => parts.push("all experts on GPU".into()),
         Some(MoeOffloadAction::AllCpu) => parts.push("all experts in RAM".into()),
@@ -155,6 +190,14 @@ fn describe(trial: &TuneTrial) -> String {
     if let Some(mib) = trial.moe_pin_mib.filter(|&m| m > 0) {
         parts.push(format!("hot-expert pin {mib} MiB"));
     }
+    match trial.preset.moe_direct_io {
+        MoeDirectIoMode::ForceOn => parts.push("DirectIO on".into()),
+        MoeDirectIoMode::ForceOff => parts.push("DirectIO off".into()),
+        MoeDirectIoMode::Auto => {}
+    }
+    if trial.preset.speculative == SpeculativeMode::Mtp {
+        parts.push("MTP on".into());
+    }
     parts.join(", ")
 }
 
@@ -162,6 +205,7 @@ fn trial_line(
     index: usize,
     total: usize,
     trial: &TuneTrial,
+    engine: ModelEngine,
     reference: Option<&TuneTrial>,
     label: Option<&str>,
 ) -> String {
@@ -193,7 +237,7 @@ fn trial_line(
         "[{}/{}] {}: {}{}",
         index + 1,
         total.max(index + 1),
-        describe(trial),
+        describe(trial, engine),
         result,
         tags
     )
@@ -219,7 +263,7 @@ fn print_summary(status: &TuneStatus) {
                     println!(
                         "{name:<16} #{}  {}",
                         index.unwrap_or_default() + 1,
-                        describe(trial)
+                        describe(trial, status.engine)
                     );
                 }
             };
@@ -251,12 +295,19 @@ fn print_report(status: &TuneStatus) {
                 "[{}/{}] {}: measuring…",
                 i + 1,
                 status.planned,
-                describe(trial)
+                describe(trial, status.engine)
             );
         } else {
             println!(
                 "{}",
-                trial_line(i, status.planned, trial, reference, label_for(status, i))
+                trial_line(
+                    i,
+                    status.planned,
+                    trial,
+                    status.engine,
+                    reference,
+                    label_for(status, i)
+                )
             );
         }
     }
@@ -302,7 +353,7 @@ async fn apply(
             "Saved result #{} as the preset of {}: {}. It takes effect the next time the model loads.",
             index + 1,
             status.model_id,
-            describe(trial)
+            describe(trial, status.engine)
         );
     }
     Ok(())
@@ -358,6 +409,7 @@ mod tests {
     fn status() -> TuneStatus {
         TuneStatus {
             model_id: "m".into(),
+            engine: ModelEngine::LlamaCpp,
             phase: TunePhase::Done,
             stop_reason: None,
             error: None,
@@ -389,15 +441,42 @@ mod tests {
     fn lines_show_settings_and_changes_against_the_saved_preset() {
         let s = status();
         let reference = reference(&s);
-        let line = trial_line(1, 2, &s.trials[1], reference, Some("best overall"));
+        let line = trial_line(
+            1,
+            2,
+            &s.trials[1],
+            ModelEngine::LlamaCpp,
+            reference,
+            Some("best overall"),
+        );
         assert_eq!(
             line,
             "[2/2] micro-batch 2048, experts of 12 layers in RAM, expert cache off: prompts 1500 tok/s (+50%), replies 19.9 tok/s  [best overall]"
         );
-        let base = trial_line(0, 2, &s.trials[0], reference, None);
+        let base = trial_line(0, 2, &s.trials[0], ModelEngine::LlamaCpp, reference, None);
         assert!(
             base.ends_with("replies 20.0 tok/s  [current preset]"),
             "{base}"
         );
+    }
+
+    #[test]
+    fn describe_includes_fa_kv_direct_io_mtp_and_mlx() {
+        let mut t = trial(2048, Some(1000.0), Some(25.0));
+        t.preset.flash_attention = false;
+        t.preset.kv_cache_k = KvCacheQuant::Q8_0;
+        t.preset.kv_cache_v = KvCacheQuant::Q8_0;
+        t.preset.moe_direct_io = MoeDirectIoMode::ForceOn;
+        t.preset.speculative = SpeculativeMode::Mtp;
+        let desc = describe(&t, ModelEngine::LlamaCpp);
+        assert!(desc.contains("FA off"), "{desc}");
+        assert!(desc.contains("KV q8_0"), "{desc}");
+        assert!(desc.contains("DirectIO on"), "{desc}");
+        assert!(desc.contains("MTP on"), "{desc}");
+
+        let mut mlx_t = trial(512, Some(900.0), Some(40.0));
+        assert_eq!(describe(&mlx_t, ModelEngine::Mlx), "MLX KV f16 (auto)");
+        mlx_t.preset.mlx_kv_bits = Some(4);
+        assert_eq!(describe(&mlx_t, ModelEngine::Mlx), "MLX KV 4-bit");
     }
 }

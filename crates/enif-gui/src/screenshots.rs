@@ -1146,6 +1146,7 @@ profile:enif_runtime::scheduler::Profile{load_ms:3100,tokens_per_sec:Some(43.2),
         playground_last_metrics: Some((Some(112), Some(66.1))),
         toast: None,
         tune_status: None,
+        tune_model_id: None,
         runtime_build_draft: String::new(),
         minimize_to_tray: false,
         tray_quitting: false,
@@ -1191,6 +1192,15 @@ fn render_all_screenshots() {
             "03_models_local.png",
             NavTab::Models,
             ModelsSubTab::Local,
+            true,
+            FULL,
+            true,
+            None,
+        ),
+        (
+            "models_tune_dark.png",
+            NavTab::Models,
+            ModelsSubTab::Tune,
             true,
             FULL,
             true,
@@ -1405,6 +1415,81 @@ fn render_all_screenshots() {
                 }
                 if let Some(target) = preset_target {
                     app.selected_preset_target = Some(target.to_string());
+                }
+                if nav == NavTab::Models && subtab == ModelsSubTab::Tune {
+                    let target_id = app
+                        .local_models
+                        .first()
+                        .map(|m| m.id.clone())
+                        .unwrap_or_default();
+                    let base = LoadPreset {
+                        ubatch_size: 512,
+                        flash_attention: false,
+                        ..LoadPreset::default()
+                    };
+                    let mut fast = base.clone();
+                    fast.ubatch_size = 2048;
+                    fast.flash_attention = true;
+                    fast.kv_cache_k = KvCacheQuant::Q8_0;
+                    fast.kv_cache_v = KvCacheQuant::Q8_0;
+                    fast.moe_direct_io = enif_core::MoeDirectIoMode::ForceOn;
+                    let mut mtp = fast.clone();
+                    mtp.speculative = enif_core::SpeculativeMode::Mtp;
+                    app.tune_model_id = Some(target_id.clone());
+                    app.tune_status = Some(enif_server::tuner::TuneStatus {
+                        model_id: target_id,
+                        engine: ModelEngine::LlamaCpp,
+                        phase: enif_server::tuner::TunePhase::Done,
+                        stop_reason: None,
+                        error: None,
+                        started_at: chrono::Utc::now() - Duration::seconds(245),
+                        finished_at: Some(chrono::Utc::now()),
+                        planned: 3,
+                        trials: vec![
+                            enif_server::tuner::TuneTrial {
+                                preset: base,
+                                baseline: true,
+                                running: false,
+                                moe_action: Some(enif_core::MoeOffloadAction::FirstNLayers(12)),
+                                moe_cache_mib: Some(0),
+                                moe_pin_mib: None,
+                                prefill_tps: Some(820.0),
+                                decode_tps: Some(26.4),
+                                prompt_tokens: Some(4096),
+                                error: None,
+                                host_expert_mib: Some(12_000),
+                            },
+                            enif_server::tuner::TuneTrial {
+                                preset: fast,
+                                baseline: false,
+                                running: false,
+                                moe_action: Some(enif_core::MoeOffloadAction::FirstNLayers(10)),
+                                moe_cache_mib: Some(2048),
+                                moe_pin_mib: None,
+                                prefill_tps: Some(1280.0),
+                                decode_tps: Some(31.8),
+                                prompt_tokens: Some(4096),
+                                error: None,
+                                host_expert_mib: Some(10_000),
+                            },
+                            enif_server::tuner::TuneTrial {
+                                preset: mtp,
+                                baseline: false,
+                                running: false,
+                                moe_action: Some(enif_core::MoeOffloadAction::FirstNLayers(10)),
+                                moe_cache_mib: Some(2048),
+                                moe_pin_mib: None,
+                                prefill_tps: Some(1210.0),
+                                decode_tps: Some(42.6),
+                                prompt_tokens: Some(4096),
+                                error: None,
+                                host_expert_mib: Some(10_000),
+                            },
+                        ],
+                        best_balanced: Some(2),
+                        best_replies: Some(2),
+                        best_long_prompts: Some(1),
+                    });
                 }
                 app.dark = dark;
                 app

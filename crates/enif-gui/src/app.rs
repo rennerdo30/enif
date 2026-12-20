@@ -65,6 +65,7 @@ pub enum ModelsSubTab {
     Discover,
     Downloads,
     Convert,
+    Tune,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,6 +181,7 @@ pub struct EnifApp {
 
     // Auto-tune state
     pub tune_status: Option<enif_server::tuner::TuneStatus>,
+    pub tune_model_id: Option<String>,
 
     // Runtime build pin draft (synced with config.runtime_build)
     pub runtime_build_draft: String,
@@ -301,6 +303,7 @@ impl EnifApp {
             playground_last_metrics: None,
             toast: None,
             tune_status: None,
+            tune_model_id: None,
             runtime_build_draft,
             minimize_to_tray: prefs.minimize_to_tray,
             tray_quitting: false,
@@ -425,6 +428,18 @@ impl EnifApp {
         self.convert_job
             .as_ref()
             .is_some_and(|j| !j.phase.is_terminal())
+    }
+
+    pub fn has_active_tune(&self) -> bool {
+        self.tune_status
+            .as_ref()
+            .is_some_and(|s| s.phase == enif_server::tuner::TunePhase::Running)
+    }
+
+    pub fn open_tune_for_model(&mut self, model_id: &str) {
+        self.tune_model_id = Some(model_id.to_string());
+        self.nav = NavTab::Models;
+        self.models_subtab = ModelsSubTab::Tune;
     }
 
     pub fn build_convert_request(&self) -> Option<ConvertRequest> {

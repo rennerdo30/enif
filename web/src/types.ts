@@ -277,6 +277,7 @@ export interface TuneTrial {
 
 export interface TuneStatus {
   model_id: string
+  engine?: ModelEngine
   phase: TunePhase
   stop_reason: 'cancelled' | 'other_requests' | null
   error: string | null
