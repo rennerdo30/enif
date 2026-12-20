@@ -97,13 +97,19 @@ impl Scheduler {
             return false;
         }
         let limits = Limits::from_config(config, hw);
-        let vram_bytes = estimate_slot_vram_bytes(
-            model,
-            &preset,
-            binary.backend,
-            limits.vram_budget.unwrap_or_default(),
-            hw.ram_available_bytes,
-        );
+        let vram_bytes = self
+            .inner
+            .runtime
+            .learned_vram(&model.id, binary.backend, &preset)
+            .unwrap_or_else(|| {
+                planned_local_vram_bytes(
+                    model,
+                    &preset,
+                    binary.backend,
+                    limits.vram_budget.unwrap_or_else(|| hw.total_vram_bytes()),
+                    hw.ram_available_bytes,
+                )
+            });
         let request = LoadRequest {
             purpose: if check {
                 Purpose::Check
@@ -138,6 +144,8 @@ impl Scheduler {
             model_id: model.id.clone(),
             request,
             enqueued: Instant::now(),
+            priority: RequestPriority::Low,
+            client_key: None,
             failure: None,
         });
         let mut actions = Vec::new();

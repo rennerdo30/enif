@@ -9,6 +9,9 @@ pub(crate) fn is_oom(message: &str) -> bool {
         "out_of_device_memory",
         "failed to allocate buffer",
         "failed to allocate cuda",
+        "kiogpucommandbuffercallbackerroroutofmemory",
+        "metal::buffer",
+        "insufficient memory",
     ]
     .iter()
     .any(|m| lower.contains(m))
@@ -36,6 +39,17 @@ impl LoadRequest {
                 && self.preset.gpu_layers.is_none() =>
             {
                 self.preset.gpu_layers = Some(0)
+            }
+            Mlx => {
+                if self.preset.mlx_kv_bits.is_none() {
+                    self.preset.mlx_kv_bits = Some(4);
+                } else if let Some(limit) = self.preset.mlx_cache_limit_mib
+                    && limit > 256
+                {
+                    self.preset.mlx_cache_limit_mib = Some((limit / 2).max(256));
+                } else {
+                    return false;
+                }
             }
             _ => return false,
         }
@@ -124,6 +138,8 @@ impl Scheduler {
                 continue;
             }
             entry.phase = ModelPhase::Loading;
+            entry.cancel = CancellationToken::new();
+            entry.load_started = Some(Instant::now());
             entry.oom = false;
             entry.upstream = None;
             entry.slot = None;
@@ -131,6 +147,7 @@ impl Scheduler {
             entry.placement.recoveries += 1;
             entry.placement.health = None;
             entry.placement.measured.clear();
+            let cancel = entry.cancel.clone();
             if oom {
                 entry.key = req.key(entry.device.as_deref());
                 entry.placement.profile = Profile::default();
@@ -154,7 +171,7 @@ impl Scheduler {
                     .get(&id)
                     .is_some_and(|e| e.generation == generation && e.phase == ModelPhase::Loading)
                 {
-                    inner.run_load(id, generation, req).await;
+                    inner.run_load(id, generation, req, cancel).await;
                 } else {
                     inner.run_unload(id, generation).await;
                 }

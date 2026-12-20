@@ -31,6 +31,7 @@ pub(crate) use recovery::is_oom;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 use crate::installer::discover_runtime_for;
 use crate::manager::{LoadedSlotInfo, RuntimeError, RuntimeManager, estimate_slot_vram_bytes};
@@ -49,6 +50,17 @@ pub enum ScheduleError {
     QueueTimeout { secs: u64, model_id: String },
     #[error("{0}")]
     LoadFailed(String),
+}
+
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestPriority {
+    Low = 0,
+    #[default]
+    Normal = 1,
+    High = 2,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +116,7 @@ struct Limits {
     max_loaded: usize,
     vram_budget: Option<u64>,
     max_queue: usize,
+    max_queue_per_client: Option<usize>,
     queue_timeout: Duration,
 }
 
@@ -160,7 +173,16 @@ impl Limits {
                     .min(total_vram / PERCENT * VRAM_BUDGET_PERCENT)
             }),
             max_queue: config.server.max_queue_length.max(1),
+            max_queue_per_client: config.server.max_queue_per_client,
             queue_timeout: Duration::from_secs(config.server.queue_timeout_secs.max(1)),
+        }
+    }
+
+    fn effective_per_client_cap(&self) -> Option<usize> {
+        match self.max_queue_per_client {
+            Some(0) => None,
+            Some(cap) => Some(cap),
+            None => Some(self.max_queue.max(2) / 2),
         }
     }
 
@@ -201,6 +223,8 @@ struct ModelEntry {
     cpu_only: bool,
     upstream: Option<String>,
     last_used: Instant,
+    load_started: Option<Instant>,
+    cancel: CancellationToken,
     /// Requests that were already waiting when this model became ready. While any of them is
     /// still queued the model is not a swap victim, so one load serves the whole batch.
     batch: HashSet<u64>,
@@ -230,6 +254,15 @@ impl LoadRequest {
 
     // Recompute against non-evictable memory. Never mutate the saved preset.
     fn adapt(&mut self, st: &State) -> Result<(), String> {
+        let excluded = HashSet::new();
+        self.adapt_excluding(st, &excluded)
+    }
+
+    fn adapt_excluding(
+        &mut self,
+        st: &State,
+        excluded_devices: &HashSet<String>,
+    ) -> Result<(), String> {
         if self.is_cpu_only() {
             // Runs on the CPU: no GPU placement, no VRAM, whatever GPU the preset names.
             self.preset.cuda_device = None;
@@ -275,6 +308,9 @@ impl LoadRequest {
                 .filter_map(|g| {
                     let id = g.details.cuda_uuid.as_ref()?;
                     if manual.is_some_and(|m| m != id) {
+                        return None;
+                    }
+                    if manual.is_none() && excluded_devices.contains(id) {
                         return None;
                     }
                     let cap = g
@@ -403,6 +439,8 @@ struct Ticket {
     id: u64,
     model_id: String,
     enqueued: Instant,
+    priority: RequestPriority,
+    client_key: Option<String>,
     request: LoadRequest,
     failure: Option<String>,
 }
@@ -417,6 +455,47 @@ impl State {
         self.history
             .push_front((time, id.to_owned(), detail.into()));
         self.history.truncate(100);
+    }
+
+    fn active_load_eta_ms(&self, now: Instant) -> Option<u64> {
+        self.models
+            .values()
+            .filter(|e| e.phase == ModelPhase::Loading)
+            .filter_map(|e| {
+                let load_ms = e.placement.profile.load_ms;
+                if load_ms == 0 {
+                    return None;
+                }
+                let elapsed_ms = e.load_started.map_or(0, |s| {
+                    u64::try_from(now.duration_since(s).as_millis()).unwrap_or(u64::MAX)
+                });
+                Some(load_ms.saturating_sub(elapsed_ms))
+            })
+            .max()
+    }
+
+    fn learned_load_ms(&self, req: &LoadRequest) -> Option<u64> {
+        let key = req.key(req.preset.cuda_device.as_deref());
+        self.knowledge
+            .profiles
+            .get(&key)
+            .map(|p| p.load_ms)
+            .filter(|&ms| ms > 0)
+            .or_else(|| {
+                if req.preset.cuda_device.is_none() {
+                    let prefix = format!(
+                        "{}|",
+                        crate::manager::learned_key(&req.model.id, req.backend, &req.preset)
+                    );
+                    self.knowledge
+                        .profiles
+                        .iter()
+                        .find(|(k, p)| k.starts_with(&prefix) && p.load_ms > 0)
+                        .map(|(_, p)| p.load_ms)
+                } else {
+                    None
+                }
+            })
     }
 }
 struct State {
@@ -436,6 +515,7 @@ enum Action {
         model_id: String,
         generation: u64,
         request: Box<LoadRequest>,
+        cancel: CancellationToken,
     },
     Unload {
         model_id: String,
@@ -468,7 +548,29 @@ impl Drop for TicketGuard {
         let Some(id) = self.id.take() else {
             return;
         };
-        self.inner.lock().queue.retain(|t| t.id != id);
+        {
+            let mut st = self.inner.lock();
+            if let Some(pos) = st.queue.iter().position(|t| t.id == id)
+                && let Some(ticket) = st.queue.remove(pos)
+            {
+                let still_waiting = st.queue.iter().any(|t| t.model_id == ticket.model_id);
+                if !still_waiting
+                    && let Some(entry) = st.models.get_mut(&ticket.model_id)
+                    && entry.phase == ModelPhase::Loading
+                    && entry.purpose == Purpose::User
+                {
+                    tracing::info!(
+                        "Last waiter abandoned loading model '{}'; cancelling load",
+                        ticket.model_id
+                    );
+                    entry.cancel.cancel();
+                    entry.phase = ModelPhase::Unloading;
+                    entry.load_started = None;
+                    let model_id = ticket.model_id;
+                    st.record(&model_id, "Cancelled: last waiter disconnected");
+                }
+            }
+        }
         if tokio::runtime::Handle::try_current().is_ok() {
             self.inner.plan_and_notify();
         }
@@ -541,6 +643,7 @@ impl Scheduler {
                         max_loaded: defaults.server.max_loaded_models,
                         vram_budget: None,
                         max_queue: defaults.server.max_queue_length,
+                        max_queue_per_client: defaults.server.max_queue_per_client,
                         queue_timeout: Duration::from_secs(defaults.server.queue_timeout_secs),
                     },
                 }),
@@ -575,6 +678,21 @@ impl Scheduler {
         preset: LoadPreset,
         config: &AppConfig,
         hw: &HardwareSnapshot,
+    ) -> Result<Lease, ScheduleError> {
+        self.acquire_with_options(model, preset, config, hw, None, RequestPriority::Normal)
+            .await
+    }
+
+    /// Waits until `model` is loaded and admits one request with optional per-client queue fairness
+    /// and request priority (`High` before `Normal` before `Low`, FIFO within each priority).
+    pub async fn acquire_with_options(
+        &self,
+        model: &LocalModel,
+        preset: LoadPreset,
+        config: &AppConfig,
+        hw: &HardwareSnapshot,
+        client_key: Option<String>,
+        priority: RequestPriority,
     ) -> Result<Lease, ScheduleError> {
         let limits = Limits::from_config(config, hw);
         let backend = discover_runtime_for(model.engine, config, hw)
@@ -636,16 +754,35 @@ impl Scheduler {
                         if st.queue.len() >= limits.max_queue {
                             return Err(ScheduleError::QueueFull(st.queue.len()));
                         }
+                        if let Some(ref ck) = client_key
+                            && let Some(cap) = limits.effective_per_client_cap()
+                        {
+                            let client_waiting = st
+                                .queue
+                                .iter()
+                                .filter(|t| t.client_key.as_deref() == Some(ck.as_str()))
+                                .count();
+                            if client_waiting >= cap {
+                                return Err(ScheduleError::QueueFull(st.queue.len()));
+                            }
+                        }
                         let id = st.next_id;
                         st.next_id += 1;
                         st.record(&model_id, "Waiting for capacity or startup");
-                        st.queue.push_back(Ticket {
+                        let ticket_item = Ticket {
                             id,
                             model_id: model_id.clone(),
                             enqueued: Instant::now(),
+                            priority,
+                            client_key: client_key.clone(),
                             request: request.clone(),
                             failure: None,
-                        });
+                        };
+                        if let Some(pos) = st.queue.iter().position(|t| t.priority < priority) {
+                            st.queue.insert(pos, ticket_item);
+                        } else {
+                            st.queue.push_back(ticket_item);
+                        }
                         ticket.id = Some(id);
                         tracing::info!(
                             "Queued request for '{model_id}' ({} waiting)",
@@ -738,11 +875,14 @@ impl Scheduler {
             self.inner.notify.notify_waiters();
             match st.models.get_mut(model_id) {
                 Some(e) if e.phase == ModelPhase::Loading => {
+                    e.cancel.cancel();
                     e.phase = ModelPhase::Unloading;
+                    e.load_started = None;
                     return Ok(());
                 }
                 Some(e) => {
                     e.phase = ModelPhase::Unloading;
+                    e.load_started = None;
                     Some(e.generation)
                 }
                 None => None,
@@ -795,6 +935,19 @@ impl Scheduler {
         }
     }
 
+    /// Suggested `Retry-After` delay (seconds, clamped to `2..=30`) based on active load ETA and
+    /// current queue depth.
+    pub fn retry_after_secs(&self) -> u64 {
+        let st = self.inner.lock();
+        let now = Instant::now();
+        let active_eta_secs = st
+            .active_load_eta_ms(now)
+            .map(|ms| ms.div_ceil(1000))
+            .unwrap_or(0);
+        let queue_secs = (st.queue.len() as u64).saturating_mul(2);
+        active_eta_secs.max(queue_secs).clamp(2, 30)
+    }
+
     pub fn snapshot(&self) -> SchedulerSnapshot {
         let st = self.inner.lock();
         let now = Instant::now();
@@ -812,21 +965,54 @@ impl Scheduler {
             })
             .collect();
         models.sort_by(|a, b| a.model_id.cmp(&b.model_id));
-        SchedulerSnapshot {
-            models,
-            queue: st
-                .queue
-                .iter()
-                .enumerate()
-                .map(|(idx, t)| QueuedRequest {
+        let active_eta = st.active_load_eta_ms(now);
+        let mut cumulative_load_ms = active_eta.unwrap_or(0);
+        let mut has_estimate = active_eta.is_some();
+        let mut seen_models: HashSet<String> = HashSet::new();
+        let queue = st
+            .queue
+            .iter()
+            .enumerate()
+            .map(|(idx, t)| {
+                let estimated_wait_ms = if let Some(entry) = st.models.get(&t.model_id) {
+                    match entry.phase {
+                        ModelPhase::Loading => {
+                            let load_ms = entry.placement.profile.load_ms;
+                            if load_ms > 0 {
+                                let elapsed_ms = entry.load_started.map_or(0, |s| {
+                                    u64::try_from(now.duration_since(s).as_millis())
+                                        .unwrap_or(u64::MAX)
+                                });
+                                Some(load_ms.saturating_sub(elapsed_ms))
+                            } else {
+                                None
+                            }
+                        }
+                        ModelPhase::Ready => Some(0),
+                        _ => has_estimate.then_some(cumulative_load_ms),
+                    }
+                } else {
+                    if seen_models.insert(t.model_id.clone())
+                        && let Some(ms) = st.learned_load_ms(&t.request)
+                    {
+                        cumulative_load_ms = cumulative_load_ms.saturating_add(ms);
+                        has_estimate = true;
+                    }
+                    has_estimate.then_some(cumulative_load_ms)
+                };
+                QueuedRequest {
                     model_id: t.model_id.clone(),
                     waiting_ms: u64::try_from(now.duration_since(t.enqueued).as_millis())
                         .unwrap_or(u64::MAX),
                     position: idx + 1,
-                    estimated_wait_ms: None,
-                    client: None,
-                })
-                .collect(),
+                    estimated_wait_ms,
+                    client: t.client_key.clone(),
+                }
+            })
+            .collect();
+        SchedulerSnapshot {
+            models,
+            queue,
             vram_budget_bytes: st.limits.vram_budget,
             max_loaded_models: st
                 .limits
@@ -978,6 +1164,21 @@ impl Inner {
         // Models wanted by requests older than the one being planned; they are never victims, so
         // a freshly loaded model serves its whole waiting batch before it can be swapped out.
         let mut wanted_earlier: HashSet<String> = HashSet::new();
+        // When a head-of-line request cannot load right now, subsequent requests may still bypass
+        // it if they are CPU-only or target a different free CUDA device without taking capacity
+        // (slots or VRAM budget) reserved for the blocked head-of-line model(s).
+        let mut hol_blocked = false;
+        let mut reserved_global = false;
+        let mut reserved_devices: HashSet<String> = HashSet::new();
+        let mut reserved_slots: usize = 0;
+        let mut reserved_vram: u64 = 0;
+        let mut planned_victims: HashSet<String> = st
+            .models
+            .iter()
+            .filter(|(_, e)| matches!(e.phase, ModelPhase::Draining | ModelPhase::Unloading))
+            .map(|(id, _)| id.clone())
+            .collect();
+
         for (model_id, mut request) in pending {
             if !wanted_earlier.insert(model_id.clone()) {
                 continue;
@@ -986,7 +1187,27 @@ impl Inner {
                 // Loading, ready (waiter is about to be admitted) or unloading: nothing to plan yet.
                 continue;
             }
-            if let Err(reason) = request.adapt(st) {
+            let cpu_only = request.is_cpu_only();
+            if hol_blocked && !cpu_only {
+                if request.purpose != Purpose::User || reserved_global {
+                    continue;
+                }
+                if let Some(ref dev) = request.preset.cuda_device
+                    && reserved_devices.contains(dev)
+                {
+                    continue;
+                }
+            }
+            let adapt_res = if hol_blocked && !cpu_only {
+                request.adapt_excluding(st, &reserved_devices)
+            } else {
+                request.adapt(st)
+            };
+            if let Err(reason) = adapt_res {
+                if hol_blocked && !cpu_only {
+                    // Defer until head-of-line finishes freeing resources.
+                    continue;
+                }
                 st.record(&model_id, &reason);
                 for t in st.queue.iter_mut().filter(|t| t.model_id == model_id) {
                     t.failure = Some(reason.clone());
@@ -998,7 +1219,6 @@ impl Inner {
                 continue;
             }
             // CPU-only models neither take nor free a GPU model slot.
-            let cpu_only = request.is_cpu_only();
             let active = st.models.values().filter(|e| !e.cpu_only).count();
             let pinned_count = st
                 .models
@@ -1007,6 +1227,14 @@ impl Inner {
                 .count();
             let used: u64 = st.models.values().map(|e| e.vram_bytes).sum();
             let device = request.preset.cuda_device.as_ref();
+            if hol_blocked && !cpu_only {
+                let Some(dev) = device else {
+                    continue;
+                };
+                if reserved_devices.contains(dev) {
+                    continue;
+                }
+            }
             let mut on_device: u64 = st
                 .models
                 .values()
@@ -1032,7 +1260,31 @@ impl Inner {
                         && cap
                             .is_none_or(|limit| placed.saturating_add(request.vram_bytes) <= limit)
             };
-            if fits(active, used, on_device) {
+            let preserves_hol_capacity = if hol_blocked && !cpu_only {
+                let active_after_victims = st
+                    .models
+                    .iter()
+                    .filter(|(id, e)| !e.cpu_only && !planned_victims.contains(*id))
+                    .count();
+                let used_after_victims: u64 = st
+                    .models
+                    .iter()
+                    .filter(|(id, _)| !planned_victims.contains(*id))
+                    .map(|(_, e)| e.vram_bytes)
+                    .sum();
+                let slots_ok =
+                    active_after_victims + reserved_slots + 1 <= limits.slot_limit(pinned_count);
+                let vram_ok = limits.vram_budget.is_none_or(|budget| {
+                    used_after_victims
+                        .saturating_add(reserved_vram)
+                        .saturating_add(request.vram_bytes)
+                        <= budget
+                });
+                slots_ok && vram_ok
+            } else {
+                true
+            };
+            if fits(active, used, on_device) && preserves_hol_capacity {
                 // Carry the actual room admitted here through the final hardware probe.
                 request.launch_limit = limits.vram_budget.map(|budget| {
                     let remaining = budget.saturating_sub(used);
@@ -1042,6 +1294,7 @@ impl Inner {
                 st.next_id += 1;
                 let key = request.key(device.map(String::as_str));
                 let profile = st.knowledge.profiles.get(&key).cloned().unwrap_or_default();
+                let cancel = CancellationToken::new();
                 st.models.insert(
                     model_id.clone(),
                     ModelEntry {
@@ -1077,6 +1330,8 @@ impl Inner {
                         task: request.model.task(&request.preset),
                         upstream: None,
                         last_used: Instant::now(),
+                        load_started: Some(Instant::now()),
+                        cancel: cancel.clone(),
                         batch: HashSet::new(),
                     },
                 );
@@ -1108,11 +1363,12 @@ impl Inner {
                     model_id,
                     generation,
                     request: Box::new(request),
+                    cancel,
                 });
                 continue;
             }
 
-            if request.purpose != Purpose::User {
+            if request.purpose != Purpose::User || hol_blocked {
                 continue;
             }
             let mut candidates: Vec<(&String, &ModelEntry)> = st
@@ -1150,9 +1406,11 @@ impl Inner {
             if fits(active_after, used_after, on_device) {
                 for id in victims {
                     if let Some(entry) = st.models.get_mut(&id) {
+                        planned_victims.insert(id.clone());
                         if entry.in_flight == 0 {
                             tracing::info!("Unloading '{id}' to make room for '{model_id}'");
                             entry.phase = ModelPhase::Unloading;
+                            entry.load_started = None;
                             actions.push(Action::Unload {
                                 model_id: id.clone(),
                                 generation: entry.generation,
@@ -1164,8 +1422,17 @@ impl Inner {
                     }
                 }
             }
-            // Head of line: later requests must not take the capacity being freed for this one.
-            break;
+            // Head of line is waiting for eviction/VRAM/slots: remember its requirements so
+            // subsequent CPU-only requests or requests targeting a different free CUDA device can
+            // proceed without stealing capacity needed by this model.
+            hol_blocked = true;
+            reserved_slots = reserved_slots.saturating_add(1);
+            reserved_vram = reserved_vram.saturating_add(request.vram_bytes);
+            if let Some(dev) = device {
+                reserved_devices.insert(dev.clone());
+            } else {
+                reserved_global = true;
+            }
         }
     }
 
@@ -1176,7 +1443,8 @@ impl Inner {
                     model_id,
                     generation,
                     request,
-                } => self.run_load(model_id, generation, *request).await,
+                    cancel,
+                } => self.run_load(model_id, generation, *request, cancel).await,
                 Action::Unload {
                     model_id,
                     generation,
@@ -1190,6 +1458,7 @@ impl Inner {
         model_id: String,
         generation: u64,
         mut request: LoadRequest,
+        cancel: CancellationToken,
     ) {
         let probe = self.hardware_probe.lock().ok().and_then(|g| g.clone());
         let hw = match probe {
@@ -1200,7 +1469,8 @@ impl Inner {
         };
         let cancelled = {
             let st = self.lock();
-            st.closing
+            cancel.is_cancelled()
+                || st.closing
                 || !st
                     .models
                     .get(&model_id)
@@ -1215,15 +1485,18 @@ impl Inner {
         let result = loop {
             let result = self
                 .runtime
-                .load_model_with_limit(
+                .load_model_with_limit_cancellable(
                     &request.model,
                     request.preset.clone(),
                     &request.config,
                     &hw,
                     request.launch_limit,
+                    cancel.clone(),
                 )
                 .await;
             if retried
+                || cancel.is_cancelled()
+                || matches!(&result, Err(RuntimeError::Cancelled(_)))
                 || !request.config.server.auto_recovery
                 || !result.as_ref().is_err_and(|e| is_oom(&e.to_string()))
                 || !request.reduce_memory()
@@ -1269,6 +1542,7 @@ impl Inner {
                             unload_again = true;
                         } else {
                             entry.phase = ModelPhase::Ready;
+                            entry.load_started = None;
                             if retried {
                                 entry.placement.reason = "OOM offload".into();
                                 entry.placement.recoveries += 1;
@@ -1313,7 +1587,12 @@ impl Inner {
                     }
                 }
                 Err(err) => {
-                    tracing::warn!("Loading '{model_id}' failed: {err}");
+                    let is_cancelled = matches!(err, RuntimeError::Cancelled(_));
+                    if is_cancelled {
+                        tracing::info!("Loading '{model_id}' cancelled");
+                    } else {
+                        tracing::warn!("Loading '{model_id}' failed: {err}");
+                    }
                     if st
                         .models
                         .get(&model_id)
@@ -1321,10 +1600,12 @@ impl Inner {
                     {
                         st.models.remove(&model_id);
                     }
-                    st.record(&model_id, "Startup failed, see runtime log");
+                    if !is_cancelled {
+                        st.record(&model_id, "Startup failed, see runtime log");
+                    }
                     let msg = err.to_string();
                     for ticket in st.queue.iter_mut().filter(|t| t.model_id == model_id) {
-                        ticket.failure = Some(msg.clone());
+                        ticket.failure.get_or_insert_with(|| msg.clone());
                     }
                 }
             }
@@ -1371,6 +1652,7 @@ mod tests {
             max_loaded,
             vram_budget: budget,
             max_queue: 8,
+            max_queue_per_client: None,
             queue_timeout: Duration::from_secs(1),
         }
     }
@@ -1414,6 +1696,8 @@ mod tests {
             device: None,
             upstream: Some("http://127.0.0.1:1".into()),
             last_used: Instant::now(),
+            load_started: (phase == ModelPhase::Loading).then(Instant::now),
+            cancel: CancellationToken::new(),
             batch: HashSet::new(),
         }
     }
@@ -1437,6 +1721,8 @@ mod tests {
             id,
             model_id: model_id.to_string(),
             enqueued: Instant::now(),
+            priority: RequestPriority::Normal,
+            client_key: None,
             request: LoadRequest {
                 launch_limit: None,
                 purpose: Purpose::User,
@@ -2130,5 +2416,397 @@ mod tests {
             planned_local_vram_bytes(&model, &preset, backend, 24 * GIB, 32 * GIB),
             estimate_slot_vram_bytes(&model, &preset, backend, 24 * GIB, 32 * GIB)
         );
+    }
+
+    fn cpu_only_onnx_ticket(id: u64, model_id: &str) -> Ticket {
+        let mut t = ticket(id, model_id, 0);
+        t.request.backend = enif_core::BackendPreference::Cuda;
+        t.request.model.engine = enif_core::ModelEngine::Onnx;
+        t.request.model.onnx = Some(enif_core::OnnxSpeechModel {
+            family: enif_core::OnnxFamily::TinyVocaGerman,
+            task: enif_core::OnnxTask::Speech,
+            voices: vec!["F2".into()],
+            sample_rate: 24_000,
+            accent: false,
+            g2p_path: None,
+            vocoder_path: None,
+            phonemizer_dir: None,
+            config_path: None,
+            decoder_path: None,
+            preprocessor_path: None,
+            vocab_path: None,
+            multilingual: None,
+            companion_bytes: 0,
+        });
+        t
+    }
+
+    #[test]
+    fn head_of_line_blocks_gpu_model_but_allows_cpu_only_bypass() {
+        let inner = scheduler_with(
+            vec![("busy", entry(ModelPhase::Ready, 1, 20 * GIB))],
+            vec![
+                ticket(1, "big", 20 * GIB),
+                ticket(2, "small-gpu", GIB),
+                cpu_only_onnx_ticket(3, "tts-cpu"),
+            ],
+            limits(4, Some(24 * GIB)),
+        );
+        let mut actions = Vec::new();
+        let mut st = inner.lock();
+        inner.plan_locked(&mut st, &mut actions);
+        assert_eq!(st.models["busy"].phase, ModelPhase::Draining);
+        assert!(
+            !st.models.contains_key("small-gpu"),
+            "GPU request must still wait behind HoL"
+        );
+        assert!(
+            st.models.contains_key("tts-cpu"),
+            "CPU-only request bypasses blocked HoL"
+        );
+        assert!(st.models["tts-cpu"].cpu_only);
+        assert!(matches!(
+            &actions[..],
+            [Action::Load { model_id, .. }] if model_id == "tts-cpu"
+        ));
+    }
+
+    #[test]
+    fn head_of_line_allows_different_free_cuda_device_without_stealing_capacity() {
+        if std::env::var_os("CUDA_VISIBLE_DEVICES").is_some() {
+            return;
+        }
+        let gpus: Vec<enif_hw::GpuInfo> = [0, 1]
+            .into_iter()
+            .map(|index| enif_hw::GpuInfo {
+                index,
+                name: format!("Card {index}"),
+                vendor: enif_hw::GpuVendor::Nvidia,
+                vram_total_bytes: 24 * GIB,
+                vram_free_bytes: 24 * GIB,
+                vram_used_bytes: 0,
+                vram_budget_bytes: 24 * GIB,
+                is_integrated: false,
+                is_unified_memory: false,
+                supported_backends: vec![enif_core::BackendPreference::Cuda],
+                details: enif_hw::GpuDetails {
+                    cuda_uuid: Some(format!("GPU-{index}")),
+                    ..Default::default()
+                },
+            })
+            .collect();
+
+        let mut busy = entry(ModelPhase::Ready, 1, 16 * GIB);
+        busy.device = Some("GPU-0".into());
+
+        let mut hol = ticket(1, "hol-gpu0", 16 * GIB);
+        hol.request.backend = enif_core::BackendPreference::Cuda;
+        hol.request.preset.cuda_device = Some("GPU-0".into());
+        hol.request.hw.gpus = gpus.clone();
+
+        let mut other = ticket(2, "other-gpu1", 8 * GIB);
+        other.request.backend = enif_core::BackendPreference::Cuda;
+        other.request.preset.cuda_device = Some("GPU-1".into());
+        other.request.hw.gpus = gpus;
+
+        let inner = scheduler_with(
+            vec![("busy", busy)],
+            vec![hol, other],
+            limits(2, Some(44 * GIB)),
+        );
+        let mut actions = Vec::new();
+        let mut st = inner.lock();
+        inner.plan_locked(&mut st, &mut actions);
+        assert_eq!(st.models["busy"].phase, ModelPhase::Draining);
+        assert!(
+            !st.models.contains_key("hol-gpu0"),
+            "HoL still waits for busy model on GPU-0"
+        );
+        assert!(
+            matches!(&actions[..], [Action::Load { model_id, .. }] if model_id == "other-gpu1"),
+            "request on free GPU-1 bypasses HoL blocked on GPU-0"
+        );
+    }
+
+    #[test]
+    fn abandoned_last_waiter_cancels_loading_user_model_but_shared_waiter_keeps_it_alive() {
+        let mut loading = entry(ModelPhase::Loading, 0, GIB);
+        let token = loading.cancel.clone();
+        loading.purpose = Purpose::User;
+        let inner = scheduler_with(
+            vec![("m", loading)],
+            vec![ticket(1, "m", GIB), ticket(2, "m", GIB)],
+            limits(2, None),
+        );
+
+        // Dropping the first of two waiters must NOT cancel the load.
+        drop(TicketGuard {
+            inner: Arc::clone(&inner),
+            id: Some(1),
+        });
+        assert!(!token.is_cancelled());
+        assert_eq!(inner.lock().models["m"].phase, ModelPhase::Loading);
+
+        // Dropping the last waiter cancels the load immediately.
+        drop(TicketGuard {
+            inner: Arc::clone(&inner),
+            id: Some(2),
+        });
+        assert!(token.is_cancelled());
+        assert_eq!(inner.lock().models["m"].phase, ModelPhase::Unloading);
+    }
+
+    #[tokio::test]
+    async fn unloading_a_loading_model_cancels_its_token() {
+        let loading = entry(ModelPhase::Loading, 0, GIB);
+        let token = loading.cancel.clone();
+        let inner = scheduler_with(vec![("m", loading)], Vec::new(), limits(2, None));
+        let scheduler = Scheduler { inner };
+        scheduler.unload("m").await.expect("unload loading model");
+        assert!(token.is_cancelled());
+        assert_eq!(
+            scheduler.inner.lock().models["m"].phase,
+            ModelPhase::Unloading
+        );
+    }
+
+    #[tokio::test]
+    async fn priority_ordering_and_per_client_queue_cap() {
+        let scheduler = Scheduler::new(RuntimeManager::new());
+        let hw = enif_hw::detect_hardware();
+        let mut config = AppConfig::default();
+        config.server.max_loaded_models = 1;
+        config.server.max_queue_length = 6; // Default per-client cap = 6 / 2 = 3.
+        config.server.max_queue_per_client = None;
+        config.server.queue_timeout_secs = 30;
+        {
+            let mut st = scheduler.inner.lock();
+            st.models
+                .insert("busy".into(), entry(ModelPhase::Ready, 1, GIB));
+        }
+
+        let m_low = ticket(0, "low-1", GIB).request.model;
+        let m_norm1 = ticket(0, "norm-1", GIB).request.model;
+        let m_high1 = ticket(0, "high-1", GIB).request.model;
+        let m_high2 = ticket(0, "high-2", GIB).request.model;
+        let m_norm2 = ticket(0, "norm-2", GIB).request.model;
+
+        let s1 = scheduler.clone();
+        let c1 = config.clone();
+        let h1 = hw.clone();
+        let t1 = tokio::spawn(async move {
+            s1.acquire_with_options(
+                &m_low,
+                LoadPreset::default(),
+                &c1,
+                &h1,
+                Some("alice".into()),
+                RequestPriority::Low,
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        let s2 = scheduler.clone();
+        let c2 = config.clone();
+        let h2 = hw.clone();
+        let t2 = tokio::spawn(async move {
+            s2.acquire_with_options(
+                &m_norm1,
+                LoadPreset::default(),
+                &c2,
+                &h2,
+                Some("alice".into()),
+                RequestPriority::Normal,
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        let s3 = scheduler.clone();
+        let c3 = config.clone();
+        let h3 = hw.clone();
+        let t3 = tokio::spawn(async move {
+            s3.acquire_with_options(
+                &m_high1,
+                LoadPreset::default(),
+                &c3,
+                &h3,
+                Some("alice".into()),
+                RequestPriority::High,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // 4th request from "alice" hits default per-client cap of 3.
+        let m_extra = ticket(0, "alice-extra", GIB).request.model;
+        let err = scheduler
+            .acquire_with_options(
+                &m_extra,
+                LoadPreset::default(),
+                &config,
+                &hw,
+                Some("alice".into()),
+                RequestPriority::High,
+            )
+            .await;
+        assert!(matches!(err, Err(ScheduleError::QueueFull(_))));
+
+        // Another client ("bob") can still enqueue high & normal requests.
+        let s4 = scheduler.clone();
+        let c4 = config.clone();
+        let h4 = hw.clone();
+        let t4 = tokio::spawn(async move {
+            s4.acquire_with_options(
+                &m_high2,
+                LoadPreset::default(),
+                &c4,
+                &h4,
+                Some("bob".into()),
+                RequestPriority::High,
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        let s5 = scheduler.clone();
+        let c5 = config.clone();
+        let h5 = hw.clone();
+        let t5 = tokio::spawn(async move {
+            s5.acquire_with_options(
+                &m_norm2,
+                LoadPreset::default(),
+                &c5,
+                &h5,
+                Some("bob".into()),
+                RequestPriority::Normal,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let snap = scheduler.snapshot();
+        let ids: Vec<&str> = snap.queue.iter().map(|q| q.model_id.as_str()).collect();
+        assert_eq!(ids, vec!["high-1", "high-2", "norm-1", "norm-2", "low-1"]);
+        let positions: Vec<usize> = snap.queue.iter().map(|q| q.position).collect();
+        assert_eq!(positions, vec![1, 2, 3, 4, 5]);
+        let clients: Vec<Option<&str>> = snap.queue.iter().map(|q| q.client.as_deref()).collect();
+        assert_eq!(
+            clients,
+            vec![
+                Some("alice"),
+                Some("bob"),
+                Some("alice"),
+                Some("bob"),
+                Some("alice")
+            ]
+        );
+
+        // Some(0) disables the per-client cap.
+        config.server.max_queue_per_client = Some(0);
+        let s6 = scheduler.clone();
+        let c6 = config.clone();
+        let h6 = hw.clone();
+        let t6 = tokio::spawn(async move {
+            s6.acquire_with_options(
+                &m_extra,
+                LoadPreset::default(),
+                &c6,
+                &h6,
+                Some("alice".into()),
+                RequestPriority::Low,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(scheduler.snapshot().queue.len(), 6);
+
+        t1.abort();
+        t2.abort();
+        t3.abort();
+        t4.abort();
+        t5.abort();
+        t6.abort();
+    }
+
+    #[test]
+    fn snapshot_queue_eta_and_retry_after_secs() {
+        let mut active = entry(ModelPhase::Loading, 0, 8 * GIB);
+        active.placement.profile.load_ms = 10_000;
+        active.load_started = Some(Instant::now() - Duration::from_secs(3));
+
+        let t_a = ticket(1, "a", 8 * GIB);
+        let t_b1 = ticket(2, "b", 8 * GIB);
+        let t_b2 = ticket(3, "b", 8 * GIB);
+        let t_c = ticket(4, "c", 8 * GIB);
+        let key_b = t_b1.request.key(None);
+        let key_c = t_c.request.key(None);
+
+        let inner = scheduler_with(
+            vec![("a", active)],
+            vec![t_a, t_b1, t_b2, t_c],
+            limits(2, None),
+        );
+        {
+            let mut st = inner.lock();
+            st.knowledge.profiles.insert(
+                key_b,
+                Profile {
+                    load_ms: 5_000,
+                    ..Default::default()
+                },
+            );
+            st.knowledge.profiles.insert(
+                key_c,
+                Profile {
+                    load_ms: 4_000,
+                    ..Default::default()
+                },
+            );
+        }
+        let scheduler = Scheduler { inner };
+        let snap = scheduler.snapshot();
+        assert_eq!(snap.queue.len(), 4);
+        let e0 = snap.queue[0].estimated_wait_ms.expect("active ETA");
+        let e1 = snap.queue[1].estimated_wait_ms.expect("b#1 ETA");
+        let e2 = snap.queue[2].estimated_wait_ms.expect("b#2 ETA");
+        let e3 = snap.queue[3].estimated_wait_ms.expect("c ETA");
+        assert!(e0 <= 7_500 && e0 >= 6_000, "e0={e0}");
+        assert_eq!(e1, e2, "waiters for the same model share one load ETA");
+        assert!(e1 >= e0 + 4_500 && e1 <= e0 + 5_500, "e1={e1}, e0={e0}");
+        assert!(e3 >= e1 + 3_500 && e3 <= e1 + 4_500, "e3={e3}, e1={e1}");
+
+        let retry = scheduler.retry_after_secs();
+        assert!((2..=30).contains(&retry));
+        assert!(retry >= 7, "retry={retry}");
+
+        // Empty scheduler clamps to 2s.
+        let empty = Scheduler::new(RuntimeManager::new());
+        assert_eq!(empty.retry_after_secs(), 2);
+    }
+
+    #[test]
+    fn mlx_oom_detection_and_reduce_memory() {
+        assert!(is_oom("kIOGPUCommandBufferCallbackErrorOutOfMemory"));
+        assert!(is_oom("metal::buffer allocation failed"));
+        assert!(is_oom("insufficient memory available"));
+        assert!(is_oom("Out of memory"));
+
+        let mut r = ticket(1, "mlx-qwen", 8 * GIB).request;
+        r.model.engine = enif_core::ModelEngine::Mlx;
+        r.backend = enif_core::BackendPreference::Metal;
+        r.preset.mlx_kv_bits = None;
+        r.preset.mlx_cache_limit_mib = Some(1024);
+
+        assert!(r.reduce_memory());
+        assert_eq!(r.preset.mlx_kv_bits, Some(4));
+        assert_eq!(r.preset.mlx_cache_limit_mib, Some(1024));
+
+        assert!(r.reduce_memory());
+        assert_eq!(r.preset.mlx_cache_limit_mib, Some(512));
+
+        assert!(r.reduce_memory());
+        assert_eq!(r.preset.mlx_cache_limit_mib, Some(256));
+
+        assert!(!r.reduce_memory());
+        assert_eq!(r.preset.mlx_cache_limit_mib, Some(256));
     }
 }

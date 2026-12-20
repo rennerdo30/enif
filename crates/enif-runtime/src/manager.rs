@@ -46,12 +46,19 @@ pub(crate) fn launch_vram(free: u64, limit: Option<u64>) -> u64 {
 }
 
 /// Stable key for a model loaded with a preset on a backend.
+///
+/// Placement/lifecycle flags (`cuda_device`, `keep_loaded`, `load_on_startup`) are excluded so
+/// VRAM measurements stay reusable after auto CUDA placement or pin toggles.
 pub(crate) fn learned_key(
     model_id: &str,
     backend: BackendPreference,
     preset: &LoadPreset,
 ) -> String {
-    let json = serde_json::to_string(preset).unwrap_or_default();
+    let mut canonical = preset.clone();
+    canonical.cuda_device = None;
+    canonical.keep_loaded = false;
+    canonical.load_on_startup = false;
+    let json = serde_json::to_string(&canonical).unwrap_or_default();
     let mut hash = FNV_OFFSET;
     for byte in json.bytes() {
         hash ^= u64::from(byte);
@@ -84,6 +91,8 @@ pub enum RuntimeError {
     StartupTimeout(String),
     #[error("Model process exited prematurely ({status}): {detail}")]
     ProcessExited { status: String, detail: String },
+    #[error("Model load cancelled: {0}")]
+    Cancelled(String),
     #[error("Model not loaded: {0}")]
     SlotNotFound(String),
 }
@@ -361,6 +370,29 @@ impl RuntimeManager {
         hw: &HardwareSnapshot,
         limit: Option<u64>,
     ) -> Result<LoadedSlotInfo, RuntimeError> {
+        self.load_model_with_limit_cancellable(
+            model,
+            preset,
+            config,
+            hw,
+            limit,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+    }
+
+    pub(crate) async fn load_model_with_limit_cancellable(
+        &self,
+        model: &LocalModel,
+        preset: LoadPreset,
+        config: &AppConfig,
+        hw: &HardwareSnapshot,
+        limit: Option<u64>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<LoadedSlotInfo, RuntimeError> {
+        if cancel.is_cancelled() {
+            return Err(RuntimeError::Cancelled(model.id.clone()));
+        }
         if let Some(existing) = self.get_slot(&model.id).await
             && existing.status == SlotStatus::Ready
         {
@@ -465,7 +497,11 @@ impl RuntimeManager {
         cmd.args(&spec.args)
             .env("NO_COLOR", "1")
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(if engine == ModelEngine::Mlx {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         for (k, v) in &spec.env {
@@ -478,29 +514,21 @@ impl RuntimeManager {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
+        if cancel.is_cancelled() {
+            return Err(RuntimeError::Cancelled(model.id.clone()));
+        }
+
         crate::child_guard::prepare(&mut cmd);
         let mut child = cmd.spawn().map_err(RuntimeError::Spawn)?;
         crate::child_guard::adopt(&child);
         let pid = child.id();
         let logs = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(MAX_SLOT_LOGS)));
 
+        if let Some(stdout) = child.stdout.take() {
+            spawn_log_reader(stdout, Arc::clone(&logs));
+        }
         if let Some(stderr) = child.stderr.take() {
-            let logs_clone = Arc::clone(&logs);
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    let clean = strip_ansi(&line);
-                    if clean.trim().is_empty() {
-                        continue;
-                    }
-                    if let Ok(mut q) = logs_clone.lock() {
-                        if q.len() >= MAX_SLOT_LOGS {
-                            q.pop_front();
-                        }
-                        q.push_back(clean);
-                    }
-                }
-            });
+            spawn_log_reader(stderr, Arc::clone(&logs));
         }
 
         let (planned_vram_bytes, vram_breakdown) = slot_vram_plan(
@@ -562,6 +590,10 @@ impl RuntimeManager {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
 
         loop {
+            if cancel.is_cancelled() {
+                let _ = self.terminate_slot(&model.id, true).await;
+                return Err(RuntimeError::Cancelled(model.id.clone()));
+            }
             if tokio::time::Instant::now() >= deadline {
                 let _ = self.unload_model(&model.id).await;
                 return Err(RuntimeError::StartupTimeout(model.id.clone()));
@@ -577,7 +609,14 @@ impl RuntimeManager {
             };
             if let Some(exit) = exited_status {
                 // Allow the stderr reader task a brief moment to flush final crash/error lines.
-                tokio::time::sleep(Duration::from_millis(80)).await;
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        let _ = self.terminate_slot(&model.id, true).await;
+                        return Err(RuntimeError::Cancelled(model.id.clone()));
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(80)) => {}
+                }
                 let mut guard = self.slots.write().await;
                 let detail = guard
                     .remove(&model.id)
@@ -589,9 +628,21 @@ impl RuntimeManager {
                 });
             }
 
-            if let Ok(resp) = self.http.get(&health_url).send().await
+            let health_result = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    let _ = self.terminate_slot(&model.id, true).await;
+                    return Err(RuntimeError::Cancelled(model.id.clone()));
+                }
+                resp = self.http.get(&health_url).send() => resp,
+            };
+            if let Ok(resp) = health_result
                 && resp.status().is_success()
             {
+                if cancel.is_cancelled() {
+                    let _ = self.terminate_slot(&model.id, true).await;
+                    return Err(RuntimeError::Cancelled(model.id.clone()));
+                }
                 let mut guard = self.slots.write().await;
                 if let Some(slot) = guard.get_mut(&model.id) {
                     slot.info.status = SlotStatus::Ready;
@@ -604,11 +655,22 @@ impl RuntimeManager {
                 }
             }
 
-            tokio::time::sleep(Duration::from_millis(350)).await;
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    let _ = self.terminate_slot(&model.id, true).await;
+                    return Err(RuntimeError::Cancelled(model.id.clone()));
+                }
+                () = tokio::time::sleep(Duration::from_millis(350)) => {}
+            }
         }
     }
 
     pub async fn unload_model(&self, model_id: &str) -> Result<(), RuntimeError> {
+        self.terminate_slot(model_id, false).await
+    }
+
+    async fn terminate_slot(&self, model_id: &str, immediate: bool) -> Result<(), RuntimeError> {
         let mut removed = {
             let mut guard = self.slots.write().await;
             guard
@@ -617,6 +679,36 @@ impl RuntimeManager {
         };
 
         if let Some(mut child) = removed.child.take() {
+            let graceful_mlx_dist = !immediate
+                && removed.info.engine == ModelEngine::Mlx
+                && enif_core::vram::distributed_node_count(
+                    removed.info.engine,
+                    &removed.info.preset,
+                ) > 1;
+            #[cfg(unix)]
+            if graceful_mlx_dist
+                && let Some(pid) = child.id()
+                && let Ok(raw_pid) = i32::try_from(pid)
+            {
+                // SAFETY: `raw_pid` is the live PID of our own child process (not yet waited).
+                let sent = unsafe { libc::kill(raw_pid, libc::SIGTERM) };
+                if sent == 0 {
+                    if tokio::time::timeout(Duration::from_secs(2), child.wait())
+                        .await
+                        .is_ok()
+                    {
+                        tracing::info!(
+                            "Unloaded distributed MLX model slot '{model_id}' gracefully"
+                        );
+                        return Ok(());
+                    }
+                    tracing::warn!(
+                        "Distributed MLX slot '{model_id}' did not exit after SIGTERM; sending SIGKILL"
+                    );
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = graceful_mlx_dist;
             let _ = child.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
         }
@@ -749,6 +841,27 @@ fn slot_vram_plan(
     (total, breakdown)
 }
 
+fn spawn_log_reader<R>(stream: R, logs: Arc<Mutex<VecDeque<String>>>)
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(stream).lines();
+        while let Ok(Some(line)) = reader.next_line().await {
+            let clean = strip_ansi(&line);
+            if clean.trim().is_empty() {
+                continue;
+            }
+            if let Ok(mut q) = logs.lock() {
+                if q.len() >= MAX_SLOT_LOGS {
+                    q.pop_front();
+                }
+                q.push_back(clean);
+            }
+        }
+    });
+}
+
 fn allocate_loopback_port() -> Result<u16, RuntimeError> {
     let listener = TcpListener::bind("127.0.0.1:0").map_err(RuntimeError::PortAllocation)?;
     let port = listener
@@ -847,5 +960,52 @@ mod tests {
             strip_ansi(raw),
             "0.00.127.294 I srv llama_server: initializing"
         );
+    }
+
+    #[test]
+    fn learned_key_ignores_cuda_device_keep_loaded_and_load_on_startup() {
+        let base = LoadPreset::default();
+        let mut modified = base.clone();
+        modified.cuda_device = Some("GPU-1234".into());
+        modified.keep_loaded = true;
+        modified.load_on_startup = true;
+
+        assert_eq!(
+            learned_key("model-a", BackendPreference::Cuda, &base),
+            learned_key("model-a", BackendPreference::Cuda, &modified),
+        );
+
+        let mut other_ctx = base.clone();
+        other_ctx.context_length = base.context_length.saturating_mul(2).max(8192);
+        assert_ne!(
+            learned_key("model-a", BackendPreference::Cuda, &base),
+            learned_key("model-a", BackendPreference::Cuda, &other_ctx),
+        );
+    }
+
+    #[tokio::test]
+    async fn load_model_with_limit_cancellable_aborts_immediately_when_precancelled() {
+        let manager = RuntimeManager::new();
+        let model: LocalModel = serde_json::from_value(serde_json::json!({
+            "id": "cancel-test",
+            "display_name": "cancel-test",
+            "path": "cancel-test.gguf",
+            "shard_paths": [],
+            "total_bytes": 1024,
+        }))
+        .unwrap();
+        let token = tokio_util::sync::CancellationToken::new();
+        token.cancel();
+        let res = manager
+            .load_model_with_limit_cancellable(
+                &model,
+                LoadPreset::default(),
+                &AppConfig::default(),
+                &enif_hw::detect_hardware(),
+                None,
+                token,
+            )
+            .await;
+        assert!(matches!(res, Err(RuntimeError::Cancelled(id)) if id == "cancel-test"));
     }
 }

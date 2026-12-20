@@ -67,8 +67,9 @@ impl LoadRequest {
                 .collect::<Vec<_>>()
                 .join(",")
         };
+        let dev_tag = device.unwrap_or("");
         format!(
-            "{}|{}|{}|{group}",
+            "{}|{}|{}|{dev_tag}|{group}",
             crate::manager::learned_key(&self.model.id, self.backend, &preset),
             self.model.total_bytes,
             self.model.engine.short_name()

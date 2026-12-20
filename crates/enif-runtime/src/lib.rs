@@ -21,8 +21,8 @@ pub use manager::{
     estimate_slot_vram_bytes,
 };
 pub use scheduler::{
-    HardwareProbe, Lease, ModelPhase, QueuedRequest, ScheduleError, ScheduledModel, Scheduler,
-    SchedulerSnapshot,
+    HardwareProbe, Lease, ModelPhase, QueuedRequest, RequestPriority, ScheduleError,
+    ScheduledModel, Scheduler, SchedulerSnapshot,
 };
 pub use tools::{
     ConverterInstallStatus, ConverterToolKind, ConverterToolStatus, ConverterToolsStatus,
