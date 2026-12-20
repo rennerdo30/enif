@@ -4,6 +4,7 @@ mod api;
 pub use api::{preview_route, validate_routes};
 pub use providers::{valid_base_url, valid_name};
 mod audio;
+mod audio_encode;
 pub mod auth;
 mod checks;
 pub mod cluster;

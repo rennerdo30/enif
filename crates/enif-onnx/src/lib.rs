@@ -18,6 +18,7 @@
 pub mod english;
 pub mod german;
 pub mod kokoro;
+pub mod multilingual;
 pub mod parakeet;
 mod server;
 pub mod tiny_voca;

@@ -15,6 +15,7 @@ use serde::Deserialize;
 
 use crate::english::Phonemizer as EnglishPhonemizer;
 use crate::english::ipa::tokenize_kokoro_ipa;
+use crate::multilingual::{self, KokoroLanguage};
 use crate::{EngineError, SessionFactory};
 
 /// Kokoro-82M output sample rate in Hz.
@@ -151,6 +152,10 @@ impl Shared {
         &self.voices
     }
 
+    pub fn supported_languages(&self) -> Vec<&'static str> {
+        KokoroLanguage::list_for_voices(&self.voices)
+    }
+
     pub fn has_voice(&self, name: &str) -> bool {
         self.voice_paths.contains_key(&name.to_ascii_lowercase())
     }
@@ -192,18 +197,84 @@ impl Shared {
         Ok(data[start..start + STYLE_DIM].to_vec())
     }
 
-    /// Phonemizes and tokenizes `text` into Kokoro token IDs (without leading/trailing pad `0`).
+    /// Phonemizes `text` into Kokoro IPA for the language determined by `voice`.
+    pub fn phonemize_for_voice(&self, text: &str, voice: &str) -> String {
+        match KokoroLanguage::from_voice(voice) {
+            KokoroLanguage::EnglishUs => self.phonemizer.to_kokoro_ipa(text),
+            KokoroLanguage::EnglishGb => {
+                let us_ipa = self.phonemizer.to_kokoro_ipa(text);
+                multilingual::adapt_us_to_british_ipa(&us_ipa, text)
+            }
+            KokoroLanguage::Spanish => multilingual::spanish_to_kokoro_ipa(text),
+            KokoroLanguage::French => multilingual::french_to_kokoro_ipa(text),
+            KokoroLanguage::Italian => multilingual::italian_to_kokoro_ipa(text),
+            KokoroLanguage::PortugueseBr => multilingual::portuguese_to_kokoro_ipa(text),
+        }
+    }
+
+    /// Phonemizes and tokenizes `text` into Kokoro token IDs for American English
+    /// (without leading/trailing pad `0`).
     pub fn tokenize_text(&self, text: &str) -> Vec<i64> {
-        let ipa = self.phonemizer.to_kokoro_ipa(text);
+        self.tokenize_text_for_voice(text, "af_default")
+    }
+
+    /// Phonemizes and tokenizes `text` into Kokoro token IDs routed by `voice` language prefix
+    /// (`a`, `b`, `e`, `f`, `i`, `p`), without leading/trailing pad `0`.
+    pub fn tokenize_text_for_voice(&self, text: &str, voice: &str) -> Vec<i64> {
+        let lang = KokoroLanguage::from_voice(voice);
+        let ipa = self.phonemize_for_voice(text, voice);
         let (ids, dropped) = tokenize_kokoro_ipa(&ipa, &self.vocab);
         if !dropped.is_empty() {
             tracing::debug!(
+                lang = lang.tag(),
+                voice = %voice,
                 dropped = ?dropped,
                 ipa = %ipa,
                 "dropped unsupported symbols from Kokoro IPA"
             );
         }
         ids
+    }
+
+    /// Splits `text` into bounded phoneme token chunks for sentence-by-sentence synthesis.
+    pub fn plan_chunks(&self, text: &str, voice: &str) -> Vec<Vec<i64>> {
+        let lang = KokoroLanguage::from_voice(voice);
+        let finished = crate::english::finished(text);
+        let sentences = match lang {
+            KokoroLanguage::EnglishUs | KokoroLanguage::EnglishGb => {
+                crate::english::sentences(&finished)
+            }
+            KokoroLanguage::Spanish
+            | KokoroLanguage::French
+            | KokoroLanguage::Italian
+            | KokoroLanguage::PortugueseBr => multilingual::sentences(&finished),
+        };
+        let mut chunks = Vec::new();
+        for sentence in sentences {
+            self.collect_chunks_for_voice(&sentence, voice, &mut chunks);
+        }
+        chunks
+    }
+
+    fn collect_chunks_for_voice(&self, sentence: &str, voice: &str, out: &mut Vec<Vec<i64>>) {
+        let tokens = self.tokenize_text_for_voice(sentence, voice);
+        if tokens.is_empty() {
+            return;
+        }
+        if tokens.len() <= MAX_PHONEME_TOKENS {
+            out.push(tokens);
+            return;
+        }
+        let parts = crate::english::shorter(sentence);
+        if parts.is_empty() {
+            for slice in tokens.chunks(MAX_PHONEME_TOKENS) {
+                out.push(slice.to_vec());
+            }
+            return;
+        }
+        for part in parts {
+            self.collect_chunks_for_voice(&part, voice, out);
+        }
     }
 }
 
@@ -341,11 +412,7 @@ impl Worker {
             1.0
         };
         let speed = raw_speed.clamp(SPEED_RANGE.0, SPEED_RANGE.1);
-        let finished = crate::english::finished(text);
-        let mut chunks = Vec::new();
-        for sentence in crate::english::sentences(&finished) {
-            self.collect_chunks(&sentence, &mut chunks);
-        }
+        let chunks = self.shared.plan_chunks(text, &options.voice);
         if chunks.is_empty() {
             return Err(EngineError::BadRequest(
                 "the text has nothing to pronounce".into(),
@@ -364,25 +431,23 @@ impl Worker {
         Ok(out)
     }
 
-    fn collect_chunks(&self, sentence: &str, out: &mut Vec<Vec<i64>>) {
-        let tokens = self.shared.tokenize_text(sentence);
-        if tokens.is_empty() {
-            return;
-        }
-        if tokens.len() <= MAX_PHONEME_TOKENS {
-            out.push(tokens);
-            return;
-        }
-        let parts = crate::english::shorter(sentence);
-        if parts.is_empty() {
-            for slice in tokens.chunks(MAX_PHONEME_TOKENS) {
-                out.push(slice.to_vec());
-            }
-            return;
-        }
-        for part in parts {
-            self.collect_chunks(&part, out);
-        }
+    /// Synthesizes one pre-tokenized phoneme chunk into peak-limited mono float audio.
+    pub fn speak_chunk(
+        &mut self,
+        tokens: &[i64],
+        voice: &str,
+        speed: f32,
+    ) -> Result<Vec<f32>, EngineError> {
+        let raw_speed = if speed.is_finite() { speed } else { 1.0 };
+        let speed = raw_speed.clamp(SPEED_RANGE.0, SPEED_RANGE.1);
+        let mut audio = self.synthesize_chunk(tokens, voice, speed)?;
+        limit_peak(&mut audio, PEAK_LIMIT);
+        Ok(audio)
+    }
+
+    /// Inter-sentence silence length in samples.
+    pub fn sentence_gap_samples(&self) -> usize {
+        (SENTENCE_GAP_SECONDS * self.shared.sample_rate() as f32) as usize
     }
 
     fn synthesize_chunk(

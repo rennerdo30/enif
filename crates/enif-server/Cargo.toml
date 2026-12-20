@@ -10,6 +10,7 @@ authors.workspace = true
 
 [dependencies]
 argon2.workspace = true
+audio2mp3-core.workspace = true
 axum.workspace = true
 base64.workspace = true
 bytes.workspace = true
@@ -19,10 +20,13 @@ enif-hf.workspace = true
 enif-hw.workspace = true
 enif-onnx.workspace = true
 enif-runtime.workspace = true
+flacenc.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
+ogg.workspace = true
 reqwest.workspace = true
 rust-embed.workspace = true
+rusty-opus.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

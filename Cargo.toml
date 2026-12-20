@@ -30,6 +30,7 @@ enif-server = { path = "crates/enif-server" }
 enif-update = { path = "crates/enif-update" }
 
 argon2 = "0.6.0"
+audio2mp3-core = "0.2.0"
 axum = { version = "0.8.9", features = ["json", "tokio", "http1", "query", "form", "multipart", "ws"] }
 base64 = "0.23.1"
 bytes = "1.12.2"
@@ -39,9 +40,11 @@ directories = "6.0.0"
 eframe = { version = "0.38.0", default-features = false, features = ["glow", "accesskit", "wayland", "x11"] }
 egui_kittest = { version = "0.38.0", default-features = false, features = ["eframe", "wgpu"] }
 fancy-regex = "0.21.0"
+flacenc = { version = "0.5.1", default-features = false }
 flate2 = "1.1.11"
 futures-util = "0.3.34"
 getrandom = "0.4.4"
+ogg = { version = "0.9.2", default-features = false }
 # ONNX Runtime 1.31+, loaded dynamically at runtime (`load-dynamic`) with optional GPU execution
 # providers (CUDA, CoreML, DirectML).
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "api-31", "load-dynamic", "cuda", "coreml", "directml", "tracing"] }
@@ -49,6 +52,7 @@ regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["form", "json", "multipart", "query", "rustls", "stream"] }
 rfd = "0.18.0"
 rust-embed = { version = "8.14.0", features = ["mime-guess"] }
+rusty-opus = "1.2.1"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"

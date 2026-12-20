@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
+use crate::audio_encode::{self, SSE_AUDIO_CHUNK_BYTES, StreamFormat};
 use crate::cluster;
 use crate::gateway::{
     RequestLogEntry, ServerState, Upstream, elapsed_ms, preview_request, resolve_upstream,
@@ -1276,6 +1277,12 @@ fn build_multipart_form(
 /// cluster/provider failover. The response body passes through with its content type.
 pub async fn run_upload(state: &ServerState, call: UploadCall) -> Response {
     let started = Instant::now();
+    let client_speech = match (&call.endpoint, &call.body) {
+        (Endpoint::AudioSpeech, UploadBody::Json(body)) => {
+            Some(speech::extract_client_options(body))
+        }
+        _ => None,
+    };
     let cfg = state.config.read().await.clone();
     let route = plan(&cfg, &call.model, &json!({}));
     let (preset, targets) = (route.preset, route.targets);
@@ -1438,6 +1445,44 @@ pub async fn run_upload(state: &ServerState, call: UploadCall) -> Response {
         .get(header::CONTENT_TYPE)
         .cloned()
         .unwrap_or_else(|| HeaderValue::from_static("application/json"));
+    let is_local_speech =
+        call.endpoint == Endpoint::AudioSpeech && log.node.is_none() && log.provider.is_none();
+    let ct_str = content_type.to_str().unwrap_or_default().to_string();
+    let is_sse_upstream = ct_str.to_ascii_lowercase().contains("text/event-stream");
+    let pass_through_stream = is_local_speech
+        && status.is_success()
+        && (is_sse_upstream
+            || (client_speech.is_some_and(|o| o.stream_format == Some(StreamFormat::Audio))
+                && response.content_length().is_none()));
+    if pass_through_stream {
+        log.streaming = true;
+        let preview = if is_sse_upstream {
+            "streaming speech SSE".to_string()
+        } else {
+            "streaming speech audio".to_string()
+        };
+        log_finish(state, log, started, status, None, preview);
+        let upstream_stream = response.bytes_stream();
+        let stream = futures_util::stream::unfold(
+            (upstream_stream, guard),
+            |(mut inner, held_guard)| async move {
+                match inner.next().await {
+                    Some(item) => Some((item, (inner, held_guard))),
+                    None => {
+                        drop(held_guard);
+                        None
+                    }
+                }
+            },
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, content_type);
+        if is_sse_upstream {
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        }
+        return (status, headers, Body::from_stream(stream)).into_response();
+    }
+
     let bytes = match response.bytes().await {
         Ok(b) => b,
         Err(err) => {
@@ -1470,6 +1515,30 @@ pub async fn run_upload(state: &ServerState, call: UploadCall) -> Response {
     if status.is_success() && call.endpoint == Endpoint::AudioSpeech {
         log.audio_seconds = speech::wav_seconds(&bytes);
     }
+
+    let (bytes, content_type) = if is_local_speech && status.is_success() {
+        let opts = client_speech.unwrap_or_default();
+        let (encoded, encoded_ct) = match opts.response_format {
+            Some(fmt) => audio_encode::transcode_speech(bytes, &ct_str, fmt).await,
+            None => (bytes, ""),
+        };
+        let final_ct = if encoded_ct.is_empty() {
+            content_type
+        } else {
+            HeaderValue::from_static(encoded_ct)
+        };
+        if opts.stream_format == Some(StreamFormat::Sse) {
+            log.streaming = true;
+            let sse_bytes =
+                audio_encode::audio_to_sse_bytes(&encoded, SSE_AUDIO_CHUNK_BYTES, opts.input_chars);
+            (sse_bytes, HeaderValue::from_static("text/event-stream"))
+        } else {
+            (encoded, final_ct)
+        }
+    } else {
+        (bytes, content_type)
+    };
+
     let preview = if content_type
         .to_str()
         .is_ok_and(|ct| ct.contains("json") || ct.starts_with("text/"))
@@ -1483,7 +1552,17 @@ pub async fn run_upload(state: &ServerState, call: UploadCall) -> Response {
 
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, content_type);
+    if log_is_sse(&headers) {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    }
     (status, headers, bytes).into_response()
+}
+
+fn log_is_sse(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.contains("text/event-stream"))
 }
 
 /// `body` with its `model` field set to the id the upstream knows.

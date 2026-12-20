@@ -11,7 +11,38 @@ use std::time::Duration;
 use enif_core::ModelEngine;
 use serde_json::Value;
 
+use crate::audio_encode::{SpeechFormat, StreamFormat};
 use crate::gateway::{ServerState, Upstream};
+
+/// Client-requested output/streaming options captured before adapting a local TTS request.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ClientSpeechOptions {
+    pub(crate) response_format: Option<SpeechFormat>,
+    pub(crate) stream_format: Option<StreamFormat>,
+    pub(crate) input_chars: usize,
+}
+
+/// Captures `response_format`, `stream_format`, and input length from an OpenAI speech request
+/// before [`adapt_for_local`] rewrites it for a local backend.
+pub(crate) fn extract_client_options(body: &Value) -> ClientSpeechOptions {
+    let response_format = body
+        .get("response_format")
+        .and_then(Value::as_str)
+        .and_then(SpeechFormat::parse);
+    let stream_format = body
+        .get("stream_format")
+        .and_then(Value::as_str)
+        .and_then(StreamFormat::parse);
+    let input_chars = body
+        .get("input")
+        .and_then(Value::as_str)
+        .map_or(0, |s| s.chars().count());
+    ClientSpeechOptions {
+        response_format,
+        stream_format,
+        input_chars,
+    }
+}
 
 /// Architectures whose llama.cpp pipeline uses the request language (for its language token or
 /// its number reading). Others ignore it or accept only their own codes, so it is left unset.
@@ -49,9 +80,10 @@ pub(crate) async fn adapt_for_local(state: &ServerState, upstream: &Upstream, bo
         .map(|m| (m.architecture().to_ascii_lowercase(), m.engine))
         .unzip();
     if engine == Some(ModelEngine::Onnx) {
-        // The ONNX engine maps OpenAI voice names itself (by gender) and reads `speed` and `accent`.
+        // The ONNX engine maps OpenAI voice names itself (by gender), reads `speed`/`accent`,
+        // and supports sentence-by-sentence `stream_format` (`sse` or `audio`).
         if let Some(obj) = body.as_object_mut() {
-            finish_format(obj);
+            finish_format_for_onnx(obj);
         }
         return;
     }
@@ -168,8 +200,27 @@ fn finish_format(obj: &mut serde_json::Map<String, Value>) {
     if !format_ok {
         obj.remove("response_format");
     }
-    // Enif returns complete files; a streamed WAV header carries no length.
+    // Enif wraps non-streaming llama-server output into SSE when the client asks for it.
     obj.remove("stream_format");
+}
+
+/// Keeps native WAV/PCM formats and valid `stream_format` values supported by `enif-onnx`.
+fn finish_format_for_onnx(obj: &mut serde_json::Map<String, Value>) {
+    let format_ok = obj
+        .get("response_format")
+        .and_then(Value::as_str)
+        .is_some_and(|f| NATIVE_FORMATS.contains(&f));
+    if !format_ok {
+        obj.remove("response_format");
+    }
+    let stream_ok = obj
+        .get("stream_format")
+        .and_then(Value::as_str)
+        .and_then(StreamFormat::parse)
+        .is_some();
+    if !stream_ok {
+        obj.remove("stream_format");
+    }
 }
 
 /// A predefined voice for `lang`, named like llama.cpp's voice packs (`Liesel_de_F_1`,
@@ -406,6 +457,24 @@ mod tests {
         b.extend_from_slice(&size.to_le_bytes());
         b.extend(std::iter::repeat_n(0u8, data));
         b
+    }
+
+    #[test]
+    fn extracts_client_speech_format_and_stream_options() {
+        let body =
+            json!({"input": "Hello world!", "response_format": "FLAC", "stream_format": "sse"});
+        let opts = extract_client_options(&body);
+        assert_eq!(opts.response_format, Some(SpeechFormat::Flac));
+        assert_eq!(opts.stream_format, Some(StreamFormat::Sse));
+        assert_eq!(opts.input_chars, 12);
+
+        let mut onnx_obj = json!({"response_format": "mp3", "stream_format": "audio"})
+            .as_object()
+            .unwrap()
+            .clone();
+        finish_format_for_onnx(&mut onnx_obj);
+        assert!(onnx_obj.get("response_format").is_none());
+        assert_eq!(onnx_obj["stream_format"], "audio");
     }
 
     #[test]
