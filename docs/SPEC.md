@@ -92,8 +92,8 @@ An ONNX file contains only the network. Its tokenizer/text front end, input and 
 - **Silero VAD (`crates/enif-onnx/src/vad.rs`):** MIT-licensed `snakers4/silero-vad` `v6.3` (~2 MB, SHA-256 verified), auto-fetched with ONNX Runtime and wired into `/v1/realtime` (`Vad::with_silero`) with OpenAI `turn_detection.threshold` hysteresis and automatic fallback to the RMS energy gate.
 
 **Remaining limitations:**
-- **Audio output:** Speech endpoints return `wav` or raw `pcm`; `mp3`/`opus`/`aac`/`flac` encoding and streamed TTS chunks are not implemented yet.
-- **Kokoro languages:** Built-in phonemization currently covers American English (via `dizione` → Misaki IPA); non-English Kokoro voices still need permissive phonemizers for their languages.
+- **Audio output:** Pure-Rust **FLAC** (`flacenc`), **MP3** (`audio2mp3-core`), and **Ogg Opus** (`rusty-opus` + `ogg`) encoding, plus optional `ffmpeg` CLI transcoding for **AAC** (WAV fallback when absent) and sentence-by-sentence chunked streaming (`stream_format: "sse"` and `"audio"`).
+- **Kokoro languages:** Pure-Rust phonemizers cover American English (`dizione` → Misaki IPA), British English (`en-GB`), Spanish (`es`), Italian (`it`), Brazilian Portuguese (`pt-BR`), and French (`fr`), routed by voice prefix with zero GPL/eSpeak dependencies.
 
 ### MLX engine on Apple Silicon (status)
 **Implemented.** On Apple Silicon macOS, Enif runs native MLX model directories (`config.json` + MLX-quantized `.safetensors`, distinguished from Stable Diffusion checkpoints in the scanner) via `ModelEngine::Mlx` and `MlxServerBackend`:

@@ -329,7 +329,7 @@ Quantizes a local GGUF model on the running server (`POST /api/convert`) and fol
 ```text
 enif quantize <MODEL> [--quant <QUANT>] [--recipe <fit-server|standard|smart-moe-dynamic>]
               [--imatrix] [--calibration-file <PATH>] [--threads <N>]
-              [--allow-requantize] [--delete-source] [--output <NAME>] [--plan]
+              [--allow-requantize] [--delete-source] [--output <NAME>] [--node <WORKER>] [--plan]
 ```
 
 | Flag | Meaning |
@@ -343,6 +343,7 @@ enif quantize <MODEL> [--quant <QUANT>] [--recipe <fit-server|standard|smart-moe
 | `--allow-requantize` | Allow requantizing a source model already below `Q8_0`. |
 | `--delete-source` | Delete the source GGUF after the output is verified (Admin only). |
 | `--output <NAME>` | Override the output model base name. |
+| `--node <WORKER>` | Forward the quantization or plan request to an online cluster worker node. |
 | `--plan` | Print the plan and pre-flight estimate without running. |
 
 ```bash
@@ -358,15 +359,15 @@ Converts Hugging Face or server-local Safetensors checkpoints to GGUF or MLX for
 enif convert gguf <SOURCE> [--local] [--revision <REV>] [--out-type <q8_0|bf16|f16|f32>]
                   [--quant <QUANT>] [--recipe <fit-server|standard|smart-moe-dynamic>]
                   [--imatrix] [--calibration-file <PATH>] [--threads <N>]
-                  [--keep-intermediate] [--keep-source] [--output <NAME>] [--plan]
+                  [--keep-intermediate] [--keep-source] [--output <NAME>] [--node <WORKER>] [--plan]
 
 enif convert mlx <SOURCE> [--local] [--revision <REV>] [--bits <2|3|4|6|8>] [--group-size <32|64|128>]
-                 [--dtype <float16|bfloat16|float32>] [--keep-source] [--output <NAME>] [--plan]
+                 [--dtype <float16|bfloat16|float32>] [--keep-source] [--output <NAME>] [--node <WORKER>] [--plan]
 
-enif convert status
-enif convert stop
-enif convert tools
-enif convert install <gguf|mlx>
+enif convert status [--node <WORKER>]
+enif convert stop [--node <WORKER>]
+enif convert tools [--node <WORKER>]
+enif convert install <gguf|mlx> [--node <WORKER>]
 ```
 
 - `gguf` converts a Safetensors repository (or local directory with `--local`, Admin only) using `uv` and `convert_hf_to_gguf.py`. Pass `--revision <REV>` to pin a Hugging Face branch, tag, or commit. When `--quant` or `--recipe` is set, the intermediate GGUF is quantized afterward and removed unless `--keep-intermediate` is passed.
@@ -401,12 +402,13 @@ enif rpc-worker [--host <HOST>] [--port <PORT>] [--mem-mib <MIB>]
 Searches the Hugging Face Hub for repositories with GGUF files, sorted by downloads. Runs on this machine; uses `hf_token` from `config.toml` if set.
 
 ```text
-enif search <QUERY> [--limit <N>]
+enif search <QUERY> [--format <gguf|safetensors|mlx>] [--limit <N>]
 ```
 
 | Argument / flag | Default | Meaning |
 |---|---|---|
 | `<QUERY>` | required | Search text. A full repository id (`org/name`, no spaces) is also looked up directly and listed first. |
+| `--format <FMT>` | `gguf` | Repository format filter: `gguf`, `safetensors`, or `mlx` (shows repository size for `safetensors` and `mlx`). |
 | `--limit <N>` | `12` | Number of results, between 1 and 50. |
 
 ```bash
@@ -706,7 +708,7 @@ enif apikey revoke 6f1c2b8e-0d4a-4c7e-9a51-3b2f7d9e8c10
 
 ## enif service
 
-Installs `enif serve` as a background service that starts at boot (Linux) or login (macOS) and restarts after a crash. On Windows the command exits with an error; use the desktop app, or run `enif serve` under a service manager of your choice.
+Installs `enif serve` as a background service that starts at boot or login and restarts after a crash: systemd on Linux, launchd on macOS, or a Windows Task Scheduler task (`Enif Server`) on Windows.
 
 ### enif service install
 

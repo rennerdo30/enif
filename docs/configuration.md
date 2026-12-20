@@ -271,6 +271,7 @@ The full explanation of each field, with advice on when to change it, is in [Loa
 | `moe_pin_warmup` | integer | none (`256`) | `--moe-pin-warmup` | Tokens observed before locking online-learned pinned experts when no saved profile exists yet. |
 | `moe_expert_stats` | bool | `false` | `--moe-expert-stats` | Record per-layer MoE expert usage counts under `<data dir>/moe-stats/` (enabled automatically when `moe_pin_mib > 0`). |
 | `rpc_servers` | list of strings | `[]` | `--rpc` | Private-network `host:port` addresses of `enif rpc-worker` nodes for splitting one model's VRAM across machines. Never expose RPC publicly. |
+| `distributed_vram_mib` | integer | none (scale local VRAM) | planner | Optional total VRAM pool in MiB across all nodes for heterogeneous multi-pod `--rpc` or multi-Mac `mlx_distributed` setups; when unset, Enif scales local VRAM by the node count. |
 | `mlx_kv_bits` | integer | none | `--kv-bits` | Apple Silicon MLX KV cache quantization bits (note: enabling this disables continuous batching inside `mlx_lm.server`). |
 | `mlx_cache_limit_mib` | integer | none | `mx.set_cache_limit` | Metal freed-buffer cache limit in MiB for `mlx_lm.server` so cached buffers do not crowd out other models. |
 | `mlx_distributed` | table | none | `mlx.launch` | Multi-Mac MLX distributed config: `enabled` (`bool`), `backend` (`"auto"`, `"ring"`, `"jaccl"`, `"jaccl_ring"`, `"mpi"`), `strategy` (`"pipeline"`, `"tensor"`), `hosts` (list of IPs), and `hostfile` (optional path). |

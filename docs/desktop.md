@@ -69,6 +69,7 @@ The home view.
 | **Allow browser apps (CORS)** | Lets browser-based clients from any origin call `/v1` |
 | **Unload idle models after** | **Never**, **5 min**, **30 min** or **1 h** |
 | **API key** | The shared API key for `/v1`; leave empty for open access. The eye button shows or hides it. |
+| **Minimize to tray** | Windows only, opt-in (stored in `gui-prefs.json`); closing or minimizing hides Enif to the system tray until **Show Enif** or **Quit**. |
 
 The toggles, the idle timeout and the API key are saved and take effect right away. Address and port changes apply when you click **Save and restart server**, which restarts the server; running requests are cut off. Before you choose **Network**, read [Security](security.md): anyone who can reach the port can use `/v1` unless a key is required.
 
@@ -78,7 +79,7 @@ The *"API key required"* fact in the Connect panel only reflects this shared key
 
 - **Rescan** re-reads all model folders. **Add folder** picks an existing folder of `.gguf` files and adds it to the additional model folders. **Import GGUF** picks a single file and adds it to the library where it is (the file is not copied).
 - **Library**: installed models (GGUF LLMs/embeddings/rerankers, Apple Silicon MLX directories, Whisper GGML `.bin`, ONNX speech/STT models, and Stable Diffusion `.safetensors`/`.ckpt`/`.gguf`) with name, size on disk and GPU fit (**Fits on GPU**, **Partial offload**, **NVMe stream**, **Too large**), badges for MoE layouts, `MLX`, `ONNX`, `STT`, `TTS`, `IMAGE`, `EMBED`, `RERANK`, `PINNED`, `VISION`, and `IN MEMORY`, **Quantize** shortcut for GGUFs, and **Load** / **Unload** (automatically installing the matching engine runtime if needed).
-- **Discover**: search the Hugging Face Hub with a **GGUF** / **Safetensors** toggle, sort & direction controls (trending, downloads, likes, last modified, newest, file size), **Popular** chips, and hardware-aware **Recommendations** ranked by loadability, activity and popularity. Pick a GGUF repository to compare its quantizations with their GPU fit and **Download**, or jump straight to **Convert** for Safetensors repositories. Gated repositories need a Hugging Face token (`hf_token` in `config.toml`, or the web UI's Settings).
+- **Discover**: search the Hugging Face Hub with **GGUF** / **Safetensors** / **MLX** pills, sort & direction controls (trending, downloads, likes, last modified, newest, file size), **Popular** chips, and hardware-aware **Recommendations** ranked by loadability, activity and popularity. Pick a GGUF or MLX repository to compare quantizations/fit and **Download**, or jump straight to **Convert** for Safetensors repositories. Gated repositories need a Hugging Face token (`hf_token` in `config.toml`, or the web UI's Settings).
 - **Convert**: native subtab for **GGUF quantization** (`Fit server`, `Standard`, `Smart MoE`, `Custom` rules, `llama-imatrix`), **Safetensors → GGUF**, and **Safetensors → MLX** (Apple Silicon macOS), with optional cluster node target selector, HF `revision` pinning, pre-flight disk/fit plan, live progress bar and logs.
 - **Downloads**: the download queue with speed, progress, SHA-256 verification, **Pause**, **Resume**, **Cancel** and **Clear finished**. Finished models appear in the library on their own.
 
@@ -87,20 +88,18 @@ See [Models](models.md) for folders, multi-part files and vision projectors.
 ### Presets
 
 - **Load preset studio**: pick **Global default preset** or a model under **Applies to** to edit engine-specific settings and save:
-  - **llama.cpp models**: GPU offload, context length, flash attention, batch sizes, memory options (`mmap`, `mlock`, `Embed`, `Rerank`), MoE offload, expert cache and hot-expert pinning, KV cache types, CPU threads, RoPE scaling, multi-GPU split, `RPC servers` (multi-pod VRAM splitting), parallel slots, direct I/O, and **Residency** (`Keep loaded (pin)` and `Load on startup`).
-  - **Apple Silicon MLX models**: **Residency**, MLX KV cache quantization bits (`mlx_kv_bits`), Metal buffer cache limit (`mlx_cache_limit_mib`), and multi-Mac distributed settings (`mlx_distributed`: `ring`/`jaccl`/`jaccl-ring`/`mpi`, `pipeline` or `tensor` parallel, hosts/hostfile).
+  - **llama.cpp models**: GPU offload, context length, context warning threshold, flash attention, batch sizes, memory options (`mmap`, `mlock`, `Embed`, `Rerank`), speculative decoding (MTP with auto draft length), prompt cache (`cache_reuse`, `prompt_cache_ram_mib`), default sampling (`temp`, `top-p`, `top-k`, `min-p`, `presence`, `repeat`), MoE offload, expert cache and hot-expert pinning, KV cache types, CPU threads, RoPE scaling, multi-GPU split, `RPC servers` (multi-pod VRAM splitting), optional `Distributed VRAM pool (MiB)`, parallel slots, direct I/O, **Residency** (`Keep loaded (pin)` and `Load on startup`), and the **Auto-tune** panel (shared live with the web UI).
+  - **Apple Silicon MLX models**: **Residency**, MLX KV cache quantization bits (`mlx_kv_bits`), Metal buffer cache limit (`mlx_cache_limit_mib`), and multi-Mac distributed settings (`mlx_distributed`: `ring`/`jaccl`/`jaccl-ring`/`mpi`, `pipeline` or `tensor` parallel, hosts/hostfile, optional `Distributed VRAM pool (MiB)`).
   - **ONNX models**: **Residency**, CPU threads, and GPU offload toggle for GPU-capable families (**Kokoro-82M**, **Parakeet-TDT**).
   - **whisper.cpp models**: Residency (`Keep loaded (pin)`, `Load on startup`), GPU acceleration, flash attention, default language, CPU threads, and extra CLI arguments.
   - **stable-diffusion.cpp models**: Residency, CPU offload for text encoders, VAE tiling, diffusion flash attention, default steps, default CFG scale, CPU threads, extra CLI arguments, and paired companion components (`VAE`, `CLIP-L`, `CLIP-G`, `T5-XXL`, `LLM`).
 - A live **VRAM budget** bar shows how weights, KV cache (for LLMs) and compute buffers fit your GPU. [Load presets](presets.md) explains each setting.
 
-Some advanced LLM preset settings exist only in the web UI's preset studio: speculative decoding (MTP), prompt cache options, default sampling, the context warning, and auto-tune.
-
 ### Hardware & Runtime
 
 - One card per GPU (integrated, discrete or unified memory) and one for the CPU, with live memory use and hover hardware telemetry (clocks, temperature, L2/L3 cache, PCIe link, driver/firmware, SIMD instruction sets).
-- **Inference runtime**: the **Accelerator backend** (**Auto**, **CUDA**, **Vulkan**, **ROCm**, **Metal**, **CPU**), **Release channel** (**Official** or **Enif fork**), the active binary, **Install** or **Update *BACKEND* runtime**, and **Use custom binary…** to point Enif at your own `llama-server`. Installs honour a pinned build (`runtime_build` in `config.toml`, set with `enif runtime install --build` or in the web UI). Runtime build pinning and rollback are in the web UI and the CLI.
-- **Companion engines**: one-click **Install** / **Update** and **Custom binary…** controls for **Speech-to-text (`whisper.cpp`)**, **Image generation (`stable-diffusion.cpp`)**, **Managed ONNX Runtime** (CPU, CUDA or CoreML + Silero neural VAD v6.3), and **Apple Silicon MLX** (`mlx-lm` environment on macOS ARM64), sharing the same GPU scheduler and backend preference.
+- **Inference runtime**: the **Accelerator backend** (**Auto**, **CUDA**, **Vulkan**, **ROCm**, **Metal**, **CPU**), **Release channel** (**Official** or **Enif fork**), the active binary, **Runtime build pin** (`runtime_build`) input, **Install** or **Update *BACKEND* runtime**, **Roll back** (when a previous build exists), and **Use custom binary…** to point Enif at your own `llama-server`.
+- **Companion engines**: one-click **Install** / **Update**, **Roll back**, and **Custom binary…** controls for **Speech-to-text (`whisper.cpp`)**, **Image generation (`stable-diffusion.cpp`)**, **Managed ONNX Runtime** (CPU, CUDA or CoreML + Silero neural VAD v6.3), and **Apple Silicon MLX** (`mlx-lm` environment on macOS ARM64), sharing the same GPU scheduler and backend preference.
 - **Conversion & quantization tools**: shows discovered `llama-quantize` and `llama-imatrix` paths and one-click installs for the `uv`-managed **Safetensors → GGUF** and **Safetensors → MLX** converters.
 
 ### Statistics, Routing, Providers and Cluster
@@ -124,7 +123,7 @@ Choose **Run sample** to send one real request to the selected model. It can loa
 
 A quick check that a model answers: choose the **Target model**, set **Temperature**, **Max tokens** and an optional **System prompt**, type a prompt and press Enter. The reply streams in, and **Last run** shows first-token latency and tokens per second. Requests go through the same `/v1/chat/completions` endpoint your clients use, so the server must be running.
 
-The Playground sends the shared API key from Server settings when one is set. If `/v1` is protected only by named API keys, its requests are rejected; use the web UI's [Playground](web-ui.md#playground) instead, which uses your sign-in.
+The Playground sends the shared API key from Server settings when one is set. Otherwise, against the local loopback server, it authenticates automatically with `local-admin.token` so it works even when named `inference` API keys protect `/v1`. (The token is never sent to non-loopback addresses.)
 
 ## Using the web UI next to the app
 
@@ -150,7 +149,7 @@ The `enif` CLI works against whichever one is running: `enif ps`, `enif load`, `
 
 - **Minimize** sends the window to the taskbar or dock. The server and loaded models keep running.
 - **Close** quits Enif: the server stops and the model processes it started are shut down. On Windows and Linux, model processes are also tied to the app's process, so they end even if the app crashes or is killed.
-- The app has no tray icon and no "run at login" option.
+- The app supports an opt-in **Minimize to tray** toggle in Server settings on Windows (stored in `gui-prefs.json`); closing or minimizing hides it to the notification area with **Show Enif** and **Quit**. There is no "run at login" option in the GUI (use `enif service install --user` instead).
 
 If you want models available without the window open, run the headless server instead. On Linux, `enif service install` sets up a systemd service; on macOS it adds a launchd agent that starts Enif when you log in. See [Operations](operations.md).
 

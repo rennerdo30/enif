@@ -139,9 +139,16 @@ tail -f ~/Library/Logs/Enif/enif.log
 
 Running `enif service install` again replaces the agent, which is also how you restart it or change its address. launchd restarts the server 5 seconds after it exits with an error, but not after a clean exit. The agent starts when you log in; turn on automatic login to start it at boot.
 
-### Windows
+### Windows (Task Scheduler)
 
-`enif service` is not available on Windows. The desktop app runs the server while it is open (it starts the server automatically unless `server.auto_start_server` is off). To run `enif serve` unattended, use a service manager or the Task Scheduler of your choice.
+```powershell
+enif service install --user          # per-user logon task (no admin required)
+enif service install                 # system boot task (run as Administrator)
+enif service status                  # queries "Enif Server" (locale-independent state check)
+enif service uninstall               # stops and deletes the scheduled task; data and models are kept
+```
+
+Creates a hidden Windows Task Scheduler task named `Enif Server` with automatic restart on failure (`PT1M`, up to 999 retries) and unlimited execution time. The desktop app also runs the server while open (and supports opt-in **Minimize to tray** in Server settings).
 
 ### Startup and shutdown
 

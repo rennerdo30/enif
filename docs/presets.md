@@ -269,7 +269,7 @@ These control where mixture-of-experts weights live. The short version:
 
 ### Multi-pod VRAM splitting (`rpc_servers`)
 
-When a single model exceeds all GPUs on one machine, list one or more private-network `enif rpc-worker` addresses (`["10.0.0.2:50052", "10.0.0.3:50052"]`) in `rpc_servers`. Enif passes them to `llama-server --rpc` so layers and VRAM span all nodes.
+When a single model exceeds all GPUs on one machine, list one or more private-network `enif rpc-worker` addresses (`["10.0.0.2:50052", "10.0.0.3:50052"]`) in `rpc_servers`. Enif passes them to `llama-server --rpc` so layers and VRAM span all nodes. Enif scales planned VRAM across the node count (or uses `distributed_vram_mib` for heterogeneous clusters) and admits only this node's share in the local scheduler.
 
 > **Security:** `llama.cpp` RPC has no authentication or encryption. Always bind RPC workers to a private network, VPN, or cluster interface (such as `ens1`), never the public internet. See [Cloud deployment](cloud-deployment.md#combining-multiple-pods-cluster-routing-vs---rpc).
 

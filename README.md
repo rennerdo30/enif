@@ -17,7 +17,7 @@
 - **One endpoint for every kind of model.** Chat, embeddings, reranking, speech-to-text, text-to-speech, realtime voice and image generation run on `llama.cpp`, `whisper.cpp`, `stable-diffusion.cpp`, a managed ONNX Runtime engine (CPU, CUDA and CoreML) and native Apple Silicon MLX behind OpenAI-compatible `/v1` routes. Coding agents and other Anthropic-style clients use `/v1/messages` on the same server.
 - **A scheduler that shares your GPUs.** Pin Whisper, Parakeet-TDT, Kokoro-82M or an embedding model so it is always ready while larger models take turns. Tiny CPU speech models take zero VRAM and zero GPU slots. Requests wait instead of failing, the oldest request decides the next swap, and busy models finish their answers before they unload.
 - **Models larger than your VRAM — or split across pods.** Mixture-of-experts models keep attention on the GPU and park experts in system RAM (a 45 GiB coding model decodes at 8.44 tok/s on a 16 GiB GPU). When a single machine is not enough, combine VRAM across machines with `llama.cpp` `--rpc` (`enif rpc-worker`) or multi-Mac MLX distributed launches (`mlx.launch`).
-- **Built-in quantization, conversion and smart discovery.** Browse Hugging Face Hub with GGUF and Safetensors filtering, sorting (trending, downloads, likes, last modified, newest, file size) and hardware-aware recommendations. Quantize GGUFs with `Fit server` / `Smart MoE` / `llama-imatrix` or convert Safetensors to GGUF and Apple Silicon MLX right from Enif — even remotely on a cluster worker.
+- **Built-in quantization, conversion and smart discovery.** Browse Hugging Face Hub with **GGUF**, **Safetensors** and **MLX** filtering, sorting (trending, downloads, likes, last modified, newest, file size) and hardware-aware recommendations. Download pre-quantized `mlx-community/*` repositories in one click, quantize GGUFs with `Fit server` / `Smart MoE` / `llama-imatrix`, or convert Safetensors to GGUF and Apple Silicon MLX right from Enif — even remotely on a cluster worker.
 - **Several servers, one address — or GPU cloud.** Cluster mode sends each request to the server that already has the model loaded, supports opt-in worker self-registration and can copy selected models after checking every SHA-256 digest. Ready-to-deploy images and templates cover RunPod (Pods, Load-Balancing Serverless, Queue-Based Serverless and Instant Clusters), Vast.ai, Modal and Lambda Labs.
 - **Local first, cloud when needed.** Routing presets give apps a stable model name, try local models first and fall back to OpenAI-compatible, Anthropic or Gemini providers (plus cloud quick templates), with streams and tools translated.
 - **Desktop, browser or terminal.** A desktop app for your own PC, a full web UI for servers and teams, and a CLI for scripts, all driving the same server.
@@ -72,11 +72,11 @@ Coding agents that speak the Anthropic API point at the server root and use a [r
 | `/v1/embeddings` | `llama.cpp` | Embeddings |
 | `/v1/rerank` (also `/v1/reranking`) | `llama.cpp` | Document reranking |
 | `/v1/audio/transcriptions`, `/v1/audio/translations` | `whisper.cpp`, managed ONNX Runtime | Speech-to-text (including **Parakeet-TDT 0.6B v2/v3** on CUDA, CoreML or CPU) |
-| `/v1/audio/speech` | `llama.cpp`, managed ONNX Runtime | Text-to-speech ([recommended models](docs/models.md#recommended-models), [ONNX speech & audio models](docs/models.md#onnx-speech--audio-models-managed-onnx-runtime): **Kokoro-82M**, **tiny-voca**) |
+| `/v1/audio/speech` | `llama.cpp`, managed ONNX Runtime | Text-to-speech (`wav`, `pcm`, `flac`, `mp3`, `opus`, optional `ffmpeg` `aac`, `sse`/`audio` streaming; [recommended models](docs/models.md#recommended-models), [ONNX speech & audio models](docs/models.md#onnx-speech--audio-models-managed-onnx-runtime): **Kokoro-82M** EN/ES/IT/PT/FR, **tiny-voca**) |
 | `/v1/realtime` | WebSocket voice pipeline | OpenAI Realtime voice calls with **Silero neural VAD v6.3** (RMS fallback), STT, chat hand-off and TTS |
 | `/v1/images/generations`, `/v1/images/edits` | `stable-diffusion.cpp` | Image generation |
 | `/v1/messages`, `/v1/messages/count_tokens` | every target | Anthropic Messages API for coding agents |
-| `/v1/responses` | every target | Minimal, non-streaming Responses API shim |
+| `/v1/responses` | every target | OpenAI Responses API with SSE streaming, `previous_response_id` chaining, `store`, and `GET`/`DELETE /v1/responses/{id}` |
 
 `/v1/models` lists every library model, routing preset, cluster model and provider model that clients can use. The full reference is in [HTTP API](docs/api.md).
 
@@ -152,9 +152,13 @@ enif convert install gguf
 enif convert gguf Qwen/Qwen2.5-7B-Instruct --quant Q4_K_M --imatrix
 enif convert mlx Qwen/Qwen2.5-7B-Instruct --bits 4 --group-size 64
 
-# Search and download GGUF models from Hugging Face Hub
-enif search "Qwen3-Coder"
+# Search and download GGUF, Safetensors or pre-quantized MLX models from Hugging Face Hub
+enif search "Qwen3-Coder" --format gguf
+enif search "Qwen3-8B" --format mlx
 enif pull bartowski/Qwen2.5-Coder-14B-Instruct-GGUF --quant Q4_K_M
+
+# Remote conversion on a cluster worker
+enif quantize qwen3-30b-a3b-Q8_0 --node gpu-worker-2 --recipe fit-server
 
 # List local GGUFs with parsed parameter counts and GPU fit
 enif ls

@@ -169,7 +169,9 @@ Enif's canonical format is the OpenAI chat format. A request arrives as OpenAI o
 | `GET` | `/v1/realtime` | OpenAI Realtime voice sessions (WebSocket) with **Silero neural VAD v6.3** (RMS fallback), STT, chat hand-off and TTS |
 | `POST` | `/v1/images/generations` | OpenAI image generation (JSON, routed to local `sd-server` or OpenAI-compatible provider) |
 | `POST` | `/v1/images/edits` | OpenAI image editing (`multipart/form-data`, `sd-server` or OpenAI-compatible provider) |
-| `POST` | `/v1/responses` | Minimal OpenAI Responses shim (non-streaming) |
+| `POST` | `/v1/responses` | OpenAI Responses API (streaming SSE and non-streaming, `previous_response_id` chaining, `store`, rich multimodal/JSON schema mapping) |
+| `GET` | `/v1/responses/{id}` | Fetch a stored response scoped to the calling client (`404` if missing, expired, or owned by another client) |
+| `DELETE` | `/v1/responses/{id}` | Delete a stored response scoped to the calling client |
 | `POST` | `/v1/messages` | Anthropic Messages, streaming and non-streaming |
 | `POST` | `/v1/messages/count_tokens` | Anthropic token count (estimate) |
 
@@ -324,7 +326,9 @@ A local target must be a [text-to-speech model](models.md#text-to-speech-models)
 | `response_format` | `wav` (default) and `pcm` pass through. Other formats, including OpenAI's default `mp3`, are answered with WAV. |
 | `stream_format` | Removed: Enif returns complete files. |
 
-**ONNX speech models** (the [managed ONNX Runtime engine](models.md#onnx-speech--audio-models-managed-onnx-runtime)) map voices themselves: a voice of the model (`F2`, `M2`, `M2-standard`, `af_heart`, ...) is used as sent, an OpenAI voice name picks a matching voice, anything else the model's default. `speed` (0.5 to 2.0) changes the speaking rate, and models with an accent control accept `accent` (0 = standard German, 1 = Austrian, up to 1.6). `response_format` `pcm` returns raw 16-bit mono PCM at 24 kHz, everything else WAV. Input is limited to 20,000 characters.
+**ONNX speech models** (the [managed ONNX Runtime engine](models.md#onnx-speech--audio-models-managed-onnx-runtime)) map voices themselves: a voice of the model (`F2`, `M2`, `M2-standard`, `af_heart`, `bf_emma`, `ef_dora`, `ff_siwis`, `if_sara`, `pf_dora`, ...) is used as sent, an OpenAI voice name picks a matching voice, anything else the model's default. `speed` (0.5 to 2.0) changes the speaking rate, and models with an accent control accept `accent` (0 = standard German, 1 = Austrian, up to 1.6). Input is limited to 20,000 characters.
+
+**Audio formats and streaming.** For local TTS backends (`llama-server` and managed ONNX Runtime), Enif accepts `response_format` values `wav`, `pcm`, `flac`, `mp3`, `opus`, and `aac`. `flac`, `mp3`, and `opus` (Ogg Opus) are encoded in pure Rust; `aac` uses `ffmpeg` when available on `PATH` and falls back cleanly to `audio/wav` otherwise. Setting `stream_format` to `"sse"` emits OpenAI `speech.audio.delta` (base64 audio) and `speech.audio.done` events; `"audio"` streams sentence-by-sentence chunks from ONNX Runtime directly.
 
 Other `llama-server` TTS options (`seed`, `speaker_ref_b64`, `speaker_ref_text`, `loudness`, ...) pass through unchanged; see llama.cpp's server documentation. Requests to providers and other Enif nodes are forwarded as sent. The request log shows the text as the request and the length of the returned WAV as audio seconds.
 
@@ -391,20 +395,26 @@ curl -s -H "x-api-key: $KEY" -H 'content-type: application/json' \
 { "input_tokens": 2 }
 ```
 
-### POST /v1/responses (compatibility shim)
+### POST /v1/responses (streaming & stateful Responses API)
 
-A minimal mapping of the OpenAI Responses API onto chat completions, for clients that only speak Responses. It understands:
+Maps the OpenAI Responses API onto Enif's canonical chat pipeline with both non-streaming JSON and SSE streaming (`"stream": true`):
 
 | Field | Mapped to |
 |---|---|
 | `model` | `model` (resolved like any other request) |
 | `instructions` | A system message |
 | `input` as a string | One user message |
-| `input` as an array of `{ "role", "content" }` items | One message per item; `content` is passed through unchanged, so plain strings work best |
-| `temperature` | `temperature` |
+| `input` as an array of items | Messages (`developer`/`system`/`user`/`assistant`/`tool`), content parts (`input_text`, `output_text`, `input_image`), `function_call` and `function_call_output` |
+| `temperature`, `top_p` | `temperature`, `top_p` |
 | `max_output_tokens` | `max_tokens` |
+| `text.format` | `response_format` (`json_object` / `json_schema`) |
+| `tools`, `tool_choice` | OpenAI chat `tools` / `tool_choice` (accepts flat function names) |
+| `reasoning.effort` / `reasoning_effort` | `reasoning_effort` |
+| `previous_response_id` | Prepends stored turn history from the caller's own previous response (`404` if missing, expired, or owned by another client) |
+| `store` | Default `true`; stores up to 512 responses in memory with a 60-minute TTL and LRU eviction, scoped strictly per client. Set `false` to skip persistence |
+| `stream` | Emits Responses API SSE events (`response.created`, `response.in_progress`, `response.output_item.added`, `response.content_part.added`, `response.output_text.delta`, `response.output_text.done`, `response.content_part.done`, `response.function_call_arguments.delta`, `response.function_call_arguments.done`, `response.reasoning_text.delta`, `response.output_item.done`, `response.completed`, or `response.failed`) with UTF-8-safe byte-buffered decoding |
 
-The shim forwards reasoning effort and function definitions. It returns text and function calls from the first choice. For a tool round trip, send the original input, the returned `function_call` items and each `function_call_output` with its matching `call_id`. The shim is stateless and non-streaming. It ignores `previous_response_id` and `stream`. Errors use the chat-completions error format.
+Stored responses can be inspected and removed with `GET /v1/responses/{id}` and `DELETE /v1/responses/{id}` (scoped to the calling client; `404` otherwise). Errors use the chat-completions error format (or `response.failed` once an SSE stream has started).
 
 ```bash
 curl -s -H "Authorization: Bearer $KEY" -H 'content-type: application/json' \

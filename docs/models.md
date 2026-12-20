@@ -124,7 +124,7 @@ Mistral-7B-Instruct-Q4_K_M                   Q4_K_M     7.2B     4.07 GiB   Full
 
 ### Search
 
-**Web UI:** **Models → Discover** (Operator role). Toggle between **GGUF** and **Safetensors** repositories, sort by **Trending**, **Downloads**, **Likes**, **Last modified**, **Newest** or **File size** (ascending or descending), and browse the hardware-aware **Recommendations** strip highlighting hot, loadable models (zero-download repos are excluded). Typing an exact `org/repo` looks that repository up directly. For Safetensors repositories, click **Convert** to jump straight into **Models → Convert**. Pick a GGUF repository to see its files: one row per quantization (shards grouped), with size, quantization and a quick fit estimate. Vision projectors and MTP draft files are listed too, marked *Vision projector* and *MTP draft* (without a fit estimate); importance-matrix and vocabulary files are not.
+**Web UI:** **Models → Discover** (Operator role). Toggle between **GGUF**, **Safetensors** and **MLX** repositories, sort by **Trending**, **Downloads**, **Likes**, **Last modified**, **Newest** or **File size** (ascending or descending), and browse the hardware-aware **Recommendations** strip highlighting hot, loadable models (zero-download repos are excluded). Typing an exact `org/repo` looks that repository up directly. For **MLX** repositories (such as `mlx-community/*`), click the repo to download all required config, tokenizer and `.safetensors` files straight into `models_dir` in one click for immediate Apple Silicon serving. For **Safetensors** repositories, click **Convert** to jump straight into **Models → Convert**. Pick a GGUF repository to see its files: one row per quantization (shards grouped), with size, quantization and a quick fit estimate. Vision projectors and MTP draft files are listed too, marked *Vision projector* and *MTP draft* (without a fit estimate); importance-matrix and vocabulary files are not.
 
 **CLI:**
 
@@ -366,7 +366,7 @@ Supported families:
 
 | Model | Task | Language | Voices | Notes |
 |---|---|---|---|---|
-| **Kokoro-82M** (`onnx-community/Kokoro-82M-v1.0-ONNX`) | Speech (`/v1/audio/speech`) | English | 50+ (`af_heart`, `af_bella`, `am_michael`, `bf_emma`, ...) | Apache-2.0. GPU-capable (CUDA / CoreML / CPU); uses Enif's pure-Rust `dizione` → Misaki IPA converter (no GPL eSpeak). |
+| **Kokoro-82M** (`onnx-community/Kokoro-82M-v1.0-ONNX`) | Speech (`/v1/audio/speech`) | English (US & UK), Spanish, Italian, Portuguese (BR), French | 50+ (`af_heart`, `bf_emma`, `ef_dora`, `ff_siwis`, `if_sara`, `pf_dora`, ...) | Apache-2.0. GPU-capable (CUDA / CoreML / CPU); pure-Rust `dizione` → Misaki IPA plus rule-based multilingual phonemizers (zero GPL eSpeak). |
 | **tiny-voca** (`n4ze3m/tiny-voca`) | Speech (`/v1/audio/speech`) | English | `F2`, `M2` | Apache-2.0. About 27 MB with its `dizione` phonemizer. CPU-only (0 VRAM, 0 GPU slots); reads numbers, dates, times, prices, units, abbreviations and homographs. |
 | **apptor-tiny-tts** (`apptor/apptor-tiny-tts`) | Speech (`/v1/audio/speech`) | German | `F2`, `M2` | Apache-2.0 (Vocos vocoder MIT). 4.5M parameters, about 50 MB with companions. CPU-only; reads German numbers, dates, times, prices and formulas. |
 | **apptor-tiny-tts-at** (`apptor/apptor-tiny-tts-at`) | Speech (`/v1/audio/speech`) | German (Austrian accent) | `F2`, `M2`, `F2-standard`, `M2-standard` | Apache-2.0. Same voices with an accent control: send `"accent": 0` (standard German) up to `1.6` (strong Austrian accent). |
@@ -397,7 +397,7 @@ A model whose required phonemizer or letter-to-sound companion is missing is not
 
 - It runs only supported model families with dedicated front ends. Arbitrary unrecognised `.onnx` files do not appear in the model list.
 - GPU acceleration uses CUDA (NVIDIA on Windows/Linux x64), CoreML (Apple Silicon macOS), or DirectML (when a DirectML-enabled custom library is configured); tiny-voca models intentionally stay on CPU because they are faster there than GPU transfer overhead.
-- Speech endpoints return `wav` or raw `pcm`. Other formats such as `mp3` or `opus` and streamed audio are not available.
+- Speech endpoints support `wav`, `pcm`, `flac`, `mp3`, `opus` (pure Rust), and `aac` (via `ffmpeg` on `PATH`, falling back to WAV if absent), plus sentence-by-sentence streaming (`stream_format: "sse"` and `"audio"`).
 
 ### Voices and languages
 
