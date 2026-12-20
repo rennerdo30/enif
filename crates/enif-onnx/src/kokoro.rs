@@ -157,21 +157,25 @@ impl Shared {
     }
 
     pub fn has_voice(&self, name: &str) -> bool {
-        self.voice_paths.contains_key(&name.to_ascii_lowercase())
+        let Ok(components) = parse_voice_blend(name) else {
+            return false;
+        };
+        components
+            .iter()
+            .all(|(stem, _)| self.voice_paths.contains_key(&stem.to_ascii_lowercase()))
     }
 
-    /// Loads (or retrieves from cache) the style vector for `voice` indexed by `phoneme_len`.
-    pub fn style_vector(&self, voice: &str, phoneme_len: usize) -> Result<Vec<f32>, EngineError> {
+    fn load_voice_data(&self, voice: &str) -> Result<Arc<Vec<f32>>, EngineError> {
         let key = voice.to_ascii_lowercase();
-        let data = {
+        let cached = {
             let cache = self
                 .voice_cache
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             cache.get(&key).cloned()
         };
-        let data = match data {
-            Some(hit) => hit,
+        match cached {
+            Some(hit) => Ok(hit),
             None => {
                 let path = self.voice_paths.get(&key).ok_or_else(|| {
                     EngineError::BadRequest(format!("unknown Kokoro voice '{voice}'"))
@@ -182,24 +186,44 @@ impl Shared {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 cache.insert(key, Arc::clone(&loaded));
-                loaded
+                Ok(loaded)
             }
-        };
-        let rows = data.len() / STYLE_DIM;
-        if rows == 0 {
-            return Err(EngineError::Model(format!(
-                "Kokoro voice '{voice}' has no style rows"
-            )));
         }
-        // Matches hexgrad/kokoro: pack[len(ps) - 1] for 1..=510 tokens -> row 0..=509.
-        let row = phoneme_len.saturating_sub(1).min(rows - 1);
-        let start = row * STYLE_DIM;
-        Ok(data[start..start + STYLE_DIM].to_vec())
     }
 
-    /// Phonemizes `text` into Kokoro IPA for the language determined by `voice`.
+    /// Loads (or retrieves from cache) the style vector for `voice` (or a blended expression such
+    /// as `af_heart+af_bella` or `0.6*af_heart+0.4*af_bella`) indexed by `phoneme_len`.
+    pub fn style_vector(&self, voice: &str, phoneme_len: usize) -> Result<Vec<f32>, EngineError> {
+        let components = parse_voice_blend(voice)?;
+        let mut rows_and_weights = Vec::with_capacity(components.len());
+        for (stem, weight) in components {
+            let data = self.load_voice_data(&stem)?;
+            let rows = data.len() / STYLE_DIM;
+            if rows == 0 {
+                return Err(EngineError::Model(format!(
+                    "Kokoro voice '{stem}' has no style rows"
+                )));
+            }
+            // Matches hexgrad/kokoro: pack[len(ps) - 1] for 1..=510 tokens -> row 0..=509.
+            let row = phoneme_len.saturating_sub(1).min(rows - 1);
+            let start = row * STYLE_DIM;
+            rows_and_weights.push((data, start, weight));
+        }
+        if rows_and_weights.len() == 1 {
+            let (data, start, _) = &rows_and_weights[0];
+            return Ok(data[*start..*start + STYLE_DIM].to_vec());
+        }
+        let slices: Vec<(&[f32], f32)> = rows_and_weights
+            .iter()
+            .map(|(data, start, weight)| (&data[*start..*start + STYLE_DIM], *weight))
+            .collect();
+        Ok(blend_style_vectors(&slices))
+    }
+
+    /// Phonemizes `text` into Kokoro IPA for the language determined by the primary voice.
     pub fn phonemize_for_voice(&self, text: &str, voice: &str) -> String {
-        match KokoroLanguage::from_voice(voice) {
+        let lang = KokoroLanguage::from_voice(primary_voice_stem(voice));
+        match lang {
             KokoroLanguage::EnglishUs => self.phonemizer.to_kokoro_ipa(text),
             KokoroLanguage::EnglishGb => {
                 let us_ipa = self.phonemizer.to_kokoro_ipa(text);
@@ -221,8 +245,9 @@ impl Shared {
     /// Phonemizes and tokenizes `text` into Kokoro token IDs routed by `voice` language prefix
     /// (`a`, `b`, `e`, `f`, `i`, `p`), without leading/trailing pad `0`.
     pub fn tokenize_text_for_voice(&self, text: &str, voice: &str) -> Vec<i64> {
-        let lang = KokoroLanguage::from_voice(voice);
-        let ipa = self.phonemize_for_voice(text, voice);
+        let primary = primary_voice_stem(voice);
+        let lang = KokoroLanguage::from_voice(primary);
+        let ipa = self.phonemize_for_voice(text, primary);
         let (ids, dropped) = tokenize_kokoro_ipa(&ipa, &self.vocab);
         if !dropped.is_empty() {
             tracing::debug!(
@@ -238,7 +263,8 @@ impl Shared {
 
     /// Splits `text` into bounded phoneme token chunks for sentence-by-sentence synthesis.
     pub fn plan_chunks(&self, text: &str, voice: &str) -> Vec<Vec<i64>> {
-        let lang = KokoroLanguage::from_voice(voice);
+        let primary = primary_voice_stem(voice);
+        let lang = KokoroLanguage::from_voice(primary);
         let finished = crate::english::finished(text);
         let sentences = match lang {
             KokoroLanguage::EnglishUs | KokoroLanguage::EnglishGb => {
@@ -251,7 +277,7 @@ impl Shared {
         };
         let mut chunks = Vec::new();
         for sentence in sentences {
-            self.collect_chunks_for_voice(&sentence, voice, &mut chunks);
+            self.collect_chunks_for_voice(&sentence, primary, &mut chunks);
         }
         chunks
     }
@@ -495,6 +521,94 @@ impl Worker {
     }
 }
 
+/// Parses a Kokoro voice expression into normalized `(voice_stem, weight)` pairs.
+///
+/// Supports:
+/// - single voice: `"af_heart"` -> `[("af_heart", 1.0)]`
+/// - equal blend: `"af_heart+af_bella"` -> `[("af_heart", 0.5), ("af_bella", 0.5)]`
+/// - weighted blend: `"0.6*af_heart+0.4*af_bella"` (weights are clamped to `>= 0.0` and normalized
+///   to sum to `1.0`).
+pub fn parse_voice_blend(spec: &str) -> Result<Vec<(String, f32)>, EngineError> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err(EngineError::BadRequest("voice name cannot be empty".into()));
+    }
+    let mut parts: Vec<(String, f32)> = Vec::new();
+    for raw in trimmed.split('+') {
+        let item = raw.trim();
+        if item.is_empty() {
+            return Err(EngineError::BadRequest(format!(
+                "invalid voice blend specification '{spec}'"
+            )));
+        }
+        let (weight, name) = if let Some((w_raw, v_raw)) = item.split_once('*') {
+            let w: f32 = w_raw.trim().parse().map_err(|_| {
+                EngineError::BadRequest(format!(
+                    "invalid weight '{}' in voice blend '{spec}'",
+                    w_raw.trim()
+                ))
+            })?;
+            if !w.is_finite() {
+                return Err(EngineError::BadRequest(format!(
+                    "non-finite weight in voice blend '{spec}'"
+                )));
+            }
+            (w.clamp(0.0, 1_000.0), v_raw.trim())
+        } else {
+            (1.0f32, item)
+        };
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        {
+            return Err(EngineError::BadRequest(format!(
+                "invalid voice name '{name}' in '{spec}'"
+            )));
+        }
+        parts.push((name.to_string(), weight));
+    }
+    let total: f32 = parts.iter().map(|(_, w)| *w).sum();
+    if !total.is_finite() || total <= 0.0 {
+        return Err(EngineError::BadRequest(format!(
+            "voice blend '{spec}' weights must sum to a positive number"
+        )));
+    }
+    for (_, w) in &mut parts {
+        *w /= total;
+    }
+    Ok(parts)
+}
+
+fn primary_voice_stem(spec: &str) -> &str {
+    let Ok(parts) = parse_voice_blend(spec) else {
+        return spec.trim();
+    };
+    let best_idx = parts
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.1.total_cmp(&b.1))
+        .map_or(0, |(idx, _)| idx);
+    let target = &parts[best_idx].0;
+    spec.split('+')
+        .map(|part| {
+            let item = part.trim();
+            item.split_once('*').map_or(item, |(_, v)| v.trim())
+        })
+        .find(|v| v == target)
+        .unwrap_or_else(|| spec.trim())
+}
+
+fn blend_style_vectors(components: &[(&[f32], f32)]) -> Vec<f32> {
+    let mut out = vec![0.0f32; STYLE_DIM];
+    for &(vec, weight) in components {
+        for (dst, &src) in out.iter_mut().zip(vec.iter()) {
+            *dst += src * weight;
+        }
+    }
+    out
+}
+
 fn limit_peak(audio: &mut [f32], limit: f32) {
     let peak = audio.iter().fold(0.0f32, |m, v| m.max(v.abs()));
     if peak > limit {
@@ -541,6 +655,50 @@ mod tests {
         limit_peak(&mut audio, PEAK_LIMIT);
         let peak = audio.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         assert!((peak - PEAK_LIMIT).abs() < 1e-6);
+    }
+
+    #[test]
+    fn voice_blend_parsing_normalization_and_weighted_average() {
+        let single = parse_voice_blend("af_heart").unwrap();
+        assert_eq!(single, vec![("af_heart".into(), 1.0)]);
+
+        let equal = parse_voice_blend("af_heart+af_bella").unwrap();
+        assert_eq!(equal.len(), 2);
+        assert!((equal[0].1 - 0.5).abs() < 1e-6);
+        assert!((equal[1].1 - 0.5).abs() < 1e-6);
+
+        let weighted = parse_voice_blend("0.6*af_heart + 0.4*af_bella").unwrap();
+        assert_eq!(weighted[0].0, "af_heart");
+        assert!((weighted[0].1 - 0.6).abs() < 1e-6);
+        assert_eq!(weighted[1].0, "af_bella");
+        assert!((weighted[1].1 - 0.4).abs() < 1e-6);
+
+        // Unnormalized weights are normalized to sum to 1.0; negative weights clamp to 0.0.
+        let unnorm = parse_voice_blend("3*af_heart+1*af_bella").unwrap();
+        assert!((unnorm[0].1 - 0.75).abs() < 1e-6);
+        assert!((unnorm[1].1 - 0.25).abs() < 1e-6);
+
+        let clamped = parse_voice_blend("-1*af_heart+2*af_bella").unwrap();
+        assert!((clamped[0].1 - 0.0).abs() < 1e-6);
+        assert!((clamped[1].1 - 1.0).abs() < 1e-6);
+
+        // Primary voice picks highest-weight component.
+        assert_eq!(primary_voice_stem("0.3*af_heart+0.7*ef_dora"), "ef_dora");
+
+        // Invalid specs rejected cleanly.
+        assert!(parse_voice_blend("").is_err());
+        assert!(parse_voice_blend("af_heart+").is_err());
+        assert!(parse_voice_blend("0*af_heart+0*af_bella").is_err());
+        assert!(parse_voice_blend("abc*af_heart").is_err());
+        assert!(parse_voice_blend("NaN*af_heart").is_err());
+        assert!(parse_voice_blend("0.5*../evil").is_err());
+
+        // Weighted style embedding averaging.
+        let v1 = vec![1.0f32; STYLE_DIM];
+        let v2 = vec![3.0f32; STYLE_DIM];
+        let blended = blend_style_vectors(&[(&v1, 0.25), (&v2, 0.75)]);
+        assert_eq!(blended.len(), STYLE_DIM);
+        assert!(blended.iter().all(|&x| (x - 2.5).abs() < 1e-6));
     }
 
     /// End-to-end Kokoro-82M synthesis test gated on `ENIF_ORT_LIB` and `ENIF_KOKORO_TEST_DIR`.

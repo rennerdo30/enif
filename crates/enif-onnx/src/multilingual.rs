@@ -32,12 +32,21 @@ impl KokoroLanguage {
     /// `pf_dora` -> `pt-BR`). Defaults to [`Self::EnglishUs`] for unknown prefixes.
     pub fn from_voice(voice: &str) -> Self {
         match voice.trim().chars().next().map(|c| c.to_ascii_lowercase()) {
+            Some('a') => Self::EnglishUs,
             Some('b') => Self::EnglishGb,
             Some('e') => Self::Spanish,
             Some('f') => Self::French,
             Some('i') => Self::Italian,
             Some('p') => Self::PortugueseBr,
-            _ => Self::EnglishUs,
+            Some(prefix) => {
+                tracing::warn!(
+                    voice = %voice,
+                    prefix = %prefix,
+                    "Kokoro voice prefix is not yet supported by the pure-Rust phonemizer; falling back to en-US"
+                );
+                Self::EnglishUs
+            }
+            None => Self::EnglishUs,
         }
     }
 
@@ -377,7 +386,8 @@ fn strip_es_accent(ch: char) -> char {
 
 /// Converts Spanish text into Kokoro IPA (zero eSpeak, zero dropped symbols).
 pub fn spanish_to_kokoro_ipa(text: &str) -> String {
-    phonemize_text(text, spanish_word_to_ipa)
+    let expanded = expand_numbers(text, KokoroLanguage::Spanish);
+    phonemize_text(&expanded, spanish_word_to_ipa)
 }
 
 fn spanish_word_to_ipa(raw: &str) -> String {
@@ -599,7 +609,8 @@ fn is_it_vowel(ch: char) -> bool {
 
 /// Converts Italian text into Kokoro IPA (zero eSpeak, zero dropped symbols).
 pub fn italian_to_kokoro_ipa(text: &str) -> String {
-    phonemize_text(text, italian_word_to_ipa)
+    let expanded = expand_numbers(text, KokoroLanguage::Italian);
+    phonemize_text(&expanded, italian_word_to_ipa)
 }
 
 fn italian_word_to_ipa(raw: &str) -> String {
@@ -760,7 +771,8 @@ fn is_pt_vowel(ch: char) -> bool {
 
 /// Converts Brazilian Portuguese text into Kokoro IPA (zero eSpeak, zero dropped symbols).
 pub fn portuguese_to_kokoro_ipa(text: &str) -> String {
-    phonemize_text(text, portuguese_word_to_ipa)
+    let expanded = expand_numbers(text, KokoroLanguage::PortugueseBr);
+    phonemize_text(&expanded, portuguese_word_to_ipa)
 }
 
 fn portuguese_word_to_ipa(raw: &str) -> String {
@@ -1025,7 +1037,8 @@ fn is_fr_vowel(ch: char) -> bool {
 
 /// Converts French text into Kokoro IPA (zero eSpeak, zero dropped symbols).
 pub fn french_to_kokoro_ipa(text: &str) -> String {
-    phonemize_text(text, french_word_to_ipa)
+    let expanded = expand_numbers(text, KokoroLanguage::French);
+    phonemize_text(&expanded, french_word_to_ipa)
 }
 
 fn french_word_to_ipa(raw: &str) -> String {
@@ -1274,6 +1287,583 @@ fn french_word_to_ipa(raw: &str) -> String {
         i += 1;
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Multilingual number verbalization (integers, decimals, percentages)
+// ---------------------------------------------------------------------------
+
+/// Replaces integers, decimals (`1.5` / `1,5`), and percentages (`50%` / `12,5 %`) with
+/// spoken words for `es`, `fr`, `it`, and `pt-BR`.
+pub fn expand_numbers(text: &str, lang: KokoroLanguage) -> String {
+    if matches!(lang, KokoroLanguage::EnglishUs | KokoroLanguage::EnglishGb)
+        || !text.chars().any(|c| c.is_ascii_digit())
+    {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        if chars[i].is_ascii_digit() {
+            let int_start = i;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            let int_str: String = chars[int_start..i].iter().collect();
+
+            // Check optional decimal fraction separated by '.' or ',' followed directly by digits.
+            let frac_str = if i + 1 < chars.len()
+                && matches!(chars[i], '.' | ',')
+                && chars[i + 1].is_ascii_digit()
+            {
+                let sep_idx = i;
+                let mut j = sep_idx + 1;
+                while j < chars.len() && chars[j].is_ascii_digit() {
+                    j += 1;
+                }
+                let frac: String = chars[sep_idx + 1..j].iter().collect();
+                i = j;
+                Some(frac)
+            } else {
+                None
+            };
+
+            // Check optional trailing '%' (allowing spaces between number and '%').
+            let mut k = i;
+            while k < chars.len() && chars[k] == ' ' {
+                k += 1;
+            }
+            let is_percent = if k < chars.len() && chars[k] == '%' {
+                i = k + 1;
+                true
+            } else {
+                false
+            };
+
+            if !out.is_empty() && out.chars().last().is_some_and(|c| c.is_alphanumeric()) {
+                out.push(' ');
+            }
+            out.push_str(&spell_number(
+                &int_str,
+                frac_str.as_deref(),
+                is_percent,
+                lang,
+            ));
+            if i < chars.len() && chars[i].is_alphanumeric() {
+                out.push(' ');
+            }
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn spell_number(
+    int_str: &str,
+    frac_str: Option<&str>,
+    is_percent: bool,
+    lang: KokoroLanguage,
+) -> String {
+    let mut parts = Vec::new();
+    let trimmed_int = int_str.trim_start_matches('0');
+    let int_val = if trimmed_int.is_empty() {
+        Some(0u64)
+    } else if trimmed_int.len() <= 12 {
+        trimmed_int.parse::<u64>().ok()
+    } else {
+        None
+    };
+
+    match int_val {
+        Some(n) => parts.push(spell_cardinal(n, lang)),
+        None => parts.push(spell_digits(int_str, lang)),
+    }
+
+    if let Some(frac) = frac_str {
+        let dec_word = match lang {
+            KokoroLanguage::Spanish => "coma",
+            KokoroLanguage::French => "virgule",
+            KokoroLanguage::Italian => "virgola",
+            KokoroLanguage::PortugueseBr => "vírgula",
+            _ => "point",
+        };
+        parts.push(dec_word.to_string());
+        if frac.len() <= 2
+            && !frac.starts_with('0')
+            && let Ok(n) = frac.parse::<u64>()
+        {
+            parts.push(spell_cardinal(n, lang));
+        } else {
+            parts.push(spell_digits(frac, lang));
+        }
+    }
+
+    if is_percent {
+        let pct = match lang {
+            KokoroLanguage::Spanish => "por ciento",
+            KokoroLanguage::French => "pour cent",
+            KokoroLanguage::Italian => "per cento",
+            KokoroLanguage::PortugueseBr => "por cento",
+            _ => "percent",
+        };
+        parts.push(pct.to_string());
+    }
+
+    parts.join(" ")
+}
+
+fn spell_digits(digits: &str, lang: KokoroLanguage) -> String {
+    digits
+        .chars()
+        .filter_map(|c| c.to_digit(10))
+        .map(|d| spell_cardinal(u64::from(d), lang))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn spell_cardinal(n: u64, lang: KokoroLanguage) -> String {
+    match lang {
+        KokoroLanguage::Spanish => spell_es(n),
+        KokoroLanguage::French => spell_fr(n),
+        KokoroLanguage::Italian => spell_it(n),
+        KokoroLanguage::PortugueseBr => spell_pt(n),
+        _ => n.to_string(),
+    }
+}
+
+fn spell_es(n: u64) -> String {
+    const ONES: &[&str] = &[
+        "cero",
+        "uno",
+        "dos",
+        "tres",
+        "cuatro",
+        "cinco",
+        "seis",
+        "siete",
+        "ocho",
+        "nueve",
+        "diez",
+        "once",
+        "doce",
+        "trece",
+        "catorce",
+        "quince",
+        "dieciséis",
+        "diecisiete",
+        "dieciocho",
+        "diecinueve",
+        "veinte",
+        "veintiuno",
+        "veintidós",
+        "veintitrés",
+        "veinticuatro",
+        "veinticinco",
+        "veintiséis",
+        "veintisiete",
+        "veintiocho",
+        "veintinueve",
+    ];
+    const TENS: &[&str] = &[
+        "",
+        "",
+        "",
+        "treinta",
+        "cuarenta",
+        "cincuenta",
+        "sesenta",
+        "setenta",
+        "ochenta",
+        "noventa",
+    ];
+    const HUNDREDS: &[&str] = &[
+        "",
+        "ciento",
+        "doscientos",
+        "trescientos",
+        "cuatrocientos",
+        "quinientos",
+        "seiscientos",
+        "setecientos",
+        "ochocientos",
+        "novecientos",
+    ];
+    if n < 30 {
+        return ONES[n as usize].to_string();
+    }
+    if n < 100 {
+        let t = (n / 10) as usize;
+        let r = n % 10;
+        return if r == 0 {
+            TENS[t].to_string()
+        } else {
+            format!("{} y {}", TENS[t], ONES[r as usize])
+        };
+    }
+    if n == 100 {
+        return "cien".to_string();
+    }
+    if n < 1_000 {
+        let h = (n / 100) as usize;
+        let r = n % 100;
+        return if r == 0 {
+            HUNDREDS[h].to_string()
+        } else {
+            format!("{} {}", HUNDREDS[h], spell_es(r))
+        };
+    }
+    if n < 1_000_000 {
+        let th = n / 1_000;
+        let r = n % 1_000;
+        let prefix = if th == 1 {
+            "mil".to_string()
+        } else {
+            format!("{} mil", spell_es(th))
+        };
+        return if r == 0 {
+            prefix
+        } else {
+            format!("{prefix} {}", spell_es(r))
+        };
+    }
+    let m = n / 1_000_000;
+    let r = n % 1_000_000;
+    let prefix = if m == 1 {
+        "un millón".to_string()
+    } else {
+        format!("{} millones", spell_es(m))
+    };
+    if r == 0 {
+        prefix
+    } else {
+        format!("{prefix} {}", spell_es(r))
+    }
+}
+
+fn spell_fr(n: u64) -> String {
+    const ONES: &[&str] = &[
+        "zéro", "un", "deux", "trois", "quatre", "cinq", "six", "sept", "huit", "neuf", "dix",
+        "onze", "douze", "treize", "quatorze", "quinze", "seize",
+    ];
+    const TENS: &[&str] = &[
+        "",
+        "",
+        "vingt",
+        "trente",
+        "quarante",
+        "cinquante",
+        "soixante",
+    ];
+    if n < 17 {
+        return ONES[n as usize].to_string();
+    }
+    if n < 20 {
+        return format!("dix-{}", ONES[(n - 10) as usize]);
+    }
+    if n < 70 {
+        let t = (n / 10) as usize;
+        let r = n % 10;
+        return match r {
+            0 => TENS[t].to_string(),
+            1 => format!("{} et un", TENS[t]),
+            _ => format!("{}-{}", TENS[t], ONES[r as usize]),
+        };
+    }
+    if n < 80 {
+        let r = n - 60;
+        return match r {
+            11 => "soixante et onze".to_string(),
+            _ => format!("soixante-{}", spell_fr(r)),
+        };
+    }
+    if n == 80 {
+        return "quatre-vingts".to_string();
+    }
+    if n < 100 {
+        return format!("quatre-vingt-{}", spell_fr(n - 80));
+    }
+    if n < 1_000 {
+        let h = n / 100;
+        let r = n % 100;
+        let prefix = if h == 1 {
+            "cent".to_string()
+        } else if r == 0 {
+            format!("{} cents", ONES[h as usize])
+        } else {
+            format!("{} cent", ONES[h as usize])
+        };
+        return if r == 0 {
+            prefix
+        } else {
+            format!("{prefix} {}", spell_fr(r))
+        };
+    }
+    if n < 1_000_000 {
+        let th = n / 1_000;
+        let r = n % 1_000;
+        let prefix = if th == 1 {
+            "mille".to_string()
+        } else {
+            format!("{} mille", spell_fr(th))
+        };
+        return if r == 0 {
+            prefix
+        } else {
+            format!("{prefix} {}", spell_fr(r))
+        };
+    }
+    if n < 1_000_000_000 {
+        let m = n / 1_000_000;
+        let r = n % 1_000_000;
+        let prefix = if m == 1 {
+            "un million".to_string()
+        } else {
+            format!("{} millions", spell_fr(m))
+        };
+        return if r == 0 {
+            prefix
+        } else {
+            format!("{prefix} {}", spell_fr(r))
+        };
+    }
+    let b = n / 1_000_000_000;
+    let r = n % 1_000_000_000;
+    let prefix = if b == 1 {
+        "un milliard".to_string()
+    } else {
+        format!("{} milliards", spell_fr(b))
+    };
+    if r == 0 {
+        prefix
+    } else {
+        format!("{prefix} {}", spell_fr(r))
+    }
+}
+
+fn spell_it(n: u64) -> String {
+    const ONES: &[&str] = &[
+        "zero",
+        "uno",
+        "due",
+        "tre",
+        "quattro",
+        "cinque",
+        "sei",
+        "sette",
+        "otto",
+        "nove",
+        "dieci",
+        "undici",
+        "dodici",
+        "tredici",
+        "quattordici",
+        "quindici",
+        "sedici",
+        "diciassette",
+        "diciotto",
+        "diciannove",
+    ];
+    const TENS: &[&str] = &[
+        "",
+        "",
+        "venti",
+        "trenta",
+        "quaranta",
+        "cinquanta",
+        "sessanta",
+        "settanta",
+        "ottanta",
+        "novanta",
+    ];
+    if n < 20 {
+        return ONES[n as usize].to_string();
+    }
+    if n < 100 {
+        let t = (n / 10) as usize;
+        let r = n % 10;
+        if r == 0 {
+            return TENS[t].to_string();
+        }
+        let stem = if matches!(r, 1 | 8) {
+            &TENS[t][..TENS[t].len() - 1]
+        } else {
+            TENS[t]
+        };
+        return format!("{stem}{}", ONES[r as usize]);
+    }
+    if n < 1_000 {
+        let h = n / 100;
+        let r = n % 100;
+        let prefix = if h == 1 {
+            "cento".to_string()
+        } else {
+            format!("{}cento", ONES[h as usize])
+        };
+        return if r == 0 {
+            prefix
+        } else {
+            format!("{prefix}{}", spell_it(r))
+        };
+    }
+    if n < 1_000_000 {
+        let th = n / 1_000;
+        let r = n % 1_000;
+        let prefix = if th == 1 {
+            "mille".to_string()
+        } else {
+            format!("{}mila", spell_it(th))
+        };
+        return if r == 0 {
+            prefix
+        } else {
+            format!("{prefix}{}", spell_it(r))
+        };
+    }
+    if n < 1_000_000_000 {
+        let m = n / 1_000_000;
+        let r = n % 1_000_000;
+        let prefix = if m == 1 {
+            "un milione".to_string()
+        } else {
+            format!("{} milioni", spell_it(m))
+        };
+        return if r == 0 {
+            prefix
+        } else {
+            format!("{prefix} {}", spell_it(r))
+        };
+    }
+    let b = n / 1_000_000_000;
+    let r = n % 1_000_000_000;
+    let prefix = if b == 1 {
+        "un miliardo".to_string()
+    } else {
+        format!("{} miliardi", spell_it(b))
+    };
+    if r == 0 {
+        prefix
+    } else {
+        format!("{prefix} {}", spell_it(r))
+    }
+}
+
+fn spell_pt(n: u64) -> String {
+    const ONES: &[&str] = &[
+        "zero",
+        "um",
+        "dois",
+        "três",
+        "quatro",
+        "cinco",
+        "seis",
+        "sete",
+        "oito",
+        "nove",
+        "dez",
+        "onze",
+        "doze",
+        "treze",
+        "quatorze",
+        "quinze",
+        "dezesseis",
+        "dezessete",
+        "dezoito",
+        "dezenove",
+    ];
+    const TENS: &[&str] = &[
+        "",
+        "",
+        "vinte",
+        "trinta",
+        "quarenta",
+        "cinquenta",
+        "sessenta",
+        "setenta",
+        "oitenta",
+        "noventa",
+    ];
+    const HUNDREDS: &[&str] = &[
+        "",
+        "cento",
+        "duzentos",
+        "trezentos",
+        "quatrocentos",
+        "quinhentos",
+        "seiscentos",
+        "setecentos",
+        "oitocentos",
+        "novecentos",
+    ];
+    if n < 20 {
+        return ONES[n as usize].to_string();
+    }
+    if n < 100 {
+        let t = (n / 10) as usize;
+        let r = n % 10;
+        return if r == 0 {
+            TENS[t].to_string()
+        } else {
+            format!("{} e {}", TENS[t], ONES[r as usize])
+        };
+    }
+    if n == 100 {
+        return "cem".to_string();
+    }
+    if n < 1_000 {
+        let h = (n / 100) as usize;
+        let r = n % 100;
+        return if r == 0 {
+            HUNDREDS[h].to_string()
+        } else {
+            format!("{} e {}", HUNDREDS[h], spell_pt(r))
+        };
+    }
+    if n < 1_000_000 {
+        let th = n / 1_000;
+        let r = n % 1_000;
+        let prefix = if th == 1 {
+            "mil".to_string()
+        } else {
+            format!("{} mil", spell_pt(th))
+        };
+        return if r == 0 {
+            prefix
+        } else if r < 100 || r.is_multiple_of(100) {
+            format!("{prefix} e {}", spell_pt(r))
+        } else {
+            format!("{prefix} {}", spell_pt(r))
+        };
+    }
+    if n < 1_000_000_000 {
+        let m = n / 1_000_000;
+        let r = n % 1_000_000;
+        let prefix = if m == 1 {
+            "um milhão".to_string()
+        } else {
+            format!("{} milhões", spell_pt(m))
+        };
+        return if r == 0 {
+            prefix
+        } else {
+            format!("{prefix} {}", spell_pt(r))
+        };
+    }
+    let b = n / 1_000_000_000;
+    let r = n % 1_000_000_000;
+    let prefix = if b == 1 {
+        "um bilhão".to_string()
+    } else {
+        format!("{} bilhões", spell_pt(b))
+    };
+    if r == 0 {
+        prefix
+    } else {
+        format!("{prefix} {}", spell_pt(r))
+    }
 }
 
 #[cfg(test)]
@@ -1560,6 +2150,99 @@ mod tests {
         assert_eq!(
             s,
             vec!["¡Hola mundo!", "¿Cómo estás hoy?", "Éste es un día bueno."]
+        );
+    }
+
+    #[test]
+    fn expands_numbers_decimals_and_percentages_for_es_fr_it_pt() {
+        let vocab = kokoro_v1_vocab();
+
+        // Spanish
+        assert_eq!(expand_numbers("0", KokoroLanguage::Spanish), "cero");
+        assert_eq!(
+            expand_numbers("42", KokoroLanguage::Spanish),
+            "cuarenta y dos"
+        );
+        assert_eq!(expand_numbers("100", KokoroLanguage::Spanish), "cien");
+        assert_eq!(
+            expand_numbers("2025", KokoroLanguage::Spanish),
+            "dos mil veinticinco"
+        );
+        assert_eq!(
+            expand_numbers("3,14", KokoroLanguage::Spanish),
+            "tres coma catorce"
+        );
+        assert_eq!(
+            expand_numbers("3.05", KokoroLanguage::Spanish),
+            "tres coma cero cinco"
+        );
+        assert_eq!(
+            expand_numbers("50%", KokoroLanguage::Spanish),
+            "cincuenta por ciento"
+        );
+        assert_zero_drops(&spanish_to_kokoro_ipa("Son 12,5% y 42 euros."), &vocab);
+
+        // French
+        assert_eq!(
+            expand_numbers("71", KokoroLanguage::French),
+            "soixante et onze"
+        );
+        assert_eq!(
+            expand_numbers("80", KokoroLanguage::French),
+            "quatre-vingts"
+        );
+        assert_eq!(
+            expand_numbers("95", KokoroLanguage::French),
+            "quatre-vingt-quinze"
+        );
+        assert_eq!(expand_numbers("200", KokoroLanguage::French), "deux cents");
+        assert_eq!(
+            expand_numbers("3,5%", KokoroLanguage::French),
+            "trois virgule cinq pour cent"
+        );
+        assert_zero_drops(&french_to_kokoro_ipa("Il fait 21°C et 80%."), &vocab);
+
+        // Italian
+        assert_eq!(expand_numbers("21", KokoroLanguage::Italian), "ventuno");
+        assert_eq!(expand_numbers("28", KokoroLanguage::Italian), "ventotto");
+        assert_eq!(expand_numbers("1000", KokoroLanguage::Italian), "mille");
+        assert_eq!(
+            expand_numbers("12,5%", KokoroLanguage::Italian),
+            "dodici virgola cinque per cento"
+        );
+        assert_zero_drops(&italian_to_kokoro_ipa("Costa 28 euro, sconto 15%."), &vocab);
+
+        // Brazilian Portuguese
+        assert_eq!(expand_numbers("100", KokoroLanguage::PortugueseBr), "cem");
+        assert_eq!(
+            expand_numbers("105", KokoroLanguage::PortugueseBr),
+            "cento e cinco"
+        );
+        assert_eq!(
+            expand_numbers("2025", KokoroLanguage::PortugueseBr),
+            "dois mil e vinte e cinco"
+        );
+        assert_eq!(
+            expand_numbers("9,5%", KokoroLanguage::PortugueseBr),
+            "nove vírgula cinco por cento"
+        );
+        assert_zero_drops(
+            &portuguese_to_kokoro_ipa("Temos 105 itens, 9,5% a mais."),
+            &vocab,
+        );
+
+        // Unsupported voice prefix still falls back cleanly to EnglishUs.
+        assert_eq!(
+            KokoroLanguage::from_voice("jf_alpha"),
+            KokoroLanguage::EnglishUs
+        );
+        assert_eq!(
+            KokoroLanguage::from_voice("zf_xiaobei"),
+            KokoroLanguage::EnglishUs
+        );
+        assert_eq!(
+            KokoroLanguage::from_voice("hf_alpha"),
+            KokoroLanguage::EnglishUs
         );
     }
 }

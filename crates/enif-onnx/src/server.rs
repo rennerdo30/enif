@@ -93,6 +93,7 @@ struct Engine {
     id: String,
     info: OnnxSpeechModel,
     backend: EngineBackend,
+    execution_provider: &'static str,
     permits: Arc<Semaphore>,
 }
 
@@ -178,10 +179,12 @@ impl Engine {
                 (EngineBackend::Parakeet { shared, workers }, count)
             }
         };
+        let execution_provider = sessions.active_execution_provider();
         Ok(Self {
             id: args.id.clone(),
             info,
             backend,
+            execution_provider,
             permits: Arc::new(Semaphore::new(worker_count)),
         })
     }
@@ -797,7 +800,20 @@ async fn handle_transcription(
         "transcription done"
     );
     let body = result.format(format, task);
-    ([(header::CONTENT_TYPE, format.content_type())], body).into_response()
+    let mut response = ([(header::CONTENT_TYPE, format.content_type())], body).into_response();
+    if let Ok(value) = axum::http::HeaderValue::from_str(&format_audio_duration(result.duration)) {
+        response.headers_mut().insert("x-audio-duration", value);
+    }
+    response
+}
+
+fn format_audio_duration(seconds: f64) -> String {
+    let clamped = if seconds.is_finite() && seconds > 0.0 {
+        seconds
+    } else {
+        0.0
+    };
+    format!("{clamped:.3}")
 }
 
 async fn props(State(engine): State<Arc<Engine>>) -> Json<Value> {
@@ -810,6 +826,7 @@ async fn props(State(engine): State<Arc<Engine>>) -> Json<Value> {
             "model": engine.id,
             "family": engine.info.family,
             "task": engine.info.task,
+            "execution_provider": engine.execution_provider,
             "voices": voices.all().iter().map(|v| v.id.clone()).collect::<Vec<_>>(),
             "voice_details": voices.all(),
             "default_voice": voices.default_voice().map(|v| v.id.clone()),
@@ -823,6 +840,7 @@ async fn props(State(engine): State<Arc<Engine>>) -> Json<Value> {
             "model": engine.id,
             "family": engine.info.family,
             "task": engine.info.task,
+            "execution_provider": engine.execution_provider,
             "voices": [],
             "voice_details": [],
             "default_voice": null,
@@ -870,6 +888,7 @@ pub async fn run(args: ServeArgs) -> Result<(), EngineError> {
         family = engine.info.family.label(),
         task = ?engine.info.task,
         device = %args.device,
+        execution_provider = engine.execution_provider,
         voices = voice_count,
         vocoder = args.vocoder && engine.info.vocoder_path.is_some(),
         threads = args.threads,
@@ -913,10 +932,22 @@ pub fn main(args: Vec<String>) -> ExitCode {
             return ExitCode::from(EXIT_USAGE);
         }
     };
+    let device = match OnnxDevice::parse(&args.device) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("onnx-serve: {e}");
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
     if args.check {
         return match init_ort(&args.ort_lib) {
-            Ok(_env) => {
-                println!("onnxruntime ok ({})", ort::info());
+            Ok(env) => {
+                let (active_ep, warning) = crate::probe_execution_provider(&env, device);
+                if let Some(warn) = warning {
+                    tracing::warn!("{warn}");
+                    eprintln!("onnx-serve: warning: {warn}");
+                }
+                println!("onnxruntime ok ({}; ep={active_ep})", ort::info());
                 ExitCode::SUCCESS
             }
             Err(e) => {
@@ -924,10 +955,6 @@ pub fn main(args: Vec<String>) -> ExitCode {
                 ExitCode::FAILURE
             }
         };
-    }
-    if let Err(e) = OnnxDevice::parse(&args.device) {
-        eprintln!("onnx-serve: {e}");
-        return ExitCode::from(EXIT_USAGE);
     }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(HTTP_THREADS)
@@ -999,5 +1026,13 @@ mod tests {
         );
         assert_eq!(SpeechStreamFormat::parse(Some("invalid")), None);
         assert_eq!(SpeechStreamFormat::parse(None), None);
+    }
+
+    #[test]
+    fn formats_audio_duration_header_cleanly() {
+        assert_eq!(format_audio_duration(1.23456), "1.235");
+        assert_eq!(format_audio_duration(0.0), "0.000");
+        assert_eq!(format_audio_duration(-3.0), "0.000");
+        assert_eq!(format_audio_duration(f64::NAN), "0.000");
     }
 }

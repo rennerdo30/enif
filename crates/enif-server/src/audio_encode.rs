@@ -280,7 +280,20 @@ fn normalize_channels(audio: &DecodedAudio) -> (u16, Vec<i16>) {
     (2, out)
 }
 
-/// Linearly resamples interleaved i16 PCM from `src_rate` to `dst_rate`.
+/// Lanczos-3 lobe count for windowed-sinc resampling.
+const LANCZOS_A: f64 = 3.0;
+
+fn sinc(x: f64) -> f64 {
+    if x.abs() < 1e-12 {
+        1.0
+    } else {
+        let px = std::f64::consts::PI * x;
+        px.sin() / px
+    }
+}
+
+/// Resamples interleaved i16 PCM from `src_rate` to `dst_rate` using a Lanczos-3 windowed-sinc
+/// filter with anti-aliasing bandwidth scaling on downsampling.
 fn resample_i16(samples: &[i16], channels: u16, src_rate: u32, dst_rate: u32) -> Vec<i16> {
     let ch = usize::from(channels.max(1));
     if src_rate == dst_rate || samples.is_empty() || src_rate == 0 || dst_rate == 0 {
@@ -293,16 +306,39 @@ fn resample_i16(samples: &[i16], channels: u16, src_rate: u32, dst_rate: u32) ->
     let dst_frames = ((src_frames as u64) * u64::from(dst_rate)) / u64::from(src_rate);
     let dst_frames = usize::try_from(dst_frames.max(1)).unwrap_or(src_frames);
     let mut out = Vec::with_capacity(dst_frames * ch);
-    let ratio = f64::from(src_rate) / f64::from(dst_rate);
+    let step = f64::from(src_rate) / f64::from(dst_rate);
+    // Bandwidth scale <= 1.0 stretches the low-pass kernel when downsampling to suppress aliasing.
+    let scale = (f64::from(dst_rate) / f64::from(src_rate)).min(1.0);
+    let support = LANCZOS_A / scale;
+    let mut acc = vec![0.0f64; ch];
+
     for i in 0..dst_frames {
-        let pos = (i as f64) * ratio;
-        let idx0 = (pos.floor() as usize).min(src_frames - 1);
-        let idx1 = (idx0 + 1).min(src_frames - 1);
-        let frac = pos - (idx0 as f64);
-        for c in 0..ch {
-            let s0 = f64::from(samples[idx0 * ch + c]);
-            let s1 = f64::from(samples[idx1 * ch + c]);
-            let v = s0 + (s1 - s0) * frac;
+        let center = (i as f64) * step;
+        let start = (center - support).ceil().max(0.0) as usize;
+        let end = ((center + support).floor() as usize).min(src_frames - 1);
+        acc.fill(0.0);
+        let mut weight_sum = 0.0f64;
+
+        for k in start..=end {
+            let x = ((k as f64) - center) * scale;
+            if x.abs() >= LANCZOS_A {
+                continue;
+            }
+            let w = sinc(x) * sinc(x / LANCZOS_A);
+            weight_sum += w;
+            let base = k * ch;
+            for (c, slot) in acc.iter_mut().enumerate() {
+                *slot += f64::from(samples[base + c]) * w;
+            }
+        }
+
+        let inv = if weight_sum.abs() > 1e-12 {
+            1.0 / weight_sum
+        } else {
+            0.0
+        };
+        for &sum in &acc {
+            let v = sum * inv;
             out.push(v.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16);
         }
     }
@@ -833,5 +869,57 @@ mod tests {
             encode_opus_ogg(&short_stereo),
             Err(EncodeError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn windowed_sinc_resampler_preserves_frequency_and_bounds() {
+        // 1 kHz sine at 24 kHz upsampled to 48 kHz.
+        let src_rate = 24_000u32;
+        let dst_rate = 48_000u32;
+        let freq = 1_000.0f64;
+        let src_frames = 2_400usize;
+        let src: Vec<i16> = (0..src_frames)
+            .map(|i| {
+                let t = (i as f64) / f64::from(src_rate);
+                ((2.0 * std::f64::consts::PI * freq * t).sin() * 20_000.0).round() as i16
+            })
+            .collect();
+        let out = resample_i16(&src, 1, src_rate, dst_rate);
+        assert_eq!(out.len(), src_frames * 2);
+
+        // Trim filter edges (32 samples) and compare against ideal 1 kHz sine at 48 kHz + DFT bins.
+        let slice = &out[32..out.len() - 32];
+        let mut max_err = 0.0f64;
+        let mut in_band = 0.0f64;
+        let mut alias_sum = 0.0f64;
+        for (idx, &s) in slice.iter().enumerate() {
+            let i = idx + 32;
+            let t = (i as f64) / f64::from(dst_rate);
+            let ideal = (2.0 * std::f64::consts::PI * freq * t).sin() * 20_000.0;
+            max_err = max_err.max((f64::from(s) - ideal).abs());
+            in_band += f64::from(s) * (2.0 * std::f64::consts::PI * freq * t).sin();
+            alias_sum += f64::from(s) * (2.0 * std::f64::consts::PI * 23_000.0 * t).sin();
+        }
+        assert!(
+            max_err < 200.0,
+            "Lanczos-3 upsampled 1 kHz tone should stay close to ideal sine (max_err={max_err:.1})"
+        );
+        assert!(
+            alias_sum.abs() * 100.0 < in_band.abs(),
+            "mirror alias energy at 23 kHz must be strongly attenuated"
+        );
+
+        // Full-scale stereo step clamps cleanly to i16 range and keeps channels distinct.
+        let mut stereo = Vec::with_capacity(200);
+        for i in 0..100 {
+            let v = if i % 2 == 0 { i16::MAX } else { i16::MIN };
+            stereo.push(v);
+            stereo.push(0);
+        }
+        let stereo_out = resample_i16(&stereo, 2, 24_000, 48_000);
+        assert_eq!(stereo_out.len(), 400);
+        for frame in stereo_out.chunks_exact(2) {
+            assert_eq!(frame[1], 0, "silent right channel must remain silent");
+        }
     }
 }

@@ -25,7 +25,7 @@ use enif_runtime::{discover_runtime_for, discover_silero_vad};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -75,6 +75,42 @@ const MIN_SENTENCE_CHARS: usize = 24;
 const MAX_SENTENCE_CHARS: usize = 280;
 const REQUEST_PREVIEW_CHARS: usize = 240;
 const MAX_INPUT_BYTES: usize = 1024 * 1024;
+/// Maximum conversation items retained per Realtime session before evicting the oldest non-active entries.
+const MAX_SESSION_ITEMS: usize = 256;
+
+/// Paired atomic flag + async notifier so active TTS synthesis and chunk loops abort immediately
+/// on barge-in (`VadEvent::Started`) or `response.cancel`.
+#[derive(Clone)]
+struct CancelSignal {
+    flag: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl CancelSignal {
+    fn new() -> Self {
+        Self {
+            flag: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
+    fn cancel(&self) {
+        self.flag.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+
+    async fn cancelled(&self) {
+        let notified = self.notify.notified();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct RealtimeQuery {
@@ -254,6 +290,13 @@ impl Vad {
         events
     }
 
+    fn rms_threshold(&self) -> f32 {
+        // At default threshold 0.5, scale is 1.0 (preserving MIN_SPEECH_RMS and noise * NOISE_RATIO).
+        // Lower thresholds increase sensitivity (down to 0.25x); higher thresholds require louder speech (up to 4.0x).
+        let scale = 4.0_f32.powf((self.threshold - DEFAULT_VAD_THRESHOLD) * 2.0);
+        (MIN_SPEECH_RMS * scale).max(self.noise * NOISE_RATIO * scale)
+    }
+
     fn frame(&mut self, frame: &[i16]) -> Option<VadEvent> {
         let silero_prob = if let Some(silero) = self.silero.as_mut() {
             match silero.push_pcm16(frame, self.rate) {
@@ -284,7 +327,7 @@ impl Vad {
             .sum::<f32>()
             / frame.len() as f32)
             .sqrt();
-        let loud = rms > MIN_SPEECH_RMS.max(self.noise * NOISE_RATIO);
+        let loud = rms > self.rms_threshold();
         self.step(frame, loud, Some(rms))
     }
 
@@ -512,17 +555,20 @@ struct Session {
     language: Option<String>,
     voice: Option<String>,
     turn_detection: bool,
+    interrupt_response: bool,
+    create_response: bool,
     tools: Vec<Value>,
     tool_choice: Value,
     instructions: String,
     vad: Vad,
     items: HashMap<String, Item>,
+    item_order: VecDeque<String>,
     /// The newest conversation item, for `previous_item_id`.
     last_item: Option<String>,
     /// The user turn the voice detection is in, from `speech_started` to its commit.
     turn_item: Option<String>,
-    /// Cancel flags of the responses that are queued or being generated.
-    responses: HashMap<String, Arc<AtomicBool>>,
+    /// Cancel signals of the responses that are queued or being generated.
+    responses: HashMap<String, CancelSignal>,
     /// The newest response task; each one waits for the one before it.
     response_task: Option<JoinHandle<()>>,
 }
@@ -536,15 +582,57 @@ impl Session {
             language: None,
             voice: None,
             turn_detection: true,
+            interrupt_response: true,
+            create_response: false,
             tools: Vec::new(),
             tool_choice: json!("auto"),
             instructions: String::new(),
             vad,
             items: HashMap::new(),
+            item_order: VecDeque::new(),
             last_item: None,
             turn_item: None,
             responses: HashMap::new(),
             response_task: None,
+        }
+    }
+
+    fn insert_item(&mut self, id: String, item: Item) {
+        if !self.items.contains_key(&id) {
+            self.item_order.push_back(id.clone());
+        }
+        self.items.insert(id, item);
+        self.evict_items();
+    }
+
+    fn evict_items(&mut self) {
+        let mut attempts = self.item_order.len();
+        while self.items.len() > MAX_SESSION_ITEMS && attempts > 0 {
+            attempts -= 1;
+            let Some(oldest) = self.item_order.pop_front() else {
+                break;
+            };
+            if !self.items.contains_key(&oldest) {
+                continue;
+            }
+            if self.turn_item.as_deref() == Some(oldest.as_str())
+                || self.last_item.as_deref() == Some(oldest.as_str())
+            {
+                self.item_order.push_back(oldest);
+                continue;
+            }
+            self.items.remove(&oldest);
+        }
+    }
+
+    fn remove_item(&mut self, id: &str) {
+        self.items.remove(id);
+        self.item_order.retain(|existing| existing != id);
+    }
+
+    fn cancel_all_responses(&self) {
+        for cancel in self.responses.values() {
+            cancel.cancel();
         }
     }
 
@@ -574,8 +662,8 @@ impl Session {
                             "threshold": self.vad.threshold,
                             "silence_duration_ms": self.vad.silence_ms,
                             "prefix_padding_ms": self.vad.prefix_ms,
-                            "create_response": false,
-                            "interrupt_response": false,
+                            "create_response": self.create_response,
+                            "interrupt_response": self.interrupt_response,
                         })
                     } else {
                         Value::Null
@@ -605,6 +693,18 @@ impl Session {
         }
         if let Some(td) = input.get("turn_detection") {
             self.turn_detection = !td.is_null();
+            if self.turn_detection {
+                self.interrupt_response = td
+                    .get("interrupt_response")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                if let Some(cr) = td.get("create_response").and_then(Value::as_bool) {
+                    self.create_response = cr;
+                }
+            } else {
+                self.interrupt_response = false;
+                self.create_response = false;
+            }
             self.vad.configure(
                 td["silence_duration_ms"].as_u64(),
                 td["prefix_padding_ms"].as_u64(),
@@ -717,9 +817,7 @@ async fn run(socket: WebSocket, state: ServerState, client: Option<String>, mode
     }
     // Hung up: stop every queued or running response, not only the newest.
     let mut s = session.lock().await;
-    for cancel in s.responses.values() {
-        cancel.store(true, Ordering::Relaxed);
-    }
+    s.cancel_all_responses();
     if let Some(task) = s.response_task.take() {
         task.abort();
     }
@@ -775,13 +873,16 @@ async fn handle(
             for e in events {
                 match e {
                     VadEvent::Started { start_ms } => {
+                        if s.interrupt_response {
+                            s.cancel_all_responses();
+                        }
                         let item_id = new_id("item");
-                        s.items.insert(item_id.clone(), Item::User(None));
+                        s.turn_item = Some(item_id.clone());
+                        s.insert_item(item_id.clone(), Item::User(None));
                         emit(
                             out,
                             json!({"type": "input_audio_buffer.speech_started", "audio_start_ms": start_ms, "item_id": item_id}),
                         );
-                        s.turn_item = Some(item_id);
                     }
                     VadEvent::Stopped {
                         end_ms,
@@ -813,8 +914,8 @@ async fn handle(
             }
             // A turn the voice detection already announced keeps its id.
             let item_id = s.turn_item.take().unwrap_or_else(|| new_id("item"));
-            s.items.insert(item_id.clone(), Item::User(None));
             s.last_item = Some(item_id.clone());
+            s.insert_item(item_id.clone(), Item::User(None));
             commit(state, client, session, &s, out, &item_id, audio, false);
         }
         "input_audio_buffer.clear" => {
@@ -839,8 +940,8 @@ async fn handle(
             };
             let mut s = session.lock().await;
             let previous = s.last_item.clone();
-            s.items.insert(id.clone(), stored);
-            s.last_item = Some(id);
+            s.last_item = Some(id.clone());
+            s.insert_item(id, stored);
             emit(
                 out,
                 json!({"type": "conversation.item.added", "previous_item_id": previous, "item": item}),
@@ -852,7 +953,7 @@ async fn handle(
         }
         "conversation.item.delete" => {
             let id = event["item_id"].as_str().unwrap_or_default().to_string();
-            session.lock().await.items.remove(&id);
+            session.lock().await.remove_item(&id);
             emit(
                 out,
                 json!({"type": "conversation.item.deleted", "item_id": id}),
@@ -866,9 +967,9 @@ async fn handle(
         "response.create" => {
             let mut s = session.lock().await;
             let previous = s.response_task.take();
-            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel = CancelSignal::new();
             let response_id = new_id("resp");
-            s.responses.insert(response_id.clone(), Arc::clone(&cancel));
+            s.responses.insert(response_id.clone(), cancel.clone());
             let plan = plan_response(&s, &event["response"]);
             let ctx = SpeakContext {
                 state: state.clone(),
@@ -891,7 +992,7 @@ async fn handle(
         "response.cancel" => {
             let s = session.lock().await;
             // A named response, or without a name every response that has not finished.
-            let targets: Vec<&Arc<AtomicBool>> = match event["response_id"].as_str() {
+            let targets: Vec<&CancelSignal> = match event["response_id"].as_str() {
                 Some(id) => s.responses.get(id).into_iter().collect(),
                 None => s.responses.values().collect(),
             };
@@ -903,7 +1004,7 @@ async fn handle(
                 );
             }
             for cancel in targets {
-                cancel.store(true, Ordering::Relaxed);
+                cancel.cancel();
             }
         }
         _ => error_event(
@@ -962,8 +1063,7 @@ fn commit(
                 session
                     .lock()
                     .await
-                    .items
-                    .insert(item_id.clone(), Item::User(Some(transcript.clone())));
+                    .insert_item(item_id.clone(), Item::User(Some(transcript.clone())));
                 emit(
                     &out,
                     json!({"type": "conversation.item.input_audio_transcription.completed", "item_id": item_id, "content_index": 0, "transcript": transcript}),
@@ -1113,7 +1213,7 @@ async fn respond(
     response_id: &str,
     metadata: Value,
     plan: Plan,
-    cancel: &AtomicBool,
+    cancel: &CancelSignal,
 ) {
     let response = |status: &str, output: Value| {
         json!({"object": "realtime.response", "id": response_id, "status": status, "output": output,
@@ -1128,7 +1228,7 @@ async fn respond(
             out,
             json!({"type": "response.done", "response": response("completed", json!([]))}),
         ),
-        Plan::Delegate(_) if cancel.load(Ordering::Relaxed) => emit(
+        Plan::Delegate(_) if cancel.is_cancelled() => emit(
             out,
             json!({"type": "response.done", "response": response("cancelled", json!([]))}),
         ),
@@ -1175,7 +1275,7 @@ async fn speak(
     out: &Out,
     response_id: &str,
     answer: &str,
-    cancel: &AtomicBool,
+    cancel: &CancelSignal,
 ) -> (&'static str, Value) {
     let item_id = new_id("item");
     let at = |extra: Value| {
@@ -1196,19 +1296,26 @@ async fn speak(
     let mut spoken = String::new();
     let mut status = "completed";
     for piece in sentences(&speakable(answer)) {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.is_cancelled() {
             status = "cancelled";
             break;
         }
-        let pcm = match synthesize(ctx, &piece).await {
-            Ok(pcm) => pcm,
-            Err(message) => {
-                tracing::warn!("realtime speech failed: {message}");
-                status = "failed";
+        let pcm = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                status = "cancelled";
                 break;
             }
+            res = synthesize(ctx, &piece) => match res {
+                Ok(pcm) => pcm,
+                Err(message) => {
+                    tracing::warn!("realtime speech failed: {message}");
+                    status = "failed";
+                    break;
+                }
+            }
         };
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.is_cancelled() {
             status = "cancelled";
             break;
         }
@@ -1221,11 +1328,20 @@ async fn speak(
         );
         e["type"] = json!("response.output_audio_transcript.delta");
         emit(out, e);
+        let mut cancelled = false;
         for chunk in pcm.samples.chunks(DELTA_SAMPLES) {
+            if cancel.is_cancelled() {
+                status = "cancelled";
+                cancelled = true;
+                break;
+            }
             let bytes: Vec<u8> = chunk.iter().flat_map(|s| s.to_le_bytes()).collect();
             let mut e = at(json!({"delta": B64.encode(bytes)}));
             e["type"] = json!("response.output_audio.delta");
             emit(out, e);
+        }
+        if cancelled {
+            break;
         }
     }
     let mut e = at(json!({}));
@@ -1561,11 +1677,14 @@ mod tests {
             language: None,
             voice: None,
             turn_detection: true,
+            interrupt_response: true,
+            create_response: false,
             tools: vec![json!({"type": "function", "name": CHAT_TOOL})],
             tool_choice: json!("auto"),
             instructions: String::new(),
             vad: Vad::new(WIRE_RATE),
             items: HashMap::new(),
+            item_order: VecDeque::new(),
             last_item: None,
             turn_item: None,
             responses: HashMap::new(),
@@ -1609,5 +1728,105 @@ mod tests {
             "status replies come without tools"
         );
         assert_eq!(plan(json!({})), Plan::Nothing);
+    }
+
+    #[test]
+    fn session_update_parses_interrupt_and_create_response() {
+        let mut s = session();
+        assert!(s.interrupt_response);
+        assert!(!s.create_response);
+
+        // Omitting interrupt_response while enabling server_vad keeps it defaulting to true.
+        s.update(&json!({
+            "audio": { "input": { "turn_detection": { "type": "server_vad", "create_response": true } } }
+        }));
+        assert!(s.turn_detection);
+        assert!(s.interrupt_response);
+        assert!(s.create_response);
+        let td = s.describe("s1")["audio"]["input"]["turn_detection"].clone();
+        assert_eq!(td["interrupt_response"], true);
+        assert_eq!(td["create_response"], true);
+
+        // Explicit false disables barge-in interruption.
+        s.update(&json!({
+            "audio": { "input": { "turn_detection": { "type": "server_vad", "interrupt_response": false, "create_response": false } } }
+        }));
+        assert!(!s.interrupt_response);
+        assert!(!s.create_response);
+
+        // Setting turn_detection to null disables both.
+        s.update(&json!({
+            "audio": { "input": { "turn_detection": null } }
+        }));
+        assert!(!s.turn_detection);
+        assert!(!s.interrupt_response);
+        assert!(!s.create_response);
+    }
+
+    #[test]
+    fn rms_threshold_scales_with_vad_threshold() {
+        let mut vad = Vad::new(WIRE_RATE);
+        vad.configure(None, None, Some(0.5));
+        let mid = vad.rms_threshold();
+        assert!((mid - MIN_SPEECH_RMS).abs() < 1e-6);
+
+        vad.configure(None, None, Some(0.0));
+        let low = vad.rms_threshold();
+        assert!(
+            low < mid,
+            "lower threshold must be more sensitive: {low} vs {mid}"
+        );
+
+        vad.configure(None, None, Some(1.0));
+        let high = vad.rms_threshold();
+        assert!(
+            high > mid,
+            "higher threshold must require louder speech: {high} vs {mid}"
+        );
+    }
+
+    #[test]
+    fn session_items_bounded_evicts_oldest_non_active() {
+        let mut s = session();
+        let active_id = "item_active".to_string();
+        s.turn_item = Some(active_id.clone());
+        s.insert_item(active_id.clone(), Item::User(Some("active".into())));
+
+        for i in 0..(MAX_SESSION_ITEMS + 20) {
+            let id = format!("item_{i}");
+            s.last_item = Some(id.clone());
+            s.insert_item(id, Item::Other);
+        }
+
+        assert_eq!(s.items.len(), MAX_SESSION_ITEMS);
+        assert!(
+            s.items.contains_key(&active_id),
+            "active turn item must be retained"
+        );
+        assert!(
+            s.items
+                .contains_key(&format!("item_{}", MAX_SESSION_ITEMS + 19)),
+            "newest item must be retained"
+        );
+        assert!(
+            !s.items.contains_key("item_0"),
+            "oldest inactive item must be evicted"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_signal_aborts_pending_select_immediately() {
+        let signal = CancelSignal::new();
+        let canceller = signal.clone();
+        let handle = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = signal.cancelled() => "cancelled",
+                () = tokio::time::sleep(std::time::Duration::from_secs(10)) => "timeout",
+            }
+        });
+        tokio::task::yield_now().await;
+        canceller.cancel();
+        assert_eq!(handle.await.unwrap(), "cancelled");
     }
 }

@@ -430,6 +430,7 @@ pub fn resolve_onnx_cli_path() -> Option<PathBuf> {
 fn onnx_preferred_backend(resolved: BackendPreference) -> BackendPreference {
     match resolved {
         BackendPreference::Cuda | BackendPreference::Metal => resolved,
+        BackendPreference::Vulkan if cfg!(target_os = "windows") => BackendPreference::Vulkan,
         _ => BackendPreference::Cpu,
     }
 }
@@ -1161,11 +1162,21 @@ where
     }
 }
 
-/// Verifies an installed ONNX Runtime library by running `<enif> onnx-serve --ort-lib <lib> --check`.
-async fn verify_onnx_library(cli: &Path, lib: &Path) -> Result<(), InstallError> {
+/// Verifies an installed ONNX Runtime library by running
+/// `<enif> onnx-serve --ort-lib <lib> --check [--device <device>]`.
+async fn verify_onnx_library(
+    cli: &Path,
+    lib: &Path,
+    device: Option<&str>,
+) -> Result<(), InstallError> {
+    let mut args = enif_core::onnx::OnnxServeArgs::check(lib.to_path_buf()).to_args();
+    if let Some(dev) = device.filter(|d| !d.trim().is_empty()) {
+        args.push("--device".into());
+        args.push(dev.to_string());
+    }
     let mut cmd = tokio::process::Command::new(cli);
     cmd.arg(enif_core::onnx::CHILD_COMMAND)
-        .args(enif_core::onnx::OnnxServeArgs::check(lib.to_path_buf()).to_args())
+        .args(args)
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
     #[cfg(unix)]
@@ -1232,8 +1243,253 @@ async fn verify_onnx_library(cli: &Path, lib: &Path) -> Result<(), InstallError>
     Err(InstallError::Verify(format!("{summary}.{hint}")))
 }
 
+const DIRECTML_NUGET_PACKAGE: &str = "microsoft.ml.onnxruntime.directml";
+const DIRECTML_NUGET_INDEX_URL: &str =
+    "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/index.json";
+
+#[derive(Debug, Deserialize)]
+struct NuGetVersionsIndex {
+    versions: Vec<String>,
+}
+
+fn parse_numeric_version_key(version: &str) -> Option<Vec<u64>> {
+    let mut parts = Vec::new();
+    for seg in version.split('.') {
+        if seg.is_empty() || !seg.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        parts.push(seg.parse::<u64>().ok()?);
+    }
+    (!parts.is_empty()).then_some(parts)
+}
+
+fn parse_latest_stable_nuget_version(body: &str) -> Result<String, InstallError> {
+    let index: NuGetVersionsIndex = serde_json::from_str(body)
+        .map_err(|e| InstallError::Archive(format!("Invalid NuGet index JSON: {e}")))?;
+    index
+        .versions
+        .into_iter()
+        .filter(|v| !v.contains('-') && valid_tag(v))
+        .filter_map(|v| parse_numeric_version_key(&v).map(|key| (key, v)))
+        .max_by(|(ka, _), (kb, _)| ka.cmp(kb))
+        .map(|(_, v)| v)
+        .ok_or_else(|| {
+            InstallError::Archive(format!(
+                "No stable version found in NuGet index for {DIRECTML_NUGET_PACKAGE}"
+            ))
+        })
+}
+
+fn directml_nupkg_url(version: &str) -> String {
+    let ver = version.to_ascii_lowercase();
+    format!(
+        "https://api.nuget.org/v3-flatcontainer/{DIRECTML_NUGET_PACKAGE}/{ver}/{DIRECTML_NUGET_PACKAGE}.{ver}.nupkg"
+    )
+}
+
+fn directml_native_dir(arch: &str) -> Result<&'static str, InstallError> {
+    match arch {
+        "x86_64" => Ok("runtimes/win-x64/native/"),
+        "aarch64" => Ok("runtimes/win-arm64/native/"),
+        _ => Err(InstallError::NoMatchingAsset {
+            os: "windows",
+            arch: match arch {
+                "x86" => "x86",
+                _ => "unknown",
+            },
+            backend: BackendPreference::Vulkan,
+        }),
+    }
+}
+
+fn normalize_nuget_version(build: &str) -> Result<String, InstallError> {
+    let trimmed = build.trim();
+    let ver = trimmed
+        .strip_prefix('v')
+        .filter(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        .unwrap_or(trimmed);
+    if !valid_tag(ver) || parse_numeric_version_key(ver).is_none() {
+        return Err(InstallError::Archive(format!(
+            "Invalid DirectML NuGet version '{build}'"
+        )));
+    }
+    Ok(ver.to_string())
+}
+
+fn is_safe_zip_entry_name(name: &str) -> bool {
+    if name.is_empty() || name.starts_with('/') || name.starts_with('\\') {
+        return false;
+    }
+    let normalized = name.replace('\\', "/");
+    if normalized.contains(':') {
+        return false;
+    }
+    !normalized.split('/').any(|seg| seg == "..")
+}
+
+/// Safely extracts `onnxruntime.dll` and `DirectML.dll` (when present) from the Windows native
+/// folder of a `microsoft.ml.onnxruntime.directml` `.nupkg` archive, rejecting path traversal.
+fn extract_directml_nupkg(
+    nupkg_path: &Path,
+    arch: &str,
+    dest_dir: &Path,
+) -> Result<Vec<PathBuf>, InstallError> {
+    let native_prefix = directml_native_dir(arch)?;
+    let file = std::fs::File::open(nupkg_path)?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| InstallError::Archive(e.to_string()))?;
+    let mut extracted = Vec::new();
+    let mut found_ort = false;
+
+    for i in 0..zip.len() {
+        let mut entry = zip
+            .by_index(i)
+            .map_err(|e| InstallError::Archive(e.to_string()))?;
+        let raw_name = entry
+            .name()
+            .map_err(|e| InstallError::Archive(e.to_string()))?
+            .into_owned();
+        if !is_safe_zip_entry_name(&raw_name) || entry.enclosed_name().is_none() {
+            return Err(InstallError::Archive(format!(
+                "Unsafe zip entry path in NuGet archive: '{raw_name}'"
+            )));
+        }
+        if entry.is_dir() || entry.is_symlink() {
+            continue;
+        }
+        let normalized = raw_name.replace('\\', "/");
+        let lower = normalized.to_ascii_lowercase();
+        let Some(rel) = lower.strip_prefix(native_prefix) else {
+            continue;
+        };
+        if rel.contains('/') {
+            continue;
+        }
+        let target_name = match rel {
+            "onnxruntime.dll" => {
+                found_ort = true;
+                "onnxruntime.dll"
+            }
+            "directml.dll" => "DirectML.dll",
+            _ => continue,
+        };
+        let out_path = dest_dir.join(target_name);
+        write_entry(&out_path, &mut entry, None)?;
+        extracted.push(out_path);
+    }
+
+    if !found_ort {
+        return Err(InstallError::Archive(format!(
+            "onnxruntime.dll not found under {native_prefix} inside NuGet package"
+        )));
+    }
+    Ok(extracted)
+}
+
+async fn install_onnx_directml<F>(
+    cli: PathBuf,
+    http: &reqwest::Client,
+    runtime_dir: &Path,
+    arch: &str,
+    build: Option<&str>,
+    on_progress: &mut F,
+) -> Result<RuntimeBinary, InstallError>
+where
+    F: FnMut(u64, u64, &str) + Send,
+{
+    let _ = directml_native_dir(arch)?;
+    let version = match build {
+        Some(tag) => normalize_nuget_version(tag)?,
+        None => {
+            on_progress(
+                0,
+                0,
+                "Fetching ONNX Runtime DirectML versions from NuGet...",
+            );
+            let resp = http.get(DIRECTML_NUGET_INDEX_URL).send().await?;
+            if !resp.status().is_success() {
+                let code = resp.status().as_u16();
+                let body = resp.text().await.unwrap_or_default();
+                return Err(InstallError::ApiStatus(code, body));
+            }
+            let body = resp.text().await?;
+            parse_latest_stable_nuget_version(&body)?
+        }
+    };
+
+    let nupkg_name = format!("{DIRECTML_NUGET_PACKAGE}.{version}.nupkg");
+    let nupkg_url = directml_nupkg_url(&version);
+    let root = engine_runtime_root(runtime_dir, ModelEngine::Onnx);
+    let backend_dir = root.join(BackendPreference::Vulkan.short_name());
+    tokio::fs::create_dir_all(&backend_dir).await?;
+    let archive_path = backend_dir.join(&nupkg_name);
+    let label = format!("Downloading {nupkg_name}...");
+    download(http, &nupkg_url, &archive_path, 0, &label, on_progress).await?;
+
+    let build_dir = backend_dir.join(&version);
+    if build_dir.exists() {
+        let _ = tokio::fs::remove_dir_all(&build_dir).await;
+    }
+    tokio::fs::create_dir_all(&build_dir).await?;
+
+    on_progress(1, 1, "Extracting DirectML ONNX Runtime libraries...");
+    let archive_clone = archive_path.clone();
+    let dest_clone = build_dir.clone();
+    let arch_owned = arch.to_string();
+    let extracted = tokio::task::spawn_blocking(move || {
+        extract_directml_nupkg(&archive_clone, &arch_owned, &dest_clone)
+    })
+    .await
+    .map_err(|e| InstallError::Archive(e.to_string()));
+    let _ = tokio::fs::remove_file(&archive_path).await;
+    if let Err(err) = extracted.and_then(|r| r) {
+        let _ = tokio::fs::remove_dir_all(&build_dir).await;
+        return Err(err);
+    }
+
+    let lib = build_dir.join(onnx_library_name());
+    on_progress(1, 1, "Verifying ONNX Runtime DirectML library...");
+    if let Err(err) = verify_onnx_library(&cli, &lib, Some("directml")).await {
+        let _ = tokio::fs::remove_dir_all(&build_dir).await;
+        return Err(err);
+    }
+
+    let old = read_meta(&backend_dir);
+    let previous = old
+        .as_ref()
+        .map(|m| m.tag.clone())
+        .filter(|t| *t != version && backend_dir.join(t).is_dir());
+    let meta = RuntimeMeta {
+        tag: version.clone(),
+        backend: BackendPreference::Vulkan,
+        asset: nupkg_name,
+        channel: RuntimeChannel::Official,
+        previous: previous.clone(),
+    };
+    write_meta(&backend_dir, &meta)?;
+    prune_builds(&backend_dir, &[Some(version.as_str()), previous.as_deref()]);
+
+    on_progress(1, 1, "Fetching Silero VAD model...");
+    if let Err(err) = ensure_silero_vad_with_client(http, runtime_dir).await {
+        tracing::warn!(
+            "Silero VAD download failed (realtime voice calls will use RMS fallback): {err}"
+        );
+    }
+
+    on_progress(1, 1, "ONNX Runtime (DirectML) installed.");
+    Ok(RuntimeBinary {
+        engine: ModelEngine::Onnx,
+        path: cli,
+        library_path: Some(lib),
+        backend: BackendPreference::Vulkan,
+        version: Some(version),
+        source: RuntimeSource::Managed,
+        channel: None,
+        capabilities: RuntimeCapabilities::default(),
+    })
+}
+
 /// Downloads, extracts, verifies and activates an official `microsoft/onnxruntime` shared-library
-/// release for this OS, architecture, and backend.
+/// release for this OS, architecture, and backend (using NuGet DirectML packages for Windows Vulkan).
 pub async fn install_onnx_runtime<F>(
     backend: BackendPreference,
     runtime_dir: &Path,
@@ -1261,6 +1517,10 @@ where
         .user_agent(concat!("enif/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(15))
         .build()?;
+
+    if os == "windows" && backend == BackendPreference::Vulkan {
+        return install_onnx_directml(cli, &http, runtime_dir, arch, build, &mut on_progress).await;
+    }
 
     let url = match build {
         Some(tag) => {
@@ -1344,7 +1604,12 @@ where
     })?;
 
     on_progress(1, 1, "Verifying ONNX Runtime library...");
-    if let Err(err) = verify_onnx_library(&cli, &lib).await {
+    let verify_device = if os == "windows" && effective_backend == BackendPreference::Vulkan {
+        Some("directml")
+    } else {
+        None
+    };
+    if let Err(err) = verify_onnx_library(&cli, &lib, verify_device).await {
         let _ = tokio::fs::remove_dir_all(&build_dir).await;
         return Err(err);
     }
@@ -2091,6 +2356,7 @@ fn prune_builds(backend_dir: &Path, keep: &[Option<&str>]) {
             && ((name.starts_with('b') && name[1..].chars().all(|c| c.is_ascii_digit()))
                 || (name.starts_with('v')
                     && name[1..].chars().next().is_some_and(|c| c.is_ascii_digit()))
+                || name.chars().next().is_some_and(|c| c.is_ascii_digit())
                 || name.starts_with("enif-")
                 || name.starts_with("master-"));
         if is_build
@@ -3161,6 +3427,113 @@ mod tests {
         // Non-empty file is discovered.
         std::fs::write(&expected, b"onnx").unwrap();
         assert_eq!(discover_silero_vad(&root), Some(expected));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn onnx_preferred_backend_keeps_vulkan_on_windows() {
+        assert_eq!(
+            onnx_preferred_backend(BackendPreference::Cuda),
+            BackendPreference::Cuda
+        );
+        assert_eq!(
+            onnx_preferred_backend(BackendPreference::Metal),
+            BackendPreference::Metal
+        );
+        let expected_vulkan = if cfg!(target_os = "windows") {
+            BackendPreference::Vulkan
+        } else {
+            BackendPreference::Cpu
+        };
+        assert_eq!(
+            onnx_preferred_backend(BackendPreference::Vulkan),
+            expected_vulkan
+        );
+    }
+
+    #[test]
+    fn nuget_version_parsing_and_directml_selection() {
+        let json = r#"{"versions":["1.9.0","1.19.2","1.20.0","1.21.0-rc.1","1.18.1"]}"#;
+        assert_eq!(parse_latest_stable_nuget_version(json).unwrap(), "1.20.0");
+        assert!(parse_latest_stable_nuget_version(r#"{"versions":["1.21.0-rc.1"]}"#).is_err());
+        assert!(parse_latest_stable_nuget_version("not json").is_err());
+
+        assert_eq!(normalize_nuget_version("v1.20.0").unwrap(), "1.20.0");
+        assert_eq!(normalize_nuget_version("1.20.1").unwrap(), "1.20.1");
+        assert!(normalize_nuget_version("1.20.0/../bad").is_err());
+        assert!(normalize_nuget_version("latest").is_err());
+
+        assert_eq!(
+            directml_native_dir("x86_64").unwrap(),
+            "runtimes/win-x64/native/"
+        );
+        assert_eq!(
+            directml_native_dir("aarch64").unwrap(),
+            "runtimes/win-arm64/native/"
+        );
+        assert!(directml_native_dir("riscv64").is_err());
+
+        assert_eq!(
+            directml_nupkg_url("1.20.0"),
+            "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/1.20.0/microsoft.ml.onnxruntime.directml.1.20.0.nupkg"
+        );
+    }
+
+    #[test]
+    fn safe_directml_nupkg_extraction_and_traversal_rejection() {
+        use std::io::Write;
+        let root = std::env::temp_dir().join(format!("enif-dml-nupkg-{}", uuid_like()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let good_zip = root.join("good.nupkg");
+        {
+            let file = std::fs::File::create(&good_zip).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            writer.start_file("[Content_Types].xml", opts).unwrap();
+            writer.write_all(b"<Types/>").unwrap();
+            writer
+                .start_file("runtimes/win-x64/native/onnxruntime.dll", opts)
+                .unwrap();
+            writer.write_all(b"ort-dll").unwrap();
+            writer
+                .start_file("runtimes/win-x64/native/DirectML.dll", opts)
+                .unwrap();
+            writer.write_all(b"dml-dll").unwrap();
+            writer
+                .start_file("runtimes/win-arm64/native/onnxruntime.dll", opts)
+                .unwrap();
+            writer.write_all(b"arm64-ort").unwrap();
+            writer.finish().unwrap();
+        }
+        let dest = root.join("out");
+        std::fs::create_dir_all(&dest).unwrap();
+        let extracted = extract_directml_nupkg(&good_zip, "x86_64", &dest).unwrap();
+        assert_eq!(extracted.len(), 2);
+        assert_eq!(
+            std::fs::read_to_string(dest.join("onnxruntime.dll")).unwrap(),
+            "ort-dll"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dest.join("DirectML.dll")).unwrap(),
+            "dml-dll"
+        );
+
+        let bad_zip = root.join("bad.nupkg");
+        {
+            let file = std::fs::File::create(&bad_zip).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            writer
+                .start_file("runtimes/win-x64/native/../../evil.dll", opts)
+                .unwrap();
+            writer.write_all(b"bad").unwrap();
+            writer.finish().unwrap();
+        }
+        let err = extract_directml_nupkg(&bad_zip, "x86_64", &dest).unwrap_err();
+        assert!(matches!(err, InstallError::Archive(_)));
+        assert!(!root.join("evil.dll").exists());
 
         let _ = std::fs::remove_dir_all(root);
     }

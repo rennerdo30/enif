@@ -848,8 +848,9 @@ fn find_quietest_point(samples: &[f32], search_start: usize, search_end: usize) 
     best_pos
 }
 
-/// Decodes WAV (16/24/32-bit PCM or 32-bit float, mono or multi-channel) or explicitly tagged raw
-/// 16 kHz mono signed 16-bit PCM into 16 kHz mono `f32` samples.
+/// Decodes WAV (16/24/32-bit PCM or 32-bit float, mono or multi-channel), explicitly tagged raw
+/// 16 kHz mono signed 16-bit PCM, or compressed audio (mp3, flac, ogg/vorbis, m4a, mp4, aac,
+/// webm/mkv, alac) via `symphonia` into 16 kHz mono `f32` samples.
 pub fn decode_audio_to_16k(
     bytes: &[u8],
     content_type: Option<&str>,
@@ -858,16 +859,9 @@ pub fn decode_audio_to_16k(
     if bytes.is_empty() {
         return Err(EngineError::BadRequest("audio file is empty".into()));
     }
-    const MAX_DECODED_SAMPLES: usize = (SAMPLE_RATE as usize) * 7_200; // 2 hours @ 16 kHz
     if bytes.len() >= WAV_HEADER_MIN && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
         let (rate, mono) = decode_wav_mono(bytes)?;
-        let expected_out =
-            ((mono.len() as f64) * (f64::from(SAMPLE_RATE) / f64::from(rate))).round() as usize;
-        if expected_out > MAX_DECODED_SAMPLES {
-            return Err(EngineError::BadRequest(
-                "audio duration exceeds the 2-hour maximum".into(),
-            ));
-        }
+        check_decoded_cap(mono.len(), rate)?;
         return Ok(resample_f32(&mono, rate, SAMPLE_RATE));
     }
     let is_raw_pcm = content_type.is_some_and(|ct| {
@@ -880,6 +874,11 @@ pub fn decode_audio_to_16k(
                 "raw 16-bit PCM audio length must be a multiple of 2 bytes".into(),
             ));
         }
+        if bytes.len() / 2 > MAX_DECODED_SAMPLES {
+            return Err(EngineError::BadRequest(
+                "audio duration exceeds the 2-hour maximum".into(),
+            ));
+        }
         let samples = bytes
             .as_chunks::<2>()
             .0
@@ -888,9 +887,215 @@ pub fn decode_audio_to_16k(
             .collect();
         return Ok(samples);
     }
-    Err(EngineError::BadRequest(
-        "unsupported audio format: Parakeet ONNX accepts uncompressed WAV (16/24/32-bit PCM or 32-bit float) or raw 16 kHz mono PCM16".into(),
-    ))
+    decode_via_symphonia(bytes, content_type, file_name)
+}
+
+/// Hard cap on decoded 16 kHz mono samples (2 hours = 115,200,000 samples).
+const MAX_DECODED_SAMPLES: usize = (SAMPLE_RATE as usize) * 7_200;
+const MIN_AUDIO_RATE: u32 = 8_000;
+const MAX_AUDIO_RATE: u32 = 384_000;
+
+fn check_decoded_cap(src_frames: usize, src_rate: u32) -> Result<(), EngineError> {
+    if src_rate == 0 {
+        return Err(EngineError::BadRequest("audio sample rate is zero".into()));
+    }
+    let expected_out =
+        ((src_frames as f64) * (f64::from(SAMPLE_RATE) / f64::from(src_rate))).round();
+    if !expected_out.is_finite() || expected_out > MAX_DECODED_SAMPLES as f64 {
+        return Err(EngineError::BadRequest(
+            "audio duration exceeds the 2-hour maximum".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn symphonia_extension_hint(
+    content_type: Option<&str>,
+    file_name: Option<&str>,
+) -> Option<&'static str> {
+    if let Some(ext) = file_name
+        .and_then(|f| Path::new(f).extension())
+        .and_then(|e| e.to_str())
+    {
+        match ext.to_ascii_lowercase().as_str() {
+            "mp3" => return Some("mp3"),
+            "flac" => return Some("flac"),
+            "ogg" | "oga" => return Some("ogg"),
+            "m4a" | "mp4" | "m4b" | "alac" => return Some("m4a"),
+            "aac" => return Some("aac"),
+            "webm" => return Some("webm"),
+            "mkv" | "mka" => return Some("mkv"),
+            "wav" | "wave" => return Some("wav"),
+            _ => {}
+        }
+    }
+    if let Some(ct) = content_type {
+        let lower = ct
+            .split(';')
+            .next()
+            .unwrap_or(ct)
+            .trim()
+            .to_ascii_lowercase();
+        return match lower.as_str() {
+            "audio/mpeg" | "audio/mp3" => Some("mp3"),
+            "audio/flac" | "audio/x-flac" => Some("flac"),
+            "audio/ogg" | "application/ogg" => Some("ogg"),
+            "audio/mp4" | "audio/m4a" | "audio/x-m4a" | "video/mp4" => Some("m4a"),
+            "audio/aac" | "audio/x-aac" => Some("aac"),
+            "audio/webm" | "video/webm" => Some("webm"),
+            "audio/x-matroska" | "video/x-matroska" => Some("mkv"),
+            "audio/wav" | "audio/x-wav" | "audio/wave" => Some("wav"),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Decodes compressed or container audio formats using pure-Rust `symphonia` into 16 kHz mono `f32`.
+pub(crate) fn decode_via_symphonia(
+    bytes: &[u8],
+    content_type: Option<&str>,
+    file_name: Option<&str>,
+) -> Result<Vec<f32>, EngineError> {
+    use std::io::{Cursor, ErrorKind};
+    use symphonia::core::audio::SampleBuffer;
+    use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
+    use symphonia::core::errors::Error as SymphoniaError;
+    use symphonia::core::formats::FormatOptions;
+    use symphonia::core::io::MediaSourceStream;
+    use symphonia::core::meta::MetadataOptions;
+    use symphonia::core::probe::Hint;
+
+    let mut hint = Hint::new();
+    if let Some(ext) = symphonia_extension_hint(content_type, file_name) {
+        hint.with_extension(ext);
+    }
+    if let Some(ct) = content_type
+        .and_then(|s| s.split(';').next())
+        .map(str::trim)
+        && !ct.is_empty()
+    {
+        hint.mime_type(ct);
+    }
+
+    let cursor = Cursor::new(bytes.to_vec());
+    let mss = MediaSourceStream::new(Box::new(cursor), Default::default());
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|e| {
+            EngineError::BadRequest(format!("unsupported or invalid audio format: {e}"))
+        })?;
+
+    let mut format = probed.format;
+    let track = format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .ok_or_else(|| EngineError::BadRequest("no supported audio track found".into()))?;
+    let track_id = track.id;
+    let mut sample_rate = track.codec_params.sample_rate;
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|e| EngineError::BadRequest(format!("unsupported audio codec: {e}")))?;
+
+    let mut mono: Vec<f32> = Vec::new();
+    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+
+    loop {
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            Err(SymphoniaError::IoError(err)) if err.kind() == ErrorKind::UnexpectedEof => break,
+            Err(SymphoniaError::ResetRequired) => break,
+            Err(err) => {
+                if mono.is_empty() {
+                    return Err(EngineError::BadRequest(format!(
+                        "failed reading audio stream: {err}"
+                    )));
+                }
+                tracing::warn!("stopping compressed audio decode after stream error: {err}");
+                break;
+            }
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        let decoded = match decoder.decode(&packet) {
+            Ok(d) => d,
+            Err(SymphoniaError::DecodeError(msg)) => {
+                tracing::debug!("skipping corrupt audio frame: {msg}");
+                continue;
+            }
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
+            Err(err) => {
+                return Err(EngineError::BadRequest(format!(
+                    "failed decoding audio frame: {err}"
+                )));
+            }
+        };
+        let spec = *decoded.spec();
+        let rate = sample_rate.get_or_insert(spec.rate);
+        if !(*rate >= MIN_AUDIO_RATE && *rate <= MAX_AUDIO_RATE) {
+            return Err(EngineError::BadRequest(format!(
+                "unsupported audio sample rate {rate} Hz (expected {MIN_AUDIO_RATE}..={MAX_AUDIO_RATE} Hz)"
+            )));
+        }
+        let channels = spec.channels.count().max(1);
+        let frames = decoded.frames();
+        if frames == 0 {
+            continue;
+        }
+        check_decoded_cap(mono.len().saturating_add(frames), *rate)?;
+
+        let buf = sample_buf
+            .get_or_insert_with(|| SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
+        if buf.capacity() < frames * channels {
+            *buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+        }
+        buf.copy_interleaved_ref(decoded);
+        let interleaved = buf.samples();
+        mono.reserve(frames);
+        if channels == 1 {
+            for &s in &interleaved[..frames] {
+                mono.push(if s.is_finite() {
+                    s.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                });
+            }
+        } else {
+            let inv_ch = 1.0 / channels as f32;
+            for frame in interleaved[..frames * channels].chunks_exact(channels) {
+                let sum: f32 = frame
+                    .iter()
+                    .map(|&s| if s.is_finite() { s } else { 0.0 })
+                    .sum();
+                mono.push((sum * inv_ch).clamp(-1.0, 1.0));
+            }
+        }
+    }
+
+    if mono.is_empty() {
+        return Err(EngineError::BadRequest(
+            "audio file contains no decodable samples".into(),
+        ));
+    }
+    let rate = sample_rate.unwrap_or(SAMPLE_RATE);
+    check_decoded_cap(mono.len(), rate)?;
+    let out = resample_f32(&mono, rate, SAMPLE_RATE);
+    if out.len() > MAX_DECODED_SAMPLES {
+        return Err(EngineError::BadRequest(
+            "audio duration exceeds the 2-hour maximum".into(),
+        ));
+    }
+    Ok(out)
 }
 
 /// Parses a WAV buffer into `(sample_rate, mono_f32_samples)`.
@@ -1407,5 +1612,66 @@ mod tests {
         assert!(decode_wav_mono(&high_rate).is_err());
 
         assert!(parse_vocab("bad 999999999\n").is_err());
+    }
+
+    #[test]
+    fn symphonia_fallback_decodes_valid_audio_hints_and_enforces_2h_cap() {
+        // Exercise the full symphonia probe/decode/downmix/resample pipeline on a stereo 32 kHz WAV.
+        let n = 1_600;
+        let mut stereo = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let v = (2.0 * PI * 440.0 * (i as f64) / 32_000.0).sin() as f32 * 0.4;
+            stereo.push(v);
+            stereo.push(v);
+        }
+        let wav_bytes = make_wav_f32(32_000, 2, &stereo);
+        let decoded =
+            decode_via_symphonia(&wav_bytes, Some("audio/wav"), Some("clip.wav")).unwrap();
+        assert_eq!(decoded.len(), 800);
+        assert!(
+            decoded
+                .iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+        );
+
+        // Hint mapping covers compressed container types.
+        assert_eq!(symphonia_extension_hint(None, Some("a.mp3")), Some("mp3"));
+        assert_eq!(
+            symphonia_extension_hint(Some("audio/flac"), None),
+            Some("flac")
+        );
+        assert_eq!(
+            symphonia_extension_hint(Some("audio/ogg; codecs=vorbis"), None),
+            Some("ogg")
+        );
+        assert_eq!(
+            symphonia_extension_hint(None, Some("memo.m4a")),
+            Some("m4a")
+        );
+        assert_eq!(
+            symphonia_extension_hint(Some("audio/webm"), None),
+            Some("webm")
+        );
+        assert_eq!(
+            symphonia_extension_hint(None, Some("track.alac")),
+            Some("m4a")
+        );
+
+        // Corrupt compressed input returns BadRequest cleanly.
+        let err = decode_audio_to_16k(b"not-valid-flac", Some("audio/flac"), Some("bad.flac"))
+            .unwrap_err();
+        assert!(matches!(err, EngineError::BadRequest(_)));
+
+        // 2-hour cap accepts exactly 2h and rejects 2h + 1 sample across sample rates.
+        assert!(check_decoded_cap(MAX_DECODED_SAMPLES, SAMPLE_RATE).is_ok());
+        assert!(matches!(
+            check_decoded_cap(MAX_DECODED_SAMPLES + 1, SAMPLE_RATE),
+            Err(EngineError::BadRequest(_))
+        ));
+        assert!(check_decoded_cap(MAX_DECODED_SAMPLES * 3, 48_000).is_ok());
+        assert!(matches!(
+            check_decoded_cap(MAX_DECODED_SAMPLES * 3 + 3, 48_000),
+            Err(EngineError::BadRequest(_))
+        ));
     }
 }

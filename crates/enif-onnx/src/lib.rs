@@ -137,11 +137,61 @@ pub fn init_ort(lib_path: &Path) -> Result<Arc<Environment>, EngineError> {
     Ok(env)
 }
 
+/// Execution provider name for `device`.
+fn ep_name_for(device: OnnxDevice) -> &'static str {
+    match device {
+        OnnxDevice::Cpu => "cpu",
+        OnnxDevice::Cuda(_) => "cuda",
+        OnnxDevice::CoreMl => "coreml",
+        OnnxDevice::DirectMl => "directml",
+    }
+}
+
+/// Probes whether the requested execution provider can register with the loaded ONNX Runtime.
+/// Returns `(active_ep_name, optional_warning)` where `active_ep_name` falls back to `"cpu"` if
+/// registration fails.
+pub fn probe_execution_provider(
+    env: &Arc<Environment>,
+    device: OnnxDevice,
+) -> (&'static str, Option<String>) {
+    if device == OnnxDevice::Cpu {
+        return ("cpu", None);
+    }
+    let mut builder = match Session::builder(env) {
+        Ok(b) => b,
+        Err(err) => {
+            return (
+                "cpu",
+                Some(format!(
+                    "could not create ONNX session builder to probe {device}: {err}; falling back to CPU"
+                )),
+            );
+        }
+    };
+    let ep = match device {
+        OnnxDevice::Cpu => unreachable!(),
+        OnnxDevice::Cuda(id) => ep::CUDA::default().with_device_id(id).build(),
+        OnnxDevice::CoreMl => ep::CoreML::default().build(),
+        OnnxDevice::DirectMl => ep::DirectML::default().build(),
+    };
+    match ep.register(&mut builder) {
+        Ok(()) => (ep_name_for(device), None),
+        Err(err) => (
+            "cpu",
+            Some(format!(
+                "ONNX execution provider {} unavailable ({err}); falling back to CPU",
+                ep.name()
+            )),
+        ),
+    }
+}
+
 /// Opens ONNX Runtime sessions with the engine's thread and execution-provider settings.
 pub struct SessionFactory {
     env: Arc<Environment>,
     threads: usize,
     device: OnnxDevice,
+    active_ep: Mutex<&'static str>,
 }
 
 impl SessionFactory {
@@ -150,11 +200,27 @@ impl SessionFactory {
             env,
             threads: threads.max(1),
             device,
+            active_ep: Mutex::new("cpu"),
         }
     }
 
     pub fn device(&self) -> OnnxDevice {
         self.device
+    }
+
+    /// Execution provider actually active after opening sessions (falls back to `"cpu"` on error).
+    pub fn active_execution_provider(&self) -> &'static str {
+        *self
+            .active_ep
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn record_active_ep(&self, ep_name: &'static str) {
+        *self
+            .active_ep
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = ep_name;
     }
 
     fn open_with(
@@ -177,15 +243,22 @@ impl SessionFactory {
             OnnxDevice::CoreMl => Some(ep::CoreML::default().build()),
             OnnxDevice::DirectMl => Some(ep::DirectML::default().build()),
         };
-        if let Some(ep) = ep
-            && let Err(err) = ep.register(&mut builder)
-        {
-            tracing::warn!(
-                device = %device,
-                ep = ep.name(),
-                model = %path.display(),
-                "ONNX execution provider unavailable ({err}); falling back to CPU"
-            );
+        let mut active_ep = "cpu";
+        if let Some(ep) = ep {
+            match ep.register(&mut builder) {
+                Ok(()) => active_ep = ep_name_for(device),
+                Err(err) => {
+                    tracing::warn!(
+                        device = %device,
+                        ep = ep.name(),
+                        model = %path.display(),
+                        "ONNX execution provider unavailable ({err}); falling back to CPU"
+                    );
+                }
+            }
+        }
+        if device == self.device && device != OnnxDevice::Cpu {
+            self.record_active_ep(active_ep);
         }
 
         let session = builder
