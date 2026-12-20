@@ -11,9 +11,28 @@ from typing import Any, AsyncIterator
 import httpx
 import runpod
 
-INTERNAL_PORT = int(os.environ.get("ENIF_INTERNAL_PORT", "1234"))
+def _parse_port() -> int:
+    raw = os.environ.get("ENIF_INTERNAL_PORT", "1234").strip()
+    try:
+        port = int(raw)
+    except ValueError:
+        return 1234
+    return port if 1 <= port <= 65535 else 1234
+
+
+INTERNAL_PORT = _parse_port()
 BASE_URL = f"http://127.0.0.1:{INTERNAL_PORT}"
 REQUEST_TIMEOUT = float(os.environ.get("ENIF_SERVERLESS_TIMEOUT", "600"))
+_CLIENT: httpx.AsyncClient | None = None
+
+
+def _get_client() -> httpx.AsyncClient:
+    global _CLIENT
+    if _CLIENT is None or _CLIENT.is_closed:
+        _CLIENT = httpx.AsyncClient(
+            timeout=httpx.Timeout(REQUEST_TIMEOUT, connect=10.0)
+        )
+    return _CLIENT
 
 ALLOWED_ROUTES: dict[str, str] = {
     "/v1/chat/completions": "POST",
@@ -101,7 +120,6 @@ async def handler(job: dict[str, Any]) -> AsyncIterator[Any]:
 
     url = f"{BASE_URL}{route}"
     headers = _build_headers()
-    timeout = httpx.Timeout(REQUEST_TIMEOUT, connect=10.0)
     is_stream = (
         method == "POST"
         and isinstance(payload, dict)
@@ -109,32 +127,32 @@ async def handler(job: dict[str, Any]) -> AsyncIterator[Any]:
     )
 
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            if is_stream:
-                async with client.stream(
-                    method, url, json=payload, headers=headers
-                ) as resp:
-                    if resp.status_code >= 400:
-                        await resp.aread()
-                        yield _error_payload(resp)
-                        return
-                    async for line in resp.aiter_lines():
-                        yield f"{line}\n"
-                return
+        client = _get_client()
+        if is_stream:
+            async with client.stream(
+                method, url, json=payload, headers=headers
+            ) as resp:
+                if resp.status_code >= 400:
+                    await resp.aread()
+                    yield _error_payload(resp)
+                    return
+                async for line in resp.aiter_lines():
+                    yield f"{line}\n"
+            return
 
-            if method == "GET":
-                resp = await client.get(url, headers=headers)
-            else:
-                resp = await client.post(url, json=payload, headers=headers)
+        if method == "GET":
+            resp = await client.get(url, headers=headers)
+        else:
+            resp = await client.post(url, json=payload, headers=headers)
 
-            if resp.status_code >= 400:
-                yield _error_payload(resp)
-                return
+        if resp.status_code >= 400:
+            yield _error_payload(resp)
+            return
 
-            try:
-                yield resp.json()
-            except ValueError:
-                yield {"error": "Invalid JSON response from enif serve"}
+        try:
+            yield resp.json()
+        except ValueError:
+            yield {"error": "Invalid JSON response from enif serve"}
     except httpx.HTTPError as exc:
         yield {"error": f"Upstream request failed: {exc}"}
 

@@ -344,8 +344,8 @@ impl AuthData {
         (key, secret)
     }
 
-    /// Ensures an API key with `name` or matching `secret` hash exists (used for env bootstrapping).
-    /// Returns `true` when a new key was inserted.
+    /// Ensures an API key with `name` matches `secret` (rotating its hash if `name` exists with a
+    /// different secret). Returns `true` when the store was modified.
     pub fn ensure_api_key(&mut self, name: &str, secret: &str, scope: KeyScope) -> bool {
         let trimmed = secret.trim();
         let name = name.trim();
@@ -353,14 +353,23 @@ impl AuthData {
             return false;
         }
         let hash = sha256_hex(trimmed);
-        if self
+        let prefix: String = trimmed.chars().take(KEY_DISPLAY_CHARS).collect();
+        if let Some(existing) = self
             .api_keys
-            .iter()
-            .any(|k| k.hash == hash || k.name.eq_ignore_ascii_case(name))
+            .iter_mut()
+            .find(|k| k.name.eq_ignore_ascii_case(name))
         {
+            if existing.hash == hash && existing.scope == scope {
+                return false;
+            }
+            existing.hash = hash;
+            existing.display = format!("{prefix}…");
+            existing.scope = scope;
+            return true;
+        }
+        if self.api_keys.iter().any(|k| k.hash == hash) {
             return false;
         }
-        let prefix: String = trimmed.chars().take(KEY_DISPLAY_CHARS).collect();
         self.api_keys.push(ApiKey {
             id: Uuid::new_v4(),
             name: name.to_string(),

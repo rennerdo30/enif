@@ -880,6 +880,7 @@ pub fn scan_model_directories(dirs: &[PathBuf]) -> Vec<LocalModel> {
             .to_string();
         let source_repo = infer_repo_from_relpath(&root, &dir.join("config.json"));
         let id = match &source_repo {
+            Some(repo) if repo.rsplit('/').next() == Some(dir_name.as_str()) => repo.clone(),
             Some(repo) => format!("{repo}/{dir_name}"),
             None => dir_name.clone(),
         };
@@ -1742,6 +1743,7 @@ mod tests {
             .find(|m| m.display_name == "Qwen3-8B-4bit")
             .expect("q4 MLX model");
         assert_eq!(q4.engine, ModelEngine::Mlx);
+        assert_eq!(q4.id, "mlx-community/Qwen3-8B-4bit");
         assert_eq!(q4.quant.as_deref(), Some("MLX-4bit"));
         assert_eq!(q4.shard_paths.len(), 2);
         assert_eq!(q4.architecture(), "qwen3");

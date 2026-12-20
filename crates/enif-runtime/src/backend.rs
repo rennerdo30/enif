@@ -889,35 +889,52 @@ impl InferenceBackend for MlxServerBackend {
         ];
 
         let mut executable_override = None;
-        let args = if let Some(dist) = preset
-            .mlx_distributed
-            .as_ref()
-            .filter(|d| d.enabled && (d.hosts.len() > 1 || d.hostfile.is_some()))
-        {
-            if dist.strategy == MlxParallelStrategy::Pipeline {
-                base_args.push("--pipeline".to_string());
-            }
-            let py = self
-                .python_path
-                .clone()
-                .unwrap_or_else(|| PathBuf::from("python"));
-            executable_override = Some(Self::locate_mlx_launch(self.python_path.as_deref()));
-            let mut launch_args = Vec::new();
-            if let Some(cli_backend) = dist.backend.cli_value() {
-                launch_args.extend(["--backend".to_string(), cli_backend.to_string()]);
-            }
-            if let Some(hostfile) = &dist.hostfile {
-                launch_args.extend([
-                    "--hostfile".to_string(),
-                    hostfile.to_string_lossy().to_string(),
-                ]);
+        let args = if let Some(dist) = preset.mlx_distributed.as_ref().filter(|d| d.enabled) {
+            let valid_hosts: Vec<String> = dist
+                .hosts
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| {
+                    !s.is_empty()
+                        && !s.starts_with('-')
+                        && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+                })
+                .map(ToString::to_string)
+                .collect();
+            let valid_hostfile = dist.hostfile.as_ref().filter(|hf| {
+                let s = hf.to_string_lossy();
+                !s.trim().is_empty()
+                    && !s.trim_start().starts_with('-')
+                    && !s.chars().any(|c| c.is_control())
+            });
+            if valid_hostfile.is_some() || valid_hosts.len() > 1 {
+                if dist.strategy == MlxParallelStrategy::Pipeline {
+                    base_args.push("--pipeline".to_string());
+                }
+                let py = self
+                    .python_path
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from("python"));
+                executable_override = Some(Self::locate_mlx_launch(self.python_path.as_deref()));
+                let mut launch_args = Vec::new();
+                if let Some(cli_backend) = dist.backend.cli_value() {
+                    launch_args.extend(["--backend".to_string(), cli_backend.to_string()]);
+                }
+                if let Some(hostfile) = valid_hostfile {
+                    launch_args.extend([
+                        "--hostfile".to_string(),
+                        hostfile.to_string_lossy().to_string(),
+                    ]);
+                } else {
+                    launch_args.extend(["--hosts".to_string(), valid_hosts.join(",")]);
+                }
+                launch_args.push("--".to_string());
+                launch_args.push(py.to_string_lossy().to_string());
+                launch_args.extend(base_args);
+                launch_args
             } else {
-                launch_args.extend(["--hosts".to_string(), dist.hosts.join(",")]);
+                base_args
             }
-            launch_args.push("--".to_string());
-            launch_args.push(py.to_string_lossy().to_string());
-            launch_args.extend(base_args);
-            launch_args
         } else {
             base_args
         };
@@ -1557,6 +1574,27 @@ mod tests {
                 .any(|w| w == ["--hostfile", "/etc/enif/jaccl.json"])
         );
         assert!(!jaccl.args.contains(&"--pipeline".to_string()));
+
+        // Leading-`-` and whitespace/control-char hosts and hostfiles are filtered out.
+        let bad_dist_preset = LoadPreset {
+            mlx_distributed: Some(enif_core::MlxDistributedConfig {
+                enabled: true,
+                backend: enif_core::MlxDistributedBackend::Ring,
+                strategy: MlxParallelStrategy::Tensor,
+                hosts: vec!["--evil".into(), "10.0.0.1".into(), "10.0.0.2 bad".into()],
+                hostfile: Some(PathBuf::from("-flag.json")),
+            }),
+            ..LoadPreset::default()
+        };
+        let filtered =
+            backend.build_launch_spec(&model, &bad_dist_preset, 8094, 32 * GIB, 32 * GIB);
+        assert!(filtered.executable_override.is_none());
+        assert!(
+            !filtered
+                .args
+                .iter()
+                .any(|a| a == "--evil" || a == "-flag.json")
+        );
     }
 
     #[test]

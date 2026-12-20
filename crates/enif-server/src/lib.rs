@@ -1852,11 +1852,22 @@ mod tests {
             .expect("bad url");
         assert_eq!(bad_url.status(), 400);
 
-        // Idempotent upsert preserves replicate and existing api_key when omitted.
-        let upsert = client
+        // Operator cannot redirect an existing node URL without providing a new api_key
+        // (prevents leaking existing.api_key to an attacker-controlled host).
+        let redirect_denied = client
             .post(format!("{base}/api/cluster/register"))
             .bearer_auth(&operator_key)
             .json(&serde_json::json!({ "name": "worker-1", "url": "http://10.0.0.9:1234/" }))
+            .send()
+            .await
+            .expect("redirect denied");
+        assert_eq!(redirect_denied.status(), 403);
+
+        // Idempotent same-URL upsert preserves replicate and existing api_key when omitted.
+        let upsert = client
+            .post(format!("{base}/api/cluster/register"))
+            .bearer_auth(&operator_key)
+            .json(&serde_json::json!({ "name": "worker-1", "url": "http://10.0.0.2:1234/" }))
             .send()
             .await
             .expect("upsert");
@@ -1864,7 +1875,7 @@ mod tests {
         let body: Value = upsert.json().await.expect("json");
         assert_eq!(body["ok"], true);
         assert_eq!(body["name"], "worker-1");
-        assert_eq!(body["url"], "http://10.0.0.9:1234");
+        assert_eq!(body["url"], "http://10.0.0.2:1234");
         assert!(body.get("api_key").is_none());
 
         // New worker registration with api_key stores it without echoing it.
@@ -1892,7 +1903,7 @@ mod tests {
             .find(|n| n.name == "worker-1")
             .unwrap();
         assert!(w1.enabled);
-        assert_eq!(w1.url, "http://10.0.0.9:1234");
+        assert_eq!(w1.url, "http://10.0.0.2:1234");
         assert_eq!(w1.replicate, vec!["model-a"]);
         assert_eq!(w1.api_key.as_deref(), Some("existing-secret"));
 

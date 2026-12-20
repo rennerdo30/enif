@@ -654,20 +654,6 @@ pub fn discover_runtime_for(
                 capabilities: RuntimeCapabilities::default(),
             });
         }
-        if let Some(path_bin) =
-            find_on_path(engine.binary_name(), std::env::var_os("PATH").as_deref())
-        {
-            return Some(RuntimeBinary {
-                engine: ModelEngine::Mlx,
-                path: path_bin,
-                library_path: None,
-                backend: BackendPreference::Metal,
-                version: None,
-                source: RuntimeSource::SystemPath,
-                channel: None,
-                capabilities: RuntimeCapabilities::default(),
-            });
-        }
         return None;
     }
     let resolved = hw.resolve_backend(config.backend_preference);

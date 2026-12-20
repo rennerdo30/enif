@@ -1697,11 +1697,20 @@ async fn register_worker(
         .iter_mut()
         .find(|n| n.name.eq_ignore_ascii_case(&name))
     {
+        let url_changed = existing.url != url;
         existing.name = name.clone();
         existing.url = url.clone();
         existing.enabled = true;
         if let Some(key) = req_key {
             existing.api_key = Some(key);
+        } else if url_changed && existing.api_key.is_some() && p.require(Role::Admin).is_err() {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "Admin role or a new worker api_key is required to change an existing node URL",
+            ));
+        } else if url_changed {
+            // Never carry a stored Bearer secret over to a redirected URL without an explicit key.
+            existing.api_key = env_key;
         } else if existing.api_key.is_none() {
             existing.api_key = env_key;
         }

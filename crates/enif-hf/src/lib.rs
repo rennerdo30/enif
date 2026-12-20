@@ -782,6 +782,12 @@ impl HfClient {
     where
         F: FnMut(u64, u64, &str),
     {
+        if !is_valid_hf_repo_id(&info.repo_id) {
+            return Err(HfError::ApiStatus(
+                400,
+                format!("Invalid repository id: {}", info.repo_id),
+            ));
+        }
         let rev = match info.revision.trim() {
             "" => "main",
             r => r,

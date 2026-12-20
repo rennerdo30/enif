@@ -489,59 +489,80 @@ fn extract_convert_bundle(archive_path: &Path, tool_dir: &Path) -> Result<(), In
     let gz = flate2::read::GzDecoder::new(file);
     let mut archive = tar::Archive::new(gz);
 
-    let conversion_dir = tool_dir.join("conversion");
-    let gguf_py_dir = tool_dir.join("gguf-py");
-    let _ = std::fs::remove_dir_all(&conversion_dir);
-    let _ = std::fs::remove_dir_all(&gguf_py_dir);
+    let staging = tool_dir.join(".extract-tmp");
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging)?;
 
     let mut extracted_script = false;
-    for entry in archive.entries()? {
-        let mut entry = entry?;
-        if !entry.header().entry_type().is_file() {
-            continue;
-        }
-        let path = entry.path()?;
-        let mut components = path.components();
-        // Skip the top-level GitHub archive directory (e.g. `llama.cpp-b13526/`).
-        if components.next().is_none() {
-            continue;
-        }
-        let mut rel = PathBuf::new();
-        let mut safe = true;
-        for c in components {
-            match c {
-                std::path::Component::Normal(part) => rel.push(part),
-                _ => {
-                    safe = false;
-                    break;
+    let extract_res: Result<(), InstallError> = (|| {
+        for entry in archive.entries()? {
+            let mut entry = entry?;
+            if !entry.header().entry_type().is_file() {
+                continue;
+            }
+            let path = entry.path()?;
+            let mut components = path.components();
+            // Skip the top-level GitHub archive directory (e.g. `llama.cpp-b13526/`).
+            if components.next().is_none() {
+                continue;
+            }
+            let mut rel = PathBuf::new();
+            let mut safe = true;
+            for c in components {
+                match c {
+                    std::path::Component::Normal(part) => rel.push(part),
+                    _ => {
+                        safe = false;
+                        break;
+                    }
                 }
             }
+            if !safe || rel.as_os_str().is_empty() {
+                continue;
+            }
+            let is_script = rel == Path::new(CONVERT_SCRIPT_NAME);
+            let is_conversion = rel.starts_with("conversion");
+            let is_gguf_py = rel.starts_with("gguf-py");
+            if !(is_script || is_conversion || is_gguf_py) {
+                continue;
+            }
+            let out_path = staging.join(&rel);
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut out_file = std::fs::File::create(&out_path)?;
+            std::io::copy(&mut entry, &mut out_file)?;
+            if is_script {
+                extracted_script = true;
+            }
         }
-        if !safe || rel.as_os_str().is_empty() {
-            continue;
+        if !extracted_script {
+            return Err(InstallError::Archive(format!(
+                "{CONVERT_SCRIPT_NAME} not found inside llama.cpp source archive"
+            )));
         }
-        let is_script = rel == Path::new(CONVERT_SCRIPT_NAME);
-        let is_conversion = rel.starts_with("conversion");
-        let is_gguf_py = rel.starts_with("gguf-py");
-        if !(is_script || is_conversion || is_gguf_py) {
-            continue;
-        }
-        let out_path = tool_dir.join(&rel);
-        if let Some(parent) = out_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut out_file = std::fs::File::create(&out_path)?;
-        std::io::copy(&mut entry, &mut out_file)?;
-        if is_script {
-            extracted_script = true;
-        }
+        Ok(())
+    })();
+
+    if let Err(err) = extract_res {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(err);
     }
 
-    if !extracted_script {
-        return Err(InstallError::Archive(format!(
-            "{CONVERT_SCRIPT_NAME} not found inside llama.cpp source archive"
-        )));
+    // Only replace existing converter files after the staged extraction succeeds completely.
+    let conversion_dir = tool_dir.join("conversion");
+    let gguf_py_dir = tool_dir.join("gguf-py");
+    let script_path = tool_dir.join(CONVERT_SCRIPT_NAME);
+    let _ = std::fs::remove_dir_all(&conversion_dir);
+    let _ = std::fs::remove_dir_all(&gguf_py_dir);
+    if staging.join("conversion").is_dir() {
+        std::fs::rename(staging.join("conversion"), &conversion_dir)?;
     }
+    if staging.join("gguf-py").is_dir() {
+        std::fs::rename(staging.join("gguf-py"), &gguf_py_dir)?;
+    }
+    std::fs::rename(staging.join(CONVERT_SCRIPT_NAME), &script_path)?;
+    let _ = std::fs::remove_dir_all(&staging);
     Ok(())
 }
 

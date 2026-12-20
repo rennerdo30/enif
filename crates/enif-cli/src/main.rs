@@ -550,6 +550,21 @@ async fn run(
                     cluster_api_key.as_deref(),
                 );
             }
+            if let Some(rpc_raw) = non_empty_env("ENIF_RPC_SERVERS") {
+                let rpc: Vec<String> = rpc_raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| {
+                        !s.is_empty()
+                            && !s.starts_with('-')
+                            && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+                    })
+                    .map(ToString::to_string)
+                    .collect();
+                if !rpc.is_empty() {
+                    config.default_preset.rpc_servers = rpc;
+                }
+            }
 
             let instant = resolve_instant_cluster(
                 non_empty_env("ENIF_INSTANT_CLUSTER_MODE").as_deref(),
@@ -616,6 +631,17 @@ async fn run(
                     Ok(false) => {}
                     Err(err) => {
                         return Err(format!("failed to bootstrap API key: {err}").into());
+                    }
+                }
+            }
+            if let Some(ref secret) = cluster_api_key
+                && bootstrap_api_key.as_deref() != Some(secret.as_str())
+            {
+                match auth.write(|d| Ok(d.ensure_api_key("cluster", secret, KeyScope::Operator))) {
+                    Ok(true) => tracing::info!("Bootstrapped API key 'cluster'"),
+                    Ok(false) => {}
+                    Err(err) => {
+                        return Err(format!("failed to bootstrap cluster API key: {err}").into());
                     }
                 }
             }
@@ -771,13 +797,28 @@ Shutting down Enif server..."
             port,
             mem_mib,
         } => {
+            let trimmed_host = host.trim();
+            if trimmed_host.is_empty()
+                || trimmed_host.starts_with('-')
+                || trimmed_host
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Err(format!("Invalid --host value '{host}'").into());
+            }
             let hw = detect_hardware();
             let bin = discover_rpc_server(&config, &hw).ok_or(
                 "Could not find `rpc-server` next to the discovered llama-server binary or on PATH",
             )?;
-            tracing::info!("Starting RPC worker: {} -H {host} -p {port}", bin.display());
+            tracing::info!(
+                "Starting RPC worker: {} -H {trimmed_host} -p {port}",
+                bin.display()
+            );
             let mut cmd = tokio::process::Command::new(&bin);
-            cmd.arg("-H").arg(&host).arg("-p").arg(port.to_string());
+            cmd.arg("-H")
+                .arg(trimmed_host)
+                .arg("-p")
+                .arg(port.to_string());
             if let Some(mib) = mem_mib {
                 cmd.arg("-m").arg(mib.to_string());
             }

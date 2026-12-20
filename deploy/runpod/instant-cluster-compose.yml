@@ -22,6 +22,9 @@ services:
       ENIF_BOOTSTRAP_API_KEY: "${ENIF_BOOTSTRAP_API_KEY:-}"
       ENIF_BOOTSTRAP_MODELS: "${ENIF_BOOTSTRAP_MODELS:-}"
       ENIF_PRELOAD_MODEL: "${ENIF_PRELOAD_MODEL:-}"
+      ENIF_CLUSTER_ENABLED: "true"
+      ENIF_CLUSTER_ALLOW_REGISTER: "true"
+      ENIF_CLUSTER_API_KEY: "${ENIF_CLUSTER_API_KEY:-}"
       HF_TOKEN: "${HF_TOKEN:-}"
     networks:
       - enif-private
@@ -45,6 +48,9 @@ services:
       ENIF_MODE: serve
       ENIF_AUTO_RUNTIME: cuda
       ENIF_BOOTSTRAP_API_KEY: "${ENIF_BOOTSTRAP_API_KEY:-}"
+      ENIF_CLUSTER_API_KEY: "${ENIF_CLUSTER_API_KEY:-}"
+      ENIF_CLUSTER_MASTER_URL: "http://enif-primary:1234"
+      ENIF_ADVERTISE_URL: "http://enif-worker-1:1234"
       ENIF_BOOTSTRAP_MODELS: "${ENIF_BOOTSTRAP_MODELS:-}"
       HF_TOKEN: "${HF_TOKEN:-}"
     networks:

@@ -69,6 +69,7 @@ COPY docker/entrypoint.sh /usr/local/bin/enif-entrypoint
 RUN chmod +x /usr/local/bin/enif-entrypoint
 ENV ENIF_HOME=/var/lib/enif \
     ENIF_AUTO_RUNTIME=rocm
+# Note: Pass `--device=/dev/kfd --device=/dev/dri --group-add video --group-add render` when running ROCm containers.
 USER enif
 WORKDIR /var/lib/enif
 VOLUME /var/lib/enif
@@ -103,7 +104,7 @@ USER root
 RUN apt-get update \
     && apt-get install -y --no-install-recommends python3 python3-pip python3-venv \
     && rm -rf /var/lib/apt/lists/* \
-    && pip install --no-cache-dir --break-system-packages runpod httpx
+    && pip install --no-cache-dir --break-system-packages "runpod>=2.5,<3" "httpx>=0.28,<1"
 COPY docker/runpod_handler.py /usr/local/bin/enif-runpod-handler.py
 RUN chmod +x /usr/local/bin/enif-runpod-handler.py
 ENV ENIF_MODE=runpod-serverless \

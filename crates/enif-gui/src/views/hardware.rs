@@ -1824,31 +1824,41 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
         ui.add_space(8.0);
         ui.label(overline("Advanced / Distributed"));
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            ui.label(regular("RPC servers", type_scale::LABEL, pal.text_2));
-            let mut rpc_txt = preset.rpc_servers.join(", ");
-            if text_field(
-                ui,
-                &mut rpc_txt,
-                "host:port, host2:port (llama.cpp --rpc)",
-                (ui.available_width() - 12.0).max(200.0),
-                FieldOpts {
-                    mono: true,
-                    height: Some(metrics::CONTROL_H_SM + 2.0),
-                    ..Default::default()
-                },
-            )
-            .changed()
-            {
-                preset.rpc_servers = rpc_txt
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-                    .collect();
-            }
-        });
+        if target_engine == ModelEngine::LlamaCpp {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.label(regular("RPC servers", type_scale::LABEL, pal.text_2));
+                let rpc_id = ui
+                    .scope_id()
+                    .with(("rpc_draft", current.as_deref().unwrap_or("__default__")));
+                let mut rpc_txt = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<String>(rpc_id))
+                    .unwrap_or_else(|| preset.rpc_servers.join(", "));
+                let resp = text_field(
+                    ui,
+                    &mut rpc_txt,
+                    "host:port, host2:port (llama.cpp --rpc)",
+                    (ui.available_width() - 12.0).max(200.0),
+                    FieldOpts {
+                        mono: true,
+                        height: Some(metrics::CONTROL_H_SM + 2.0),
+                        ..Default::default()
+                    },
+                );
+                if resp.changed() {
+                    preset.rpc_servers = rpc_txt
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .collect();
+                    ui.ctx().data_mut(|d| d.insert_temp(rpc_id, rpc_txt));
+                } else if !resp.has_focus() {
+                    ui.ctx().data_mut(|d| d.remove::<String>(rpc_id));
+                }
+            });
+        }
         if target_engine == ModelEngine::Mlx {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -1920,8 +1930,15 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
                     ui.label(regular("Hosts", type_scale::LABEL, pal.text_2));
-                    let mut hosts_txt = dist.hosts.join(", ");
-                    if text_field(
+                    let hosts_id = ui.scope_id().with((
+                        "mlx_hosts_draft",
+                        current.as_deref().unwrap_or("__default__"),
+                    ));
+                    let mut hosts_txt = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<String>(hosts_id))
+                        .unwrap_or_else(|| dist.hosts.join(", "));
+                    let h_resp = text_field(
                         ui,
                         &mut hosts_txt,
                         "mac1.local, mac2.local",
@@ -1931,15 +1948,17 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
                             height: Some(metrics::CONTROL_H_SM + 2.0),
                             ..Default::default()
                         },
-                    )
-                    .changed()
-                    {
+                    );
+                    if h_resp.changed() {
                         dist.hosts = hosts_txt
                             .split(',')
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .map(ToString::to_string)
                             .collect();
+                        ui.ctx().data_mut(|d| d.insert_temp(hosts_id, hosts_txt));
+                    } else if !h_resp.has_focus() {
+                        ui.ctx().data_mut(|d| d.remove::<String>(hosts_id));
                     }
                     ui.label(regular("Hostfile", type_scale::LABEL, pal.text_2));
                     let mut hf_txt = dist

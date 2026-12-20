@@ -45,8 +45,8 @@ case "$mode" in
 
     runpod-lb)
         install_runtime_if_needed
-        # PORT_HEALTH is read directly by `enif serve`.
-        exec enif serve --host 0.0.0.0 --port "${PORT:-80}"
+        # PORT_HEALTH is read directly by `enif serve`. Default to 8000 for non-root UID 1000.
+        exec enif serve --host 0.0.0.0 --port "${PORT:-8000}"
         ;;
 
     runpod-serverless)
@@ -133,6 +133,15 @@ except Exception:
 
         python3 /usr/local/bin/enif-runpod-handler.py &
         handler_pid=$!
+        while kill -0 "$handler_pid" 2>/dev/null; do
+            if ! kill -0 "$enif_pid" 2>/dev/null; then
+                echo "error: enif serve exited unexpectedly; stopping serverless handler" >&2
+                kill -TERM "$handler_pid" 2>/dev/null || true
+                wait "$handler_pid" 2>/dev/null || true
+                exit 1
+            fi
+            sleep 2
+        done
         wait "$handler_pid"
         ;;
 
