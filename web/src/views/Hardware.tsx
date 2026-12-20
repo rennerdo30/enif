@@ -445,7 +445,7 @@ function CompanionEnginesCard({ backend }: { backend: Backend }) {
                 </div>
               )}
               {errorThis && <ErrorNote>{errorThis}</ErrorNote>}
-              {isAdmin && bin?.source !== 'built_in' && (
+              {isAdmin && engine !== 'onnx' && bin?.source !== 'built_in' && (
                 <div className="mt-auto pt-1">
                   <Button
                     size="sm"

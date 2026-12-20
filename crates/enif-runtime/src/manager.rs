@@ -67,6 +67,10 @@ pub enum RuntimeError {
     )]
     EngineNotInstalled(&'static str, &'static str),
     #[error(
+        "No `enif` CLI binary found next to the desktop app or on PATH. Keep `enif` alongside `enif-gui` to run built-in ONNX models."
+    )]
+    OnnxCliMissing,
+    #[error(
         "No llama-server binary found. Install a runtime backend in Hardware & Runtime or run `enif runtime install`."
     )]
     RuntimeNotInstalled,
@@ -359,6 +363,7 @@ impl RuntimeManager {
         let engine = model.engine;
         let runtime = discover_runtime_for(engine, config, hw).ok_or_else(|| match engine {
             ModelEngine::LlamaCpp => RuntimeError::RuntimeNotInstalled,
+            ModelEngine::Onnx => RuntimeError::OnnxCliMissing,
             _ => RuntimeError::EngineNotInstalled(engine.binary_name(), engine.short_name()),
         })?;
         let mut visible = hw.clone();

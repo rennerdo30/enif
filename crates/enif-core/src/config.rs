@@ -1091,8 +1091,14 @@ impl ModelEngine {
                     "sd-server"
                 }
             }
-            // Served by Enif's own executable (`enif onnx-serve`), never looked up on disk.
-            Self::Onnx => "",
+            // Served by the `enif` CLI executable (`enif onnx-serve`).
+            Self::Onnx => {
+                if cfg!(windows) {
+                    "enif.exe"
+                } else {
+                    "enif"
+                }
+            }
         }
     }
 }

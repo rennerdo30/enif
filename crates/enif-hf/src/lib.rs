@@ -38,6 +38,8 @@ pub enum HfError {
     Cancelled,
     #[error("Download paused")]
     Paused,
+    #[error("Invalid file path in download: {0}")]
+    InvalidPath(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -404,36 +406,55 @@ fn english_tiny_voca_option(repo_id: &str, files: &[HfFilePart]) -> Option<HfGgu
     })
 }
 
+fn sanitize_path_segment(segment: &str) -> Result<Option<String>, HfError> {
+    if segment.is_empty() || segment == "." {
+        return Ok(None);
+    }
+    if segment == ".." || segment.contains(':') {
+        return Err(HfError::InvalidPath(segment.to_string()));
+    }
+    let safe: String = segment
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe.is_empty() || safe == "." || safe == ".." {
+        return Err(HfError::InvalidPath(segment.to_string()));
+    }
+    Ok(Some(safe))
+}
+
 /// Destination path for a downloaded part under `dest_dir`.
 /// ONNX speech bundles with subdirectories (`onnx/model.onnx`, `phonemizer/...`) keep their relative layout
 /// so the local scanner finds their companions automatically; GGUF shards stay flat in `dest_dir`.
-fn part_dest_path(dest_dir: &Path, option: &HfGgufOption, part: &HfFilePart) -> PathBuf {
-    if option.is_onnx() && part.rfilename.contains('/') {
-        let mut path = dest_dir.to_path_buf();
-        for segment in part.rfilename.split('/') {
-            if segment.is_empty() || segment == "." || segment == ".." {
-                continue;
-            }
-            let safe: String = segment
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                        c
-                    } else {
-                        '_'
-                    }
-                })
-                .collect();
-            if !safe.is_empty() && safe != "." && safe != ".." {
-                path.push(safe);
-            }
-        }
-        if path != dest_dir {
-            return path;
+fn part_dest_path(
+    dest_dir: &Path,
+    option: &HfGgufOption,
+    part: &HfFilePart,
+) -> Result<PathBuf, HfError> {
+    let mut segments = Vec::new();
+    for raw in part.rfilename.split(['/', '\\']) {
+        if let Some(safe) = sanitize_path_segment(raw)? {
+            segments.push(safe);
         }
     }
-    let file_name = part.rfilename.rsplit('/').next().unwrap_or(&part.rfilename);
-    dest_dir.join(file_name)
+    if segments.is_empty() {
+        return Err(HfError::InvalidPath(part.rfilename.clone()));
+    }
+    if option.is_onnx() && segments.len() > 1 {
+        let mut path = dest_dir.to_path_buf();
+        for seg in segments {
+            path.push(seg);
+        }
+        Ok(path)
+    } else {
+        Ok(dest_dir.join(segments.pop().unwrap()))
+    }
 }
 
 fn part_temp_path(final_path: &Path) -> PathBuf {
@@ -758,8 +779,11 @@ where
     let mut base_done = 0u64;
 
     for part in &option.parts {
-        let file_name = part.rfilename.rsplit('/').next().unwrap_or(&part.rfilename);
-        let final_path = part_dest_path(&dest_dir, option, part);
+        let final_path = part_dest_path(&dest_dir, option, part)?;
+        let file_name = final_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&part.rfilename);
         if let Some(parent) = final_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -866,8 +890,11 @@ async fn run_download_job(
     for part in &option.parts {
         check_ctrl(&ctrl_rx)?;
 
-        let file_name = part.rfilename.rsplit('/').next().unwrap_or(&part.rfilename);
-        let final_path = part_dest_path(dest_dir, option, part);
+        let final_path = part_dest_path(dest_dir, option, part)?;
+        let file_name = final_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&part.rfilename);
         if let Some(parent) = final_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -1035,7 +1062,10 @@ async fn verify_sha256(path: &Path, expected: &str, file_name: &str) -> Result<(
 
 pub fn repo_dest_dir(models_dir: &Path, repo_id: &str) -> PathBuf {
     let mut dir = models_dir.to_path_buf();
-    for segment in repo_id.split('/') {
+    for segment in repo_id.split(['/', '\\']) {
+        if segment.is_empty() || segment == "." || segment == ".." || segment.contains(':') {
+            continue;
+        }
         let safe: String = segment
             .chars()
             .map(|c| {
@@ -1046,7 +1076,7 @@ pub fn repo_dest_dir(models_dir: &Path, repo_id: &str) -> PathBuf {
                 }
             })
             .collect();
-        if !safe.is_empty() {
+        if !safe.is_empty() && safe != "." && safe != ".." {
             dir.push(safe);
         }
     }
@@ -1148,16 +1178,33 @@ mod tests {
 
         let dest = Path::new("/models/n4ze3m/tiny-voca");
         assert_eq!(
-            part_dest_path(dest, o, &o.parts[0]),
+            part_dest_path(dest, o, &o.parts[0]).unwrap(),
             dest.join("onnx").join("model.onnx")
         );
         assert_eq!(
-            part_dest_path(dest, o, &o.parts[1]),
+            part_dest_path(dest, o, &o.parts[1]).unwrap(),
             dest.join("config.json")
         );
         assert_eq!(
-            part_dest_path(dest, o, &o.parts[8]),
+            part_dest_path(dest, o, &o.parts[8]).unwrap(),
             dest.join("phonemizer").join("lexicon.tsv")
+        );
+        for bad in [
+            "..",
+            "/..",
+            "../../evil.onnx",
+            r"..\..\evil.onnx",
+            "C:evil.onnx",
+            "",
+        ] {
+            assert!(
+                part_dest_path(dest, o, &file(bad, 1)).is_err(),
+                "expected invalid path error for {bad:?}"
+            );
+        }
+        assert_eq!(
+            repo_dest_dir(Path::new("/models"), "../evil/repo"),
+            Path::new("/models/evil/repo")
         );
 
         // Missing required phonemizer file -> rejected.

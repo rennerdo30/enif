@@ -1033,8 +1033,9 @@ pub struct Normalizer {
     chat: HashMap<String, String>,
     replies: HashSet<String>,
     endings: HashMap<String, String>,
-    unit_names: String,
     unit_re: Regex,
+    after_unit_re: Regex,
+    unit_after_re: Regex,
     area_re: Regex,
     area_plain_re: Regex,
 }
@@ -1094,6 +1095,10 @@ impl Normalizer {
         let unit_re = re(&format!(
             r"(?i)(?<![\w.])(\d[\d,]*(?:\.\d+)?)(?:[-–](\d[\d,]*(?:\.\d+)?))?\s?({unit_names})(?![A-Za-z])(\.(?=\s+(?-i:[a-z])))?"
         ));
+        let after_unit_re = re(&format!(
+            r"\A(?i)\s?(?:%|percent|million|billion|{unit_names})(?![A-Za-z])"
+        ));
+        let unit_after_re = re(&format!(r"\A(?i)\s?(?:{unit_names})(?![A-Za-z])"));
         let area_re = re(r"(?<![\w.])(\d[\d,]*(?:\.\d+)?)\s?(km|cm|mm|m|ft|mi|yd|in)([²³])");
         let area_plain_re = re(r"(?<![\w.])(\d[\d,]*(?:\.\d+)?)\s?(km|cm|mm|m|ft)([23])(?![\w])");
 
@@ -1104,8 +1109,9 @@ impl Normalizer {
             chat,
             replies,
             endings,
-            unit_names,
             unit_re,
+            after_unit_re,
+            unit_after_re,
             area_re,
             area_plain_re,
         }
@@ -1265,16 +1271,12 @@ impl Normalizer {
         let h1 = opt(caps, 1).unwrap().parse::<u32>().unwrap_or(99);
         let h2 = opt(caps, 4).unwrap().parse::<u32>().unwrap_or(99);
         let following = &full[m.end()..];
-        let after_unit = re(&format!(
-            r"\A(?i)\s?(?:%|percent|million|billion|{})(?![A-Za-z])",
-            self.unit_names
-        ));
         if h1 > 23
             || h2 > 23
             || !before_words(full, m.start(), 4)
                 .iter()
                 .any(|w| is_clock_word(w))
-            || is_match(&after_unit, following)
+            || is_match(&self.after_unit_re, following)
         {
             return m.as_str().to_string();
         }
@@ -1890,8 +1892,8 @@ impl Normalizer {
         let pure = core.iter().all(|p| is_digit_str(p));
         if pure && plus.is_none() && lead.is_none() {
             let following = &text[m.end()..];
-            let unit_after = re(&format!(r"\A(?i)\s?(?:{})(?![A-Za-z])", self.unit_names));
-            let amount = self.counted(text, m.end(), is_word) || is_match(&unit_after, following);
+            let amount =
+                self.counted(text, m.end(), is_word) || is_match(&self.unit_after_re, following);
             if kind.is_none()
                 && !core[0].starts_with('0')
                 && core[0].len() <= 3
@@ -3259,8 +3261,10 @@ impl Normalizer {
                 });
             } else if let Some(inl) = opt(&caps, 2) {
                 let code = inl.chars().next().map_or(0, |c| c as u32);
-                let idx = code.saturating_sub(INLINE_BASE) as usize;
-                if let Some((written, phones)) = state.inline.get(idx) {
+                if let Some((written, phones)) = code
+                    .checked_sub(INLINE_BASE)
+                    .and_then(|idx| state.inline.get(idx as usize))
+                {
                     new_words.push(Word {
                         text: written.to_lowercase(),
                         attach: false,

@@ -331,6 +331,11 @@ impl Homographs {
             .map_err(|e| EngineError::Model(format!("{}: {e}", path.display())))?;
         let mut words = HashMap::with_capacity(raw.words.len());
         for (word, entry) in raw.words {
+            if entry.senses.is_empty() {
+                return Err(EngineError::Model(format!(
+                    "homograph {word:?} has no senses"
+                )));
+            }
             let model = if entry.model.kind == "noun-verb" {
                 let bias: f64 = serde_json::from_value(entry.model.bias)
                     .map_err(|e| EngineError::Model(format!("homograph {word} bias: {e}")))?;
@@ -344,6 +349,14 @@ impl Homographs {
                     serde_json::from_value(entry.model.weights).map_err(|e| {
                         EngineError::Model(format!("homograph {word} weights: {e}"))
                     })?;
+                if bias.len() != weights.len() || bias.len() > entry.senses.len() {
+                    return Err(EngineError::Model(format!(
+                        "homograph {word:?} model dimensions ({}, {}) do not fit {} senses",
+                        bias.len(),
+                        weights.len(),
+                        entry.senses.len()
+                    )));
+                }
                 WordModel::Multi { bias, weights }
             };
             words.insert(
@@ -354,10 +367,19 @@ impl Homographs {
                 },
             );
         }
+        let mut plural_bases = HashSet::with_capacity(raw.plural_bases.len());
+        for base in raw.plural_bases {
+            if !words.contains_key(&base) {
+                return Err(EngineError::Model(format!(
+                    "homographs plural_bases references unknown word {base:?}"
+                )));
+            }
+            plural_bases.insert(base);
+        }
         Ok(Self {
             words,
             pooled: raw.pooled,
-            plural_bases: raw.plural_bases.into_iter().collect(),
+            plural_bases,
             rules: read_rules(),
         })
     }
@@ -446,12 +468,39 @@ impl Homographs {
         let scores = self.scores(word, tokens, index);
         let mut best_idx = 0;
         let mut best_val = f64::NEG_INFINITY;
-        for (i, &score) in scores.iter().enumerate() {
+        for (i, &score) in scores.iter().enumerate().take(entry.senses.len()) {
             if score > best_val {
                 best_val = score;
                 best_idx = i;
             }
         }
         &entry.senses[best_idx]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_rejects_malformed_homograph_entries() {
+        let dir = std::env::temp_dir().join("enif-homograph-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let empty_senses = dir.join("empty.json");
+        std::fs::write(
+            &empty_senses,
+            r#"{"words":{"lead":{"senses":[],"model":{"type":"multi","bias":[],"weights":[]}}},"pooled":{"bias":0.0,"weights":{}},"plural_bases":[]}"#,
+        )
+        .unwrap();
+        assert!(Homographs::load(&empty_senses).is_err());
+
+        let bad_plural = dir.join("bad_plural.json");
+        std::fs::write(
+            &bad_plural,
+            r#"{"words":{},"pooled":{"bias":0.0,"weights":{}},"plural_bases":["missing"]}"#,
+        )
+        .unwrap();
+        assert!(Homographs::load(&bad_plural).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
