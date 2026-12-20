@@ -64,6 +64,8 @@ function nodeQuery(node?: string | null): string {
   return n ? `?node=${encodeURIComponent(n)}` : ''
 }
 
+export type DiscoverFormat = 'gguf' | 'safetensors' | 'mlx'
+
 export const api = {
   get: <T>(path: string) => request<T>('GET', path),
   post: <T>(path: string, body?: unknown) => request<T>('POST', path, body ?? {}),

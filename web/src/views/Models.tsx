@@ -19,7 +19,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import { api } from '../api'
+import { api, type DiscoverFormat } from '../api'
 import {
   Badge,
   Button,
@@ -38,7 +38,7 @@ import {
 import { formatBytes, formatCompact, formatDate, formatNumber, formatParams, t } from '../i18n'
 import { navigate } from '../router'
 import { errorMessage, run, toast, useAppData, useCan } from '../state'
-import type { Download, FitLevel, HfOption, HfRepo, HfRepoFile, HfSearchFormat, LocalModel, VramEstimate } from '../types'
+import type { Download, FitLevel, HfOption, HfRepo, HfRepoFile, LocalModel, VramEstimate } from '../types'
 import { ConvertPanel, isConvertActive } from './ConvertPanel'
 
 type Tab = 'library' | 'discover' | 'convert' | 'downloads'
@@ -369,6 +369,19 @@ function isMoeRepo(repo: HfRepo | null | undefined): boolean {
   })
 }
 
+function isMlxQuant(quant: string | null | undefined): boolean {
+  return quant === 'MLX' || (quant?.startsWith('MLX-') ?? false)
+}
+
+function mlxQuickFit(bytes: number, vram: number, contextLength = 8192): FitLevel {
+  if (vram <= 0) return 'unknown'
+  const mib = 1024 * 1024
+  const ctx = Math.max(512, contextLength)
+  const kv = Math.max(bytes * 0.12 * (ctx / 8192), 64 * mib)
+  const compute = Math.max(bytes * 0.15, 512 * mib)
+  return bytes + kv + compute <= vram * 0.95 ? 'full_gpu' : 'too_large'
+}
+
 function quickFit(name: string, bytes: number, vram: number, ram: number, isMoe = false): FitLevel {
   const need = bytes * QUICK_FIT_OVERHEAD
   if (vram > 0 && need <= vram) return 'full_gpu'
@@ -450,12 +463,16 @@ function isBetterRepoFit(candidate: RepoFit, current: RepoFit): boolean {
 }
 
 /** Best loadable quantization in a repository, using the same estimate as the file panel. */
-function bestRepoFit(repo: HfRepo, vram: number, ram: number): RepoFit | null {
+function bestRepoFit(repo: HfRepo, vram: number, ram: number, contextLength = 8192): RepoFit | null {
   const moe = isMoeRepo(repo)
   let best: RepoFit | null = null
   for (const file of primaryRepoFiles(repo)) {
     const cpu = file.quant === ONNX_QUANT
-    const fit: FitLevel = cpu ? 'full_gpu' : quickFit(`${repo.id}/${file.display_name}`, file.total_bytes, vram, ram, moe)
+    const fit: FitLevel = cpu
+      ? 'full_gpu'
+      : isMlxQuant(file.quant)
+        ? mlxQuickFit(file.total_bytes, vram, contextLength)
+        : quickFit(`${repo.id}/${file.display_name}`, file.total_bytes, vram, ram, moe)
     const candidate = { file, fit, cpu }
     if (!best || isBetterRepoFit(candidate, best)) {
       best = candidate
@@ -508,13 +525,14 @@ function recommendationScore(repo: HfRepo, best: RepoFit, hasToken: boolean, now
 
 function Discover({ onStarted, onConvertRepo }: { onStarted: () => void; onConvertRepo: (repoId: string) => void }) {
   const { snapshot, config } = useAppData()
-  const [format, setFormat] = useState<HfSearchFormat>('gguf')
+  const [format, setFormat] = useState<DiscoverFormat>('gguf')
   const [query, setQuery] = useState('')
   const [submitted, setSubmitted] = useState('')
   const [repo, setRepo] = useState<string | null>(null)
   const [sort, setSort] = useState<HfSort>('trending')
   const [direction, setDirection] = useState<HfDirection>('desc')
   const isSafetensors = format === 'safetensors'
+  const isMlx = format === 'mlx'
   const search = useQuery({
     queryKey: ['hf-search', format, submitted, sort, direction],
     queryFn: () =>
@@ -541,6 +559,7 @@ function Discover({ onStarted, onConvertRepo }: { onStarted: () => void; onConve
   const hw = snapshot.hardware
   const vram = hw.gpus.filter((g) => !g.is_integrated).reduce((a, g) => a + g.vram_total_bytes, 0)
   const ram = hw.ram_total_bytes
+  const defaultCtx = config.config.default_preset.context_length ?? 8192
   const hasToken = config.secrets.hf_token
   const selectedRepo = useMemo(() => {
     if (!repo) return null
@@ -564,7 +583,7 @@ function Discover({ onStarted, onConvertRepo }: { onStarted: () => void; onConve
     }
     const ranked: Recommendation[] = []
     for (const r of byId.values()) {
-      const best = bestRepoFit(r, vram, ram)
+      const best = bestRepoFit(r, vram, ram, defaultCtx)
       if (!isEligibleRecommendation(r, best)) continue
       const createdAge = repoAgeDays(r.created_at, now)
       ranked.push({
@@ -588,7 +607,7 @@ function Discover({ onStarted, onConvertRepo }: { onStarted: () => void; onConve
       if (picked.length >= 6) break
     }
     return picked
-  }, [trending.data, popular.data, vram, ram, hasToken])
+  }, [trending.data, popular.data, vram, ram, defaultCtx, hasToken])
 
   const safetensorsRecs = useMemo(() => {
     if (!isSafetensors) return []
@@ -629,7 +648,7 @@ function Discover({ onStarted, onConvertRepo }: { onStarted: () => void; onConve
     setRepo(null)
   }
 
-  const changeFormat = (next: HfSearchFormat) => {
+  const changeFormat = (next: DiscoverFormat) => {
     if (next === format) return
     setFormat(next)
     setRepo(null)
@@ -644,7 +663,7 @@ function Discover({ onStarted, onConvertRepo }: { onStarted: () => void; onConve
       {!isSafetensors && recommendations.length > 0 && (
         <Card
           title={t('discover.recommendations')}
-          subtitle={t('discover.recommendationsSub')}
+          subtitle={isMlx ? t('discover.recommendationsSubMlx') : t('discover.recommendationsSub')}
           bodyClassName="p-0"
         >
           <div className="grid gap-3 p-[1.125rem] md:grid-cols-3">
@@ -764,7 +783,7 @@ function Discover({ onStarted, onConvertRepo }: { onStarted: () => void; onConve
       <div className="grid grid-cols-1 gap-[0.875rem] xl:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)]">
         <Card
           title={t('discover.title')}
-          subtitle={isSafetensors ? t('discover.subtitleSafetensors') : t('discover.subtitle')}
+          subtitle={isSafetensors ? t('discover.subtitleSafetensors') : isMlx ? t('discover.subtitleMlx') : t('discover.subtitle')}
           bodyClassName="p-0"
         >
           <form
@@ -806,13 +825,14 @@ function Discover({ onStarted, onConvertRepo }: { onStarted: () => void; onConve
             </Button>
           </form>
           <div className="flex flex-wrap items-center gap-2 border-b border-line-soft px-[1.125rem] py-2">
-            <Segmented<HfSearchFormat>
+            <Segmented<DiscoverFormat>
               ariaLabel={t('discover.format')}
               value={format}
               onChange={changeFormat}
               options={[
                 { value: 'gguf', label: t('discover.formatGguf') },
                 { value: 'safetensors', label: t('discover.formatSafetensors') },
+                { value: 'mlx', label: t('discover.formatMlx') },
               ]}
             />
             <Select
@@ -853,12 +873,24 @@ function Discover({ onStarted, onConvertRepo }: { onStarted: () => void; onConve
           )}
           {search.isFetching && !search.data && <EmptyState title={t('common.loading')} />}
           {search.data && search.data.results.length === 0 && (
-            <EmptyState title={isSafetensors ? t('discover.noResultsSafetensors') : t('discover.noResults')} />
+            <EmptyState
+              title={
+                isSafetensors
+                  ? t('discover.noResultsSafetensors')
+                  : isMlx
+                    ? t('discover.noResultsMlx')
+                    : t('discover.noResults')
+              }
+            />
           )}
           <ul className="max-h-[35rem] overflow-y-auto">
             {search.data?.results.map((r) => {
-              const best = isSafetensors ? null : bestRepoFit(r, vram, ram)
-              const size = isSafetensors ? (r.safetensors_total_bytes ?? null) : repoSize(r)
+              const best = isSafetensors ? null : bestRepoFit(r, vram, ram, defaultCtx)
+              const size = isSafetensors
+                ? (r.safetensors_total_bytes ?? null)
+                : isMlx
+                  ? (repoSize(r) ?? r.safetensors_total_bytes ?? null)
+                  : repoSize(r)
               return (
                 <li key={r.id}>
                   <button
@@ -886,6 +918,16 @@ function Discover({ onStarted, onConvertRepo }: { onStarted: () => void; onConve
                                 ? t('discover.filesUnavailable')
                                 : t('discover.formatSafetensors')}
                           </div>
+                        ) : isMlx ? (
+                          <div className="mt-0.5 truncate font-mono text-xs text-text-3" title={best?.file.display_name}>
+                            {best
+                              ? best.file.display_name
+                              : r.safetensors_count != null
+                                ? t('discover.safetensorsShards', { count: r.safetensors_count })
+                                : r.files_error
+                                  ? t('discover.filesUnavailable')
+                                  : t('discover.formatMlx')}
+                          </div>
                         ) : (
                           <div className="mt-0.5 truncate font-mono text-xs text-text-3" title={best?.file.display_name}>
                             {best ? best.file.display_name : r.files_error ? t('discover.filesUnavailable') : t('discover.noFiles')}
@@ -896,6 +938,8 @@ function Discover({ onStarted, onConvertRepo }: { onStarted: () => void; onConve
                         <Badge tone="accent">{t('discover.formatSafetensors')}</Badge>
                       ) : best ? (
                         best.cpu ? <CpuFitBadge /> : <FitBadge fit={best.fit} />
+                      ) : isMlx && r.safetensors_total_bytes != null && r.safetensors_total_bytes > 0 ? (
+                        <FitBadge fit={mlxQuickFit(r.safetensors_total_bytes, vram, defaultCtx)} />
                       ) : (
                         <FitBadge fit="unknown" />
                       )}
@@ -906,9 +950,13 @@ function Discover({ onStarted, onConvertRepo }: { onStarted: () => void; onConve
                           ? size == null
                             ? t('discover.safetensorsNoSize')
                             : formatBytes(size, 1)
-                          : size == null
-                            ? t('discover.sizeUnknown')
-                            : t('discover.fromSize', { size: formatBytes(size, 1) })}
+                          : isMlx
+                            ? size == null
+                              ? t('discover.sizeUnknown')
+                              : formatBytes(size, 1)
+                            : size == null
+                              ? t('discover.sizeUnknown')
+                              : t('discover.fromSize', { size: formatBytes(size, 1) })}
                       </span>
                       <span className="flex items-center gap-1">
                         <Clock className="size-3" aria-hidden />
@@ -929,7 +977,15 @@ function Discover({ onStarted, onConvertRepo }: { onStarted: () => void; onConve
         </Card>
         <Card
           title={repo ?? t('discover.files')}
-          subtitle={repo ? (isSafetensors ? t('discover.filesSubSafetensors') : t('discover.filesSub')) : undefined}
+          subtitle={
+            repo
+              ? isSafetensors
+                ? t('discover.filesSubSafetensors')
+                : isMlx
+                  ? t('discover.filesSubMlx')
+                  : t('discover.filesSub')
+              : undefined
+          }
           bodyClassName="p-0"
         >
           {!repo && <EmptyState title={t('discover.pickRepo')} />}
@@ -1008,6 +1064,7 @@ function Discover({ onStarted, onConvertRepo }: { onStarted: () => void; onConve
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
                       <span className="truncate font-medium">{f.display_name}</span>
+                      {isMlxQuant(f.quant) && <Badge tone="violet">{t('discover.formatMlx')}</Badge>}
                       {f.is_mmproj && <Badge tone="accent">{t('discover.projector')}</Badge>}
                       {(f.is_draft || (!f.is_mmproj && f.is_auxiliary)) && <Badge tone="accent">{t('discover.draft')}</Badge>}
                       {f.parts.length > 1 && <Badge>{t('discover.parts', { count: f.parts.length })}</Badge>}
@@ -1017,6 +1074,8 @@ function Discover({ onStarted, onConvertRepo }: { onStarted: () => void; onConve
                   <span className="tabular text-xs text-text-2">{formatBytes(f.total_bytes, 1)}</span>
                   {f.quant === ONNX_QUANT ? (
                     <CpuFitBadge />
+                  ) : isMlxQuant(f.quant) ? (
+                    <FitBadge fit={mlxQuickFit(f.total_bytes, vram, defaultCtx)} />
                   ) : (
                     !f.is_auxiliary && (
                       <FitBadge fit={quickFit(`${repo ?? ''}/${f.display_name}`, f.total_bytes, vram, ram, isMoeRepo(selectedRepo))} />

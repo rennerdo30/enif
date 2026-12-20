@@ -106,6 +106,7 @@ pub enum HfSearchFormat {
     #[default]
     Gguf,
     Safetensors,
+    Mlx,
 }
 
 impl HfSearchFormat {
@@ -113,6 +114,7 @@ impl HfSearchFormat {
         match self {
             Self::Gguf => "gguf",
             Self::Safetensors => "safetensors",
+            Self::Mlx => "mlx",
         }
     }
 }
@@ -252,6 +254,45 @@ impl HfGgufOption {
                 moe_plan: None,
             };
         }
+        if self.is_mlx() {
+            const MIB: u64 = 1024 * 1024;
+            let weights_bytes = self.total_bytes;
+            let ctx = u64::from(preset.context_length.max(512));
+            let kv_bpe = match preset.mlx_kv_bits {
+                Some(bits) if (1..=16).contains(&bits) => f64::from(bits) / 8.0 * 1.1,
+                _ => 2.0,
+            };
+            let scale = ctx as f64 / 8192.0;
+            let kv_cache_bytes =
+                (((weights_bytes as f64) * 0.12 * scale * (kv_bpe / 2.0)) as u64).max(64 * MIB);
+            let cache_headroom = preset
+                .mlx_cache_limit_mib
+                .map(|m| u64::from(m).saturating_mul(MIB))
+                .unwrap_or(512 * MIB);
+            let compute_overhead_bytes = (weights_bytes * 15 / 100).max(cache_headroom);
+            let total_required_bytes = weights_bytes
+                .saturating_add(kv_cache_bytes)
+                .saturating_add(compute_overhead_bytes);
+            let fit = if available_vram_bytes == 0 {
+                enif_core::VramFitLevel::Unknown
+            } else if total_required_bytes <= (available_vram_bytes as f64 * 0.95) as u64 {
+                enif_core::VramFitLevel::FullGpu
+            } else {
+                enif_core::VramFitLevel::TooLarge
+            };
+            return VramEstimate {
+                weights_bytes,
+                kv_cache_bytes,
+                compute_overhead_bytes,
+                total_required_bytes,
+                available_vram_bytes,
+                available_ram_bytes,
+                fit,
+                recommended_gpu_layers: None,
+                total_layers: None,
+                moe_plan: None,
+            };
+        }
         estimate_vram_fit(
             self.total_bytes,
             None,
@@ -268,6 +309,17 @@ impl HfGgufOption {
                 .parts
                 .iter()
                 .any(|p| p.rfilename.to_ascii_lowercase().ends_with(".onnx"))
+    }
+
+    /// An MLX model package (config.json, tokenizer, and safetensors weights) for Apple Silicon.
+    pub fn is_mlx(&self) -> bool {
+        self.quant
+            .as_deref()
+            .is_some_and(|q| q == MLX_LABEL || q.starts_with("MLX-"))
+            || self
+                .parts
+                .iter()
+                .any(|p| p.rfilename.to_ascii_lowercase().ends_with(".safetensors"))
     }
 
     /// Validates that `repo_id`, all `parts[*].rfilename`, and any `parts[*].source_repo`
@@ -512,7 +564,7 @@ impl HfClient {
                             result.files = files;
                             result.files_error = files_error;
                         }
-                        HfSearchFormat::Safetensors => {
+                        HfSearchFormat::Safetensors | HfSearchFormat::Mlx => {
                             match tokio::time::timeout(
                                 Duration::from_secs(20),
                                 client.inspect_safetensors_repo(&result.repo.id, None),
@@ -520,7 +572,19 @@ impl HfClient {
                             .await
                             {
                                 Ok(Ok(info)) => {
-                                    result.files = Vec::new();
+                                    result.files = if format == HfSearchFormat::Mlx {
+                                        build_mlx_option(
+                                            &result.repo.id,
+                                            info.files,
+                                            &result.repo.tags,
+                                            None,
+                                        )
+                                        .into_iter()
+                                        .map(HfGgufOptionSummary::from)
+                                        .collect()
+                                    } else {
+                                        Vec::new()
+                                    };
                                     result.files_error = false;
                                     result.safetensors_total_bytes = Some(info.total_bytes);
                                     result.safetensors_count = Some(info.safetensors_count);
@@ -570,6 +634,38 @@ impl HfClient {
         Ok(Some(raw.into_summary()))
     }
 
+    async fn fetch_repo_config_json(
+        &self,
+        repo_id: &str,
+    ) -> Result<Option<serde_json::Value>, HfError> {
+        if !is_valid_hf_repo_id(repo_id) {
+            return Ok(None);
+        }
+        let url = format!("{HF_API_BASE}/{repo_id}/resolve/main/config.json");
+        let resp = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.apply_auth(self.http.get(&url)).send(),
+        )
+        .await;
+        let Ok(Ok(resp)) = resp else {
+            return Ok(None);
+        };
+        if !resp.status().is_success() {
+            return Ok(None);
+        }
+        if resp
+            .content_length()
+            .is_some_and(|len| len > 2 * 1024 * 1024)
+        {
+            return Ok(None);
+        }
+        let parsed = tokio::time::timeout(Duration::from_secs(5), resp.json()).await;
+        match parsed {
+            Ok(Ok(val)) => Ok(Some(val)),
+            _ => Ok(None),
+        }
+    }
+
     /// Lists all GGUF quantizations (grouping multi-part shards) in a Hugging Face repo.
     pub async fn list_gguf_files(&self, repo_id: &str) -> Result<Vec<HfGgufOption>, HfError> {
         if let Ok(guard) = self.tree_cache.lock()
@@ -605,22 +701,12 @@ impl HfClient {
         let (onnx_options, skip_gguf) = onnx_speech_options(repo_id, &files);
 
         if !skip_gguf {
-            for e in entries {
-                if e.entry_type != "file" {
+            for f in &files {
+                if !f.rfilename.to_ascii_lowercase().ends_with(".gguf") {
                     continue;
                 }
-                if !e.path.to_ascii_lowercase().ends_with(".gguf") {
-                    continue;
-                }
-                let size = e.lfs.as_ref().map_or(e.size, |l| l.size);
-                let sha256 = e.lfs.and_then(|l| l.oid);
-                let key = group_key_for_hf_path(&e.path);
-                grouped.entry(key).or_default().push(HfFilePart {
-                    rfilename: e.path,
-                    size,
-                    sha256,
-                    source_repo: None,
-                });
+                let key = group_key_for_hf_path(&f.rfilename);
+                grouped.entry(key).or_default().push(f.clone());
             }
         }
 
@@ -655,6 +741,31 @@ impl HfClient {
         }
 
         options.extend(onnx_options);
+
+        // Fallback for pre-quantized MLX model repositories (no GGUF or ONNX speech files).
+        if options.is_empty() {
+            let selected = select_safetensors_repo_files(&entries);
+            let has_config = selected
+                .iter()
+                .any(|p| p.rfilename.eq_ignore_ascii_case("config.json"));
+            let has_weights = selected.iter().any(|p| {
+                !p.rfilename.contains('/')
+                    && p.rfilename.to_ascii_lowercase().ends_with(".safetensors")
+            });
+            let has_tokenizer = selected.iter().any(|p| is_mlx_tokenizer_file(&p.rfilename));
+            if has_config && has_weights && has_tokenizer {
+                let mut tags = Vec::new();
+                if !has_mlx_repo_signal(repo_id, &tags, None)
+                    && let Ok(Some(info)) = self.fetch_repo_info(repo_id).await
+                {
+                    tags = info.tags;
+                }
+                let config = self.fetch_repo_config_json(repo_id).await.ok().flatten();
+                if let Some(mlx_opt) = build_mlx_option(repo_id, selected, &tags, config.as_ref()) {
+                    options.push(mlx_opt);
+                }
+            }
+        }
         // Put main standalone model weights first (sorted by size ascending); auxiliary files
         // (`mmproj`, `mtp-*`, `imatrix`, `vocab`) go at the bottom.
         options.sort_by(|a, b| {
@@ -1013,6 +1124,147 @@ fn select_safetensors_repo_files(entries: &[RawTreeEntry]) -> Vec<HfFilePart> {
 
 /// Format label of ONNX download options.
 const ONNX_LABEL: &str = "ONNX";
+/// Base format label of MLX download options.
+const MLX_LABEL: &str = "MLX";
+
+fn is_mlx_tokenizer_file(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "tokenizer.json"
+            | "tokenizer_config.json"
+            | "tokenizer.model"
+            | "spiece.model"
+            | "vocab.json"
+            | "vocab.txt"
+    ) || lower.ends_with(".tiktoken")
+}
+
+fn has_mlx_bit_suffix(repo_id: &str) -> bool {
+    let lower = repo_id.to_ascii_lowercase();
+    let repo_name = lower.rsplit('/').next().unwrap_or(&lower);
+    repo_name
+        .split(['-', '_', '.', ' '])
+        .any(|tok| matches!(tok, "2bit" | "3bit" | "4bit" | "6bit" | "8bit"))
+}
+
+fn infer_mlx_quant(repo_id: &str, config: Option<&serde_json::Value>) -> String {
+    if let Some(bits) = config
+        .and_then(|v| {
+            v.get("quantization")
+                .or_else(|| v.get("quantization_config"))
+        })
+        .and_then(|q| q.get("bits"))
+        .and_then(|b| b.as_u64())
+        && matches!(bits, 2 | 3 | 4 | 6 | 8)
+    {
+        return format!("MLX-{bits}bit");
+    }
+
+    let lower = repo_id.to_ascii_lowercase();
+    let repo_name = lower.rsplit('/').next().unwrap_or(&lower);
+    for (needle, label) in [
+        ("2bit", "MLX-2bit"),
+        ("3bit", "MLX-3bit"),
+        ("4bit", "MLX-4bit"),
+        ("6bit", "MLX-6bit"),
+        ("8bit", "MLX-8bit"),
+        ("bf16", "MLX-BF16"),
+        ("fp16", "MLX-FP16"),
+    ] {
+        if repo_name
+            .split(['-', '_', '.', ' '])
+            .any(|tok| tok == needle)
+        {
+            return label.to_string();
+        }
+    }
+
+    if let Some(dtype) = config
+        .and_then(|v| v.get("torch_dtype").or_else(|| v.get("dtype")))
+        .and_then(|d| d.as_str())
+        .map(|s| s.to_ascii_lowercase())
+    {
+        match dtype.as_str() {
+            "bfloat16" | "bf16" => return "MLX-BF16".to_string(),
+            "float16" | "fp16" | "half" => return "MLX-FP16".to_string(),
+            _ => {}
+        }
+    }
+
+    MLX_LABEL.to_string()
+}
+
+fn has_mlx_repo_signal(repo_id: &str, tags: &[String], config: Option<&serde_json::Value>) -> bool {
+    let lower_id = repo_id.to_ascii_lowercase();
+    if lower_id.starts_with("mlx-community/")
+        || lower_id.contains("mlx")
+        || has_mlx_bit_suffix(repo_id)
+    {
+        return true;
+    }
+    if tags.iter().any(|t| t.to_ascii_lowercase().contains("mlx")) {
+        return true;
+    }
+    config.is_some_and(|v| {
+        v.get("quantization")
+            .or_else(|| v.get("quantization_config"))
+            .is_some_and(|q| q.is_object())
+    })
+}
+
+fn build_mlx_option(
+    repo_id: &str,
+    mut parts: Vec<HfFilePart>,
+    tags: &[String],
+    config: Option<&serde_json::Value>,
+) -> Option<HfGgufOption> {
+    let has_config = parts
+        .iter()
+        .any(|p| p.rfilename.eq_ignore_ascii_case("config.json"));
+    let has_weights = parts.iter().any(|p| {
+        !p.rfilename.contains('/') && p.rfilename.to_ascii_lowercase().ends_with(".safetensors")
+    });
+    let has_tokenizer = parts.iter().any(|p| is_mlx_tokenizer_file(&p.rfilename));
+    if !has_config || !has_weights || !has_tokenizer {
+        return None;
+    }
+    if !has_mlx_repo_signal(repo_id, tags, config) {
+        return None;
+    }
+    // Reject diffusers components/pipelines when config.json is available.
+    if let Some(obj) = config.and_then(|v| v.as_object()) {
+        let has_quant = obj
+            .get("quantization")
+            .or_else(|| obj.get("quantization_config"))
+            .is_some_and(|q| q.is_object());
+        if let Some(class_name) = obj.get("_class_name").and_then(|v| v.as_str())
+            && (matches!(
+                class_name,
+                "UNet2DConditionModel" | "FluxTransformer2DModel" | "SD3Transformer2DModel"
+            ) || (!has_quant
+                && (class_name.ends_with("Pipeline") || class_name.ends_with("Model"))))
+        {
+            return None;
+        }
+    }
+
+    parts.sort_by(|a, b| a.rfilename.cmp(&b.rfilename));
+    let total_bytes: u64 = parts.iter().map(|p| p.size).sum();
+    let display_name = repo_id.rsplit('/').next().unwrap_or(repo_id).to_string();
+    let quant = infer_mlx_quant(repo_id, config);
+
+    Some(HfGgufOption {
+        repo_id: repo_id.to_string(),
+        display_name,
+        quant: Some(quant),
+        total_bytes,
+        parts,
+        is_mmproj: false,
+        is_draft: false,
+        is_auxiliary: false,
+    })
+}
 /// Name fragments of the companion models a German ONNX speech model needs next to it.
 const ONNX_COMPANION_MARKERS: [&str; 2] = ["g2p", "vocos"];
 /// The companion that is required (letter-to-sound); the vocoder is optional.
@@ -1464,7 +1716,9 @@ fn repo_size_for(result: &HfRepoSearchResult, format: HfSearchFormat) -> Option<
             .filter(|file| !file.is_auxiliary)
             .map(|file| file.total_bytes)
             .min(),
-        HfSearchFormat::Safetensors => result.safetensors_total_bytes.filter(|&b| b > 0),
+        HfSearchFormat::Safetensors | HfSearchFormat::Mlx => {
+            result.safetensors_total_bytes.filter(|&b| b > 0)
+        }
     }
 }
 
@@ -2929,5 +3183,246 @@ mod tests {
         ok.parts[1].rfilename = "phonemizer/lexicon.tsv".into();
         ok.repo_id = "../evil".into();
         assert!(ok.validate().is_err());
+    }
+
+    #[test]
+    fn mlx_search_format_serializes_filters_and_sorts_by_size() {
+        assert_eq!(
+            serde_json::to_string(&HfSearchFormat::Mlx).unwrap(),
+            "\"mlx\""
+        );
+        assert_eq!(HfSearchFormat::Mlx.hub_filter(), "mlx");
+
+        let unknown = search_result("mlx-community/unknown", 1, 1, None, None, &[]);
+        let mut small = search_result("mlx-community/small-4bit", 2, 2, None, None, &[]);
+        small.safetensors_total_bytes = Some(2_000);
+        small.safetensors_count = Some(1);
+        let mut large = search_result("mlx-community/large-8bit", 3, 3, None, None, &[]);
+        large.safetensors_total_bytes = Some(8_000);
+        large.safetensors_count = Some(2);
+
+        let mut results = vec![unknown, large, small];
+        sort_search_results(
+            &mut results,
+            HfSearchFormat::Mlx,
+            HfSearchSort::Size,
+            HfSearchDirection::Asc,
+        );
+        let ids: Vec<&str> = results.iter().map(|r| r.repo.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "mlx-community/small-4bit",
+                "mlx-community/large-8bit",
+                "mlx-community/unknown"
+            ]
+        );
+    }
+
+    #[test]
+    fn mlx_option_builder_infers_quant_and_filters_repos() {
+        let entries = vec![
+            tree_file("README.md", 10),
+            tree_file("config.json", 120),
+            tree_file("tokenizer.json", 50),
+            tree_file("tokenizer_config.json", 30),
+            tree_file("model.safetensors.index.json", 40),
+            tree_file("model-00001-of-00002.safetensors", 500),
+            tree_file("model-00002-of-00002.safetensors", 500),
+            tree_file("original/ignored.safetensors", 9999),
+        ];
+        let parts = select_safetensors_repo_files(&entries);
+
+        // mlx-community/ prefix + 4bit naming.
+        let opt = build_mlx_option("mlx-community/Qwen3-8B-4bit", parts.clone(), &[], None)
+            .expect("mlx option");
+        assert_eq!(opt.display_name, "Qwen3-8B-4bit");
+        assert_eq!(opt.quant.as_deref(), Some("MLX-4bit"));
+        assert!(!opt.is_auxiliary);
+        assert!(opt.is_mlx());
+        assert!(!opt.is_onnx());
+        assert_eq!(opt.total_bytes, 120 + 50 + 30 + 40 + 500 + 500);
+
+        // Other bit suffixes, fp16/bf16, and plain MLX fallback.
+        for (repo, expected) in [
+            ("org/model-8bit", "MLX-8bit"),
+            ("org/model-6bit", "MLX-6bit"),
+            ("org/model-3bit", "MLX-3bit"),
+            ("org/model-2bit", "MLX-2bit"),
+            ("mlx-community/model-bf16", "MLX-BF16"),
+            ("mlx-community/model-fp16", "MLX-FP16"),
+            ("mlx-community/model", "MLX"),
+        ] {
+            let built = build_mlx_option(repo, parts.clone(), &[], None).unwrap();
+            assert_eq!(built.quant.as_deref(), Some(expected), "for {repo}");
+        }
+
+        // quantization config and torch_dtype detection without name hints.
+        let q_cfg = serde_json::json!({
+            "model_type": "qwen3",
+            "quantization": { "bits": 6, "group_size": 64 }
+        });
+        let from_cfg = build_mlx_option("custom/plain-repo", parts.clone(), &[], Some(&q_cfg))
+            .expect("mlx option from quantization config");
+        assert_eq!(from_cfg.quant.as_deref(), Some("MLX-6bit"));
+
+        let bf16_cfg = serde_json::json!({
+            "model_type": "llama",
+            "torch_dtype": "bfloat16"
+        });
+        let from_tag = build_mlx_option(
+            "custom/plain-repo",
+            parts.clone(),
+            &["mlx".to_string()],
+            Some(&bf16_cfg),
+        )
+        .expect("mlx option from tag");
+        assert_eq!(from_tag.quant.as_deref(), Some("MLX-BF16"));
+
+        // Diffusers UNet component must be rejected.
+        let sd_cfg = serde_json::json!({
+            "model_type": "unet",
+            "_class_name": "UNet2DConditionModel"
+        });
+        assert!(
+            build_mlx_option("custom/sd-mlx", parts.clone(), &[], Some(&sd_cfg)).is_none(),
+            "diffusers component must not be treated as MLX"
+        );
+
+        // Plain safetensors repo with no MLX signal is rejected.
+        assert!(build_mlx_option("meta-llama/Llama-3-8B", parts, &[], None).is_none());
+
+        // Missing config.json, weights, or tokenizer is rejected.
+        let no_cfg = vec![
+            tree_file("model.safetensors", 10),
+            tree_file("tokenizer.json", 5),
+        ];
+        assert!(
+            build_mlx_option(
+                "mlx-community/no-cfg-4bit",
+                select_safetensors_repo_files(&no_cfg),
+                &[],
+                None,
+            )
+            .is_none()
+        );
+        let no_weights = vec![tree_file("config.json", 10), tree_file("tokenizer.json", 5)];
+        assert!(
+            build_mlx_option(
+                "mlx-community/no-weights-4bit",
+                select_safetensors_repo_files(&no_weights),
+                &[],
+                None,
+            )
+            .is_none()
+        );
+        let no_tok = vec![
+            tree_file("config.json", 10),
+            tree_file("model.safetensors", 5),
+        ];
+        assert!(
+            build_mlx_option(
+                "mlx-community/no-tok-4bit",
+                select_safetensors_repo_files(&no_tok),
+                &[],
+                None,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn mlx_option_estimate_fit_uses_weights_kv_and_compute_overhead() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let opt = HfGgufOption {
+            repo_id: "mlx-community/Qwen3-8B-4bit".into(),
+            display_name: "Qwen3-8B-4bit".into(),
+            quant: Some("MLX-4bit".into()),
+            total_bytes: 5 * GIB,
+            parts: vec![
+                file("config.json", 100),
+                file("tokenizer.json", 100),
+                file("model.safetensors", 5 * GIB - 200),
+            ],
+            is_mmproj: false,
+            is_draft: false,
+            is_auxiliary: false,
+        };
+        assert!(opt.is_mlx());
+        assert!(!opt.is_onnx());
+
+        let preset = LoadPreset {
+            context_length: 8192,
+            ..LoadPreset::default()
+        };
+        let fits = opt.estimate_fit(&preset, 16 * GIB, 16 * GIB);
+        assert_eq!(fits.weights_bytes, 5 * GIB);
+        assert!(fits.kv_cache_bytes > 0);
+        assert!(fits.compute_overhead_bytes >= 512 * 1024 * 1024);
+        assert_eq!(
+            fits.total_required_bytes,
+            fits.weights_bytes + fits.kv_cache_bytes + fits.compute_overhead_bytes
+        );
+        assert_eq!(fits.fit, enif_core::VramFitLevel::FullGpu);
+        assert!(fits.moe_plan.is_none());
+
+        let too_big = opt.estimate_fit(&preset, 4 * GIB, 64 * GIB);
+        assert_eq!(too_big.fit, enif_core::VramFitLevel::TooLarge);
+
+        let unknown = opt.estimate_fit(&preset, 0, 16 * GIB);
+        assert_eq!(unknown.fit, enif_core::VramFitLevel::Unknown);
+    }
+
+    #[test]
+    fn mlx_option_download_layout_is_detected_by_scan_models() {
+        let root = std::env::temp_dir().join(format!("enif-hf-mlx-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let entries = vec![
+            tree_file("config.json", 10),
+            tree_file("tokenizer.json", 2),
+            tree_file("tokenizer_config.json", 2),
+            tree_file("model.safetensors.index.json", 2),
+            tree_file("model-00001-of-00002.safetensors", 5),
+            tree_file("model-00002-of-00002.safetensors", 5),
+            tree_file("README.md", 100),
+        ];
+        let cfg = serde_json::json!({
+            "model_type": "qwen3",
+            "quantization": { "bits": 4, "group_size": 64 },
+            "num_hidden_layers": 36,
+            "max_position_embeddings": 32768
+        });
+        let parts = select_safetensors_repo_files(&entries);
+        let opt = build_mlx_option("mlx-community/Qwen3-8B-4bit", parts, &[], Some(&cfg))
+            .expect("mlx option");
+        opt.validate().expect("option validates");
+
+        let dest_dir = repo_dest_dir(&root, &opt.repo_id);
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        for part in &opt.parts {
+            let dest = part_dest_path(&dest_dir, &opt, part).expect("safe dest path");
+            let content = if part.rfilename == "config.json" {
+                serde_json::to_vec(&cfg).unwrap()
+            } else {
+                b"{}".to_vec()
+            };
+            std::fs::write(&dest, content).unwrap();
+        }
+
+        let scanned = enif_core::scan_model_directories(std::slice::from_ref(&root));
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(scanned.len(), 1);
+        let model = &scanned[0];
+        assert_eq!(model.engine, enif_core::ModelEngine::Mlx);
+        assert_eq!(model.id, "mlx-community/Qwen3-8B-4bit");
+        assert_eq!(model.display_name, "Qwen3-8B-4bit");
+        assert_eq!(model.quant.as_deref(), Some("MLX-4bit"));
+        assert_eq!(
+            model.source_repo.as_deref(),
+            Some("mlx-community/Qwen3-8B-4bit")
+        );
+        assert_eq!(model.shard_paths.len(), 2);
     }
 }
