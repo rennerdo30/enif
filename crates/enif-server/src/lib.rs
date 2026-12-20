@@ -984,6 +984,7 @@ mod tests {
                 vram_budget_bytes: Some(22 * GIB),
                 max_loaded_models: 2,
             },
+            converter_tools: None,
         };
         let status = Arc::new(status);
         let app = axum::Router::new()
@@ -1335,6 +1336,339 @@ mod tests {
             .expect("plan bad");
         assert_eq!(plan_bad.status(), 400);
 
+        controller.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn extra_args_allowed_guards_rpc_and_mlx_distributed_for_non_admins() {
+        use enif_core::{
+            LoadPreset, MlxDistributedBackend, MlxDistributedConfig, MlxParallelStrategy, Role,
+        };
+        let saved = LoadPreset::default();
+        let mut with_rpc = saved.clone();
+        with_rpc.rpc_servers = vec!["10.0.0.2:50052".into()];
+        assert!(!gateway::extra_args_allowed(
+            Some(Role::Operator),
+            &saved,
+            &with_rpc
+        ));
+        assert!(!gateway::extra_args_allowed(None, &saved, &with_rpc));
+        assert!(gateway::extra_args_allowed(
+            Some(Role::Admin),
+            &saved,
+            &with_rpc
+        ));
+        // Operator may reuse already-saved rpc_servers.
+        assert!(gateway::extra_args_allowed(
+            Some(Role::Operator),
+            &with_rpc,
+            &with_rpc
+        ));
+
+        let mut with_mlx = saved.clone();
+        with_mlx.mlx_distributed = Some(MlxDistributedConfig {
+            enabled: true,
+            backend: MlxDistributedBackend::Jaccl,
+            strategy: MlxParallelStrategy::Tensor,
+            hosts: Vec::new(),
+            hostfile: Some("/etc/enif/hosts.json".into()),
+        });
+        assert!(!gateway::extra_args_allowed(
+            Some(Role::Operator),
+            &saved,
+            &with_mlx
+        ));
+        assert!(gateway::extra_args_allowed(
+            Some(Role::Admin),
+            &saved,
+            &with_mlx
+        ));
+        assert!(gateway::extra_args_allowed(
+            Some(Role::Operator),
+            &with_mlx,
+            &with_mlx
+        ));
+    }
+
+    #[tokio::test]
+    async fn conversion_endpoints_forward_to_node_and_strip_node_field() {
+        use axum::extract::State as AxumState;
+        use axum::http::HeaderMap;
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        use enif_core::ClusterNode;
+        use enif_hw::{GpuInfo, GpuVendor, HardwareSnapshot};
+        use enif_runtime::{ModelPhase, ScheduledModel, SchedulerSnapshot};
+        use std::sync::{Arc, Mutex};
+
+        type MockState = (
+            Arc<Mutex<Vec<serde_json::Value>>>,
+            Arc<Mutex<Vec<Option<String>>>>,
+        );
+        let received_bodies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
+        let received_auth: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
+        let worker_status = EnifStatusResponse {
+            running: true,
+            host: "127.0.0.1".into(),
+            port: 0,
+            cors_enabled: false,
+            auth_enabled: true,
+            jit_load: true,
+            idle_ttl_secs: 0,
+            local_models_count: 0,
+            runtime: None,
+            hardware: HardwareSnapshot {
+                os: "macos".into(),
+                arch: "aarch64".into(),
+                cpu_brand: "Apple M6".into(),
+                cpu_physical_cores: 12,
+                cpu_logical_cores: 12,
+                cpu_usage_percent: 0.0,
+                cpu_details: Default::default(),
+                ram_total_bytes: 32 * 1024 * 1024 * 1024,
+                ram_used_bytes: 0,
+                ram_available_bytes: 32 * 1024 * 1024 * 1024,
+                gpus: vec![GpuInfo {
+                    index: 0,
+                    name: "Apple M6".into(),
+                    vendor: GpuVendor::Apple,
+                    vram_total_bytes: 32 * 1024 * 1024 * 1024,
+                    vram_used_bytes: 0,
+                    vram_free_bytes: 24 * 1024 * 1024 * 1024,
+                    vram_budget_bytes: 24 * 1024 * 1024 * 1024,
+                    is_integrated: true,
+                    is_unified_memory: true,
+                    supported_backends: vec![enif_core::BackendPreference::Metal],
+                    details: Default::default(),
+                }],
+                recommended_backend: enif_core::BackendPreference::Metal,
+            },
+            slots: Vec::new(),
+            scheduler: SchedulerSnapshot {
+                models: vec![ScheduledModel {
+                    placement: Default::default(),
+                    model_id: "m".into(),
+                    phase: ModelPhase::Ready,
+                    in_flight: 0,
+                    vram_bytes: 1,
+                    pinned: false,
+                }],
+                queue: Vec::new(),
+                vram_budget_bytes: Some(24 * 1024 * 1024 * 1024),
+                max_loaded_models: 1,
+            },
+            converter_tools: None,
+        };
+        let worker_app = Router::new()
+            .route(
+                "/enif/status",
+                get({
+                    let st = worker_status.clone();
+                    move || async move { Json(st.clone()) }
+                }),
+            )
+            .route("/enif/models", get(|| async { Json(serde_json::json!([])) }))
+            .route(
+                "/api/convert/tools",
+                get({
+                    let auth_log = received_auth.clone();
+                    move |headers: HeaderMap| async move {
+                        auth_log.lock().unwrap().push(
+                            headers
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_string),
+                        );
+                        Json(serde_json::json!({ "worker": true }))
+                    }
+                }),
+            )
+            .route(
+                "/api/convert/plan",
+                post(
+                    |AxumState((bodies, auth_log)): AxumState<MockState>,
+                     headers: HeaderMap,
+                     Json(body): Json<serde_json::Value>| async move {
+                        auth_log.lock().unwrap().push(
+                            headers
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_string),
+                        );
+                        bodies.lock().unwrap().push(body.clone());
+                        Json(serde_json::json!({ "forwarded": true, "has_node": body.get("node").is_some() }))
+                    },
+                ),
+            )
+            .with_state((received_bodies.clone(), received_auth.clone()));
+
+        let worker_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let worker_addr = worker_listener.local_addr().unwrap();
+        let worker_task = tokio::spawn(async move {
+            let _ = axum::serve(worker_listener, worker_app).await;
+        });
+
+        let (auth, dir) = temp_auth();
+        let mut cfg = AppConfig {
+            models_dir: dir.join("models"),
+            runtime_dir: dir.join("runtime"),
+            ..AppConfig::default()
+        };
+        cfg.server.port = 0;
+        cfg.cluster.enabled = true;
+        cfg.cluster.nodes = vec![
+            ClusterNode {
+                name: "mac-worker".into(),
+                url: format!("http://{worker_addr}"),
+                api_key: Some("worker-secret".into()),
+                enabled: true,
+                replicate: Vec::new(),
+            },
+            ClusterNode {
+                name: "offline-worker".into(),
+                url: "http://127.0.0.1:1".into(),
+                api_key: None,
+                enabled: false,
+                replicate: Vec::new(),
+            },
+        ];
+        std::fs::create_dir_all(&cfg.models_dir).unwrap();
+        let controller = Controller::new(
+            cfg,
+            auth,
+            ControllerOptions {
+                persist_config: false,
+            },
+        );
+        let state = controller.state();
+        let poller = state.cluster.spawn_poller(Arc::clone(&state.config));
+        let endpoint = controller
+            .start_gateway(None)
+            .await
+            .expect("bind ephemeral server");
+        let base = endpoint.trim_end_matches("/v1").to_string();
+        let client = reqwest::Client::new();
+
+        // Setup admin + operator key.
+        let setup = client
+            .post(format!("{base}/api/auth/setup"))
+            .json(&serde_json::json!({ "username": "admin", "password": "test-password-123" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(setup.status(), 200);
+        let cookie = setup
+            .headers()
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .expect("session cookie")
+            .to_string();
+        let body: serde_json::Value = setup.json().await.unwrap();
+        let csrf = body["csrf_token"].as_str().unwrap().to_string();
+        let key: serde_json::Value = client
+            .post(format!("{base}/api/keys"))
+            .header("cookie", &cookie)
+            .header(auth::CSRF_HEADER, &csrf)
+            .json(&serde_json::json!({ "name": "op", "scope": "operator" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let op_key = key["secret"].as_str().unwrap().to_string();
+
+        // Unknown node -> 404.
+        let unknown = client
+            .get(format!("{base}/api/convert/tools?node=no-such-node"))
+            .bearer_auth(&op_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), 404);
+
+        // Disabled/offline node -> 503.
+        let offline = client
+            .get(format!("{base}/api/convert/tools?node=offline-worker"))
+            .bearer_auth(&op_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(offline.status(), 503);
+
+        // Operator cannot forward admin-only local_dir plan (blocked on master before forwarding).
+        let blocked = client
+            .post(format!("{base}/api/convert/plan"))
+            .bearer_auth(&op_key)
+            .json(&serde_json::json!({
+                "node": "mac-worker",
+                "kind": "safetensors_to_mlx",
+                "source": { "type": "local_dir", "path": "/tmp/foo" }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), 403);
+        assert!(received_bodies.lock().unwrap().is_empty());
+
+        // Bring mac-worker online by polling via ClusterManager's sync/poll loop.
+        let mut online = false;
+        for _ in 0..40 {
+            if controller
+                .state()
+                .cluster
+                .node_target("mac-worker")
+                .await
+                .is_some()
+            {
+                online = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+        assert!(online, "mac-worker did not come online in time");
+
+        // Forwarded GET /api/convert/tools?node=mac-worker hits worker with Bearer token.
+        let tools_http = client
+            .get(format!("{base}/api/convert/tools?node=mac-worker"))
+            .bearer_auth(&op_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tools_http.status(), 200);
+        let tools_resp: serde_json::Value = tools_http.json().await.unwrap();
+        assert_eq!(tools_resp["worker"], true);
+
+        // Forwarded POST /api/convert/plan strips `"node"` before sending to worker.
+        let plan_http = client
+            .post(format!("{base}/api/convert/plan"))
+            .bearer_auth(&op_key)
+            .json(&serde_json::json!({
+                "node": "mac-worker",
+                "kind": "safetensors_to_mlx",
+                "source": { "type": "hugging_face", "repo_id": "Qwen/Qwen3-8B" }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(plan_http.status(), 200);
+        let plan_resp: serde_json::Value = plan_http.json().await.unwrap();
+        assert_eq!(plan_resp["forwarded"], true);
+        assert_eq!(plan_resp["has_node"], false);
+        assert_eq!(received_bodies.lock().unwrap().len(), 1);
+        assert!(received_bodies.lock().unwrap()[0].get("node").is_none());
+        assert!(
+            received_auth
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|a| a.as_deref() == Some("Bearer worker-secret"))
+        );
+
+        poller.abort();
+        worker_task.abort();
         controller.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);
     }

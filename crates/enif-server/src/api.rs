@@ -20,7 +20,7 @@ use enif_core::{
 use enif_hf::{
     HfGgufOption, HfSafetensorsRepoInfo, HfSearchDirection, HfSearchFormat, HfSearchSort,
 };
-use enif_runtime::{ConverterToolKind, ConverterToolsStatus};
+use enif_runtime::ConverterToolKind;
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1190,12 +1190,100 @@ async fn install_runtime(
 // Model conversion & quantization
 // ---------------------------------------------------------------------------
 
+#[derive(Deserialize)]
+struct ConvertNodeQuery {
+    #[serde(default)]
+    node: Option<String>,
+}
+
+fn normalize_node(node: Option<&str>) -> Option<String> {
+    node.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn take_node_field(body: &mut Value) -> Option<String> {
+    let raw = body
+        .as_object_mut()
+        .and_then(|obj| obj.remove("node"))
+        .and_then(|v| v.as_str().map(str::to_string));
+    normalize_node(raw.as_deref())
+}
+
+async fn forward_node_convert(
+    c: &Controller,
+    node: &str,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<Value>,
+) -> ApiResult<Response> {
+    let (base_url, api_key) = match c.state().cluster.node_target(node).await {
+        Some(target) => target,
+        None => {
+            let exists = c
+                .config()
+                .await
+                .cluster
+                .nodes
+                .iter()
+                .any(|n| n.name == node);
+            return if exists {
+                Err(ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("Cluster node '{node}' is offline or disabled"),
+                ))
+            } else {
+                Err(ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    format!("Cluster node '{node}' not found"),
+                ))
+            };
+        }
+    };
+
+    let url = format!("{base_url}{path}");
+    let mut req = c
+        .state()
+        .http
+        .request(method, url)
+        .timeout(Duration::from_secs(60));
+    if let Some(key) = api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+        req = req.bearer_auth(key);
+    }
+    if let Some(mut payload) = body {
+        let _ = take_node_field(&mut payload);
+        req = req.json(&payload);
+    }
+
+    let resp = req.send().await.map_err(|err| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            format!("Failed to reach cluster node '{node}': {err}"),
+        )
+    })?;
+    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let bytes = resp.bytes().await.map_err(|err| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            format!("Failed reading response from cluster node '{node}': {err}"),
+        )
+    })?;
+    let json_val: Value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| json!({ "error": String::from_utf8_lossy(&bytes).to_string() }));
+    Ok((status, Json(json_val)).into_response())
+}
+
 async fn convert_tools(
     State(c): State<Controller>,
     Authed(p): Authed,
-) -> ApiResult<Json<ConverterToolsStatus>> {
+    Query(q): Query<ConvertNodeQuery>,
+) -> ApiResult<Response> {
     p.require(Role::Viewer)?;
-    Ok(Json(c.converter_tools().await))
+    if let Some(node) = normalize_node(q.node.as_deref()) {
+        return forward_node_convert(&c, &node, reqwest::Method::GET, "/api/convert/tools", None)
+            .await;
+    }
+    Ok(Json(c.converter_tools().await).into_response())
 }
 
 #[derive(Deserialize)]
@@ -1206,11 +1294,24 @@ struct InstallConvertToolRequest {
 async fn install_convert_tool(
     State(c): State<Controller>,
     Authed(p): Authed,
-    Json(req): Json<InstallConvertToolRequest>,
-) -> ApiResult<(StatusCode, Json<Value>)> {
+    Json(mut raw): Json<Value>,
+) -> ApiResult<Response> {
     p.require(Role::Admin)?;
+    let node = take_node_field(&mut raw);
+    let req: InstallConvertToolRequest = serde_json::from_value(raw.clone())
+        .map_err(|err| ApiError::bad_request(format!("Invalid request body: {err}")))?;
+    if let Some(node) = node {
+        return forward_node_convert(
+            &c,
+            &node,
+            reqwest::Method::POST,
+            "/api/convert/tools/install",
+            Some(raw),
+        )
+        .await;
+    }
     match c.install_converter_tool(req.kind).await {
-        Ok(true) => Ok((StatusCode::ACCEPTED, Json(json!({ "accepted": true })))),
+        Ok(true) => Ok((StatusCode::ACCEPTED, Json(json!({ "accepted": true }))).into_response()),
         Ok(false) => Err(ApiError::new(
             StatusCode::CONFLICT,
             "A converter tool install is already running",
@@ -1262,35 +1363,68 @@ fn require_convert_role(p: &Principal, req: &ConvertRequest, check_delete: bool)
 async fn plan_convert(
     State(c): State<Controller>,
     Authed(p): Authed,
-    Json(req): Json<ConvertPlanRequest>,
-) -> ApiResult<Json<QuantPlanEstimate>> {
+    Json(mut raw): Json<Value>,
+) -> ApiResult<Response> {
+    let node = take_node_field(&mut raw);
+    let req: ConvertPlanRequest = serde_json::from_value(raw.clone())
+        .map_err(|err| ApiError::bad_request(format!("Invalid conversion request: {err}")))?;
     require_convert_role(&p, &req, false)?;
-    let plan = c.converter().plan(&c, &req).await?;
-    Ok(Json(plan))
+    if let Some(node) = node {
+        return forward_node_convert(
+            &c,
+            &node,
+            reqwest::Method::POST,
+            "/api/convert/plan",
+            Some(raw),
+        )
+        .await;
+    }
+    let plan: QuantPlanEstimate = c.converter().plan(&c, &req).await?;
+    Ok(Json(plan).into_response())
 }
 
 async fn convert_status(
     State(c): State<Controller>,
     Authed(p): Authed,
-) -> ApiResult<Json<Option<ConvertJobStatus>>> {
+    Query(q): Query<ConvertNodeQuery>,
+) -> ApiResult<Response> {
     p.require(Role::Viewer)?;
-    Ok(Json(c.converter().status()))
+    if let Some(node) = normalize_node(q.node.as_deref()) {
+        return forward_node_convert(&c, &node, reqwest::Method::GET, "/api/convert", None).await;
+    }
+    let status: Option<ConvertJobStatus> = c.converter().status();
+    Ok(Json(status).into_response())
 }
 
 async fn start_convert(
     State(c): State<Controller>,
     Authed(p): Authed,
-    Json(req): Json<ConvertRequest>,
-) -> ApiResult<(StatusCode, Json<ConvertJobStatus>)> {
+    Json(mut raw): Json<Value>,
+) -> ApiResult<Response> {
+    let node = take_node_field(&mut raw);
+    let req: ConvertRequest = serde_json::from_value(raw.clone())
+        .map_err(|err| ApiError::bad_request(format!("Invalid conversion request: {err}")))?;
     require_convert_role(&p, &req, true)?;
+    if let Some(node) = node {
+        return forward_node_convert(&c, &node, reqwest::Method::POST, "/api/convert", Some(raw))
+            .await;
+    }
     let status = c.converter().start(c.clone(), req).await?;
-    Ok((StatusCode::ACCEPTED, Json(status)))
+    Ok((StatusCode::ACCEPTED, Json(status)).into_response())
 }
 
-async fn cancel_convert(State(c): State<Controller>, Authed(p): Authed) -> ApiResult<Json<Value>> {
+async fn cancel_convert(
+    State(c): State<Controller>,
+    Authed(p): Authed,
+    Query(q): Query<ConvertNodeQuery>,
+) -> ApiResult<Response> {
     p.require(Role::Operator)?;
+    if let Some(node) = normalize_node(q.node.as_deref()) {
+        return forward_node_convert(&c, &node, reqwest::Method::DELETE, "/api/convert", None)
+            .await;
+    }
     c.converter().cancel(&c);
-    Ok(ok())
+    Ok(ok().into_response())
 }
 
 // ---------------------------------------------------------------------------

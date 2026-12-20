@@ -408,6 +408,7 @@ fn engine_runtime_root(runtime_dir: &Path, engine: ModelEngine) -> PathBuf {
         ModelEngine::WhisperCpp => runtime_dir.join("whisper"),
         ModelEngine::StableDiffusionCpp => runtime_dir.join("sd"),
         ModelEngine::Onnx => runtime_dir.join("onnx"),
+        ModelEngine::Mlx => runtime_dir.join("tools").join("mlx-convert"),
     }
 }
 
@@ -611,12 +612,61 @@ pub fn discover_runtime_for(
             std::env::var_os("ORT_DYLIB_PATH").as_deref(),
         );
     }
+    if engine == ModelEngine::Mlx {
+        if !crate::tools::is_mlx_supported() {
+            return None;
+        }
+        if let Some(custom) = config.custom_mlx_python_path.as_ref()
+            && custom.is_file()
+        {
+            return Some(RuntimeBinary {
+                engine: ModelEngine::Mlx,
+                path: custom.clone(),
+                library_path: None,
+                backend: BackendPreference::Metal,
+                version: None,
+                source: RuntimeSource::Custom,
+                channel: None,
+                capabilities: RuntimeCapabilities::default(),
+            });
+        }
+        let status = crate::tools::mlx_converter_status(&config.runtime_dir, None);
+        if status.installed
+            && let Some(python_path) = status.python_path
+        {
+            return Some(RuntimeBinary {
+                engine: ModelEngine::Mlx,
+                path: python_path,
+                library_path: None,
+                backend: BackendPreference::Metal,
+                version: status.version,
+                source: RuntimeSource::Managed,
+                channel: None,
+                capabilities: RuntimeCapabilities::default(),
+            });
+        }
+        if let Some(path_bin) =
+            find_on_path(engine.binary_name(), std::env::var_os("PATH").as_deref())
+        {
+            return Some(RuntimeBinary {
+                engine: ModelEngine::Mlx,
+                path: path_bin,
+                library_path: None,
+                backend: BackendPreference::Metal,
+                version: None,
+                source: RuntimeSource::SystemPath,
+                channel: None,
+                capabilities: RuntimeCapabilities::default(),
+            });
+        }
+        return None;
+    }
     let resolved = hw.resolve_backend(config.backend_preference);
     let custom_path = match engine {
         ModelEngine::LlamaCpp => config.custom_llama_server_path.as_ref(),
         ModelEngine::WhisperCpp => config.custom_whisper_server_path.as_ref(),
         ModelEngine::StableDiffusionCpp => config.custom_sd_server_path.as_ref(),
-        ModelEngine::Onnx => None,
+        ModelEngine::Onnx | ModelEngine::Mlx => None,
     };
 
     if let Some(custom) = custom_path
@@ -781,7 +831,7 @@ pub(crate) async fn download<F>(
     on_progress: &mut F,
 ) -> Result<(), InstallError>
 where
-    F: FnMut(u64, u64, &str),
+    F: FnMut(u64, u64, &str) + Send,
 {
     let resp = http.get(url).send().await?;
     if !resp.status().is_success() {
@@ -867,7 +917,7 @@ pub async fn install_llama_cpp<F>(
     mut on_progress: F,
 ) -> Result<RuntimeBinary, InstallError>
 where
-    F: FnMut(u64, u64, &str),
+    F: FnMut(u64, u64, &str) + Send,
 {
     let http = reqwest::Client::builder()
         .user_agent(concat!("enif/", env!("CARGO_PKG_VERSION")))
@@ -1062,7 +1112,7 @@ pub async fn install_engine_runtime<F>(
     on_progress: F,
 ) -> Result<RuntimeBinary, InstallError>
 where
-    F: FnMut(u64, u64, &str),
+    F: FnMut(u64, u64, &str) + Send,
 {
     match engine {
         ModelEngine::Onnx => install_onnx_runtime(backend, runtime_dir, build, on_progress).await,
@@ -1090,6 +1140,28 @@ where
                 on_progress,
             )
             .await
+        }
+        ModelEngine::Mlx => {
+            let status = crate::tools::install_converter_tool(
+                runtime_dir,
+                crate::tools::ConverterToolKind::MlxConverter,
+                None,
+                on_progress,
+            )
+            .await?;
+            let path = status.python_path.ok_or_else(|| {
+                InstallError::Verify("MLX converter installed without python executable".into())
+            })?;
+            Ok(RuntimeBinary {
+                engine: ModelEngine::Mlx,
+                path,
+                library_path: None,
+                backend: BackendPreference::Metal,
+                version: status.version,
+                source: RuntimeSource::Managed,
+                channel: None,
+                capabilities: RuntimeCapabilities::default(),
+            })
         }
     }
 }
@@ -1174,7 +1246,7 @@ pub async fn install_onnx_runtime<F>(
     mut on_progress: F,
 ) -> Result<RuntimeBinary, InstallError>
 where
-    F: FnMut(u64, u64, &str),
+    F: FnMut(u64, u64, &str) + Send,
 {
     let cli = resolve_onnx_cli_path().ok_or_else(|| {
         InstallError::Io(std::io::Error::other(
@@ -1410,7 +1482,7 @@ async fn install_companion_engine<F>(
     mut on_progress: F,
 ) -> Result<RuntimeBinary, InstallError>
 where
-    F: FnMut(u64, u64, &str),
+    F: FnMut(u64, u64, &str) + Send,
 {
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
@@ -1453,7 +1525,7 @@ where
             let pick = match engine {
                 ModelEngine::WhisperCpp => select_whisper_asset(&rel.assets, os, arch, backend),
                 ModelEngine::StableDiffusionCpp => select_sd_asset(&rel.assets, os, arch, backend),
-                ModelEngine::LlamaCpp | ModelEngine::Onnx => None,
+                ModelEngine::LlamaCpp | ModelEngine::Onnx | ModelEngine::Mlx => None,
             }
             .map(|(a, eff)| {
                 (
@@ -1708,7 +1780,7 @@ fn select_companion_cudart<'a>(
     let engine_prefix = match engine {
         ModelEngine::StableDiffusionCpp => "cudart-sd-",
         ModelEngine::WhisperCpp => "cudart-whisper-",
-        ModelEngine::LlamaCpp | ModelEngine::Onnx => "cudart-llama-",
+        ModelEngine::LlamaCpp | ModelEngine::Onnx | ModelEngine::Mlx => "cudart-llama-",
     };
     let main_lower = main_name.to_ascii_lowercase();
     let major = cuda_major_hint(&main_lower);

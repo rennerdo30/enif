@@ -18,8 +18,8 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::backend::{
-    InferenceBackend, LaunchNote, LaunchSpec, LlamaServerBackend, OnnxBackend, SdServerBackend,
-    WhisperServerBackend,
+    InferenceBackend, LaunchNote, LaunchSpec, LlamaServerBackend, MlxServerBackend, OnnxBackend,
+    SdServerBackend, WhisperServerBackend,
 };
 use crate::installer::{RuntimeBinary, discover_runtime, discover_runtime_for};
 
@@ -427,27 +427,33 @@ impl RuntimeManager {
                     hw.ram_available_bytes,
                 )
             }
+            ModelEngine::Mlx => {
+                let launcher = crate::tools::ensure_mlx_server_launcher(&config.runtime_dir).ok();
+                MlxServerBackend::new(runtime.backend, Some(runtime.path.clone()), launcher)
+                    .build_launch_spec(model, &preset, port, available_vram, hw.ram_available_bytes)
+            }
         };
         if spec.args.iter().any(|a| a == "--moe-expert-stats") {
             let _ = std::fs::create_dir_all(&stats_dir);
         }
+        let executable = spec.executable_override.as_deref().unwrap_or(&runtime.path);
         if let Some(summary) = spec.moe_plan.as_ref().and_then(MoePlan::short_summary) {
             tracing::info!(
                 "Spawning {} for '{}' on 127.0.0.1:{port} ({:?}, MoE: {summary})",
-                runtime.path.display(),
+                executable.display(),
                 model.id,
                 slot_backend
             );
         } else {
             tracing::info!(
                 "Spawning {} for '{}' on 127.0.0.1:{port} ({:?})",
-                runtime.path.display(),
+                executable.display(),
                 model.id,
                 slot_backend
             );
         }
 
-        let mut cmd = Command::new(&runtime.path);
+        let mut cmd = Command::new(executable);
         if let Some(uuid) = &preset.cuda_device
             && slot_backend != BackendPreference::Cpu
         {
@@ -692,7 +698,7 @@ fn slot_vram_plan(
             plan.total_required_bytes,
             VramBreakdown {
                 weights_bytes: plan.weights_bytes,
-                kv_cache_bytes: 0,
+                kv_cache_bytes: plan.kv_cache_bytes,
                 compute_bytes: plan.compute_overhead_bytes,
             },
         );

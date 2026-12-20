@@ -215,6 +215,50 @@ impl MoeDirectIoMode {
     }
 }
 
+/// Distributed communication backend for `mlx.launch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MlxDistributedBackend {
+    #[default]
+    Auto,
+    Ring,
+    Jaccl,
+    JacclRing,
+    Mpi,
+}
+
+impl MlxDistributedBackend {
+    pub fn cli_value(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::Ring => Some("ring"),
+            Self::Jaccl => Some("jaccl"),
+            Self::JacclRing => Some("jaccl-ring"),
+            Self::Mpi => Some("mpi"),
+        }
+    }
+}
+
+/// Parallelism strategy for distributed `mlx_lm.server` launches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MlxParallelStrategy {
+    #[default]
+    Pipeline,
+    Tensor,
+}
+
+/// Multi-node MLX distributed serving configuration (`mlx.launch`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MlxDistributedConfig {
+    pub enabled: bool,
+    pub backend: MlxDistributedBackend,
+    pub strategy: MlxParallelStrategy,
+    pub hosts: Vec<String>,
+    pub hostfile: Option<PathBuf>,
+}
+
 /// Speculative decoding policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -328,6 +372,14 @@ pub struct LoadPreset {
     /// Record per-layer MoE expert selection counts (`--moe-expert-stats <file>`, Enif fork) so
     /// future loads can preload hot experts immediately. Automatically active when `moe_pin_mib > 0`.
     pub moe_expert_stats: bool,
+    /// MLX KV cache quantization bits (`--kv-bits` on `mlx_lm.server`, e.g. 4 or 8).
+    pub mlx_kv_bits: Option<u8>,
+    /// MLX Metal buffer cache limit in MiB (`mx.set_cache_limit`).
+    pub mlx_cache_limit_mib: Option<u32>,
+    /// Optional multi-node MLX distributed serving config (`mlx.launch`).
+    pub mlx_distributed: Option<MlxDistributedConfig>,
+    /// Remote RPC worker addresses for distributed `llama-server --rpc`.
+    pub rpc_servers: Vec<String>,
     /// Extra verbatim CLI arguments appended to `llama-server`.
     pub extra_args: Vec<String>,
 }
@@ -408,6 +460,10 @@ impl Default for LoadPreset {
             moe_pin_mib: None,
             moe_pin_warmup: None,
             moe_expert_stats: false,
+            mlx_kv_bits: None,
+            mlx_cache_limit_mib: None,
+            mlx_distributed: None,
+            rpc_servers: Vec::new(),
             extra_args: Vec::new(),
         }
     }
@@ -1030,14 +1086,17 @@ pub enum ModelEngine {
     StableDiffusionCpp,
     /// Managed ONNX Runtime engine (`enif onnx-serve --ort-lib <lib>`): speech and transcription models.
     Onnx,
+    /// `mlx_lm.server` (Apple Silicon MLX): native Metal-accelerated safetensors LLMs.
+    Mlx,
 }
 
 impl ModelEngine {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::LlamaCpp,
         Self::WhisperCpp,
         Self::StableDiffusionCpp,
         Self::Onnx,
+        Self::Mlx,
     ];
 
     pub fn label(self) -> &'static str {
@@ -1046,6 +1105,7 @@ impl ModelEngine {
             Self::WhisperCpp => "whisper.cpp",
             Self::StableDiffusionCpp => "stable-diffusion.cpp",
             Self::Onnx => "ONNX Runtime",
+            Self::Mlx => "MLX",
         }
     }
 
@@ -1055,7 +1115,13 @@ impl ModelEngine {
             Self::WhisperCpp => "whisper",
             Self::StableDiffusionCpp => "sd",
             Self::Onnx => "onnx",
+            Self::Mlx => "mlx",
         }
+    }
+
+    /// Returns `true` when this engine is supported on the current host OS and CPU architecture.
+    pub fn is_supported_on_host(self) -> bool {
+        !matches!(self, Self::Mlx) || cfg!(all(target_os = "macos", target_arch = "aarch64"))
     }
 
     /// Ships inside Enif itself without a separate managed runtime download.
@@ -1102,6 +1168,7 @@ impl ModelEngine {
                     "enif"
                 }
             }
+            Self::Mlx => "mlx_lm.server",
         }
     }
 }
@@ -1145,6 +1212,8 @@ pub struct AppConfig {
     pub custom_sd_server_path: Option<PathBuf>,
     #[serde(default)]
     pub custom_onnx_runtime_path: Option<PathBuf>,
+    #[serde(default)]
+    pub custom_mlx_python_path: Option<PathBuf>,
     /// llama.cpp release channel (`official` or `enif_fork`).
     pub runtime_channel: RuntimeChannel,
     /// llama.cpp build to install (e.g. `b13171` or `enif-b1`); `None` installs the newest one.
@@ -1175,6 +1244,7 @@ impl Default for AppConfig {
             custom_whisper_server_path: None,
             custom_sd_server_path: None,
             custom_onnx_runtime_path: None,
+            custom_mlx_python_path: None,
             runtime_channel: RuntimeChannel::Official,
             runtime_build: None,
             backend_preference: BackendPreference::Auto,

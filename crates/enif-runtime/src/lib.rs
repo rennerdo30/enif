@@ -6,8 +6,8 @@ pub mod scheduler;
 pub mod tools;
 
 pub use backend::{
-    InferenceBackend, LaunchNote, LaunchSpec, LlamaServerBackend, OnnxBackend, SdServerBackend,
-    WhisperServerBackend, expert_stats_path,
+    InferenceBackend, LaunchNote, LaunchSpec, LlamaServerBackend, MlxServerBackend, OnnxBackend,
+    SdServerBackend, WhisperServerBackend, expert_stats_path,
 };
 pub use installer::{
     InstallError, RuntimeBinary, RuntimeCapabilities, RuntimeSource, discover_all_runtimes,
@@ -26,6 +26,6 @@ pub use scheduler::{
 };
 pub use tools::{
     ConverterInstallStatus, ConverterToolKind, ConverterToolStatus, ConverterToolsStatus,
-    LlamaToolBinaries, discover_converter_tools, discover_llama_tools, free_disk_bytes,
-    install_converter_tool, is_mlx_supported, venv_python_path,
+    LlamaToolBinaries, discover_converter_tools, discover_llama_tools, ensure_mlx_server_launcher,
+    free_disk_bytes, install_converter_tool, is_mlx_supported, venv_python_path,
 };

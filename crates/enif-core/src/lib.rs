@@ -7,12 +7,12 @@ pub mod vram;
 
 pub use config::{
     AUTO_PARALLEL_SLOTS, AppConfig, AuthConfig, BackendPreference, ClusterConfig, ClusterNode,
-    ConfigError, KvCacheQuant, LoadPreset, ModelEngine, ModelVariant, MoeDirectIoMode,
-    MoeOffloadMode, OidcConfig, ProviderConfig, ProviderKind, ProviderModel, ProxyAuthConfig,
-    ReasoningEffort, Role, RopeScaling, RouteCondition, RoutePreset, RouteRequestSettings,
-    RouteRule, RuntimeChannel, ServerConfig, SpeculativeMode, SplitMode, WebConfig,
-    default_config_path, default_data_dir, default_models_dir, default_runtime_dir,
-    write_private_file,
+    ConfigError, KvCacheQuant, LoadPreset, MlxDistributedBackend, MlxDistributedConfig,
+    MlxParallelStrategy, ModelEngine, ModelVariant, MoeDirectIoMode, MoeOffloadMode, OidcConfig,
+    ProviderConfig, ProviderKind, ProviderModel, ProxyAuthConfig, ReasoningEffort, Role,
+    RopeScaling, RouteCondition, RoutePreset, RouteRequestSettings, RouteRule, RuntimeChannel,
+    ServerConfig, SpeculativeMode, SplitMode, WebConfig, default_config_path, default_data_dir,
+    default_models_dir, default_runtime_dir, write_private_file,
 };
 pub use convert::{
     ConversionKind, ImatrixConfig, MlxQuantConfig, QuantPlanEstimate, QuantRecipe,

@@ -764,6 +764,62 @@ pub fn estimate_model_vram(
                 moe_plan: None,
             }
         }
+        ModelEngine::Mlx => {
+            let weights = model.total_bytes;
+            let ctx = u64::from(preset.context_length.max(512));
+            let kv_bpe = match preset.mlx_kv_bits {
+                Some(bits) if (1..=16).contains(&bits) => f64::from(bits) / 8.0 * 1.1,
+                _ => 2.0,
+            };
+            let (total_layers, kv_cache_bytes) = if let Some(meta) = model.metadata.as_ref()
+                && let (Some(layers), Some(embed), Some(heads)) = (
+                    meta.block_count,
+                    meta.embedding_length,
+                    meta.attention_head_count,
+                ) {
+                let heads = heads.max(1);
+                let kv_heads = meta.attention_head_count_kv.unwrap_or(heads).max(1);
+                let head_dim = (embed / heads).max(32);
+                let bytes = (f64::from(layers)
+                    * f64::from(kv_heads)
+                    * 2.0
+                    * f64::from(head_dim)
+                    * kv_bpe
+                    * ctx as f64) as u64;
+                (Some(layers), bytes.max(16 * MIB))
+            } else {
+                let scale = ctx as f64 / 8192.0;
+                let est = ((weights as f64) * 0.12 * scale * (kv_bpe / 2.0)) as u64;
+                (model.block_count(), est.max(64 * MIB))
+            };
+            let cache_headroom = preset
+                .mlx_cache_limit_mib
+                .map(|m| u64::from(m).saturating_mul(MIB))
+                .unwrap_or(512 * MIB);
+            let compute_overhead_bytes = (weights * 15 / 100).max(cache_headroom);
+            let total = weights
+                .saturating_add(kv_cache_bytes)
+                .saturating_add(compute_overhead_bytes);
+            let fit = if available_vram_bytes == 0 {
+                VramFitLevel::Unknown
+            } else if total <= (available_vram_bytes as f64 * 0.95) as u64 {
+                VramFitLevel::FullGpu
+            } else {
+                VramFitLevel::TooLarge
+            };
+            VramEstimate {
+                weights_bytes: weights,
+                kv_cache_bytes,
+                compute_overhead_bytes,
+                total_required_bytes: total,
+                available_vram_bytes,
+                available_ram_bytes,
+                fit,
+                recommended_gpu_layers: None,
+                total_layers,
+                moe_plan: None,
+            }
+        }
     }
 }
 

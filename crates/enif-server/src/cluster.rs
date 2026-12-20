@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use enif_core::{AppConfig, ClusterNode};
 use enif_hw::HardwareSnapshot;
-use enif_runtime::{LoadedSlotInfo, ModelPhase, SchedulerSnapshot};
+use enif_runtime::{ConverterToolsStatus, LoadedSlotInfo, ModelPhase, SchedulerSnapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::RwLock;
@@ -86,6 +86,8 @@ pub struct NodeView {
     pub models: Vec<NodeModel>,
     /// Requests the master is currently forwarding to this node.
     pub forwarding: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub converter_tools: Option<ConverterToolsStatus>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -360,6 +362,7 @@ impl ClusterManager {
                     scheduler: SchedulerSnapshot::default(),
                     models: Vec::new(),
                     forwarding: 0,
+                    converter_tools: None,
                 },
                 api_key: node.api_key.clone(),
             });
@@ -390,6 +393,7 @@ impl ClusterManager {
                 state.view.slots = status.slots;
                 state.view.scheduler = status.scheduler;
                 state.view.models = models;
+                state.view.converter_tools = status.converter_tools;
             }
             Err(FetchError::Unauthorized) => {
                 state.view.health = NodeHealth::Unauthorized;
@@ -446,6 +450,19 @@ impl ClusterManager {
             serve_locally: cfg.cluster.serve_locally,
             nodes: list,
         }
+    }
+
+    /// Returns `(base_url_without_trailing_slash, api_key)` for an online, enabled worker node.
+    pub async fn node_target(&self, name: &str) -> Option<(String, Option<String>)> {
+        let nodes = self.inner.nodes.read().await;
+        let state = nodes.get(name)?;
+        if !state.view.enabled || state.view.health != NodeHealth::Online {
+            return None;
+        }
+        Some((
+            state.view.url.trim_end_matches('/').to_string(),
+            state.api_key.clone(),
+        ))
     }
 
     /// Worker candidates for `model` (exact id, then case-insensitive id or display name).

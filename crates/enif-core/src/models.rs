@@ -111,10 +111,10 @@ impl LocalModel {
                     .as_ref()
                     .and_then(|m| m.quant_label.as_deref())
             })
-            .unwrap_or(if self.engine == ModelEngine::Onnx {
-                ONNX_FORMAT_LABEL
-            } else {
-                "GGUF"
+            .unwrap_or(match self.engine {
+                ModelEngine::Onnx => ONNX_FORMAT_LABEL,
+                ModelEngine::Mlx => "MLX",
+                _ => "GGUF",
             })
     }
 
@@ -134,6 +134,7 @@ impl LocalModel {
         match self.engine {
             ModelEngine::WhisperCpp => "audio",
             ModelEngine::StableDiffusionCpp => "images",
+            ModelEngine::Mlx => "chat",
             _ if self.is_transcription() => "audio",
             _ if self.is_speech() => "speech",
             _ if self.is_rerank() || preset.reranking => "rerank",
@@ -456,9 +457,144 @@ fn pair_sd_components(
     Some(comp)
 }
 
+const MLX_TOKENIZER_FILES: &[&str] = &[
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "tokenizer.model",
+    "spiece.model",
+];
+
+const MLX_COMPANION_FILES: &[&str] = &[
+    "config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "tokenizer.model",
+    "spiece.model",
+    "generation_config.json",
+    "special_tokens_map.json",
+    "vocab.json",
+    "merges.txt",
+    "added_tokens.json",
+    "chat_template.jinja",
+    "model.safetensors.index.json",
+];
+
+struct MlxDirInfo {
+    model_type: String,
+    quant: Option<String>,
+    context_length: Option<u32>,
+    block_count: Option<u32>,
+    head_count: Option<u32>,
+    head_count_kv: Option<u32>,
+    embedding_length: Option<u32>,
+}
+
+fn inspect_mlx_dir(dir: &Path) -> Option<MlxDirInfo> {
+    let config_path = dir.join("config.json");
+    if !config_path.is_file() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&config_path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let obj = val.as_object()?;
+
+    let model_type = obj
+        .get("model_type")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+
+    let quant_obj = obj
+        .get("quantization")
+        .or_else(|| obj.get("quantization_config"))
+        .and_then(|v| v.as_object());
+
+    // Reject diffusers components / pipelines (e.g. UNet2DConditionModel, FluxTransformer2DModel).
+    if let Some(class_name) = obj.get("_class_name").and_then(|v| v.as_str())
+        && (matches!(
+            class_name,
+            "UNet2DConditionModel" | "FluxTransformer2DModel" | "SD3Transformer2DModel"
+        ) || (quant_obj.is_none()
+            && (class_name.ends_with("Pipeline") || class_name.ends_with("Model"))))
+    {
+        return None;
+    }
+
+    let has_tokenizer = MLX_TOKENIZER_FILES
+        .iter()
+        .any(|name| dir.join(name).is_file());
+    if quant_obj.is_none() && !has_tokenizer {
+        return None;
+    }
+
+    let dir_name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let quant = quant_obj
+        .and_then(|q| q.get("bits").and_then(|v| v.as_u64()))
+        .map(|bits| format!("MLX-{bits}bit"))
+        .or_else(|| {
+            for (needle, label) in [
+                ("2bit", "MLX-2bit"),
+                ("3bit", "MLX-3bit"),
+                ("4bit", "MLX-4bit"),
+                ("6bit", "MLX-6bit"),
+                ("8bit", "MLX-8bit"),
+                ("bf16", "MLX-BF16"),
+                ("fp16", "MLX-FP16"),
+                ("fp32", "MLX-FP32"),
+            ] {
+                if dir_name.contains(needle) {
+                    return Some(label.to_string());
+                }
+            }
+            match obj
+                .get("torch_dtype")
+                .or_else(|| obj.get("dtype"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("float16" | "fp16" | "half") => Some("MLX-FP16".to_string()),
+                Some("bfloat16" | "bf16") => Some("MLX-BF16".to_string()),
+                Some("float32" | "fp32" | "float") => Some("MLX-FP32".to_string()),
+                _ => None,
+            }
+        })
+        .or_else(|| Some("MLX".to_string()));
+
+    let u32_field = |key: &str| {
+        obj.get(key)
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u32::try_from(n).ok())
+    };
+    let text_cfg = obj.get("text_config").and_then(|v| v.as_object());
+    let u32_nested = |key: &str| {
+        u32_field(key).or_else(|| {
+            text_cfg
+                .and_then(|tc| tc.get(key))
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u32::try_from(n).ok())
+        })
+    };
+
+    Some(MlxDirInfo {
+        model_type,
+        quant,
+        context_length: u32_nested("max_position_embeddings"),
+        block_count: u32_nested("num_hidden_layers"),
+        head_count: u32_nested("num_attention_heads"),
+        head_count_kv: u32_nested("num_key_value_heads"),
+        embedding_length: u32_nested("hidden_size"),
+    })
+}
+
 /// Scans one or more directories recursively for `.gguf` (LLM / diffusion), Whisper GGML `.bin`,
-/// and Stable Diffusion `.safetensors` / `.ckpt` models, grouping multi-part shards and pairing
-/// companion projectors, drafts, VAEs, and text encoders automatically.
+/// MLX safetensors model folders, Stable Diffusion `.safetensors` / `.ckpt`, and ONNX speech models,
+/// grouping multi-part shards and pairing companion projectors, drafts, VAEs, and text encoders automatically.
 pub fn scan_model_directories(dirs: &[PathBuf]) -> Vec<LocalModel> {
     let mut gguf_files: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut whisper_files: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -467,6 +603,8 @@ pub fn scan_model_directories(dirs: &[PathBuf]) -> Vec<LocalModel> {
     let mut mmproj_by_dir: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
     let mut draft_by_dir: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
     let mut sd_aux_by_dir: BTreeMap<PathBuf, Vec<(SdAuxKind, PathBuf)>> = BTreeMap::new();
+    let mut mlx_dir_cache: BTreeMap<PathBuf, Option<MlxDirInfo>> = BTreeMap::new();
+    let mut mlx_shards_by_dir: BTreeMap<(PathBuf, PathBuf), Vec<PathBuf>> = BTreeMap::new();
 
     for root in dirs {
         if !root.exists() {
@@ -477,11 +615,11 @@ pub fn scan_model_directories(dirs: &[PathBuf]) -> Vec<LocalModel> {
             .max_depth(6)
             .into_iter()
             .filter_entry(|e| {
-                e.depth() == 0
-                    || !e
-                        .file_name()
-                        .to_string_lossy()
-                        .starts_with(".enif-incoming-")
+                if e.depth() == 0 {
+                    return true;
+                }
+                let name = e.file_name().to_string_lossy();
+                !name.starts_with(".enif-incoming-") && !name.starts_with(".enif-convert-")
             })
             .flatten()
         {
@@ -536,6 +674,22 @@ pub fn scan_model_directories(dirs: &[PathBuf]) -> Vec<LocalModel> {
                     }
                 }
                 "safetensors" | "sft" | "ckpt" => {
+                    if ext == "safetensors"
+                        && let Some(parent) = path.parent()
+                    {
+                        let parent_buf = parent.to_path_buf();
+                        let is_mlx = mlx_dir_cache
+                            .entry(parent_buf.clone())
+                            .or_insert_with(|| inspect_mlx_dir(&parent_buf))
+                            .is_some();
+                        if is_mlx {
+                            mlx_shards_by_dir
+                                .entry((root.clone(), parent_buf))
+                                .or_default()
+                                .push(path);
+                            continue;
+                        }
+                    }
                     if let Some(kind) = classify_sd_aux(&path, &file_name) {
                         if kind != SdAuxKind::Ignore
                             && let Some(parent) = path.parent()
@@ -691,6 +845,100 @@ pub fn scan_model_directories(dirs: &[PathBuf]) -> Vec<LocalModel> {
             variant_of: None,
             source_repo,
             engine: ModelEngine::WhisperCpp,
+            sd_components: None,
+            onnx: None,
+        });
+    }
+
+    // MLX safetensors model directories (must have config.json + shards).
+    for ((root, dir), mut shard_paths) in mlx_shards_by_dir {
+        let Some(Some(info)) = mlx_dir_cache.get(&dir) else {
+            continue;
+        };
+        shard_paths.sort();
+        let shard_bytes: u64 = shard_paths
+            .iter()
+            .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+            .sum();
+        let companion_bytes: u64 = MLX_COMPANION_FILES
+            .iter()
+            .filter_map(|name| std::fs::metadata(dir.join(name)).ok().map(|m| m.len()))
+            .sum();
+        let total_bytes = shard_bytes.saturating_add(companion_bytes);
+        let modified_at = shard_paths
+            .iter()
+            .chain(std::iter::once(&dir.join("config.json")))
+            .filter_map(|p| std::fs::metadata(p).ok()?.modified().ok())
+            .max()
+            .map(DateTime::<Utc>::from);
+        let dir_name = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("mlx-model")
+            .to_string();
+        let source_repo = infer_repo_from_relpath(&root, &dir.join("config.json"));
+        let id = match &source_repo {
+            Some(repo) => format!("{repo}/{dir_name}"),
+            None => dir_name.clone(),
+        };
+        let metadata = Some(GgufMetadata {
+            version: 0,
+            tensor_count: 0,
+            kv_count: 0,
+            architecture: Some(info.model_type.clone()),
+            name: Some(dir_name.clone()),
+            author: None,
+            file_type: None,
+            quant_label: info.quant.clone(),
+            block_count: info.block_count,
+            context_length: info.context_length,
+            embedding_length: info.embedding_length,
+            attention_head_count: info.head_count,
+            attention_head_count_kv: info.head_count_kv,
+            feed_forward_length: None,
+            attention_key_length: None,
+            attention_value_length: None,
+            expert_count: None,
+            expert_used_count: None,
+            expert_feed_forward_length: None,
+            expert_shared_feed_forward_length: None,
+            leading_dense_block_count: None,
+            vocab_size: None,
+            parameter_count: None,
+            is_embedding_model: false,
+            is_rerank_model: false,
+            supports_vision: false,
+            has_chat_template: dir.join("tokenizer_config.json").is_file()
+                || dir.join("chat_template.jinja").is_file(),
+            split_count: None,
+            split_index: None,
+            full_attention_interval: None,
+            kv_heads_per_layer: None,
+            sliding_window: None,
+            sliding_window_pattern: None,
+            kv_lora_rank: None,
+            rope_dimension_count: None,
+            nextn_predict_layers: None,
+            generates_audio: false,
+            tensor_summary: None,
+            tensors: Vec::new(),
+        });
+        models.push(LocalModel {
+            id,
+            display_name: dir_name,
+            path: dir,
+            shard_paths,
+            total_bytes,
+            modified_at,
+            quant: info.quant.clone(),
+            metadata,
+            mmproj_path: None,
+            mmproj_bytes: 0,
+            draft_path: None,
+            draft_bytes: 0,
+            variant_of: None,
+            source_repo,
+            engine: ModelEngine::Mlx,
             sd_components: None,
             onnx: None,
         });
@@ -1391,5 +1639,102 @@ mod tests {
         assert_eq!(q8.display_name, "Kokoro-82M-v1.0-ONNX (Q8F16)");
         assert_eq!(q8.quant.as_deref(), Some("Q8F16"));
         assert_eq!(q8.onnx.as_ref().unwrap().voices, ["af_heart", "am_michael"]);
+    }
+
+    #[test]
+    fn scans_mlx_directories_without_misclassifying_as_sd() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Quantized 4-bit MLX folder (both quantization and quantization_config).
+        let q4_dir = tmp.path().join("mlx-community").join("Qwen3-8B-4bit");
+        std::fs::create_dir_all(&q4_dir).unwrap();
+        let q4_cfg = r#"{
+            "model_type": "qwen3",
+            "max_position_embeddings": 32768,
+            "num_hidden_layers": 36,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "hidden_size": 4096,
+            "quantization": {"group_size": 64, "bits": 4, "mode": "affine"},
+            "quantization_config": {"group_size": 64, "bits": 4, "mode": "affine"}
+        }"#;
+        std::fs::write(q4_dir.join("config.json"), q4_cfg).unwrap();
+        std::fs::write(q4_dir.join("model.safetensors"), b"mlx-weights-1").unwrap();
+        std::fs::write(q4_dir.join("model-00002-of-00002.safetensors"), b"w2").unwrap();
+        std::fs::write(q4_dir.join("tokenizer.json"), b"{}").unwrap();
+
+        // 2. Unquantized FP16 MLX folder with tokenizer.
+        let fp16_dir = tmp.path().join("Llama-3-8B-Instruct");
+        std::fs::create_dir_all(&fp16_dir).unwrap();
+        std::fs::write(
+            fp16_dir.join("config.json"),
+            r#"{"model_type":"llama","torch_dtype":"float16","num_hidden_layers":32}"#,
+        )
+        .unwrap();
+        std::fs::write(fp16_dir.join("model.safetensors"), b"fp16-weights").unwrap();
+        std::fs::write(fp16_dir.join("tokenizer_config.json"), b"{}").unwrap();
+
+        // 3. Diffusers SD component folder with _class_name must NOT be classified as MLX.
+        let sd_dir = tmp.path().join("sd-unet");
+        std::fs::create_dir_all(&sd_dir).unwrap();
+        std::fs::write(
+            sd_dir.join("config.json"),
+            r#"{"model_type":"unet","_class_name":"UNet2DConditionModel"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            sd_dir.join("diffusion_pytorch_model.safetensors"),
+            b"sd-unet-bytes",
+        )
+        .unwrap();
+        std::fs::write(sd_dir.join("tokenizer.json"), b"{}").unwrap();
+
+        // 4. Scratch directory `.enif-convert-*` must be ignored completely.
+        let scratch_dir = tmp.path().join(".enif-convert-1234").join("mlx_out");
+        std::fs::create_dir_all(&scratch_dir).unwrap();
+        std::fs::write(
+            scratch_dir.join("config.json"),
+            r#"{"model_type":"llama","quantization":{"bits":4}}"#,
+        )
+        .unwrap();
+        std::fs::write(scratch_dir.join("model.safetensors"), b"tmp").unwrap();
+
+        let models = scan_model_directories(&[tmp.path().to_path_buf()]);
+        assert_eq!(
+            models.len(),
+            3,
+            "expected 2 MLX + 1 SD, got: {:?}",
+            models.iter().map(|m| (&m.id, m.engine)).collect::<Vec<_>>()
+        );
+
+        let q4 = models
+            .iter()
+            .find(|m| m.display_name == "Qwen3-8B-4bit")
+            .expect("q4 MLX model");
+        assert_eq!(q4.engine, ModelEngine::Mlx);
+        assert_eq!(q4.quant.as_deref(), Some("MLX-4bit"));
+        assert_eq!(q4.shard_paths.len(), 2);
+        assert_eq!(q4.architecture(), "qwen3");
+        assert_eq!(q4.context_length(), Some(32768));
+        assert_eq!(q4.block_count(), Some(36));
+        assert_eq!(
+            q4.source_repo.as_deref(),
+            Some("mlx-community/Qwen3-8B-4bit")
+        );
+        assert_eq!(q4.task(&LoadPreset::default()), "chat");
+
+        let fp16 = models
+            .iter()
+            .find(|m| m.display_name == "Llama-3-8B-Instruct")
+            .expect("fp16 MLX model");
+        assert_eq!(fp16.engine, ModelEngine::Mlx);
+        assert_eq!(fp16.quant.as_deref(), Some("MLX-FP16"));
+        assert_eq!(fp16.quant_display(), "MLX-FP16");
+
+        let sd = models
+            .iter()
+            .find(|m| m.id.contains("diffusion_pytorch_model"))
+            .expect("SD model kept as StableDiffusionCpp");
+        assert_eq!(sd.engine, ModelEngine::StableDiffusionCpp);
     }
 }

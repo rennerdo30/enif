@@ -249,7 +249,46 @@ fn gguf_converter_status(runtime_dir: &Path, uv_path: Option<PathBuf>) -> Conver
     }
 }
 
-fn mlx_converter_status(runtime_dir: &Path, uv_path: Option<PathBuf>) -> ConverterToolStatus {
+const MLX_SERVER_LAUNCHER_NAME: &str = "enif_mlx_server.py";
+const MLX_SERVER_LAUNCHER_SCRIPT: &str = r#"import os
+import sys
+import mlx.core as mx
+
+cache_limit = os.environ.get("ENIF_MLX_CACHE_LIMIT_BYTES")
+if cache_limit:
+    val = int(cache_limit)
+    if hasattr(mx, "set_cache_limit"):
+        mx.set_cache_limit(val)
+    elif hasattr(mx, "metal") and hasattr(mx.metal, "set_cache_limit"):
+        mx.metal.set_cache_limit(val)
+
+memory_limit = os.environ.get("ENIF_MLX_MEMORY_LIMIT_BYTES")
+if memory_limit:
+    val = int(memory_limit)
+    if hasattr(mx, "set_memory_limit"):
+        mx.set_memory_limit(val)
+
+from mlx_lm.server import main
+if __name__ == "__main__":
+    main()
+"#;
+
+/// Writes `<runtime_dir>/tools/mlx-convert/enif_mlx_server.py` if missing or changed.
+pub fn ensure_mlx_server_launcher(runtime_dir: &Path) -> std::io::Result<PathBuf> {
+    let dir = runtime_dir.join("tools").join("mlx-convert");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(MLX_SERVER_LAUNCHER_NAME);
+    let current = std::fs::read_to_string(&path).ok();
+    if current.as_deref() != Some(MLX_SERVER_LAUNCHER_SCRIPT) {
+        std::fs::write(&path, MLX_SERVER_LAUNCHER_SCRIPT)?;
+    }
+    Ok(path)
+}
+
+pub(crate) fn mlx_converter_status(
+    runtime_dir: &Path,
+    uv_path: Option<PathBuf>,
+) -> ConverterToolStatus {
     let supported = is_mlx_supported();
     let unsupported_reason = (!supported).then(|| MLX_UNSUPPORTED_REASON.to_string());
     let tool_dir = runtime_dir.join("tools").join("mlx-convert");
@@ -733,6 +772,7 @@ where
                 .await
                 .unwrap_or_else(|| "mlx-lm".to_string());
             write_tool_meta(&tool_dir, &ToolMeta { version })?;
+            ensure_mlx_server_launcher(runtime_dir)?;
             on_progress(1, 1, "MLX converter installed.");
             Ok(mlx_converter_status(runtime_dir, Some(uv_path)))
         }
@@ -907,7 +947,7 @@ mod tests {
                 hdr.set_size(body.len() as u64);
                 hdr.set_mode(0o644);
                 hdr.set_cksum();
-                tar.append_data(&mut hdr, name, &body[..]).unwrap();
+                tar.append_data(&mut hdr, name, body).unwrap();
             }
             let gz = tar.into_inner().unwrap();
             gz.finish().unwrap();

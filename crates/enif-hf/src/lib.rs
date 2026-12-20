@@ -719,10 +719,10 @@ impl HfClient {
     where
         F: FnMut(u64, u64, &str),
     {
-        let rev = Some(info.revision.as_str())
-            .map(str::trim)
-            .filter(|r| !r.is_empty())
-            .unwrap_or("main");
+        let rev = match info.revision.trim() {
+            "" => "main",
+            r => r,
+        };
         if !is_valid_hf_revision(rev) {
             return Err(HfError::ApiStatus(400, format!("Invalid revision: {rev}")));
         }

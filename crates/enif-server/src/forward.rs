@@ -556,9 +556,24 @@ fn retryable(status: StatusCode) -> bool {
 
 /// Body for an OpenAI-protocol upstream (Enif slots, cluster nodes, OpenAI-compatible providers).
 fn openai_body_for(call: &InferenceCall, model: &str) -> Value {
+    openai_body_for_engine(call, model, None)
+}
+
+/// Body for an OpenAI-protocol upstream, rewriting `"model"` to `"default_model"` for local
+/// `mlx_lm.server` slots so it never unloads the loaded model or hits Hugging Face Hub.
+fn openai_body_for_engine(
+    call: &InferenceCall,
+    model: &str,
+    local_engine: Option<enif_core::ModelEngine>,
+) -> Value {
     let mut body = call.openai_body.clone();
     if let Some(obj) = body.as_object_mut() {
-        obj.insert("model".into(), json!(model));
+        let wire_model = if local_engine == Some(enif_core::ModelEngine::Mlx) {
+            "default_model"
+        } else {
+            model
+        };
+        obj.insert("model".into(), json!(wire_model));
         if call.stream && call.endpoint == Endpoint::Chat {
             obj.entry("stream_options")
                 .or_insert_with(|| json!({ "include_usage": true }));
@@ -674,7 +689,16 @@ async fn try_enif(state: &ServerState, call: &InferenceCall, target: &str) -> At
                     };
                 }
             };
-        let body = openai_body_for(call, &upstream.model_id);
+        let local_engine = if upstream.node.is_none() {
+            state
+                .runtime
+                .get_slot(&upstream.model_id)
+                .await
+                .map(|s| s.engine)
+        } else {
+            None
+        };
+        let body = openai_body_for_engine(call, &upstream.model_id, local_engine);
         let url = format!("{}/v1{}", upstream.base, call.endpoint.openai_suffix());
         let mut req = state.http.post(url).json(&body);
         if let Some(key) = upstream
@@ -1834,5 +1858,34 @@ mod tests {
         };
         let c = cost(Some(&price), &usage).unwrap();
         assert!((c - (1.5 + 0.15 + 1.5)).abs() < 1e-9, "{c}");
+    }
+
+    #[test]
+    fn mlx_local_slot_rewrites_model_to_default_model() {
+        let call = InferenceCall::openai(
+            "/v1/chat/completions",
+            Endpoint::Chat,
+            json!({
+                "model": "mlx-community/Qwen3-8B-4bit",
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+            None,
+        );
+        let mlx = openai_body_for_engine(
+            &call,
+            "mlx-community/Qwen3-8B-4bit",
+            Some(enif_core::ModelEngine::Mlx),
+        );
+        assert_eq!(mlx["model"], "default_model");
+
+        let llama = openai_body_for_engine(
+            &call,
+            "demo/model-Q4_K_M",
+            Some(enif_core::ModelEngine::LlamaCpp),
+        );
+        assert_eq!(llama["model"], "demo/model-Q4_K_M");
+
+        let remote = openai_body_for_engine(&call, "mlx-community/Qwen3-8B-4bit", None);
+        assert_eq!(remote["model"], "mlx-community/Qwen3-8B-4bit");
     }
 }

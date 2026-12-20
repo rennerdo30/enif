@@ -749,6 +749,13 @@ fn preset_pills(
             });
             return v;
         }
+        enif_core::ModelEngine::Mlx => {
+            v.push("MLX".into());
+            if let Some(bits) = preset.mlx_kv_bits {
+                v.push(format!("KV {bits}b"));
+            }
+            return v;
+        }
         enif_core::ModelEngine::LlamaCpp => {}
     }
     v.push(match preset.gpu_layers {

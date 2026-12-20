@@ -352,6 +352,9 @@ fn draw_library(app: &mut EnifApp, ui: &mut Ui, h: f32) {
                             }
                             parts
                         }
+                        ModelEngine::Mlx => {
+                            vec!["mlx".to_string(), "Apple Silicon".to_string()]
+                        }
                         ModelEngine::LlamaCpp => {
                             let params = m
                                 .parameter_count()

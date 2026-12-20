@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 
 use enif_core::{
-    BackendPreference, KvCacheQuant, LoadPreset, LocalModel, MoeOffloadAction, MoePlan,
-    SpeculativeMode, SplitMode, moe_layer_split, resolve_moe_plan,
+    BackendPreference, KvCacheQuant, LoadPreset, LocalModel, MlxParallelStrategy, MoeOffloadAction,
+    MoePlan, SpeculativeMode, SplitMode, moe_layer_split, resolve_moe_plan,
 };
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +19,8 @@ pub struct LaunchSpec {
     pub notes: Vec<LaunchNote>,
     /// HTTP readiness probe path on `http://127.0.0.1:<port>`.
     pub health_path: &'static str,
+    /// Optional executable to spawn instead of `runtime.path` (e.g. `mlx.launch` for distributed MLX).
+    pub executable_override: Option<PathBuf>,
 }
 
 impl Default for LaunchSpec {
@@ -30,6 +32,7 @@ impl Default for LaunchSpec {
             speculative: false,
             notes: Vec::new(),
             health_path: "/health",
+            executable_override: None,
         }
     }
 }
@@ -497,6 +500,7 @@ impl InferenceBackend for LlamaServerBackend {
             speculative: speculative_on,
             notes,
             health_path: "/health",
+            executable_override: None,
         }
     }
 }
@@ -570,6 +574,7 @@ impl InferenceBackend for WhisperServerBackend {
             speculative: false,
             notes: Vec::new(),
             health_path: "/health",
+            executable_override: None,
         }
     }
 }
@@ -771,6 +776,143 @@ impl InferenceBackend for SdServerBackend {
             speculative: false,
             notes: Vec::new(),
             health_path: "/v1/models",
+            executable_override: None,
+        }
+    }
+}
+
+/// Default MLX Metal buffer cache limit (512 MiB).
+const DEFAULT_MLX_CACHE_LIMIT_MIB: u64 = 512;
+
+/// Apple Silicon MLX backend backed by `mlx_lm.server` (via `enif_mlx_server.py` launcher).
+pub struct MlxServerBackend {
+    pub backend: BackendPreference,
+    pub python_path: Option<PathBuf>,
+    pub launcher_path: Option<PathBuf>,
+}
+
+impl MlxServerBackend {
+    pub fn new(
+        backend: BackendPreference,
+        python_path: Option<PathBuf>,
+        launcher_path: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            backend,
+            python_path,
+            launcher_path,
+        }
+    }
+
+    fn locate_mlx_launch(python_path: Option<&Path>) -> PathBuf {
+        if let Some(py) = python_path
+            && let Some(dir) = py.parent()
+        {
+            let sibling = dir.join("mlx.launch");
+            if sibling.is_file() {
+                return sibling;
+            }
+            if dir.file_name().and_then(|n| n.to_str()) == Some("bin") {
+                return sibling;
+            }
+        }
+        PathBuf::from("mlx.launch")
+    }
+}
+
+impl InferenceBackend for MlxServerBackend {
+    fn kind(&self) -> BackendPreference {
+        self.backend
+    }
+
+    fn build_server_args(&self, model: &LocalModel, preset: &LoadPreset, port: u16) -> Vec<String> {
+        self.build_launch_spec(model, preset, port, 0, 0).args
+    }
+
+    fn build_launch_spec(
+        &self,
+        model: &LocalModel,
+        preset: &LoadPreset,
+        port: u16,
+        _available_vram_bytes: u64,
+        _available_ram_bytes: u64,
+    ) -> LaunchSpec {
+        let model_dir = std::fs::canonicalize(&model.path).unwrap_or_else(|_| model.path.clone());
+        let mut base_args = Vec::new();
+        if let Some(launcher) = &self.launcher_path {
+            base_args.push(launcher.to_string_lossy().to_string());
+        } else {
+            base_args.extend(["-m".to_string(), "mlx_lm".to_string(), "server".to_string()]);
+        }
+        base_args.extend([
+            "--model".to_string(),
+            model_dir.to_string_lossy().to_string(),
+            "--host".to_string(),
+            "127.0.0.1".to_string(),
+            "--port".to_string(),
+            port.to_string(),
+        ]);
+        if let Some(bits) = preset.mlx_kv_bits
+            && matches!(bits, 2 | 3 | 4 | 6 | 8)
+        {
+            base_args.extend(["--kv-bits".to_string(), bits.to_string()]);
+        }
+
+        let cache_mib = preset
+            .mlx_cache_limit_mib
+            .map(u64::from)
+            .unwrap_or(DEFAULT_MLX_CACHE_LIMIT_MIB);
+        let cache_bytes = cache_mib.saturating_mul(1024 * 1024);
+        let env = vec![
+            ("HF_HUB_OFFLINE".to_string(), "1".to_string()),
+            (
+                "ENIF_MLX_CACHE_LIMIT_BYTES".to_string(),
+                cache_bytes.to_string(),
+            ),
+        ];
+
+        let mut executable_override = None;
+        let args = if let Some(dist) = preset
+            .mlx_distributed
+            .as_ref()
+            .filter(|d| d.enabled && (d.hosts.len() > 1 || d.hostfile.is_some()))
+        {
+            if dist.strategy == MlxParallelStrategy::Pipeline {
+                base_args.push("--pipeline".to_string());
+            }
+            let py = self
+                .python_path
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("python"));
+            executable_override = Some(Self::locate_mlx_launch(self.python_path.as_deref()));
+            let mut launch_args = Vec::new();
+            if let Some(cli_backend) = dist.backend.cli_value() {
+                launch_args.extend(["--backend".to_string(), cli_backend.to_string()]);
+            }
+            if let Some(hostfile) = &dist.hostfile {
+                launch_args.extend([
+                    "--hostfile".to_string(),
+                    hostfile.to_string_lossy().to_string(),
+                ]);
+            } else {
+                launch_args.extend(["--hosts".to_string(), dist.hosts.join(",")]);
+            }
+            launch_args.push("--".to_string());
+            launch_args.push(py.to_string_lossy().to_string());
+            launch_args.extend(base_args);
+            launch_args
+        } else {
+            base_args
+        };
+
+        LaunchSpec {
+            args,
+            env,
+            moe_plan: None,
+            speculative: false,
+            notes: Vec::new(),
+            health_path: "/health",
+            executable_override,
         }
     }
 }
@@ -1296,5 +1438,103 @@ mod tests {
                 .windows(2)
                 .any(|w| w == ["--device", "cpu"])
         );
+    }
+
+    #[test]
+    fn mlx_backend_single_node_and_distributed_specs() {
+        let model = LocalModel {
+            id: "mlx-community/Qwen3-8B-4bit".into(),
+            display_name: "Qwen3-8B-4bit".into(),
+            path: PathBuf::from("models/Qwen3-8B-4bit"),
+            shard_paths: vec![PathBuf::from("models/Qwen3-8B-4bit/model.safetensors")],
+            total_bytes: 5 * GIB,
+            modified_at: None,
+            quant: Some("MLX-4bit".into()),
+            metadata: None,
+            mmproj_path: None,
+            mmproj_bytes: 0,
+            draft_path: None,
+            draft_bytes: 0,
+            variant_of: None,
+            source_repo: Some("mlx-community/Qwen3-8B-4bit".into()),
+            engine: enif_core::ModelEngine::Mlx,
+            sd_components: None,
+            onnx: None,
+        };
+        let py = PathBuf::from("/opt/enif/tools/mlx-convert/.venv/bin/python");
+        let launcher = PathBuf::from("/opt/enif/tools/mlx-convert/enif_mlx_server.py");
+        let backend = MlxServerBackend::new(
+            BackendPreference::Metal,
+            Some(py.clone()),
+            Some(launcher.clone()),
+        );
+
+        let single_preset = LoadPreset {
+            mlx_kv_bits: Some(4),
+            mlx_cache_limit_mib: Some(1024),
+            ..LoadPreset::default()
+        };
+        let spec = backend.build_launch_spec(&model, &single_preset, 8091, 32 * GIB, 32 * GIB);
+        assert_eq!(spec.health_path, "/health");
+        assert!(spec.executable_override.is_none());
+        assert_eq!(spec.args[0], launcher.to_string_lossy());
+        assert!(spec.args.windows(2).any(|w| w == ["--kv-bits", "4"]));
+        assert!(spec.args.windows(2).any(|w| w == ["--port", "8091"]));
+        assert!(!spec.args.contains(&"--pipeline".to_string()));
+        assert!(
+            spec.env
+                .contains(&("HF_HUB_OFFLINE".to_string(), "1".to_string()))
+        );
+        assert!(spec.env.contains(&(
+            "ENIF_MLX_CACHE_LIMIT_BYTES".to_string(),
+            (1024u64 * 1024 * 1024).to_string()
+        )));
+
+        let ring_preset = LoadPreset {
+            mlx_distributed: Some(enif_core::MlxDistributedConfig {
+                enabled: true,
+                backend: enif_core::MlxDistributedBackend::Ring,
+                strategy: MlxParallelStrategy::Pipeline,
+                hosts: vec!["10.0.0.1".into(), "10.0.0.2".into()],
+                hostfile: None,
+            }),
+            ..LoadPreset::default()
+        };
+        let ring = backend.build_launch_spec(&model, &ring_preset, 8092, 32 * GIB, 32 * GIB);
+        assert_eq!(
+            ring.executable_override,
+            Some(PathBuf::from(
+                "/opt/enif/tools/mlx-convert/.venv/bin/mlx.launch"
+            ))
+        );
+        assert!(ring.args.windows(2).any(|w| w == ["--backend", "ring"]));
+        assert!(
+            ring.args
+                .windows(2)
+                .any(|w| w == ["--hosts", "10.0.0.1,10.0.0.2"])
+        );
+        assert!(ring.args.contains(&"--".to_string()));
+        assert!(ring.args.contains(&py.to_string_lossy().to_string()));
+        assert!(ring.args.contains(&"--pipeline".to_string()));
+
+        let jaccl_preset = LoadPreset {
+            mlx_distributed: Some(enif_core::MlxDistributedConfig {
+                enabled: true,
+                backend: enif_core::MlxDistributedBackend::Jaccl,
+                strategy: MlxParallelStrategy::Tensor,
+                hosts: Vec::new(),
+                hostfile: Some(PathBuf::from("/etc/enif/jaccl.json")),
+            }),
+            ..LoadPreset::default()
+        };
+        let jaccl = backend.build_launch_spec(&model, &jaccl_preset, 8093, 32 * GIB, 32 * GIB);
+        assert!(jaccl.args.windows(2).any(|w| w == ["--backend", "jaccl"]));
+        assert!(
+            jaccl
+                .args
+                .windows(2)
+                .any(|w| w == ["--hostfile", "/etc/enif/jaccl.json"])
+        );
+        assert!(!jaccl.args.contains(&"--pipeline".to_string()));
     }
 }

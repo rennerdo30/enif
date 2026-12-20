@@ -1339,9 +1339,7 @@ async fn run_job(job: Arc<ConvertJob>, controller: Controller, jp: JobPlan) {
     match result {
         Ok(output_bytes) => {
             job.finish_ok(&controller, jp.final_output.clone(), output_bytes);
-            if jp.req.kind != ConversionKind::SafetensorsToMlx {
-                controller.rescan_models().await;
-            }
+            controller.rescan_models().await;
         }
         Err(JobFailure::Cancelled) => {
             job.finish_cancelled(&controller);

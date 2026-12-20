@@ -18,8 +18,8 @@ use chrono::{DateTime, Utc};
 use enif_core::{AppConfig, LoadPreset, LocalModel, Role};
 use enif_hw::HardwareSnapshot;
 use enif_runtime::{
-    Lease, LoadedSlotInfo, RuntimeBinary, RuntimeManager, ScheduleError, Scheduler,
-    SchedulerSnapshot, SlotStatus, estimate_slot_vram_bytes,
+    ConverterToolsStatus, Lease, LoadedSlotInfo, RuntimeBinary, RuntimeManager, ScheduleError,
+    Scheduler, SchedulerSnapshot, SlotStatus, estimate_slot_vram_bytes,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -113,6 +113,8 @@ pub struct EnifStatusResponse {
     pub slots: Vec<LoadedSlotInfo>,
     #[serde(default)]
     pub scheduler: SchedulerSnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub converter_tools: Option<ConverterToolsStatus>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -274,10 +276,14 @@ impl ServerState {
     }
 }
 
-/// Verbatim `llama-server` arguments can write files or rebind the backend, so only admins may
-/// change them; operators may load with the extra arguments an admin already saved.
+/// Verbatim `llama-server` arguments, RPC worker addresses, and MLX distributed hostfiles can
+/// write files, rebind backends, or reach arbitrary hosts, so only admins may change them;
+/// operators may load with values an admin already saved.
 pub fn extra_args_allowed(role: Option<Role>, saved: &LoadPreset, requested: &LoadPreset) -> bool {
-    role.is_some_and(|r| r >= Role::Admin) || requested.extra_args == saved.extra_args
+    role.is_some_and(|r| r >= Role::Admin)
+        || (requested.extra_args == saved.extra_args
+            && requested.rpc_servers == saved.rpc_servers
+            && requested.mlx_distributed == saved.mlx_distributed)
 }
 
 /// OpenAI-compatible inference routes (`/v1`); the caller may add CORS to these only.
@@ -414,6 +420,7 @@ async fn handle_status(State(state): State<ServerState>) -> Json<EnifStatusRespo
     let slots = state.runtime.list_slots().await;
     let local_models_count = state.models.read().await.len();
     let runtime = state.runtime.discover(&cfg, &hw);
+    let converter_tools = Some(enif_runtime::discover_converter_tools(&cfg, &hw));
 
     Json(EnifStatusResponse {
         running: true,
@@ -428,6 +435,7 @@ async fn handle_status(State(state): State<ServerState>) -> Json<EnifStatusRespo
         hardware: hw,
         slots,
         scheduler: state.scheduler.snapshot(),
+        converter_tools,
     })
 }
 

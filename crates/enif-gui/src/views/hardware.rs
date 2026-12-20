@@ -736,6 +736,10 @@ fn draw_companion_engines(app: &mut EnifApp, ui: &mut Ui) {
                                     app.config.custom_onnx_runtime_path = Some(path);
                                     app.push_toast("Using custom ONNX Runtime library", false);
                                 }
+                                ModelEngine::Mlx => {
+                                    app.config.custom_mlx_python_path = Some(path);
+                                    app.push_toast("Using custom MLX Python binary", false);
+                                }
                                 ModelEngine::LlamaCpp => {}
                             }
                             app.save_config();
@@ -777,6 +781,7 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
         ModelEngine::StableDiffusionCpp => "sd-server launch parameters",
         ModelEngine::LlamaCpp => "llama-server launch parameters",
         ModelEngine::Onnx => "ONNX speech engine parameters",
+        ModelEngine::Mlx => "MLX server launch parameters",
     };
     panel_header(ui, "Load preset studio", Some(studio_subtitle), |ui| {
         if button(ui, Btn::Primary, Some(IconKind::Check), "Save preset").clicked() {
@@ -1181,7 +1186,7 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
                 ),
             ],
         ),
-        ModelEngine::LlamaCpp => {
+        ModelEngine::LlamaCpp | ModelEngine::Mlx => {
             let kv_opts = [
                 (KvCacheQuant::F16, "f16"),
                 (KvCacheQuant::Q8_0, "q8_0"),
