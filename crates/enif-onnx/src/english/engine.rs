@@ -449,4 +449,12 @@ impl Phonemizer {
         flush(&mut words, &mut places, &mut pieces);
         pieces
     }
+
+    /// Converts English `text` into Kokoro/Misaki American English IPA using the full `dizione`
+    /// pipeline (text normalization, lexicon, morphology, homograph disambiguation, neural G2P,
+    /// and sentence prosody).
+    pub fn to_kokoro_ipa(&self, text: &str) -> String {
+        let pieces = self.pieces(text);
+        super::ipa::pieces_to_kokoro_ipa(&pieces)
+    }
 }

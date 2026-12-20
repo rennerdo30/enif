@@ -21,15 +21,23 @@ const GERMAN_FRONTENDS: [&str; 2] = ["espeak", "own"];
 const GERMAN_MARKER_PHONE: &str = "ç";
 /// Name fragment of the optional Vocos vocoder that cleans up the generator's output.
 const VOCODER_MARKER: &str = "vocos";
-/// Name of the model description file used by English tiny-voca (`n4ze3m/tiny-voca`).
+/// Name of the model description file used by English tiny-voca (`n4ze3m/tiny-voca`) and Kokoro.
 const CONFIG_JSON: &str = "config.json";
-/// Subfolder containing the `onnx/model.onnx` weight file in the upstream HF layout.
+/// Tokenizer file used by Kokoro-82M (`onnx-community/Kokoro-82M-v1.0-ONNX`).
+const TOKENIZER_JSON: &str = "tokenizer.json";
+/// Subfolder containing Kokoro voice style embeddings (`voices/*.bin`).
+const VOICES_DIR: &str = "voices";
+/// Subfolder containing the `onnx/model*.onnx` weight files in the upstream HF layout.
 const ONNX_SUBDIR: &str = "onnx";
 /// Subfolder containing the `dizione` English phonemizer data files.
 const PHONEMIZER_DIR: &str = "phonemizer";
 /// Phonemizer name in `config.json` for English tiny-voca.
 const DIZIONE_PHONEMIZER: &str = "dizione";
-/// Required data files inside `phonemizer/` for English tiny-voca (`dizione`).
+/// `config.json` `model_type` values recognized as Kokoro-82M.
+const KOKORO_MODEL_TYPES: [&str; 2] = ["style_text_to_speech_2", "kokoro"];
+/// Kokoro-82M output sample rate in Hz.
+const KOKORO_SAMPLE_RATE: u32 = 24_000;
+/// Required data files inside `phonemizer/` for English `dizione` phonemization.
 const DIZIONE_REQUIRED_FILES: [&str; 5] = [
     "lexicon.tsv",
     "align.json",
@@ -39,6 +47,7 @@ const DIZIONE_REQUIRED_FILES: [&str; 5] = [
 ];
 const ONNX_EXTENSION: &str = "onnx";
 const JSON_EXTENSION: &str = "json";
+const BIN_EXTENSION: &str = "bin";
 
 /// Inference task served by an ONNX model family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -378,6 +387,9 @@ pub fn classify_onnx_file(path: &Path) -> OnnxFileKind {
     if let Some(kind) = classify_english_tiny_voca(path) {
         return kind;
     }
+    if let Some(kind) = classify_kokoro(path) {
+        return kind;
+    }
     OnnxFileKind::Unknown
 }
 
@@ -523,6 +535,123 @@ fn is_english_tiny_voca_config(meta: &Value) -> bool {
         .all(|wanted| onnx_inputs.iter().any(|i| i.as_str() == Some(*wanted)));
     let has_rate = meta["sample_rate"].is_u64() || meta["model"]["sample_rate"].is_u64();
     has_inputs && has_rate && meta["vocab"].is_object()
+}
+
+fn classify_kokoro(path: &Path) -> Option<OnnxFileKind> {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !(stem == "model" || stem.starts_with("model_") || stem.contains("kokoro")) {
+        return None;
+    }
+    let dir = path.parent()?;
+    let mut candidate_roots = vec![dir];
+    if dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(ONNX_SUBDIR))
+        && let Some(parent) = dir.parent()
+    {
+        candidate_roots.push(parent);
+    }
+
+    for root in candidate_roots {
+        let config_path = root.join(CONFIG_JSON);
+        let tokenizer_path = root.join(TOKENIZER_JSON);
+        let config_is_kokoro = read_json(&config_path).is_some_and(|meta| is_kokoro_config(&meta));
+        let tokenizer_is_kokoro =
+            read_json(&tokenizer_path).is_some_and(|tok| is_kokoro_tokenizer(&tok));
+        if !config_is_kokoro && !tokenizer_is_kokoro {
+            continue;
+        }
+        if !tokenizer_path.is_file() {
+            return Some(OnnxFileKind::Incomplete("Kokoro tokenizer.json"));
+        }
+        let voices_dir = root.join(VOICES_DIR);
+        let mut voices = Vec::new();
+        let mut voices_bytes = 0u64;
+        for entry in std::fs::read_dir(&voices_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            if p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case(BIN_EXTENSION))
+                && let Some(v) = p.file_stem().and_then(|s| s.to_str())
+            {
+                voices.push(v.to_string());
+                voices_bytes += entry.metadata().map_or(0, |m| m.len());
+            }
+        }
+        voices.sort();
+        if voices.is_empty() {
+            return Some(OnnxFileKind::Incomplete(
+                "Kokoro voice embeddings (voices/*.bin)",
+            ));
+        }
+        let phonemizer_dir = root.join(PHONEMIZER_DIR);
+        let has_phonemizer = DIZIONE_REQUIRED_FILES
+            .iter()
+            .all(|name| phonemizer_dir.join(name).is_file());
+        if !has_phonemizer {
+            return Some(OnnxFileKind::Incomplete(
+                "dizione phonemizer files (phonemizer/lexicon.tsv, align.json, g2p.json, g2p.npz, homographs.json)",
+            ));
+        }
+        let file_len = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+        let phonemizer_bytes: u64 = std::fs::read_dir(&phonemizer_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.metadata().ok())
+            .filter(|m| m.is_file())
+            .map(|m| m.len())
+            .sum();
+        let companion_bytes =
+            file_len(&config_path) + file_len(&tokenizer_path) + voices_bytes + phonemizer_bytes;
+        let primary_config = if config_path.is_file() {
+            config_path
+        } else {
+            tokenizer_path
+        };
+        return Some(OnnxFileKind::Speech(Box::new(OnnxSpeechModel {
+            family: OnnxFamily::Kokoro,
+            task: OnnxFamily::Kokoro.task(),
+            voices,
+            sample_rate: KOKORO_SAMPLE_RATE,
+            accent: false,
+            g2p_path: None,
+            vocoder_path: None,
+            phonemizer_dir: Some(phonemizer_dir),
+            config_path: Some(primary_config),
+            companion_bytes,
+        })));
+    }
+    None
+}
+
+fn is_kokoro_config(meta: &Value) -> bool {
+    meta["model_type"].as_str().is_some_and(|t| {
+        KOKORO_MODEL_TYPES
+            .iter()
+            .any(|expected| t.eq_ignore_ascii_case(expected))
+    })
+}
+
+fn is_kokoro_tokenizer(tok: &Value) -> bool {
+    let Some(vocab) = tok["model"]["vocab"].as_object() else {
+        return false;
+    };
+    ["$", "A", "I", "O", "ˈ", "ˌ"]
+        .iter()
+        .all(|sym| vocab.contains_key(*sym))
 }
 
 fn inputs(meta: &Value) -> impl Iterator<Item = &str> {
@@ -787,5 +916,79 @@ mod tests {
         assert_eq!(classify_onnx_file(&other), OnnxFileKind::Unknown);
         write(dir.path(), "classifier.json", r#"{"labels":["a"]}"#);
         assert_eq!(classify_onnx_file(&other), OnnxFileKind::Unknown);
+    }
+
+    const KOKORO_CONFIG_JSON: &str = r#"{"model_type":"style_text_to_speech_2"}"#;
+    const KOKORO_TOKENIZER_JSON: &str =
+        r#"{"model":{"vocab":{"$":0," ":16,"A":24,"I":25,"O":31,"ˈ":156,"ˌ":157}}}"#;
+
+    #[test]
+    fn detects_kokoro_in_hf_and_flat_layouts_and_reports_missing_companions() {
+        let hf = tempfile::tempdir().unwrap();
+        let q8 = write(hf.path(), "onnx/model_quantized.onnx", "weights-q8");
+        let fp32 = write(hf.path(), "onnx/model.onnx", "weights-fp32");
+        let cfg = write(hf.path(), "config.json", KOKORO_CONFIG_JSON);
+        write(hf.path(), "tokenizer.json", KOKORO_TOKENIZER_JSON);
+        write(hf.path(), "voices/am_michael.bin", "v1");
+        write(hf.path(), "voices/af_heart.bin", "v22");
+        let phon = write_dizione_phonemizer(hf.path());
+
+        for model in [&q8, &fp32] {
+            let OnnxFileKind::Speech(m) = classify_onnx_file(model) else {
+                panic!("Kokoro model {} not recognised", model.display());
+            };
+            assert_eq!(m.family, OnnxFamily::Kokoro);
+            assert_eq!(m.task, OnnxTask::Speech);
+            assert_eq!(m.sample_rate, 24_000);
+            assert_eq!(m.voices, ["af_heart", "am_michael"]);
+            assert!(m.prefers_gpu());
+            assert_eq!(m.config_path.as_deref(), Some(cfg.as_path()));
+            assert_eq!(m.phonemizer_dir.as_deref(), Some(phon.as_path()));
+            assert_eq!(
+                m.companion_bytes,
+                KOKORO_CONFIG_JSON.len() as u64
+                    + KOKORO_TOKENIZER_JSON.len() as u64
+                    + 2
+                    + 3
+                    + 4 * DIZIONE_REQUIRED_FILES.len() as u64
+            );
+        }
+
+        // Unrelated .onnx inside onnx/ should not be misclassified as Kokoro.
+        let unrelated = write(hf.path(), "onnx/helper.onnx", "other");
+        assert_eq!(classify_onnx_file(&unrelated), OnnxFileKind::Unknown);
+
+        // Flat kokoro*.onnx detected via tokenizer.json even without config.json.
+        let flat = tempfile::tempdir().unwrap();
+        let flat_model = write(flat.path(), "kokoro-v1.0.onnx", "weights");
+        write(flat.path(), "tokenizer.json", KOKORO_TOKENIZER_JSON);
+        write(flat.path(), "voices/af_heart.bin", "voice");
+        write_dizione_phonemizer(flat.path());
+        let OnnxFileKind::Speech(fm) = classify_onnx_file(&flat_model) else {
+            panic!("flat kokoro not recognised");
+        };
+        assert_eq!(fm.family, OnnxFamily::Kokoro);
+        assert_eq!(fm.voices, ["af_heart"]);
+
+        // Missing voices or phonemizer -> Incomplete.
+        let no_voices = tempfile::tempdir().unwrap();
+        let nv_model = write(no_voices.path(), "onnx/model.onnx", "w");
+        write(no_voices.path(), "config.json", KOKORO_CONFIG_JSON);
+        write(no_voices.path(), "tokenizer.json", KOKORO_TOKENIZER_JSON);
+        write_dizione_phonemizer(no_voices.path());
+        assert!(matches!(
+            classify_onnx_file(&nv_model),
+            OnnxFileKind::Incomplete(_)
+        ));
+
+        let no_phon = tempfile::tempdir().unwrap();
+        let np_model = write(no_phon.path(), "onnx/model.onnx", "w");
+        write(no_phon.path(), "config.json", KOKORO_CONFIG_JSON);
+        write(no_phon.path(), "tokenizer.json", KOKORO_TOKENIZER_JSON);
+        write(no_phon.path(), "voices/af_heart.bin", "v");
+        assert!(matches!(
+            classify_onnx_file(&np_model),
+            OnnxFileKind::Incomplete(_)
+        ));
     }
 }

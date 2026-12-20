@@ -10,9 +10,12 @@
 //!   times, money, formulas), a letter-to-sound model, the speech model and an optional Vocos vocoder.
 //! - tiny-voca English (`n4ze3m/tiny-voca`): pure-Rust port of the `dizione` English phonemizer (text
 //!   normalization, CMUdict-derived lexicon, homograph disambiguator, neural G2P) and the speech model.
+//! - Kokoro-82M (`onnx-community/Kokoro-82M-v1.0-ONNX`): multi-voice neural TTS driven by our pure-Rust
+//!   `dizione` English phonemizer mapped to Kokoro/Misaki IPA (zero eSpeak, GPU-capable).
 
 pub mod english;
 pub mod german;
+pub mod kokoro;
 mod server;
 pub mod tiny_voca;
 pub mod vad;

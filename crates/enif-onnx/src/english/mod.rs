@@ -6,6 +6,7 @@ pub mod convert;
 pub mod engine;
 pub mod g2p;
 pub mod homographs;
+pub mod ipa;
 pub mod morphology;
 pub mod normalize;
 pub mod sentence;

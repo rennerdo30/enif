@@ -116,6 +116,10 @@ pub struct HfFilePart {
     pub rfilename: String,
     pub size: u64,
     pub sha256: Option<String>,
+    /// Optional upstream repo when a companion file (such as the Apache-2.0 `dizione` English
+    /// phonemizer for Kokoro) is fetched from another Hugging Face repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_repo: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -207,13 +211,15 @@ impl HfGgufOption {
     /// An ONNX speech model (with its companion files) for the built-in ONNX engine.
     pub fn is_onnx(&self) -> bool {
         self.quant.as_deref() == Some(ONNX_LABEL)
+            || self
+                .parts
+                .iter()
+                .any(|p| p.rfilename.to_ascii_lowercase().ends_with(".onnx"))
     }
 
     pub fn download_url(&self, part: &HfFilePart) -> String {
-        format!(
-            "{HF_API_BASE}/{}/resolve/main/{}",
-            self.repo_id, part.rfilename
-        )
+        let repo = part.source_repo.as_deref().unwrap_or(&self.repo_id);
+        format!("{HF_API_BASE}/{repo}/resolve/main/{}", part.rfilename)
     }
 }
 
@@ -457,6 +463,7 @@ impl HfClient {
                 rfilename: e.path.clone(),
                 size: e.lfs.as_ref().map_or(e.size, |l| l.size),
                 sha256: e.lfs.as_ref().and_then(|l| l.oid.clone()),
+                source_repo: None,
             })
             .collect();
         let (onnx_options, skip_gguf) = onnx_speech_options(repo_id, &files);
@@ -476,6 +483,7 @@ impl HfClient {
                     rfilename: e.path,
                     size,
                     sha256,
+                    source_repo: None,
                 });
             }
         }
@@ -806,18 +814,40 @@ const DIZIONE_REQUIRED: [&str; 5] = [
     "phonemizer/g2p.npz",
     "phonemizer/homographs.json",
 ];
+/// Upstream repo providing the Apache-2.0 / BSD-licensed `dizione` English phonemizer data bundled
+/// alongside Kokoro pulls so English TTS works out of the box without eSpeak.
+const DIZIONE_PHONEMIZER_REPO: &str = "n4ze3m/tiny-voca";
+const KOKORO_PHONEMIZER_FILES: [(&str, u64, Option<&str>); 7] = [
+    ("phonemizer/LICENSE.cmudict", 1_754, None),
+    ("phonemizer/LICENSE.homograph-data", 11_358, None),
+    ("phonemizer/align.json", 29_729, None),
+    ("phonemizer/g2p.json", 834, None),
+    (
+        "phonemizer/g2p.npz",
+        1_840_104,
+        Some("eb3fd519ff00e72d850928d2fccb968adc36134bca2f3bda09de7e794c2ed01b"),
+    ),
+    ("phonemizer/homographs.json", 51_956, None),
+    ("phonemizer/lexicon.tsv", 3_454_357, None),
+];
 
 /// ONNX speech models of a repository (for Enif's built-in ONNX engine):
 /// - German `tiny-voca` (`apptor/apptor-tiny-tts*`): each root `.onnx` with its `.json` description,
 ///   downloaded together with the root's letter-to-sound model and optional vocoder.
 /// - English `tiny-voca` (`n4ze3m/tiny-voca`): `onnx/model.onnx` + `config.json` + `phonemizer/*`,
 ///   preserving relative paths and skipping `.pt`, `gguf/*`, `samples/*` and images.
+/// - Kokoro-82M (`onnx-community/Kokoro-82M-v1.0-ONNX`): each `onnx/model*.onnx` quant variant with
+///   `config.json`, `tokenizer.json`, `voices/*.bin`, and the Apache-2.0/BSD `dizione` `phonemizer/*`.
 ///
 /// The second tuple element is `true` when the repo is an English `tiny-voca` ONNX bundle whose
 /// `gguf/*` files are custom non-llama.cpp bundles and should not be offered alongside the ONNX option.
 fn onnx_speech_options(repo_id: &str, files: &[HfFilePart]) -> (Vec<HfGgufOption>, bool) {
     if let Some(en) = english_tiny_voca_option(repo_id, files) {
         return (vec![en], true);
+    }
+    let kokoro = kokoro_onnx_options(repo_id, files);
+    if !kokoro.is_empty() {
+        return (kokoro, false);
     }
     let root: Vec<&HfFilePart> = files
         .iter()
@@ -910,6 +940,120 @@ fn english_tiny_voca_option(repo_id: &str, files: &[HfFilePart]) -> Option<HfGgu
         is_draft: false,
         is_auxiliary: false,
     })
+}
+
+fn kokoro_quant_label(rfilename: &str) -> &'static str {
+    let fname = rfilename.rsplit('/').next().unwrap_or(rfilename);
+    let stem = fname
+        .strip_suffix(".onnx")
+        .or_else(|| fname.strip_suffix(".ONNX"))
+        .unwrap_or(fname)
+        .to_ascii_lowercase();
+    match stem.as_str() {
+        "model_q8f16" => "Q8F16",
+        "model_quantized" | "model_int8" => "INT8",
+        "model_uint8f16" => "UINT8F16",
+        "model_uint8" => "UINT8",
+        "model_q4f16" => "Q4F16",
+        "model_q4" => "Q4",
+        "model_fp16" => "FP16",
+        "model" => "FP32",
+        _ if stem.contains("q8f16") => "Q8F16",
+        _ if stem.contains("quantized") || stem.contains("int8") => "INT8",
+        _ if stem.contains("uint8f16") => "UINT8F16",
+        _ if stem.contains("uint8") => "UINT8",
+        _ if stem.contains("q4f16") => "Q4F16",
+        _ if stem.contains("q4") => "Q4",
+        _ if stem.contains("fp16") => "FP16",
+        _ => ONNX_LABEL,
+    }
+}
+
+fn kokoro_onnx_options(repo_id: &str, files: &[HfFilePart]) -> Vec<HfGgufOption> {
+    let find = |path: &str| {
+        files
+            .iter()
+            .find(|f| f.rfilename.eq_ignore_ascii_case(path))
+    };
+    let Some(tokenizer) = find("tokenizer.json") else {
+        return Vec::new();
+    };
+    let mut voice_parts: Vec<HfFilePart> = files
+        .iter()
+        .filter(|f| {
+            let lower = f.rfilename.to_ascii_lowercase();
+            lower.starts_with("voices/")
+                && !lower["voices/".len()..].contains('/')
+                && lower.ends_with(".bin")
+        })
+        .cloned()
+        .collect();
+    if voice_parts.is_empty() {
+        return Vec::new();
+    }
+    voice_parts.sort_by(|a, b| a.rfilename.cmp(&b.rfilename));
+
+    let mut model_files: Vec<&HfFilePart> = files
+        .iter()
+        .filter(|f| {
+            let lower = f.rfilename.to_ascii_lowercase();
+            (lower.starts_with("onnx/")
+                && !lower["onnx/".len()..].contains('/')
+                && lower.ends_with(".onnx"))
+                || (!lower.contains('/') && lower.contains("kokoro") && lower.ends_with(".onnx"))
+        })
+        .collect();
+    if model_files.is_empty() {
+        return Vec::new();
+    }
+    model_files.sort_by(|a, b| a.rfilename.cmp(&b.rfilename));
+
+    let config = find("config.json").cloned();
+    let phonemizer_parts: Vec<HfFilePart> =
+        if DIZIONE_REQUIRED.iter().all(|req| find(req).is_some()) {
+            let mut local: Vec<HfFilePart> = files
+                .iter()
+                .filter(|f| {
+                    let lower = f.rfilename.to_ascii_lowercase();
+                    lower.starts_with("phonemizer/") && !lower["phonemizer/".len()..].contains('/')
+                })
+                .cloned()
+                .collect();
+            local.sort_by(|a, b| a.rfilename.cmp(&b.rfilename));
+            local
+        } else {
+            KOKORO_PHONEMIZER_FILES
+                .iter()
+                .map(|(path, size, sha)| HfFilePart {
+                    rfilename: (*path).to_string(),
+                    size: *size,
+                    sha256: sha.map(str::to_string),
+                    source_repo: Some(DIZIONE_PHONEMIZER_REPO.to_string()),
+                })
+                .collect()
+        };
+
+    let mut options = Vec::with_capacity(model_files.len());
+    for model in model_files {
+        let mut parts = Vec::with_capacity(2 + voice_parts.len() + phonemizer_parts.len() + 1);
+        parts.push(model.clone());
+        if let Some(cfg) = &config {
+            parts.push(cfg.clone());
+        }
+        parts.push(tokenizer.clone());
+        parts.extend(voice_parts.iter().cloned());
+        parts.extend(phonemizer_parts.iter().cloned());
+        options.push(HfGgufOption {
+            repo_id: repo_id.to_string(),
+            display_name: model.rfilename.clone(),
+            quant: Some(kokoro_quant_label(&model.rfilename).to_string()),
+            total_bytes: parts.iter().map(|p| p.size).sum(),
+            parts,
+            is_mmproj: false,
+            is_auxiliary: false,
+        });
+    }
+    options
 }
 
 fn sanitize_path_segment(segment: &str) -> Result<Option<String>, HfError> {
@@ -1723,6 +1867,7 @@ mod tests {
             rfilename: name.into(),
             size,
             sha256: None,
+            source_repo: None,
         }
     }
 
@@ -1887,6 +2032,97 @@ mod tests {
                 .0
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn kokoro_exposes_quant_variants_and_bundles_voices_and_dizione_phonemizer() {
+        let files = [
+            file("README.md", 10_000),
+            file("config.json", 44),
+            file("tokenizer.json", 3_497),
+            file("onnx/model.onnx", 325_532_232),
+            file("onnx/model_fp16.onnx", 163_234_740),
+            file("onnx/model_quantized.onnx", 92_361_116),
+            file("onnx/model_q8f16.onnx", 86_033_585),
+            file("voices/af_heart.bin", 522_240),
+            file("voices/am_michael.bin", 522_240),
+        ];
+        let (mut options, skip_gguf) =
+            onnx_speech_options("onnx-community/Kokoro-82M-v1.0-ONNX", &files);
+        assert!(!skip_gguf);
+        assert_eq!(options.len(), 4);
+        options.sort_by_key(|o| o.total_bytes);
+
+        let default_opt = &options[0];
+        assert_eq!(default_opt.display_name, "onnx/model_q8f16.onnx");
+        assert_eq!(default_opt.quant.as_deref(), Some("Q8F16"));
+        assert!(default_opt.is_onnx());
+
+        let int8 = options
+            .iter()
+            .find(|o| o.quant.as_deref() == Some("INT8"))
+            .unwrap();
+        assert_eq!(int8.display_name, "onnx/model_quantized.onnx");
+        assert!(int8.is_onnx());
+
+        let fp16 = options
+            .iter()
+            .find(|o| o.quant.as_deref() == Some("FP16"))
+            .unwrap();
+        assert_eq!(fp16.display_name, "onnx/model_fp16.onnx");
+
+        let fp32 = options
+            .iter()
+            .find(|o| o.quant.as_deref() == Some("FP32"))
+            .unwrap();
+        assert_eq!(fp32.display_name, "onnx/model.onnx");
+
+        // Verify companion parts include config, tokenizer, voices, and cross-repo phonemizer.
+        let model_part = &int8.parts[0];
+        assert_eq!(
+            int8.download_url(model_part),
+            "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/onnx/model_quantized.onnx"
+        );
+        let voice_part = int8
+            .parts
+            .iter()
+            .find(|p| p.rfilename == "voices/af_heart.bin")
+            .unwrap();
+        assert_eq!(
+            int8.download_url(voice_part),
+            "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/voices/af_heart.bin"
+        );
+        let lex_part = int8
+            .parts
+            .iter()
+            .find(|p| p.rfilename == "phonemizer/lexicon.tsv")
+            .unwrap();
+        assert_eq!(
+            int8.download_url(lex_part),
+            "https://huggingface.co/n4ze3m/tiny-voca/resolve/main/phonemizer/lexicon.tsv"
+        );
+        let g2p_part = int8
+            .parts
+            .iter()
+            .find(|p| p.rfilename == "phonemizer/g2p.npz")
+            .unwrap();
+        assert!(g2p_part.sha256.is_some());
+
+        // Destination paths preserve onnx/, voices/, and phonemizer/ subdirectories safely.
+        let dest = Path::new("/models/onnx-community/Kokoro-82M-v1.0-ONNX");
+        assert_eq!(
+            part_dest_path(dest, int8, model_part).unwrap(),
+            dest.join("onnx").join("model_quantized.onnx")
+        );
+        assert_eq!(
+            part_dest_path(dest, int8, voice_part).unwrap(),
+            dest.join("voices").join("af_heart.bin")
+        );
+        assert_eq!(
+            part_dest_path(dest, int8, lex_part).unwrap(),
+            dest.join("phonemizer").join("lexicon.tsv")
+        );
+        assert!(part_dest_path(dest, int8, &file("../escape.bin", 1)).is_err());
     }
 
     #[test]

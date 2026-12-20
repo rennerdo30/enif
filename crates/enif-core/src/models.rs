@@ -766,35 +766,48 @@ pub fn scan_model_directories(dirs: &[PathBuf]) -> Vec<LocalModel> {
             .and_then(Path::parent)
             .map(|grandparent| grandparent.join(path.file_name().unwrap_or_default()));
         let source_repo = infer_repo_from_relpath(&root, logical_path.as_deref().unwrap_or(&path));
-        let name = if stem.eq_ignore_ascii_case("model") {
-            source_repo
-                .as_deref()
-                .and_then(|r| r.rsplit('/').next())
-                .or_else(|| {
-                    let parent = logical_path.as_deref().unwrap_or(&path).parent()?;
-                    if parent == root {
-                        None
-                    } else {
-                        parent.file_name().and_then(|n| n.to_str())
-                    }
-                })
-                .unwrap_or(&stem)
-                .to_string()
+        let base_name = source_repo
+            .as_deref()
+            .and_then(|r| r.rsplit('/').next())
+            .or_else(|| {
+                let parent = logical_path.as_deref().unwrap_or(&path).parent()?;
+                if parent == root {
+                    None
+                } else {
+                    parent.file_name().and_then(|n| n.to_str())
+                }
+            });
+        let variant_tag = infer_onnx_variant_tag(&stem, onnx.family);
+        let stem_lower = stem.to_ascii_lowercase();
+        let (id_name, display_name) = if stem_lower == "model" {
+            let n = base_name.unwrap_or(&stem).to_string();
+            (n.clone(), n)
+        } else if let Some(rest) = stem_lower.strip_prefix("model_") {
+            let suffix = variant_tag
+                .map(str::to_string)
+                .unwrap_or_else(|| rest.to_string());
+            match base_name {
+                Some(base) => (format!("{base}-{suffix}"), format!("{base} ({suffix})")),
+                None => (stem.clone(), stem),
+            }
         } else {
-            stem
+            (stem.clone(), stem)
         };
         let id = match &source_repo {
-            Some(repo) => format!("{repo}/{name}"),
-            None => name.clone(),
+            Some(repo) => format!("{repo}/{id_name}"),
+            None => id_name,
         };
+        let quant = variant_tag
+            .map(str::to_string)
+            .or_else(|| Some(ONNX_FORMAT_LABEL.to_string()));
         models.push(LocalModel {
             id,
-            display_name: name,
+            display_name,
             path: path.clone(),
             shard_paths: vec![path],
             total_bytes,
             modified_at,
-            quant: Some(ONNX_FORMAT_LABEL.to_string()),
+            quant,
             metadata: None,
             mmproj_path: None,
             mmproj_bytes: 0,
@@ -917,6 +930,40 @@ fn parse_shard_stem(stem: &str) -> (String, Option<u32>) {
         Some((base, idx, _)) => (base.to_string(), Some(idx)),
         None => (stem.to_string(), None),
     }
+}
+
+fn infer_onnx_variant_tag(stem: &str, family: OnnxFamily) -> Option<&'static str> {
+    let lower = stem.to_ascii_lowercase();
+    if lower == "model_q8f16" || lower.ends_with("_q8f16") || lower.ends_with("-q8f16") {
+        return Some("Q8F16");
+    }
+    if lower == "model_quantized"
+        || lower.ends_with("_quantized")
+        || lower.ends_with("-quantized")
+        || lower.ends_with("_int8")
+        || lower.ends_with("-int8")
+    {
+        return Some("INT8");
+    }
+    if lower == "model_uint8f16" || lower.ends_with("_uint8f16") || lower.ends_with("-uint8f16") {
+        return Some("UINT8F16");
+    }
+    if lower == "model_uint8" || lower.ends_with("_uint8") || lower.ends_with("-uint8") {
+        return Some("UINT8");
+    }
+    if lower == "model_q4f16" || lower.ends_with("_q4f16") || lower.ends_with("-q4f16") {
+        return Some("Q4F16");
+    }
+    if lower == "model_q4" || lower.ends_with("_q4") || lower.ends_with("-q4") {
+        return Some("Q4");
+    }
+    if lower == "model_fp16" || lower.ends_with("_fp16") || lower.ends_with("-fp16") {
+        return Some("FP16");
+    }
+    if lower == "model" && family == OnnxFamily::Kokoro {
+        return Some("FP32");
+    }
+    None
 }
 
 fn infer_repo_from_relpath(root: &Path, file: &Path) -> Option<String> {
@@ -1279,5 +1326,70 @@ mod tests {
         assert_eq!(single_models[0].id, "tiny-voca");
         assert_eq!(single_models[0].display_name, "tiny-voca");
         assert_eq!(single_models[0].source_repo, None);
+    }
+
+    #[test]
+    fn scans_kokoro_onnx_quant_variants_with_clean_ids_and_display_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp
+            .path()
+            .join("onnx-community")
+            .join("Kokoro-82M-v1.0-ONNX");
+        std::fs::create_dir_all(repo.join("onnx")).unwrap();
+        std::fs::create_dir_all(repo.join("voices")).unwrap();
+        std::fs::create_dir_all(repo.join("phonemizer")).unwrap();
+        std::fs::write(
+            repo.join("config.json"),
+            r#"{"model_type":"style_text_to_speech_2"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("tokenizer.json"),
+            r#"{"model":{"vocab":{"$":0," ":16,"A":24,"I":25,"O":31,"ˈ":156,"ˌ":157}}}"#,
+        )
+        .unwrap();
+        std::fs::write(repo.join("voices").join("af_heart.bin"), b"heart").unwrap();
+        std::fs::write(repo.join("voices").join("am_michael.bin"), b"michael").unwrap();
+        for name in [
+            "lexicon.tsv",
+            "align.json",
+            "g2p.json",
+            "g2p.npz",
+            "homographs.json",
+        ] {
+            std::fs::write(repo.join("phonemizer").join(name), b"comp").unwrap();
+        }
+        std::fs::write(repo.join("onnx").join("model.onnx"), b"fp32-weights").unwrap();
+        std::fs::write(repo.join("onnx").join("model_quantized.onnx"), b"int8").unwrap();
+        std::fs::write(repo.join("onnx").join("model_q8f16.onnx"), b"q8f16").unwrap();
+
+        let models = scan_model_directories(&[tmp.path().to_path_buf()]);
+        assert_eq!(models.len(), 3);
+
+        let fp32 = models
+            .iter()
+            .find(|m| m.id == "onnx-community/Kokoro-82M-v1.0-ONNX/Kokoro-82M-v1.0-ONNX")
+            .expect("fp32 variant");
+        assert_eq!(fp32.display_name, "Kokoro-82M-v1.0-ONNX");
+        assert_eq!(fp32.quant.as_deref(), Some("FP32"));
+        assert_eq!(fp32.architecture(), "kokoro");
+        assert!(fp32.is_speech());
+        assert!(!fp32.is_cpu_only());
+
+        let int8 = models
+            .iter()
+            .find(|m| m.id == "onnx-community/Kokoro-82M-v1.0-ONNX/Kokoro-82M-v1.0-ONNX-INT8")
+            .expect("int8 variant");
+        assert_eq!(int8.display_name, "Kokoro-82M-v1.0-ONNX (INT8)");
+        assert_eq!(int8.quant.as_deref(), Some("INT8"));
+        assert_eq!(int8.architecture(), "kokoro");
+
+        let q8 = models
+            .iter()
+            .find(|m| m.id == "onnx-community/Kokoro-82M-v1.0-ONNX/Kokoro-82M-v1.0-ONNX-Q8F16")
+            .expect("q8f16 variant");
+        assert_eq!(q8.display_name, "Kokoro-82M-v1.0-ONNX (Q8F16)");
+        assert_eq!(q8.quant.as_deref(), Some("Q8F16"));
+        assert_eq!(q8.onnx.as_ref().unwrap().voices, ["af_heart", "am_michael"]);
     }
 }

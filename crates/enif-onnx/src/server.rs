@@ -15,13 +15,14 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use enif_core::onnx::{HEALTH_PATH, OnnxServeArgs as ServeArgs};
-use enif_core::{OnnxFileKind, OnnxSpeechModel, classify_onnx_file};
+use enif_core::{OnnxFamily, OnnxFileKind, OnnxSpeechModel, classify_onnx_file};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
-use crate::tiny_voca::{ACCENT_RANGE, SPEED_RANGE, Shared, SpeakOptions, Worker};
-use crate::voices::VoiceCatalog;
+use crate::kokoro;
+use crate::tiny_voca::{self, ACCENT_RANGE, SPEED_RANGE};
+use crate::voices::{Voice, VoiceCatalog};
 use crate::wav::{pcm16, wav};
 use crate::{EngineError, OnnxDevice, SessionFactory, init_ort};
 
@@ -33,12 +34,84 @@ const PCM_CONTENT_TYPE: &str = "audio/pcm";
 const WAV_CONTENT_TYPE: &str = "audio/wav";
 const EXIT_USAGE: u8 = 2;
 
+enum SpeechEngine {
+    TinyVoca {
+        shared: Arc<tiny_voca::Shared>,
+        workers: Vec<Arc<Mutex<tiny_voca::Worker>>>,
+    },
+    Kokoro {
+        shared: Arc<kokoro::Shared>,
+        workers: Vec<Arc<Mutex<kokoro::Worker>>>,
+    },
+}
+
+impl SpeechEngine {
+    fn load(
+        args: &ServeArgs,
+        info: &OnnxSpeechModel,
+        sessions: &SessionFactory,
+    ) -> Result<Self, EngineError> {
+        match info.family {
+            OnnxFamily::TinyVocaGerman | OnnxFamily::TinyVocaEnglish => {
+                let shared = tiny_voca::Shared::load(&args.model, info)?;
+                let workers = (0..args.parallel)
+                    .map(|_| {
+                        tiny_voca::Worker::load(
+                            Arc::clone(&shared),
+                            &args.model,
+                            info,
+                            sessions,
+                            args.vocoder,
+                        )
+                        .map(|w| Arc::new(Mutex::new(w)))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(Self::TinyVoca { shared, workers })
+            }
+            OnnxFamily::Kokoro => {
+                let shared = kokoro::Shared::load(&args.model, info)?;
+                let workers = (0..args.parallel)
+                    .map(|_| {
+                        kokoro::Worker::load(Arc::clone(&shared), &args.model, sessions)
+                            .map(|w| Arc::new(Mutex::new(w)))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(Self::Kokoro { shared, workers })
+            }
+            other => Err(EngineError::Model(format!(
+                "{} is not supported by the ONNX speech server yet",
+                other.label()
+            ))),
+        }
+    }
+
+    fn worker_count(&self) -> usize {
+        match self {
+            Self::TinyVoca { workers, .. } => workers.len(),
+            Self::Kokoro { workers, .. } => workers.len(),
+        }
+    }
+
+    fn sample_rate(&self) -> u32 {
+        match self {
+            Self::TinyVoca { shared, .. } => shared.sample_rate(),
+            Self::Kokoro { shared, .. } => shared.sample_rate(),
+        }
+    }
+
+    fn has_voice(&self, speaker: &str) -> bool {
+        match self {
+            Self::TinyVoca { shared, .. } => shared.voice_index(speaker).is_some(),
+            Self::Kokoro { shared, .. } => shared.has_voice(speaker),
+        }
+    }
+}
+
 struct Engine {
     id: String,
     info: OnnxSpeechModel,
-    shared: Arc<Shared>,
+    backend: SpeechEngine,
     voices: VoiceCatalog,
-    workers: Vec<Arc<Mutex<Worker>>>,
     permits: Semaphore,
 }
 
@@ -66,52 +139,75 @@ impl Engine {
                 )));
             }
         };
-        let shared = Shared::load(&args.model, &info)?;
         let sessions = SessionFactory::new(env, args.threads, device);
-        let workers = (0..args.parallel)
-            .map(|_| {
-                Worker::load(
-                    Arc::clone(&shared),
-                    &args.model,
-                    &info,
-                    &sessions,
-                    args.vocoder,
-                )
-                .map(|w| Arc::new(Mutex::new(w)))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let backend = SpeechEngine::load(args, &info, &sessions)?;
+        let permits = Semaphore::new(backend.worker_count());
         Ok(Self {
             id: args.id.clone(),
             voices: VoiceCatalog::new(&info.voices, info.accent),
             info,
-            shared,
-            permits: Semaphore::new(workers.len()),
-            workers,
+            backend,
+            permits,
         })
     }
 
-    async fn speak(&self, text: String, options: SpeakOptions) -> Result<Vec<f32>, EngineError> {
+    async fn speak(
+        &self,
+        text: String,
+        voice: &Voice,
+        speed: f32,
+        accent: f32,
+    ) -> Result<Vec<f32>, EngineError> {
         let _permit = self
             .permits
             .acquire()
             .await
             .map_err(|e| EngineError::Model(e.to_string()))?;
-        let workers = self.workers.clone();
-        tokio::task::spawn_blocking(move || {
-            // A permit guarantees one idle worker.
-            let worker = workers.iter().find_map(|w| match w.try_lock() {
-                Ok(guard) => Some(guard),
-                Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
-                Err(std::sync::TryLockError::WouldBlock) => None,
-            });
-            let mut worker = match worker {
-                Some(w) => w,
-                None => workers[0].lock().unwrap_or_else(PoisonError::into_inner),
-            };
-            worker.speak(&text, options)
-        })
-        .await
-        .map_err(|e| EngineError::Model(format!("synthesis stopped: {e}")))?
+        match &self.backend {
+            SpeechEngine::TinyVoca { shared, workers } => {
+                let Some(voice_index) = shared.voice_index(&voice.speaker) else {
+                    return Err(EngineError::Model("voice not in the model".into()));
+                };
+                let options = tiny_voca::SpeakOptions {
+                    voice: voice_index,
+                    speed: speed.clamp(SPEED_RANGE.0, SPEED_RANGE.1),
+                    accent: accent.clamp(ACCENT_RANGE.0, ACCENT_RANGE.1),
+                };
+                let workers = workers.clone();
+                tokio::task::spawn_blocking(move || {
+                    let mut worker = acquire_worker(&workers);
+                    worker.speak(&text, options)
+                })
+                .await
+                .map_err(|e| EngineError::Model(format!("synthesis stopped: {e}")))?
+            }
+            SpeechEngine::Kokoro { workers, .. } => {
+                let options = kokoro::SpeakOptions {
+                    voice: voice.speaker.clone(),
+                    speed: speed.clamp(kokoro::SPEED_RANGE.0, kokoro::SPEED_RANGE.1),
+                };
+                let workers = workers.clone();
+                tokio::task::spawn_blocking(move || {
+                    let mut worker = acquire_worker(&workers);
+                    worker.speak(&text, &options)
+                })
+                .await
+                .map_err(|e| EngineError::Model(format!("synthesis stopped: {e}")))?
+            }
+        }
+    }
+}
+
+fn acquire_worker<T>(workers: &[Arc<Mutex<T>>]) -> std::sync::MutexGuard<'_, T> {
+    // A permit guarantees one idle worker.
+    let worker = workers.iter().find_map(|w| match w.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    });
+    match worker {
+        Some(w) => w,
+        None => workers[0].lock().unwrap_or_else(PoisonError::into_inner),
     }
 }
 
@@ -166,24 +262,14 @@ async fn speech(State(engine): State<Arc<Engine>>, body: axum::body::Bytes) -> R
     let Some(voice) = engine.voices.resolve(requested) else {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "the model has no voices");
     };
-    let Some(voice_index) = engine.shared.voice_index(&voice.speaker) else {
+    if !engine.backend.has_voice(&voice.speaker) {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "voice not in the model");
-    };
-    let options = SpeakOptions {
-        voice: voice_index,
-        speed: request
-            .speed
-            .unwrap_or(1.0)
-            .clamp(SPEED_RANGE.0, SPEED_RANGE.1),
-        accent: request
-            .accent
-            .or(voice.accent)
-            .unwrap_or_default()
-            .clamp(ACCENT_RANGE.0, ACCENT_RANGE.1),
-    };
+    }
+    let speed = request.speed.unwrap_or(1.0);
+    let accent = request.accent.or(voice.accent).unwrap_or_default();
     let started = Instant::now();
     let chars = input.chars().count();
-    let audio = match engine.speak(input, options).await {
+    let audio = match engine.speak(input, voice, speed, accent).await {
         Ok(a) => a,
         Err(EngineError::BadRequest(m)) => return error(StatusCode::BAD_REQUEST, m),
         Err(e) => {
@@ -191,7 +277,7 @@ async fn speech(State(engine): State<Arc<Engine>>, body: axum::body::Bytes) -> R
             return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
         }
     };
-    let rate = engine.shared.sample_rate();
+    let rate = engine.backend.sample_rate();
     tracing::info!(
         voice = %voice.id,
         chars,
@@ -215,7 +301,7 @@ async fn props(State(engine): State<Arc<Engine>>) -> Json<Value> {
         "voices": engine.voices.all().iter().map(|v| v.id.clone()).collect::<Vec<_>>(),
         "voice_details": engine.voices.all(),
         "default_voice": engine.voices.default_voice().map(|v| v.id.clone()),
-        "sample_rate": engine.shared.sample_rate(),
+        "sample_rate": engine.backend.sample_rate(),
         "languages": engine.info.languages(),
         "accent": engine.info.accent,
         "vocoder": engine.info.vocoder_path.is_some(),
