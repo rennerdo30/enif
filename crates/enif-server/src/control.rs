@@ -14,7 +14,8 @@ use enif_core::{
     ServerConfig, import_local_gguf, scan_model_directories, with_variants,
 };
 use enif_hf::{
-    DownloadManager, DownloadStatus, DownloadTaskInfo, HfClient, HfGgufOption, HfRepoSummary,
+    DownloadManager, DownloadStatus, DownloadTaskInfo, HfClient, HfGgufOption, HfRepoSearchResult,
+    HfRepoSummary, HfSearchDirection, HfSearchSort,
 };
 use enif_hw::{HardwareMonitor, HardwareSnapshot};
 use enif_runtime::{
@@ -132,6 +133,7 @@ pub struct ControlSnapshot {
 
 struct Inner {
     state: ServerState,
+    hf: Mutex<HfClient>,
     downloads: DownloadManager,
     monitor: Arc<Mutex<HardwareMonitor>>,
     gateway: tokio::sync::Mutex<Option<ServerHandle>>,
@@ -192,7 +194,8 @@ impl Controller {
             scan_model_directories(&config.all_model_dirs()),
             &config.model_variants,
         );
-        let downloads = DownloadManager::new(HfClient::new(config.hf_token.clone()));
+        let hf = HfClient::new(config.hf_token.clone());
+        let downloads = DownloadManager::new(hf.clone());
         let initial_hardware = hardware.clone();
         let mut state = ServerState::new(config, models, hardware, RuntimeManager::new(), auth);
         if options.persist_config {
@@ -222,6 +225,7 @@ impl Controller {
         Self {
             inner: Arc::new(Inner {
                 state,
+                hf: Mutex::new(hf),
                 downloads,
                 monitor,
                 gateway: tokio::sync::Mutex::new(None),
@@ -251,10 +255,6 @@ impl Controller {
 
     pub fn converter(&self) -> &Converter {
         &self.inner.converter
-    }
-
-    pub(crate) async fn hf_client(&self) -> HfClient {
-        HfClient::new(self.config().await.hf_token)
     }
 
     pub(crate) fn emit_convert(&self, status: ConvertJobStatus) {
@@ -662,6 +662,9 @@ impl Controller {
     }
 
     async fn apply_config(&self, cfg: AppConfig) {
+        if let Ok(mut guard) = self.inner.hf.lock() {
+            *guard = guard.with_token(cfg.hf_token.clone());
+        }
         self.inner.downloads.set_token(cfg.hf_token.clone());
         self.state()
             .idle_ttl_secs
@@ -812,15 +815,35 @@ impl Controller {
         self.emit(ControlEvent::Logs(Vec::new()));
     }
 
+    pub(crate) fn hf_client(&self) -> HfClient {
+        self.inner
+            .hf
+            .lock()
+            .map(|c| c.clone())
+            .unwrap_or_else(|_| HfClient::new(None))
+    }
+
     pub async fn search_hf(&self, query: &str) -> Result<Vec<HfRepoSummary>, String> {
-        HfClient::new(self.config().await.hf_token)
+        self.hf_client()
             .search_gguf_models(query, HF_SEARCH_LIMIT)
             .await
             .map_err(|e| e.to_string())
     }
 
+    pub async fn search_hf_detailed(
+        &self,
+        query: &str,
+        sort: HfSearchSort,
+        direction: HfSearchDirection,
+    ) -> Result<Vec<HfRepoSearchResult>, String> {
+        self.hf_client()
+            .search_gguf_models_detailed(query, HF_SEARCH_LIMIT, sort, direction)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     pub async fn hf_files(&self, repo_id: &str) -> Result<Vec<HfGgufOption>, String> {
-        HfClient::new(self.config().await.hf_token)
+        self.hf_client()
             .list_gguf_files(repo_id)
             .await
             .map_err(|e| e.to_string())

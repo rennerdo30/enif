@@ -811,7 +811,7 @@ async fn resolve_plan_internal(
                             "Custom Hugging Face revisions are not supported yet; omit revision or use 'main'".to_string(),
                         ));
                     }
-                    let hf = controller.hf_client().await;
+                    let hf = controller.hf_client();
                     let info = hf
                         .inspect_safetensors_repo(repo)
                         .await
@@ -1269,7 +1269,7 @@ async fn download_hf_source(
         base,
         format!("Downloading {}…", info.repo_id),
     );
-    let hf = controller.hf_client().await;
+    let hf = controller.hf_client();
     let job_cb = Arc::clone(job);
     let ctrl_cb = controller.clone();
     hf.download_safetensors_repo(info, dest_dir, &job.cancelled, |done, total, file| {

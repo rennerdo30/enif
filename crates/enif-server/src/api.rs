@@ -17,7 +17,7 @@ use enif_core::{
     AppConfig, BackendPreference, LoadPreset, QuantPlanEstimate, Role, SafetensorsSource,
     VramEstimate, estimate_model_vram,
 };
-use enif_hf::{HfGgufOption, HfSafetensorsRepoInfo};
+use enif_hf::{HfGgufOption, HfSafetensorsRepoInfo, HfSearchDirection, HfSearchSort};
 use enif_runtime::{ConverterToolKind, ConverterToolsStatus};
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
@@ -1059,6 +1059,8 @@ async fn rollback_runtime(
 #[derive(Deserialize)]
 struct SearchQuery {
     q: String,
+    sort: Option<HfSearchSort>,
+    direction: Option<HfSearchDirection>,
 }
 
 async fn hf_search(
@@ -1068,7 +1070,11 @@ async fn hf_search(
 ) -> ApiResult<Json<Value>> {
     p.require(Role::Operator)?;
     let results = c
-        .search_hf(&q.q)
+        .search_hf_detailed(
+            &q.q,
+            q.sort.unwrap_or_default(),
+            q.direction.unwrap_or_default(),
+        )
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e))?;
     Ok(Json(json!({ "results": results })))
@@ -1214,7 +1220,6 @@ async fn convert_hf_info(
     }
     let info = c
         .hf_client()
-        .await
         .inspect_safetensors_repo(repo)
         .await
         .map_err(|err| match err {
