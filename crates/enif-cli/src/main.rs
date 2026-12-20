@@ -207,6 +207,7 @@ enum CliSearchFormat {
     #[default]
     Gguf,
     Safetensors,
+    Mlx,
 }
 
 impl From<CliSearchFormat> for HfSearchFormat {
@@ -214,6 +215,7 @@ impl From<CliSearchFormat> for HfSearchFormat {
         match value {
             CliSearchFormat::Gguf => Self::Gguf,
             CliSearchFormat::Safetensors => Self::Safetensors,
+            CliSearchFormat::Mlx => Self::Mlx,
         }
     }
 }
@@ -1139,7 +1141,7 @@ Shutting down Enif server..."
                     limit,
                 )
                 .await?;
-            if format == CliSearchFormat::Safetensors {
+            if matches!(format, CliSearchFormat::Safetensors | CliSearchFormat::Mlx) {
                 println!(
                     "{:<52} {:<12} {:<8} {:<10}",
                     "REPOSITORY", "DOWNLOADS", "LIKES", "SIZE"
@@ -1995,6 +1997,15 @@ mod tests {
             Commands::Search { format, .. } => {
                 assert_eq!(format, CliSearchFormat::Safetensors);
                 assert_eq!(HfSearchFormat::from(format), HfSearchFormat::Safetensors);
+            }
+            other => panic!("expected Search, got {other:?}"),
+        }
+
+        let mlx_cli = Cli::try_parse_from(["enif", "search", "qwen", "--format", "mlx"]).unwrap();
+        match mlx_cli.command {
+            Commands::Search { format, .. } => {
+                assert_eq!(format, CliSearchFormat::Mlx);
+                assert_eq!(HfSearchFormat::from(format), HfSearchFormat::Mlx);
             }
             other => panic!("expected Search, got {other:?}"),
         }

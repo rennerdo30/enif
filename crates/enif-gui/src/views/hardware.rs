@@ -2225,6 +2225,38 @@ fn draw_studio(app: &mut EnifApp, ui: &mut Ui) {
                 });
             }
         }
+        let show_dist_vram = (target_engine == ModelEngine::LlamaCpp
+            && preset.rpc_servers.iter().any(|s| !s.trim().is_empty()))
+            || (target_engine == ModelEngine::Mlx
+                && preset.mlx_distributed.as_ref().is_some_and(|d| d.enabled));
+        if show_dist_vram {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                ui.label(regular(
+                    "Distributed VRAM pool (MiB)",
+                    type_scale::LABEL,
+                    pal.text_2,
+                ));
+                let mut auto_pool = preset.distributed_vram_mib.is_none();
+                if toggle(ui, &mut auto_pool, "Auto (scale local)").changed() {
+                    preset.distributed_vram_mib = if auto_pool { None } else { Some(49_152) };
+                }
+                if let Some(mib) = preset.distributed_vram_mib.as_mut() {
+                    let mut mib_u32 = (*mib).min(u64::from(u32::MAX)) as u32;
+                    stepper_u32(
+                        ui,
+                        "distributed_vram_mib",
+                        &mut mib_u32,
+                        (1024, 16_777_216),
+                        1024,
+                        "",
+                        116.0,
+                    );
+                    *mib = u64::from(mib_u32);
+                }
+            });
+        }
     }
 
     if let Some(sd) = target_model.as_ref().and_then(|m| m.sd_components.as_ref()) {

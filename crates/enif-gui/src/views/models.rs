@@ -742,6 +742,8 @@ fn draw_discover(app: &mut EnifApp, ui: &mut Ui, h: f32) {
         let field_w = (w - 110.0 - clear_w - if has_clear { 16.0 } else { 8.0 }).max(200.0);
         let hint = if is_safetensors {
             "Search Safetensors checkpoints to inspect & convert, or paste org/repo"
+        } else if app.hf_format == HfSearchFormat::Mlx {
+            "Search pre-quantized MLX repositories for Apple Silicon, or paste org/repo"
         } else {
             "Search GGUF models by family, or paste an exact org/repo"
         };
@@ -802,6 +804,7 @@ fn draw_discover(app: &mut EnifApp, ui: &mut Ui, h: f32) {
             &[
                 (HfSearchFormat::Gguf, "GGUF"),
                 (HfSearchFormat::Safetensors, "Safetensors"),
+                (HfSearchFormat::Mlx, "MLX"),
             ],
             metrics::CONTROL_H_SM,
         ) {
@@ -977,7 +980,13 @@ fn draw_discover(app: &mut EnifApp, ui: &mut Ui, h: f32) {
                     VramFitLevel::PartialOffload => "PARTIAL",
                     VramFitLevel::NvmeStreaming => "STREAM",
                     VramFitLevel::TooLarge => "LARGE",
-                    VramFitLevel::Unknown => "GGUF",
+                    VramFitLevel::Unknown => {
+                        if app.hf_format == HfSearchFormat::Mlx {
+                            "MLX"
+                        } else {
+                            "GGUF"
+                        }
+                    }
                 };
                 let g = painter.layout_no_wrap(
                     lbl.to_string(),

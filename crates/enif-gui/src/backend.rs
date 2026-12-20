@@ -17,7 +17,7 @@ use enif_runtime::{
 };
 use enif_server::auth::AuthService;
 use enif_server::converter::{ConvertJobStatus, ConvertPhase, ConvertRequest};
-use enif_server::tuner::{TunePhase, TuneStatus, Tuner};
+use enif_server::tuner::{TunePhase, TuneStatus};
 use enif_server::{ControlEvent, Controller, ControllerOptions, RequestLogEntry};
 use futures_util::StreamExt;
 use tokio::sync::mpsc;
@@ -302,7 +302,6 @@ impl BackendBridge {
                     let auth = Arc::new(AuthService::open_default());
                     let controller =
                         Controller::new(initial_config.clone(), auth, ControllerOptions::default());
-                    let tuner = Arc::new(Tuner::default());
                     let mut control_rx = controller.subscribe();
                     controller.spawn_background_tasks();
 
@@ -363,7 +362,7 @@ impl BackendBridge {
                     }
 
                     while let Some(cmd) = cmd_rx.recv().await {
-                        handle_command(&controller, &tuner, &event_tx, cmd).await;
+                        handle_command(&controller, &event_tx, cmd).await;
                     }
 
                     controller.shutdown().await;
@@ -394,7 +393,6 @@ impl BackendBridge {
 
 async fn handle_command(
     controller: &Controller,
-    tuner: &Arc<Tuner>,
     event_tx: &mpsc::UnboundedSender<BackendEvent>,
     cmd: BackendCommand,
 ) {
@@ -526,15 +524,14 @@ async fn handle_command(
         }
         BackendCommand::StartTune(model_id) => {
             let controller = controller.clone();
-            let tuner = Arc::clone(tuner);
             let event_tx = event_tx.clone();
             tokio::spawn(async move {
-                match tuner.start(controller.state(), &model_id).await {
+                match controller.tuner().start(controller.state(), &model_id).await {
                     Ok(status) => {
                         let _ = event_tx.send(BackendEvent::TuneUpdated(Some(status)));
                         loop {
                             tokio::time::sleep(Duration::from_millis(500)).await;
-                            let current = tuner.status();
+                            let current = controller.tuner().status();
                             let running = current
                                 .as_ref()
                                 .is_some_and(|s| s.phase == TunePhase::Running);
@@ -554,15 +551,14 @@ async fn handle_command(
             });
         }
         BackendCommand::StopTune => {
-            tuner.stop();
-            let _ = event_tx.send(BackendEvent::TuneUpdated(tuner.status()));
+            controller.tuner().stop();
+            let _ = event_tx.send(BackendEvent::TuneUpdated(controller.tuner().status()));
         }
         BackendCommand::ApplyTune(index) => {
             let controller = controller.clone();
-            let tuner = Arc::clone(tuner);
             let event_tx = event_tx.clone();
             tokio::spawn(async move {
-                match tuner.trial_preset(index) {
+                match controller.tuner().trial_preset(index) {
                     Ok((model_id, preset)) => {
                         match controller.set_model_preset(&model_id, Some(preset)).await {
                             Ok(()) => {

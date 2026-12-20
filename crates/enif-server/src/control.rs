@@ -301,7 +301,7 @@ impl Controller {
         }
     }
 
-    pub(crate) fn tuner(&self) -> &Tuner {
+    pub fn tuner(&self) -> &Tuner {
         &self.inner.tuner
     }
 

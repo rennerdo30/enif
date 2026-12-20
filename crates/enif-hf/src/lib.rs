@@ -228,6 +228,8 @@ impl HfGgufOption {
                     recommended_gpu_layers: None,
                     total_layers: None,
                     moe_plan: None,
+                    distributed_nodes: 1,
+                    local_vram_required_bytes: None,
                 };
             }
             const ONNX_GPU_OVERHEAD_BYTES: u64 = 256 * 1024 * 1024;
@@ -252,6 +254,8 @@ impl HfGgufOption {
                 recommended_gpu_layers: None,
                 total_layers: None,
                 moe_plan: None,
+                distributed_nodes: 1,
+                local_vram_required_bytes: None,
             };
         }
         if self.is_mlx() {
@@ -291,6 +295,8 @@ impl HfGgufOption {
                 recommended_gpu_layers: None,
                 total_layers: None,
                 moe_plan: None,
+                distributed_nodes: 1,
+                local_vram_required_bytes: None,
             };
         }
         estimate_vram_fit(

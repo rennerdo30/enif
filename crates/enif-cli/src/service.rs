@@ -620,6 +620,27 @@ mod windows_task {
         Ok(())
     }
 
+    fn is_task_running_locale_independent() -> Option<bool> {
+        let out = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!("(Get-ScheduledTask -TaskName '{TASK_NAME}' -ErrorAction Stop).State"),
+            ])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let state = String::from_utf8_lossy(&out.stdout);
+        let state = state.trim();
+        if state.is_empty() {
+            return None;
+        }
+        Some(state.eq_ignore_ascii_case("Running"))
+    }
+
     fn status() -> CliResult {
         let output = Command::new("schtasks")
             .args(["/Query", "/TN", TASK_NAME, "/FO", "LIST", "/V"])
@@ -633,7 +654,9 @@ mod windows_task {
         if !trimmed.is_empty() {
             println!("{trimmed}");
         }
-        if is_task_running_output(&stdout) {
+        let running =
+            is_task_running_locale_independent().unwrap_or_else(|| is_task_running_output(&stdout));
+        if running {
             Ok(())
         } else {
             Err(format!("the Enif service task '{TASK_NAME}' is not running").into())
