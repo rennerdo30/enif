@@ -319,7 +319,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
 
 /* API explorer ------------------------------------------------------------------------------------------- */
 .explorer { overflow: hidden; }
-.explorer-tabs { display: flex; gap: 4px; padding: 8px; overflow-x: auto; border-bottom: 1px solid var(--glass-line); scrollbar-width: none; }
+.explorer-tabs { display: flex; flex-wrap: wrap; gap: 4px; padding: 8px; border-bottom: 1px solid var(--glass-line); }
 .explorer-tab { display: inline-flex; flex: none; align-items: center; gap: 7px; padding: 7px 12px; border: 1px solid transparent; border-radius: 9px; background: transparent; color: var(--muted); font-size: .88rem; font-weight: 650; }
 .explorer-tab .i { width: 16px; height: 16px; color: var(--k); }
 .explorer-tab:hover { color: var(--text); background: var(--chip); }
@@ -594,6 +594,7 @@ progress::-moz-progress-bar { background: var(--bar); border-radius: 5px; }
   .world .hud-note { display: none; }
   .world .chapter h2 { font-size: clamp(2rem, 6.4vh, 3.4rem); }
   .world .lead { font-size: .98rem; }
+  .world .team-grid li { padding: 10px 14px; }
 }
 
 /* Motion preferences ----------------------------------------------------------------------------------------- */

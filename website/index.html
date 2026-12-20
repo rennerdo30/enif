@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Enif · Your GPUs. Your models. One API.</title>
-  <meta name="description" content="Enif is a free, open-source model server for your own hardware. Host chat, embedding, reranking, speech and image models behind one OpenAI-compatible API, with a GPU scheduler, cluster routing and cloud fallback.">
+  <meta name="description" content="Enif is a free, open-source model server for your own hardware. Host chat (llama.cpp and Apple Silicon MLX), OpenAI /v1/responses, embeddings, reranking, speech-to-text, text-to-speech, /v1/realtime voice calls, image generation and Anthropic /v1/messages behind one API—with built-in quantization, conversion, GPU scheduling, cluster routing and GPU cloud deployment.">
   <meta name="theme-color" content="#edf2f9" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#03050a" media="(prefers-color-scheme: dark)">
   <meta name="color-scheme" content="light dark">
@@ -15,7 +15,7 @@
   <link rel="apple-touch-icon" href="assets/icon-180.png">
   <link rel="manifest" href="site.webmanifest">
   <meta property="og:title" content="Enif · Your GPUs. Your models. One API.">
-  <meta property="og:description" content="A free, open-source model server for your own hardware: chat, embeddings, reranking, speech and images behind one OpenAI-compatible API.">
+  <meta property="og:description" content="A free, open-source model server for your own hardware: chat, /v1/responses, embeddings, reranking, speech, realtime voice, images and /v1/messages behind one API, with quantization, cluster routing and GPU cloud deployment.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://enif.renner.dev/">
   <meta property="og:image" content="https://enif.renner.dev/assets/og.jpg?v=11">
@@ -23,7 +23,7 @@
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="Enif: Your GPUs. Your models. One API.">
   <meta name="twitter:card" content="summary_large_image">
-  <link rel="stylesheet" href="style.css?v=11">
+  <link rel="stylesheet" href="style.css?v=12">
   <script src="theme.js?v=11"></script>
   <script src="site.js?v=11" defer></script>
   <script src="scheduler.js?v=11" defer></script>
@@ -57,6 +57,7 @@
     <symbol id="i-embed" viewBox="0 0 24 24"><circle cx="6" cy="18" r="2"/><circle cx="12" cy="8" r="2"/><circle cx="18" cy="15" r="2"/><path d="m7 16 4-6.2m2.2.3 3.5 3.8"/></symbol>
     <symbol id="i-rerank" viewBox="0 0 24 24"><path d="M4 6h9M4 12h6M4 18h3M17.5 4v16m-3.5-3.5 3.5 3.5 3.5-3.5"/></symbol>
     <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/></symbol>
+    <symbol id="i-speaker" viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4V5Z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12"/></symbol>
     <symbol id="i-image" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><circle cx="9" cy="10" r="1.8"/><path d="m20.5 15.5-5-5-9.5 9"/></symbol>
     <symbol id="i-agent" viewBox="0 0 24 24"><path d="m8 9-3 3 3 3m8-6 3 3-3 3M13.5 6l-3 12"/></symbol>
     <symbol id="i-laptop" viewBox="0 0 24 24"><rect x="4.5" y="5" width="15" height="10.5" rx="1.5"/><path d="M2.5 19h19"/></symbol>
@@ -116,12 +117,12 @@
         <div class="wrap stage-grid">
           <div class="copy">
             <a class="pill" href="https://github.com/rennerdo30/enif/releases" data-release="notes">
-              <span class="pill-tag" data-version>v0.1.0-beta.9</span>
+              <span class="pill-tag" data-version>v0.1.0-beta.13</span>
               <span>What's new</span>
               <svg class="i" aria-hidden="true"><use href="#i-arrow"/></svg>
             </a>
             <h1 class="hero-title" id="hero-title"><span class="line">Your GPUs.</span><span class="line">Your models.</span><span class="line accent">One API.</span></h1>
-            <p class="hero-lead">Enif hosts chat, embedding, reranking, speech and image models on your own hardware. It keeps what you need in GPU memory, swaps the rest on demand and serves everything through one OpenAI-compatible endpoint.</p>
+            <p class="hero-lead">Enif hosts chat (llama.cpp and Apple Silicon MLX), OpenAI <code>/v1/responses</code>, embeddings, reranking, speech, <code>/v1/realtime</code> voice calls, image generation and Anthropic <code>/v1/messages</code> on your own GPUs or cloud pods—with smart scheduling, quantization and cluster routing.</p>
             <div class="hero-actions">
               <a class="btn btn-primary btn-lg" href="#download" data-primary>
                 <svg class="i" aria-hidden="true"><use href="#i-download"/></svg>
@@ -132,7 +133,7 @@
                 <svg class="i" aria-hidden="true"><use href="#i-arrow"/></svg>
               </a>
             </div>
-            <p class="hero-meta"><span>Windows</span><span>macOS</span><span>Linux</span><span>Docker</span><span class="hero-meta-strong">Free and open source · MIT</span></p>
+            <p class="hero-meta"><span>Windows</span><span>macOS</span><span>Linux</span><span>Docker</span><span>GPU Cloud</span><span class="hero-meta-strong">Free and open source · MIT</span></p>
           </div>
           <figure class="hero-art">
             <svg class="pegasus" viewBox="0 0 720 560" aria-hidden="true" focusable="false">
@@ -184,7 +185,7 @@
           <header class="copy">
             <p class="kicker"><b>01</b>One API</p>
             <h2 id="api-title">One endpoint for every kind of model.</h2>
-            <p class="lead">Point any OpenAI SDK at Enif and name a model. If it is not loaded yet, the request waits while Enif loads it. Clients that speak the Anthropic Messages API use the same server.</p>
+            <p class="lead">Point any OpenAI SDK at Enif and name a model—it loads on demand. Run chat on llama.cpp or Apple Silicon MLX, call <code>/v1/responses</code>, embed, rerank, transcribe, speak, hold <code>/v1/realtime</code> voice calls, generate images or use Anthropic <code>/v1/messages</code> on the same server.</p>
           </header>
           <div class="hud">
             <div class="explorer" data-tabs>
@@ -194,11 +195,14 @@
                 <button class="explorer-tab k-rerank" type="button" role="tab" id="ep-tab-rerank" aria-controls="ep-rerank" aria-selected="false" tabindex="-1" data-kind="rerank"><svg class="i" aria-hidden="true"><use href="#i-rerank"/></svg>Rerank</button>
                 <button class="explorer-tab k-speech" type="button" role="tab" id="ep-tab-speech" aria-controls="ep-speech" aria-selected="false" tabindex="-1" data-kind="speech"><svg class="i" aria-hidden="true"><use href="#i-mic"/></svg>Speech</button>
                 <button class="explorer-tab k-image" type="button" role="tab" id="ep-tab-image" aria-controls="ep-image" aria-selected="false" tabindex="-1" data-kind="image"><svg class="i" aria-hidden="true"><use href="#i-image"/></svg>Images</button>
+                <button class="explorer-tab k-speech" type="button" role="tab" id="ep-tab-tts" aria-controls="ep-tts" aria-selected="false" tabindex="-1" data-kind="speech"><svg class="i" aria-hidden="true"><use href="#i-speaker"/></svg>TTS</button>
+                <button class="explorer-tab k-speech" type="button" role="tab" id="ep-tab-realtime" aria-controls="ep-realtime" aria-selected="false" tabindex="-1" data-kind="speech"><svg class="i" aria-hidden="true"><use href="#i-pulse"/></svg>Realtime</button>
+                <button class="explorer-tab k-chat" type="button" role="tab" id="ep-tab-responses" aria-controls="ep-responses" aria-selected="false" tabindex="-1"><svg class="i" aria-hidden="true"><use href="#i-terminal"/></svg>Responses</button>
                 <button class="explorer-tab k-agent" type="button" role="tab" id="ep-tab-messages" aria-controls="ep-messages" aria-selected="false" tabindex="-1"><svg class="i" aria-hidden="true"><use href="#i-agent"/></svg>Messages</button>
               </div>
               <div class="explorer-panel" role="tabpanel" id="ep-chat" aria-labelledby="ep-tab-chat">
                 <div class="code">
-                  <div class="code-head"><span><b>POST</b> /v1/chat/completions · llama.cpp</span><button class="copy-btn" type="button" data-copy="#code-chat"><svg class="i" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></div>
+                  <div class="code-head"><span><b>POST</b> /v1/chat/completions · llama.cpp &amp; Apple Silicon MLX (mlx.launch)</span><button class="copy-btn" type="button" data-copy="#code-chat"><svg class="i" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></div>
                   <pre id="code-chat"><code>curl http://127.0.0.1:1234/v1/chat/completions \
   -H "Authorization: Bearer $ENIF_API_KEY" \
   -H "Content-Type: application/json" \
@@ -235,9 +239,10 @@ data: [DONE]</code></pre>
               </div>
               <div class="explorer-panel" role="tabpanel" id="ep-speech" aria-labelledby="ep-tab-speech">
                 <div class="code">
-                  <div class="code-head"><span><b>POST</b> /v1/audio/transcriptions · whisper.cpp</span><button class="copy-btn" type="button" data-copy="#code-speech"><svg class="i" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></div>
+                  <div class="code-head"><span><b>POST</b> /v1/audio/transcriptions · whisper.cpp &amp; ONNX Parakeet-TDT 0.6B v2/v3</span><button class="copy-btn" type="button" data-copy="#code-speech"><svg class="i" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></div>
                   <pre id="code-speech"><code>curl http://127.0.0.1:1234/v1/audio/transcriptions \
-  -F model=whisper-large-v3-turbo \
+  -F model=parakeet-tdt-0.6b-v3 \
+  -F response_format=json \
   -F file=@standup.wav</code></pre>
                   <pre class="code-out"><code>{"text": "Let's ship the beta on Friday."}</code></pre>
                 </div>
@@ -253,6 +258,42 @@ data: [DONE]</code></pre>
                   <pre class="code-out"><code>{"created": 1765784400, "data": [{"b64_json": "iVBORw0KGgoAAAANSUhEUg…"}]}</code></pre>
                 </div>
               </div>
+              <div class="explorer-panel" role="tabpanel" id="ep-tts" aria-labelledby="ep-tab-tts">
+                <div class="code">
+                  <div class="code-head"><span><b>POST</b> /v1/audio/speech · llama.cpp TTS, Kokoro-82M &amp; tiny-voca</span><button class="copy-btn" type="button" data-copy="#code-tts"><svg class="i" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></div>
+                  <pre id="code-tts"><code>curl http://127.0.0.1:1234/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d '{"model": "kokoro-82m", "voice": "af_heart",
+       "response_format": "mp3", "stream_format": "audio",
+       "input": "Ready when you are."}' --output reply.mp3</code></pre>
+                  <pre class="code-out"><code># Multi-format audio (wav/mp3/pcm) &amp; streaming · tiny-voca uses 0 VRAM on CPU</code></pre>
+                </div>
+              </div>
+              <div class="explorer-panel" role="tabpanel" id="ep-realtime" aria-labelledby="ep-tab-realtime">
+                <div class="code">
+                  <div class="code-head"><span><b>WS</b> /v1/realtime · Silero neural VAD v6.3</span><button class="copy-btn" type="button" data-copy="#code-realtime"><svg class="i" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></div>
+                  <pre id="code-realtime"><code>wscat -c "ws://127.0.0.1:1234/v1/realtime?model=coder"
+# Send session.update:
+{"type": "session.update",
+ "session": {"turn_detection": {"type": "server_vad", "threshold": 0.5}}}</code></pre>
+                  <pre class="code-out"><code>{"type": "input_audio_buffer.speech_started"}
+{"type": "response.audio.delta", "delta": "UklGRi…"}</code></pre>
+                </div>
+              </div>
+              <div class="explorer-panel" role="tabpanel" id="ep-responses" aria-labelledby="ep-tab-responses">
+                <div class="code">
+                  <div class="code-head"><span><b>POST</b> /v1/responses · OpenAI Responses API</span><button class="copy-btn" type="button" data-copy="#code-responses"><svg class="i" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></div>
+                  <pre id="code-responses"><code>curl http://127.0.0.1:1234/v1/responses \
+  -H "Authorization: Bearer $ENIF_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "coder", "stream": true,
+       "previous_response_id": "resp_01abc",
+       "input": "Now summarize that in one line."}'</code></pre>
+                  <pre class="code-out"><code>event: response.output_text.delta
+data: {"delta":"KV caches reuse past attention keys and values."}
+event: response.completed</code></pre>
+                </div>
+              </div>
               <div class="explorer-panel" role="tabpanel" id="ep-messages" aria-labelledby="ep-tab-messages">
                 <div class="code">
                   <div class="code-head"><span><b>POST</b> /v1/messages · Anthropic format, every target</span><button class="copy-btn" type="button" data-copy="#code-messages"><svg class="i" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></div>
@@ -266,7 +307,7 @@ data: [DONE]</code></pre>
                 </div>
               </div>
             </div>
-            <p class="hud-note">Works with OpenAI SDKs, Open WebUI, LangChain and coding agents that speak the Anthropic API. <a href="https://github.com/rennerdo30/enif/blob/main/docs/clients.md">Client setup</a></p>
+            <p class="hud-note">Works with OpenAI SDKs, Open WebUI (including Realtime calls), LangChain and Anthropic-compatible coding agents. CPU-only ONNX <code>tiny-voca</code> uses 0 VRAM and 0 GPU slots. <a href="https://github.com/rennerdo30/enif/blob/main/docs/clients.md">Client setup</a></p>
           </div>
         </div>
       </div>
@@ -280,7 +321,7 @@ data: [DONE]</code></pre>
             <p class="kicker"><b>02</b>GPU scheduler</p>
             <h2 id="scheduler-title">Pin what matters. Swap the rest.</h2>
             <ul class="rules">
-              <li><svg class="i" aria-hidden="true"><use href="#i-pin"/></svg><span><b>Always ready.</b> Pinned models load at startup and are never swapped out.</span></li>
+              <li><svg class="i" aria-hidden="true"><use href="#i-pin"/></svg><span><b>Always ready.</b> Pin Whisper, Parakeet-TDT, Kokoro-82M or embeddings; CPU-only tiny-voca uses 0 VRAM.</span></li>
               <li><svg class="i" aria-hidden="true"><use href="#i-queue"/></svg><span><b>Fair queue.</b> The oldest request decides the next swap.</span></li>
               <li><svg class="i" aria-hidden="true"><use href="#i-finish"/></svg><span><b>Answers finish.</b> Busy models drain before they unload.</span></li>
               <li><svg class="i" aria-hidden="true"><use href="#i-gauge"/></svg><span><b>Planned from the file.</b> Kept under 95% of GPU memory, then measured.</span></li>
@@ -364,7 +405,7 @@ data: [DONE]</code></pre>
           <header class="copy">
             <p class="kicker"><b>03</b>Mixture-of-experts offload</p>
             <h2 id="moe-title">45 GiB of model. 16 GiB of VRAM.</h2>
-            <p class="lead">Each token uses only a few experts. Enif keeps attention and shared weights on the GPU and parks expert weights in system RAM, layer by layer, planned for your hardware.</p>
+            <p class="lead">Each token uses only a few experts. Enif keeps attention and shared weights on the GPU and parks expert weights in system RAM—or merges VRAM across pods with <code>--rpc</code> (<code>enif rpc-worker</code>) and multi-Mac <code>mlx.launch</code>.</p>
             <p class="verdict"><span class="v-before">All experts on the GPU: does not fit</span><span class="v-after">Experts of 36 layers in RAM: runs at 8.44 tok/s</span></p>
           </header>
           <div class="hud">
@@ -418,12 +459,13 @@ data: [DONE]</code></pre>
       <div class="stage">
         <div class="wrap stage-grid">
           <header class="copy">
-            <p class="kicker"><b>04</b>Cluster and routing</p>
+            <p class="kicker"><b>04</b>Cluster and GPU cloud</p>
             <h2 id="cluster-title">Every GPU server. One address.</h2>
             <ul class="rules">
-              <li><svg class="i" aria-hidden="true"><use href="#i-server"/></svg><span><b>Loaded models first.</b> Requests go where the model is already loaded.</span></li>
-              <li><svg class="i" aria-hidden="true"><use href="#i-pulse"/></svg><span><b>Warm conversations.</b> Follow-ups return to the server with the cache.</span></li>
-              <li><svg class="i" aria-hidden="true"><use href="#i-verified"/></svg><span><b>Verified copies.</b> Models reach trusted workers, SHA-256 checked.</span></li>
+              <li><svg class="i" aria-hidden="true"><use href="#i-server"/></svg><span><b>Loaded models first.</b> Requests go where the model is loaded, keeping follow-ups on the warm cache.</span></li>
+              <li><svg class="i" aria-hidden="true"><use href="#i-verified"/></svg><span><b>Self-registering workers.</b> Opt-in <code>POST /api/cluster/register</code> joins new pods, with SHA-256 verified model copies.</span></li>
+              <li><svg class="i" aria-hidden="true"><use href="#i-chip"/></svg><span><b>Multi-pod VRAM merging.</b> Split one oversized model with <code>enif rpc-worker</code> (<code>--rpc</code>) or multi-Mac <code>mlx.launch</code>.</span></li>
+              <li><svg class="i" aria-hidden="true"><use href="#i-pulse"/></svg><span><b>Ready for GPU cloud.</b> Templates for RunPod (Pods, LB <code>/ping</code>, Queue Serverless, Instant Clusters), Vast.ai, Modal and Lambda Labs.</span></li>
             </ul>
           </header>
           <div class="hud">
@@ -452,7 +494,7 @@ data: [DONE]</code></pre>
               </div>
               <figcaption class="route-status" data-route-status>A short prompt matches no rule, so the local model answers.</figcaption>
             </figure>
-            <p class="hud-note">Local first, then OpenAI-compatible, Anthropic or Gemini providers, with streams and tools translated. <a href="https://github.com/rennerdo30/enif/blob/main/docs/cluster.md">Cluster</a> · <a href="https://github.com/rennerdo30/enif/blob/main/docs/providers-and-routing.md">Routing</a></p>
+            <p class="hud-note">Local first, then OpenAI-compatible, Anthropic or Gemini providers, with streams and tools translated. <a href="https://github.com/rennerdo30/enif/blob/main/docs/cluster.md">Cluster</a> · <a href="https://github.com/rennerdo30/enif/blob/main/docs/providers-and-routing.md">Routing</a> · <a href="https://github.com/rennerdo30/enif/blob/main/docs/cloud-deployment.md">Cloud deployment</a></p>
           </div>
         </div>
       </div>
@@ -466,14 +508,15 @@ data: [DONE]</code></pre>
             <p class="kicker"><b>05</b>Desktop · Web · CLI</p>
             <h2 id="apps-title">Three ways in. One server.</h2>
             <ul class="rules">
-              <li><svg class="i" aria-hidden="true"><use href="#i-laptop"/></svg><span><b>Desktop app.</b> For your own PC on Windows, macOS and Linux.</span></li>
-              <li><svg class="i" aria-hidden="true"><use href="#i-globe"/></svg><span><b>Web UI.</b> Full management on the API port: cluster, routing, users.</span></li>
-              <li><svg class="i" aria-hidden="true"><use href="#i-terminal"/></svg><span><b>CLI.</b> Serve, pull, load, tune and script it from any terminal.</span></li>
+              <li><svg class="i" aria-hidden="true"><use href="#i-laptop"/></svg><span><b>Desktop app.</b> Windows, macOS and Linux—with GGUF, Safetensors and MLX hub search plus hardware-aware recommendations.</span></li>
+              <li><svg class="i" aria-hidden="true"><use href="#i-globe"/></svg><span><b>Web UI.</b> Full management on the API port: cluster, routing, users, quantization and conversion.</span></li>
+              <li><svg class="i" aria-hidden="true"><use href="#i-terminal"/></svg><span><b>CLI.</b> Serve, pull, quantize, convert, tune and script it from any terminal.</span></li>
             </ul>
           </header>
           <div class="hud">
             <pre class="terminal" aria-label="Example CLI session"><code><span class="t-prompt">$</span> enif pull bartowski/Qwen_Qwen3-8B-GGUF --quant Q4_K_M
-<span class="t-prompt">$</span> enif load qwen3-30b-a3b --ctx 32768
+<span class="t-prompt">$</span> enif quantize qwen3-30b-a3b-Q8_0 --recipe smart-moe-dynamic --imatrix
+<span class="t-prompt">$</span> enif convert mlx Qwen/Qwen2.5-7B-Instruct --bits 4 --group-size 64
 <span class="t-prompt">$</span> enif ps
 <span class="t-dim">MODEL ID              BACKEND  VRAM EST   REQS</span>
 qwen3-30b-a3b-Q4_K_M  cuda     19.84 GiB  42
@@ -489,7 +532,7 @@ qwen3-30b-a3b-Q4_K_M  cuda     19.84 GiB  42
               <a href="assets/shots/hardware.webp" data-zoom data-alt="Desktop hardware page with GPU and CPU telemetry and runtime installs">Hardware</a>
               <a href="assets/shots/playground.webp" data-zoom data-alt="Desktop playground with first-token latency and speed">Playground</a>
             </nav>
-            <p class="hud-note">Screenshots use example data. Select one to enlarge it.</p>
+            <p class="hud-note">Built-in <code>Fit server</code>, <code>Smart MoE</code> and <code>llama-imatrix</code> quantization, plus <code>uv</code>-managed Safetensors-to-GGUF and MLX conversion locally or on a remote cluster node. Screenshots use example data; select one to enlarge it.</p>
           </div>
         </div>
       </div>
@@ -502,7 +545,7 @@ qwen3-30b-a3b-Q4_K_M  cuda     19.84 GiB  42
           <header class="copy">
             <p class="kicker"><b>06</b>For shared servers</p>
             <h2 id="teams-title">Ready for your team.</h2>
-            <p class="lead">Run Enif headless on Linux or in Docker and manage it from the browser. Access, usage and hardware in one place.</p>
+            <p class="lead">Run Enif headless on Linux, in Docker or on GPU cloud providers and manage it from the browser. Access, usage, models and hardware in one place.</p>
           </header>
           <div class="hud">
             <ul class="team-grid">
@@ -511,9 +554,11 @@ qwen3-30b-a3b-Q4_K_M  cuda     19.84 GiB  42
               <li><svg class="i" aria-hidden="true"><use href="#i-key"/></svg><b>Scoped API keys</b><span>Inference-only keys for apps</span></li>
               <li><svg class="i" aria-hidden="true"><use href="#i-chart"/></svg><b>Usage statistics</b><span>Tokens, cache hits, cost, 90 days</span></li>
               <li><svg class="i" aria-hidden="true"><use href="#i-pulse"/></svg><b>GPU history</b><span>Load, memory, temperature, power</span></li>
+              <li><svg class="i" aria-hidden="true"><use href="#i-globe"/></svg><b>Cloud &amp; serverless</b><span>RunPod, Vast.ai, Modal, Lambda Labs</span></li>
               <li><svg class="i" aria-hidden="true"><use href="#i-server"/></svg><b>Runs as a service</b><span>systemd, launchd and Docker</span></li>
-              <li><svg class="i" aria-hidden="true"><use href="#i-chip"/></svg><b>Matching runtimes</b><span>CUDA, ROCm, Vulkan, Metal, CPU</span></li>
-              <li><svg class="i" aria-hidden="true"><use href="#i-verified"/></svg><b>Verified updates</b><span>SHA-256 checked downloads</span></li>
+              <li><svg class="i" aria-hidden="true"><use href="#i-chip"/></svg><b>Matching runtimes</b><span>CUDA, ROCm, Vulkan, Metal, ONNX, CPU</span></li>
+              <li><svg class="i" aria-hidden="true"><use href="#i-burst"/></svg><b>Multi-pod &amp; MLX</b><span><code>--rpc</code> VRAM merging, <code>mlx.launch</code></span></li>
+              <li><svg class="i" aria-hidden="true"><use href="#i-verified"/></svg><b>Verified updates</b><span>SHA-256 checked downloads &amp; copies</span></li>
             </ul>
           </div>
         </div>
@@ -535,7 +580,7 @@ qwen3-30b-a3b-Q4_K_M  cuda     19.84 GiB  42
               <button type="button" role="tab" id="dl-tab-docker" aria-controls="dl-docker" aria-selected="false" tabindex="-1" data-os="docker"><svg class="i" aria-hidden="true"><use href="#i-box"/></svg>Docker</button>
             </div>
             <div class="dl-panel" role="tabpanel" id="dl-windows" aria-labelledby="dl-tab-windows">
-              <p class="dl-title">Windows <span>Desktop app and CLI · 64-bit Windows 10 and 11 · <span data-version>v0.1.0-beta.9</span></span></p>
+              <p class="dl-title">Windows <span>Desktop app and CLI · 64-bit Windows 10 and 11 · <span data-version>v0.1.0-beta.13</span></span></p>
               <div class="dl-buttons">
                 <a class="btn btn-primary" data-release="setup" href="https://github.com/rennerdo30/enif/releases"><svg class="i" aria-hidden="true"><use href="#i-download"/></svg>Installer <small>.exe</small></a>
                 <a class="btn btn-ghost" data-release="win-zip" href="https://github.com/rennerdo30/enif/releases"><svg class="i" aria-hidden="true"><use href="#i-download"/></svg>Portable <small>.zip</small></a>
@@ -543,7 +588,7 @@ qwen3-30b-a3b-Q4_K_M  cuda     19.84 GiB  42
               <p class="dl-note">No admin rights needed. Enif updates itself after checking each download against <code>SHA256SUMS.txt</code>. The binaries are unsigned, so SmartScreen may ask you to confirm.</p>
             </div>
             <div class="dl-panel" role="tabpanel" id="dl-macos" aria-labelledby="dl-tab-macos">
-              <p class="dl-title">macOS <span>Desktop app and CLI · Apple Silicon</span></p>
+              <p class="dl-title">macOS <span>Desktop app and CLI · Apple Silicon · Metal llama.cpp &amp; native MLX</span></p>
               <div class="cmd"><pre id="cmd-macos"><code>curl -fsSL https://raw.githubusercontent.com/rennerdo30/enif/main/install.sh | sh</code></pre><button class="copy-btn" type="button" data-copy="#cmd-macos"><svg class="i" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></div>
               <div class="dl-buttons"><a class="btn btn-ghost" data-release="macos" href="https://github.com/rennerdo30/enif/releases"><svg class="i" aria-hidden="true"><use href="#i-download"/></svg>Archive <small>.tar.gz</small></a></div>
               <p class="dl-note">Installs to <code>~/.local</code> with the Metal build of llama.cpp. Not notarized; after a browser download run <code>xattr -d com.apple.quarantine enif enif-gui</code>.</p>
@@ -564,15 +609,22 @@ qwen3-30b-a3b-Q4_K_M  cuda     19.84 GiB  42
               <p class="dl-note">Creates an <code>enif</code> user, installs to <code>/opt/enif</code> and starts a systemd service with the web UI on port 1234. Drop <code>sudo</code> and <code>--system</code> for a user install. On older distributions, use Docker.</p>
             </div>
             <div class="dl-panel" role="tabpanel" id="dl-docker" aria-labelledby="dl-tab-docker">
-              <p class="dl-title">Docker <span>NVIDIA image for amd64 · CPU image for amd64 and arm64</span></p>
-              <div class="cmd"><pre id="cmd-docker"><code>docker run -d --name enif --restart unless-stopped \
+              <p class="dl-title">Docker <span>NVIDIA CUDA · AMD ROCm · CPU/ARM64 · RunPod Queue Serverless</span></p>
+              <div class="cmd"><pre id="cmd-docker"><code># NVIDIA CUDA (amd64)
+docker run -d --name enif --restart unless-stopped \
   --gpus all -p 1234:1234 -v enif-data:/var/lib/enif \
-  ghcr.io/rennerdo30/enif:<span data-docker-tag>0.1.0-beta.9</span>-cuda</code></pre><button class="copy-btn" type="button" data-copy="#cmd-docker"><svg class="i" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></div>
-              <p class="dl-note">Without an NVIDIA GPU, leave out <code>--gpus all</code> and use the <code>-cpu</code> tag. Pre-releases use version tags only; <code>cuda</code>, <code>cpu</code> and <code>latest</code> follow stable releases.</p>
+  ghcr.io/rennerdo30/enif:<span data-docker-tag>0.1.0-beta.13</span>-cuda
+
+# Other image tags:
+# ghcr.io/rennerdo30/enif:<span data-docker-tag>0.1.0-beta.13</span>-rocm
+# ghcr.io/rennerdo30/enif:<span data-docker-tag>0.1.0-beta.13</span>-cpu
+# ghcr.io/rennerdo30/enif:<span data-docker-tag>0.1.0-beta.13</span>-runpod-serverless</code></pre><button class="copy-btn" type="button" data-copy="#cmd-docker"><svg class="i" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></div>
+              <p class="dl-note">Without an NVIDIA GPU, leave out <code>--gpus all</code> and use <code>-cpu</code> (or <code>-rocm</code> for AMD). Deploy on RunPod (Pods, Load-Balancing Serverless <code>/ping</code>, Queue-Based <code>-runpod-serverless</code>, Instant Clusters), Vast.ai, Modal or Lambda Labs with templates in <code>deploy/</code>. Pre-releases use version tags only; <code>cuda</code>, <code>rocm</code>, <code>cpu</code>, <code>runpod-serverless</code> and <code>latest</code> follow stable releases. <a href="https://github.com/rennerdo30/enif/blob/main/docs/cloud-deployment.md">Cloud deployment guide</a></p>
             </div>
           </div>
           <p class="dl-links">
             <a href="https://github.com/rennerdo30/enif/blob/main/docs/installation.md">Installation guide</a>
+            <a href="https://github.com/rennerdo30/enif/blob/main/docs/cloud-deployment.md">Cloud deployment</a>
             <a data-release="sums" href="https://github.com/rennerdo30/enif/releases">SHA256SUMS.txt</a>
             <a href="https://github.com/rennerdo30/enif/releases">All releases</a>
             <a href="https://github.com/rennerdo30/enif/blob/main/CHANGELOG.md">Changelog</a>
