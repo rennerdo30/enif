@@ -1162,13 +1162,11 @@ const en = {
   'access.expiresHint': '0 = never',
   'access.keyCreated': 'Key “{name}” created',
   'access.copyNow': 'Copy the key now. It is not shown again.',
-<<<<<<< HEAD
   // Distributed VRAM planner
   'preset.distributedVram': 'Distributed VRAM pool (MiB)',
   'preset.distributedVramHint': 'Optional total VRAM across all nodes for heterogeneous setups; auto scales local VRAM.',
   'preset.distributedVramAuto': 'Auto (scale local)',
   'preset.budgetDistributed': '{nodes} nodes · {local} / node',
-=======
 
   // MLX Hub download
   'discover.formatMlx': 'MLX',
@@ -1176,7 +1174,6 @@ const en = {
   'discover.noResultsMlx': 'No MLX repositories found',
   'discover.filesSubMlx': 'MLX package with estimated fit on this server',
   'discover.recommendationsSubMlx': 'Trending and popular MLX models that fit this server',
->>>>>>> cf88ca9 (Add 1-click download for pre-quantized MLX repos from Hub)
 } satisfies Record<string, Message>
 
 export type MessageKey = keyof typeof en
