@@ -29,6 +29,16 @@ pub async fn run(http: &reqwest::Client, server: &str, args: TuneArgs) -> CliRes
     if args.stop {
         send(http.delete(format!("{server}/api/tune")), "Stop").await?;
         println!("Stopping auto-tune; the model is put back as it was.");
+        // Return once that is done, so that a new run can start right away.
+        while let Some(status) = fetch(http, server).await? {
+            if status.phase != TunePhase::Running {
+                if let Some(error) = &status.restore_error {
+                    println!("Note: {error}");
+                }
+                break;
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
         return Ok(());
     }
     if args.status {

@@ -280,7 +280,7 @@ enif tune --apply <CHOICE>
 |---|---|---|
 | `<MODEL>` | - | Model to tune: its id or a part of it that matches exactly one model. Starts a run and follows it live. |
 | `--status` | off | Shows the current or last run with all results. Cannot be combined with `--stop` or `--apply`. |
-| `--stop` | off | Stops the running run; the model is put back as it was. Cannot be combined with `--apply`. |
+| `--stop` | off | Stops the running run and returns when the model is back as it was. Cannot be combined with `--apply`. |
 | `--apply <CHOICE>` | none | Saves a result as the model's preset. `CHOICE` is `best` (or `overall`), `replies`, `prompts`, or a result number from the list (starting at 1). With `<MODEL>` the result is saved when the run finishes successfully; without it, the result is taken from the current or last run. |
 
 What the choices mean:
