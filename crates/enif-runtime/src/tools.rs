@@ -311,8 +311,10 @@ def install_kv_quantization_check():
                 if model is not None:
                     try_quantized(model, options)
         except Exception as exc:
+            # MLX errors can span many lines; keep the start of the reason on one.
+            reason = " ".join(str(exc).split())[:200]
             sys.stderr.write(
-                f"KV cache quantization is not supported by this model, running without it: {exc}\n"
+                f"KV cache quantization is not supported by this model, running without it: {reason}\n"
             )
             sys.stderr.flush()
             options.kv_bits = None

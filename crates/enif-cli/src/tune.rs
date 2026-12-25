@@ -3,6 +3,7 @@
 use std::error::Error;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use enif_core::{KvCacheQuant, ModelEngine, MoeDirectIoMode, MoeOffloadAction, SpeculativeMode};
 use enif_server::tuner::{TunePhase, TuneStatus, TuneStop, TuneTrial};
 
@@ -30,7 +31,11 @@ pub async fn run(http: &reqwest::Client, server: &str, args: TuneArgs) -> CliRes
         send(http.delete(format!("{server}/api/tune")), "Stop").await?;
         println!("Stopping auto-tune; the model is put back as it was.");
         // Return once that is done, so that a new run can start right away.
+        let mut stopping = None;
         while let Some(status) = fetch(http, server).await? {
+            if *stopping.get_or_insert(status.started_at) != status.started_at {
+                break; // Somebody else has started the next run already.
+            }
             if status.phase != TunePhase::Running {
                 if let Some(error) = &status.restore_error {
                     println!("Note: {error}");
@@ -72,7 +77,7 @@ pub async fn run(http: &reqwest::Client, server: &str, args: TuneArgs) -> CliRes
     );
     println!("Press Ctrl+C to stop.\n");
 
-    let status = follow(http, server).await?;
+    let status = follow(http, server, started.started_at).await?;
     println!();
     print_summary(&status);
     match (&args.apply, status.phase) {
@@ -91,8 +96,25 @@ pub async fn run(http: &reqwest::Client, server: &str, args: TuneArgs) -> CliRes
     }
 }
 
+/// `status` if it belongs to the run started at `started_at`. The server only keeps the latest
+/// run, so results of another one must not be shown or applied as this one's.
+fn same_run(status: Option<TuneStatus>, started_at: DateTime<Utc>) -> CliResult<TuneStatus> {
+    let status = status.ok_or("The auto-tune run disappeared (did the server restart?)")?;
+    if status.started_at != started_at {
+        return Err(
+            "This run has ended and another one was started since. See it with: enif tune --status"
+                .into(),
+        );
+    }
+    Ok(status)
+}
+
 /// Prints each trial as it finishes until the run ends; Ctrl+C stops the run.
-async fn follow(http: &reqwest::Client, server: &str) -> CliResult<TuneStatus> {
+async fn follow(
+    http: &reqwest::Client,
+    server: &str,
+    started_at: DateTime<Utc>,
+) -> CliResult<TuneStatus> {
     let mut printed = 0;
     let mut stop_sent = false;
     loop {
@@ -105,15 +127,11 @@ async fn follow(http: &reqwest::Client, server: &str) -> CliResult<TuneStatus> {
                     stop_sent = true;
                 } else {
                     println!("Exiting while the server finishes stopping.");
-                    return fetch(http, server)
-                        .await?
-                        .ok_or_else(|| "The auto-tune run disappeared (did the server restart?)".into());
+                    return same_run(fetch(http, server).await?, started_at);
                 }
             }
         }
-        let status = fetch(http, server)
-            .await?
-            .ok_or("The auto-tune run disappeared (did the server restart?)")?;
+        let status = same_run(fetch(http, server).await?, started_at)?;
         let reference = reference(&status);
         while let Some(trial) = status.trials.get(printed).filter(|t| !t.running) {
             println!(
@@ -397,7 +415,6 @@ async fn send(request: reqwest::RequestBuilder, what: &str) -> CliResult<reqwest
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
     use enif_core::LoadPreset;
 
     fn trial(ub: u32, pp: Option<f64>, tg: Option<f64>) -> TuneTrial {
@@ -438,6 +455,21 @@ mod tests {
             best_replies: Some(0),
             best_long_prompts: Some(1),
         }
+    }
+
+    #[test]
+    fn results_of_another_run_are_not_taken_for_this_one() {
+        let ours = status();
+        let started_at = ours.started_at;
+        // The time must survive the trip through the API.
+        let json = serde_json::to_string(&ours).unwrap();
+        let received: TuneStatus = serde_json::from_str(&json).unwrap();
+        assert!(same_run(Some(received), started_at).is_ok());
+
+        let mut next = status();
+        next.started_at = started_at + chrono::TimeDelta::seconds(1);
+        assert!(same_run(Some(next), started_at).is_err());
+        assert!(same_run(None, started_at).is_err());
     }
 
     #[test]
