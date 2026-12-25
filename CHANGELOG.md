@@ -2,9 +2,9 @@
 
 ## Unreleased
 
-- **Fixed: auto-tune for Apple Silicon MLX models.** KV cache quantization now takes effect from the first token, so the trials compare what they claim to compare. Models that reason before answering no longer fail with *returned no tokens*. Reply speed is measured over the full 128 tokens, and a setting is only recommended when it is clearly faster than the saved preset.
-- **Fixed: MLX KV cache quantization (`mlx_kv_bits`) saved no memory below 5,000 tokens** and stopped models with a sliding-window cache, such as Gemma 3, at that point. Those caches now stay unquantized.
-- **Fixed: auto-tune could end other requests with an error.** It now lets running requests finish before it unloads a model, and requests that arrive meanwhile wait. It also notices short requests that came and went during a measurement, and a run only counts as finished once the model is back.
+- **Fixed: auto-tune for Apple Silicon MLX models.** KV cache quantization now takes effect from the first token, so the trials compare what they claim to compare. Models that reason before answering no longer fail with *returned no tokens*. Replies are kept from ending early, so reply speed is measured over up to 128 tokens instead of a handful, and a setting is only recommended when it is clearly faster than the saved preset.
+- **Fixed: MLX KV cache quantization (`mlx_kv_bits`) saved no memory below 5,000 tokens** and made some models fail from there on: those with a sliding-window cache such as Gemma 3, with compressed attention such as DeepSeek V3, or with an unusual head size. Caches that cannot be quantized now stay as they are.
+- **Fixed: auto-tune could end other requests with an error.** It now lets running requests finish before it unloads a model, and requests that name the model wait, also when a trial fails to load. After two minutes it leaves a busy model in service and says so. It also notices short requests that came and went during a measurement, and a run only counts as finished after the model has been put back.
 - **Fixed: reasoning text of MLX models** was missing from `/v1/responses` and `/v1/messages`, and their time to first token was measured too late.
 - **Fixed: replies from MLX models** name the model instead of `default_model`, and `enif ps` shows their KV cache setting.
 

@@ -277,7 +277,7 @@ When a single model exceeds all GPUs on one machine, list one or more private-ne
 
 On Apple Silicon Macs, native MLX directories (`config.json` + MLX-quantized `.safetensors`) run via `mlx_lm.server` with these preset controls:
 
-- **`mlx_kv_bits`**: quantizes the MLX KV cache to save unified memory. It saves memory, not time: prompts are usually processed more slowly. Enabling `--kv-bits` also disables continuous batching inside `mlx_lm.server`, so concurrent requests are served one after another. Enif quantizes from the first token (`--quantized-kv-start 0`); add `--quantized-kv-start N` to the extra arguments to start later. Sliding-window caches (for example in Gemma 3) cannot be quantized and stay as they are.
+- **`mlx_kv_bits`**: quantizes the MLX KV cache to save unified memory. It saves memory, not time: prompts are usually processed more slowly. Enabling `--kv-bits` also disables continuous batching inside `mlx_lm.server`, so concurrent requests are served one after another. Enif quantizes from the first token (`--quantized-kv-start 0`); add `--quantized-kv-start N` to the extra arguments to start later. Some caches cannot be quantized and stay as they are: sliding-window caches (for example in Gemma 3), models with compressed attention (for example DeepSeek V3), and models whose head size is not a multiple of the group size.
 - **`mlx_cache_limit_mib`**: calls `mx.set_cache_limit(...)` before starting the server so freed Metal buffers cannot grow into memory planned for other `llama.cpp` or ONNX models.
 - **`mlx_distributed`**: launches `mlx.launch` across multiple Macs with `backend` (`auto`, `ring`, `jaccl`, `jaccl_ring`, or `mpi`), `strategy` (`pipeline` or `tensor`), `hosts` (IP addresses required for `ring`), or `hostfile` (required for `jaccl` / `jaccl-ring` RDMA setups).
 
@@ -428,7 +428,7 @@ Every trial after the baseline builds on the best result so far, so the number o
 For each trial, Enif loads the model through the scheduler with the trial's preset, sends a short warm-up request, then runs two measurements straight against the model's `llama-server` (so they do not appear in the request log or statistics):
 
 - **Prompt speed** on a synthetic prompt of up to 4,096 tokens (at most 60% of the free context; a context too short for 256 tokens fails the trial),
-- **Reply speed** over 128 generated tokens,
+- **Reply speed** over 128 generated tokens (MLX: at least 64, because a model may still end its reply early),
 - prompt caching off, temperature 0, best of two runs.
 
 A trial that fails to load (for example out of memory) is listed with its error and the run continues.
@@ -461,7 +461,7 @@ Applying needs the Operator role; a preset with extra arguments different from t
 
 ### Rules and limits
 
-- **The server must be idle.** Auto-tune refuses to start while requests are running or queued, and stops as soon as other requests arrive (*Stopped because other requests arrived*). Those requests are answered normally: a running one finishes first, and a new one waits until the model is back. The scheduler may unload other idle models to make room for trials.
+- **The server must be idle.** Auto-tune refuses to start while requests are running or queued, and stops as soon as other requests arrive (*Stopped because other requests arrived*). A running request finishes first, and a new one that names the model waits for it. Requests without a model name need another loaded model meanwhile. If a request is still running after two minutes, the model stays loaded with the settings of the last trial, and the result says so. The scheduler may unload other idle models to make room for trials.
 - **The model is put back** afterwards: reloaded with its saved preset if it was loaded before the run, otherwise unloaded. Other models it displaced are not reloaded; they load again on their next request.
 - **One run at a time.** The status lives in memory and is gone after a server restart.
 - **Scope.** Context length, threads and parallel slots stay as saved. Tune context length (up to 1M / `1,048,576` tokens with quick-picks, logarithmic slider, and direct entry) first, then run auto-tune.

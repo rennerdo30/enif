@@ -496,14 +496,15 @@ impl Default for LoadPreset {
 }
 
 impl LoadPreset {
-    pub fn summary(&self) -> String {
+    /// One-line description of the settings a slot of `engine` runs with.
+    pub fn summary(&self, engine: ModelEngine) -> String {
         let ngl = match self.gpu_layers {
             None => "GPU: All".to_string(),
             Some(0) => "CPU".to_string(),
             Some(n) => format!("GPU: {n}L"),
         };
         let fa = if self.flash_attention { "FA" } else { "no-FA" };
-        let kv = if let Some(bits) = self.mlx_kv_bits {
+        let kv = if let Some(bits) = self.mlx_kv_bits.filter(|_| engine == ModelEngine::Mlx) {
             format!("KV:{bits}-bit")
         } else if self.kv_cache_k == self.kv_cache_v {
             format!("KV:{}", self.kv_cache_k.cli_value())
@@ -1473,10 +1474,12 @@ mod tests {
     #[test]
     fn summary_shows_the_mlx_kv_setting() {
         let mut preset = LoadPreset::default();
-        assert!(preset.summary().contains("KV:f16"));
+        assert!(preset.summary(ModelEngine::Mlx).contains("KV:f16"));
         preset.mlx_kv_bits = Some(8);
-        assert!(preset.summary().contains("KV:8-bit"));
-        assert!(!preset.summary().contains("KV:f16"));
+        assert!(preset.summary(ModelEngine::Mlx).contains("KV:8-bit"));
+        assert!(!preset.summary(ModelEngine::Mlx).contains("KV:f16"));
+        // Only MLX uses the setting, also when the default preset has it.
+        assert!(preset.summary(ModelEngine::LlamaCpp).contains("KV:f16"));
     }
 
     #[test]

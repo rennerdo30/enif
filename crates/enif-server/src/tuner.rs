@@ -50,8 +50,13 @@ const MLX_SUPPRESS_BIAS: f64 = -100.0;
 /// How much faster than the saved preset an MLX setting must be to get a mark: repeated
 /// measurements of the same setting differ by a few percent.
 const MLX_MIN_GAIN: f64 = 1.05;
+/// Ends the prompt for MLX models, so that they have something long to say.
+const LONG_REPLY_INSTRUCTION: &str = "\n\nRepeat all of the words above in the same order.";
 /// Requests a trial admits itself: one while loading and one that it holds while measuring.
 const REQUESTS_PER_TRIAL: u64 = 2;
+/// How long requests of others may keep running before auto-tune leaves the model as it is.
+/// Well below the default queue timeout, so requests waiting behind them still get a turn.
+const DRAIN_PATIENCE: Duration = Duration::from_secs(120);
 /// Room left in the context next to the prompt and the reply.
 const CONTEXT_MARGIN_TOKENS: u32 = 256;
 const WARMUP_TOKENS: u32 = 8;
@@ -522,7 +527,11 @@ async fn run(job: &Arc<Job>, state: &ServerState, model: &LocalModel, base: Load
     };
 
     // The run only counts as finished once the model is back, so no new run starts too early.
-    restore(state, model, was_loaded).await;
+    let other_requests = finished == Some(TuneStop::OtherRequests);
+    let restored = restore(state, model, was_loaded, other_requests).await;
+    if let Err(err) = &restored {
+        tracing::warn!("Auto-tune could not put the model back: {err}");
+    }
     job.update(|s| {
         if let Some(stop) = finished {
             s.phase = TunePhase::Stopped;
@@ -532,6 +541,9 @@ async fn run(job: &Arc<Job>, state: &ServerState, model: &LocalModel, base: Load
         } else {
             s.phase = TunePhase::Failed;
             s.error = s.trials.iter().find_map(|t| t.error.clone());
+        }
+        if let Err(err) = restored {
+            s.error.get_or_insert(err);
         }
         for t in &mut s.trials {
             t.running = false;
@@ -843,7 +855,13 @@ async fn measure(
     if server_busy(state, 0) {
         return TrialOutcome::Stop(TuneStop::OtherRequests);
     }
-    state.scheduler.unload_when_idle(&model.id).await;
+    if !state
+        .scheduler
+        .unload_when_idle(&model.id, DRAIN_PATIENCE)
+        .await
+    {
+        return TrialOutcome::Stop(TuneStop::OtherRequests);
+    }
     if job.is_cancelled() {
         return TrialOutcome::Stop(TuneStop::Cancelled);
     }
@@ -853,10 +871,20 @@ async fn measure(
     let own_requests = state.scheduler.admitted_requests() + REQUESTS_PER_TRIAL;
     // Also true after a request that already finished: it slowed the measurement down.
     let disturbed = || server_busy(state, 1) || state.scheduler.admitted_requests() != own_requests;
+    // A failure while others use the server says nothing about the settings.
+    let failed = |error: String| {
+        if disturbed() {
+            TrialOutcome::Stop(TuneStop::OtherRequests)
+        } else {
+            TrialOutcome::Failed(error)
+        }
+    };
     let cfg = state.config.read().await.clone();
     let hw = state.hardware.read().await.clone();
     let slot = match state.scheduler.load(model, preset.clone(), &cfg, &hw).await {
         Ok(slot) => slot,
+        // Let a request that waits for this model have it instead of starting the next trial.
+        Err(_) if server_busy(state, 0) => return TrialOutcome::Stop(TuneStop::OtherRequests),
         Err(err) => return TrialOutcome::Failed(err.to_string()),
     };
     let Some(lease) = state.scheduler.try_acquire_loaded(&model.id) else {
@@ -882,22 +910,23 @@ async fn measure(
         if let Err(err) =
             complete_mlx_stream(state, &base, "Hello", WARMUP_TOKENS, &stop_tokens).await
         {
-            return TrialOutcome::Failed(err);
+            return failed(err);
         }
         for run_idx in 0..RUNS_PER_TRIAL {
             if disturbed() {
                 return TrialOutcome::Stop(TuneStop::OtherRequests);
             }
             // Vary the prompt seed per run so mlx_lm.server's LRU prompt cache does not skew run 2.
-            let prompt = synthetic_prompt_with_seed(prompt_tokens, (run_idx as u64) + 1);
+            let mut prompt = synthetic_prompt_with_seed(prompt_tokens, (run_idx as u64) + 1);
+            prompt.push_str(LONG_REPLY_INSTRUCTION);
             let run = match complete_mlx_stream(state, &base, &prompt, DECODE_TOKENS, &stop_tokens)
                 .await
             {
                 Ok(run) => run,
-                Err(err) => return TrialOutcome::Failed(err),
+                Err(err) => return failed(err),
             };
             if run.reply_tokens < MIN_DECODE_TOKENS {
-                return TrialOutcome::Failed(format!(
+                return failed(format!(
                     "The model stopped after {} of {DECODE_TOKENS} tokens, too few to measure reply speed",
                     run.reply_tokens
                 ));
@@ -924,7 +953,7 @@ async fn measure(
     let prompt = synthetic_prompt(prompt_tokens);
 
     if let Err(err) = complete(state, &base, "Hello", WARMUP_TOKENS).await {
-        return TrialOutcome::Failed(err);
+        return failed(err);
     }
     for _ in 0..RUNS_PER_TRIAL {
         if disturbed() {
@@ -932,7 +961,7 @@ async fn measure(
         }
         let timings = match complete(state, &base, &prompt, DECODE_TOKENS).await {
             Ok(t) => t,
-            Err(err) => return TrialOutcome::Failed(err),
+            Err(err) => return failed(err),
         };
         let pp = timings.get("prompt_per_second").and_then(Value::as_f64);
         let tg = timings.get("predicted_per_second").and_then(Value::as_f64);
@@ -1082,21 +1111,38 @@ fn parse_mlx_sse_chunk(line: &str) -> MlxSseEvent {
 async fn mlx_stop_tokens(dir: &std::path::Path) -> Vec<u64> {
     let mut ids = Vec::new();
     for file in ["generation_config.json", "config.json"] {
-        let Ok(bytes) = tokio::fs::read(dir.join(file)).await else {
-            continue;
-        };
-        let Ok(config) = serde_json::from_slice::<Value>(&bytes) else {
-            continue;
-        };
-        match config.get("eos_token_id") {
-            Some(Value::Array(list)) => ids.extend(list.iter().filter_map(Value::as_u64)),
-            Some(id) => ids.extend(id.as_u64()),
-            None => {}
+        match read_json(&dir.join(file)).await["eos_token_id"] {
+            Value::Array(ref list) => ids.extend(list.iter().filter_map(Value::as_u64)),
+            ref id => ids.extend(id.as_u64()),
+        }
+    }
+    if ids.is_empty() {
+        // Like mlx-lm, fall back to the tokenizer's end-of-sequence token.
+        let tokenizer = read_json(&dir.join("tokenizer_config.json")).await;
+        let eos = &tokenizer["eos_token"];
+        if let (Some(eos), Some(tokens)) = (
+            eos.as_str().or_else(|| eos["content"].as_str()),
+            tokenizer["added_tokens_decoder"].as_object(),
+        ) {
+            ids.extend(
+                tokens
+                    .iter()
+                    .filter(|(_, token)| token["content"] == eos)
+                    .filter_map(|(id, _)| id.parse::<u64>().ok()),
+            );
         }
     }
     ids.sort_unstable();
     ids.dedup();
     ids
+}
+
+/// The JSON file at `path`, or `null` when it is missing or invalid.
+async fn read_json(path: &std::path::Path) -> Value {
+    match tokio::fs::read(path).await {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Err(_) => Value::Null,
+    }
 }
 
 /// Chat request that measures `tokens` reply tokens without letting the model stop early.
@@ -1249,13 +1295,36 @@ fn synthetic_prompt_with_seed(tokens: u32, salt: u64) -> String {
     out
 }
 
-/// Puts the model back: reloaded with its saved preset if it was loaded before, else unloaded.
-/// Requests that are using it finish first.
-async fn restore(state: &ServerState, model: &LocalModel, was_loaded: bool) {
-    state.scheduler.unload_when_idle(&model.id).await;
-    if was_loaded && let Err(err) = state.load_model(&model.id, None).await {
-        tracing::warn!("Auto-tune could not reload '{}': {err}", model.id);
+/// Puts the model back: loaded with its saved preset if it was loaded before, else unloaded.
+/// Requests that are using it finish first. The error says why the model is not back.
+async fn restore(
+    state: &ServerState,
+    model: &LocalModel,
+    was_loaded: bool,
+    other_requests: bool,
+) -> Result<(), String> {
+    let saved = state.config.read().await.preset_for(&model.id);
+    let has_saved_preset = state.scheduler.requested_preset(&model.id).as_ref() == Some(&saved);
+    // A waiting request may have loaded it with the saved preset already.
+    let keep = has_saved_preset && (was_loaded || other_requests);
+    if !keep
+        && !state
+            .scheduler
+            .unload_when_idle(&model.id, DRAIN_PATIENCE)
+            .await
+    {
+        return Err(format!(
+            "'{}' is still answering another request. It keeps the settings of the last trial until it is loaded again.",
+            model.display_name
+        ));
     }
+    if was_loaded {
+        state
+            .load_model(&model.id, None)
+            .await
+            .map_err(|err| format!("'{}' could not be loaded again: {err}", model.display_name))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1475,6 +1544,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("enif-mlx-stop-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         assert!(mlx_stop_tokens(&dir).await.is_empty(), "no config files");
+        for eos in [r#""</s>""#, r#"{"content": "</s>"}"#] {
+            let tokenizer = format!(
+                r#"{{"eos_token": {eos}, "added_tokens_decoder": {{"1": {{"content": "<s>"}}, "2": {{"content": "</s>"}}}}}}"#
+            );
+            std::fs::write(dir.join("tokenizer_config.json"), tokenizer).unwrap();
+            assert_eq!(mlx_stop_tokens(&dir).await, vec![2], "{eos}");
+        }
         std::fs::write(dir.join("config.json"), r#"{"eos_token_id": 151645}"#).unwrap();
         std::fs::write(
             dir.join("generation_config.json"),

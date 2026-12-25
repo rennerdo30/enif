@@ -230,6 +230,8 @@ struct ModelEntry {
     batch: HashSet<u64>,
     /// Unloaded as soon as its running requests finish; admits no new ones until then.
     retiring: bool,
+    /// The preset this load was requested with, before it was adapted to the free memory.
+    requested: Option<LoadPreset>,
 }
 
 #[derive(Clone)]
@@ -457,6 +459,36 @@ impl State {
         self.history
             .push_front((time, id.to_owned(), detail.into()));
         self.history.truncate(100);
+    }
+
+    /// Cleans up after a load that ended with `err` instead of a running engine. Requests that
+    /// asked for the settings that failed get the error; all others stay queued and are planned
+    /// again. A cancelled load fails nobody: whoever cancels on purpose does that itself.
+    fn load_ended(&mut self, model_id: &str, generation: u64, err: &RuntimeError) {
+        let current = self
+            .models
+            .get(model_id)
+            .is_some_and(|e| e.generation == generation);
+        let attempted = if current {
+            self.models.remove(model_id).and_then(|e| e.requested)
+        } else {
+            None
+        };
+        if matches!(err, RuntimeError::Cancelled(_)) {
+            tracing::info!("Loading '{model_id}' cancelled");
+            return;
+        }
+        tracing::warn!("Loading '{model_id}' failed: {err}");
+        self.record(model_id, "Startup failed, see runtime log");
+        let message = err.to_string();
+        for ticket in self.queue.iter_mut().filter(|t| t.model_id == model_id) {
+            if attempted
+                .as_ref()
+                .is_none_or(|preset| ticket.request.preset == *preset)
+            {
+                ticket.failure.get_or_insert_with(|| message.clone());
+            }
+        }
     }
 
     fn active_load_eta_ms(&self, now: Instant) -> Option<u64> {
@@ -910,41 +942,65 @@ impl Scheduler {
         result
     }
 
-    /// Unloads `model_id` once the requests already using it have finished, and returns when it
-    /// is gone. Requests that arrive meanwhile stay queued and load the model again with their
-    /// own settings, unlike [`Scheduler::unload`], which fails them.
-    pub async fn unload_when_idle(&self, model_id: &str) {
+    /// Unloads `model_id` once the requests already using it have finished, and returns `true`
+    /// when it is gone. Requests that arrive meanwhile stay queued and load the model again with
+    /// their own settings, unlike [`Scheduler::unload`], which fails them.
+    ///
+    /// When requests still run after `patience`, the model goes back into service unchanged, so
+    /// one endless request cannot block all others, and the result is `false`.
+    pub async fn unload_when_idle(&self, model_id: &str, patience: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + patience;
         let mut requested = false;
         loop {
             let notified = self.inner.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            {
+            let (in_use, gave_up) = {
                 let mut st = self.inner.lock();
                 if st.closing {
-                    return;
+                    return true;
                 }
-                let awaited = st.queue.iter().any(|t| t.model_id == model_id);
                 let Some(entry) = st.models.get_mut(model_id) else {
-                    return;
+                    return true;
                 };
                 if requested && !entry.retiring {
                     // Already unloaded and loaded again by a waiting request.
-                    return;
+                    return true;
                 }
-                entry.retiring = true;
-                if entry.phase == ModelPhase::Loading && !awaited {
+                let in_use = matches!(entry.phase, ModelPhase::Ready | ModelPhase::Draining)
+                    && entry.in_flight > 0;
+                let gave_up = in_use && tokio::time::Instant::now() >= deadline;
+                entry.retiring = !gave_up;
+                if gave_up {
+                    entry.phase = ModelPhase::Ready;
+                } else if entry.phase == ModelPhase::Loading {
+                    // Requests waiting for this load are planned again once it has ended.
                     entry.cancel.cancel();
                     entry.phase = ModelPhase::Unloading;
                     entry.load_started = None;
                 }
+                (in_use, gave_up)
+            };
+            if gave_up {
+                self.inner.plan_and_notify();
+                return false;
             }
             if !requested {
                 requested = true;
                 self.inner.plan();
             }
-            notified.await;
+            if in_use {
+                let _ = tokio::time::timeout_at(deadline, notified).await;
+            } else {
+                notified.await;
+            }
         }
+    }
+
+    /// The preset that the current load of `model_id` was requested with, before the scheduler
+    /// adapted it to the free memory. `None` when the model is not loaded or loading.
+    pub fn requested_preset(&self, model_id: &str) -> Option<LoadPreset> {
+        self.inner.lock().models.get(model_id)?.requested.clone()
     }
 
     /// Requests admitted to any model since startup, not counting idle checks. Comparing two
@@ -1270,6 +1326,7 @@ impl Inner {
                     continue;
                 }
             }
+            let requested = request.preset.clone();
             let adapt_res = if hol_blocked && !cpu_only {
                 request.adapt_excluding(st, &reserved_devices)
             } else {
@@ -1406,6 +1463,7 @@ impl Inner {
                         cancel: cancel.clone(),
                         batch: HashSet::new(),
                         retiring: false,
+                        requested: Some(requested),
                     },
                 );
                 let placement = device
@@ -1660,26 +1718,7 @@ impl Inner {
                     }
                 }
                 Err(err) => {
-                    let is_cancelled = matches!(err, RuntimeError::Cancelled(_));
-                    if is_cancelled {
-                        tracing::info!("Loading '{model_id}' cancelled");
-                    } else {
-                        tracing::warn!("Loading '{model_id}' failed: {err}");
-                    }
-                    if st
-                        .models
-                        .get(&model_id)
-                        .is_some_and(|e| e.generation == generation)
-                    {
-                        st.models.remove(&model_id);
-                    }
-                    if !is_cancelled {
-                        st.record(&model_id, "Startup failed, see runtime log");
-                    }
-                    let msg = err.to_string();
-                    for ticket in st.queue.iter_mut().filter(|t| t.model_id == model_id) {
-                        ticket.failure.get_or_insert_with(|| msg.clone());
-                    }
+                    st.load_ended(&model_id, generation, &err);
                 }
             }
         }
@@ -1773,8 +1812,12 @@ mod tests {
             cancel: CancellationToken::new(),
             batch: HashSet::new(),
             retiring: false,
+            requested: None,
         }
     }
+
+    /// Longer than any wait in these tests.
+    const PATIENCE: Duration = Duration::from_secs(30);
 
     fn pinned_entry(phase: ModelPhase, in_flight: usize, vram: u64) -> ModelEntry {
         let mut e = entry(phase, in_flight, vram);
@@ -2652,10 +2695,18 @@ mod tests {
             limits(2, None),
         );
         let scheduler = Scheduler { inner };
+        // Holds the load for the waiting request at its first step, so it cannot fail here for
+        // lack of a runtime.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        scheduler.set_hardware_probe(Arc::new(move || {
+            let _ = held.lock().map(|held| held.recv());
+            enif_hw::detect_hardware()
+        }));
         let running = scheduler.try_acquire_loaded("m").expect("model is ready");
 
         let retiring = scheduler.clone();
-        let unload = tokio::spawn(async move { retiring.unload_when_idle("m").await });
+        let unload = tokio::spawn(async move { retiring.unload_when_idle("m", PATIENCE).await });
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!unload.is_finished(), "a request is still running");
         assert_eq!(
@@ -2675,37 +2726,117 @@ mod tests {
         scheduler.inner.lock().queue.push_back(ticket(7, "m", GIB));
 
         drop(running);
-        tokio::time::timeout(Duration::from_secs(5), unload)
+        let unloaded = tokio::time::timeout(Duration::from_secs(5), unload)
             .await
             .expect("unloads once the request is done")
             .expect("no panic");
-        let st = scheduler.inner.lock();
-        assert!(
-            st.queue.iter().all(|t| t.failure.is_none()),
-            "the waiting request must not fail"
-        );
-        assert!(st.models.get("m").is_none_or(|e| !e.retiring));
+        assert!(unloaded);
+        {
+            let st = scheduler.inner.lock();
+            assert!(
+                st.queue.iter().all(|t| t.failure.is_none()),
+                "the waiting request must not fail"
+            );
+            let reloading = &st.models["m"];
+            assert_eq!(reloading.phase, ModelPhase::Loading);
+            assert!(!reloading.retiring, "loads again for the waiting request");
+            assert_eq!(reloading.requested, Some(LoadPreset::default()));
+        }
+        drop(release);
     }
 
     #[tokio::test]
-    async fn unloading_when_idle_returns_for_unknown_and_abandoned_loading_models() {
+    async fn unloading_when_idle_gives_up_on_an_endless_request() {
+        let inner = scheduler_with(
+            vec![("m", entry(ModelPhase::Ready, 0, GIB))],
+            Vec::new(),
+            limits(2, None),
+        );
+        let scheduler = Scheduler { inner };
+        let _endless = scheduler.try_acquire_loaded("m").expect("model is ready");
+        let unloaded = tokio::time::timeout(
+            Duration::from_secs(5),
+            scheduler.unload_when_idle("m", Duration::from_millis(50)),
+        )
+        .await
+        .expect("must not wait forever");
+        assert!(!unloaded);
+        assert!(
+            scheduler.try_acquire_loaded("m").is_some(),
+            "the model serves other requests again"
+        );
+    }
+
+    #[tokio::test]
+    async fn unloading_when_idle_cancels_a_load_without_failing_its_waiters() {
         let loading = entry(ModelPhase::Loading, 0, GIB);
         let token = loading.cancel.clone();
-        let inner = scheduler_with(vec![("m", loading)], Vec::new(), limits(2, None));
+        let inner = scheduler_with(
+            vec![("m", loading)],
+            vec![ticket(1, "m", GIB)],
+            limits(2, None),
+        );
         let scheduler = Scheduler { inner };
-        scheduler.unload_when_idle("unknown").await;
+        assert!(scheduler.unload_when_idle("unknown", PATIENCE).await);
 
         let retiring = scheduler.clone();
-        let unload = tokio::spawn(async move { retiring.unload_when_idle("m").await });
+        let unload = tokio::spawn(async move { retiring.unload_when_idle("m", PATIENCE).await });
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(token.is_cancelled(), "nobody waits for this load");
-        // What the cancelled load does when it ends.
-        scheduler.inner.lock().models.remove("m");
+        assert!(token.is_cancelled());
+        assert!(!unload.is_finished(), "the load has not ended yet");
+        {
+            // What the cancelled load does when it ends.
+            let mut st = scheduler.inner.lock();
+            st.models.remove("m");
+            assert!(st.queue[0].failure.is_none());
+            st.queue.clear();
+        }
         scheduler.inner.plan_and_notify();
-        tokio::time::timeout(Duration::from_secs(5), unload)
-            .await
-            .expect("returns once the load is gone")
-            .expect("no panic");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), unload)
+                .await
+                .expect("returns once the load is gone")
+                .expect("no panic")
+        );
+    }
+
+    #[test]
+    fn a_load_that_ends_early_only_fails_requests_for_the_same_settings() {
+        let trial = LoadPreset {
+            mlx_kv_bits: Some(4),
+            ..LoadPreset::default()
+        };
+        let loading = |requested: &LoadPreset| ModelEntry {
+            requested: Some(requested.clone()),
+            ..entry(ModelPhase::Loading, 0, GIB)
+        };
+        let inner = scheduler_with(
+            Vec::new(),
+            vec![ticket(1, "m", GIB), ticket(2, "unrelated", GIB)],
+            limits(2, None),
+        );
+        let mut st = inner.lock();
+        let failed = |st: &State| st.queue.iter().filter(|t| t.failure.is_some()).count();
+
+        // A trial of auto-tune runs out of memory while a request waits for the saved settings.
+        st.models.insert("m".into(), loading(&trial));
+        st.load_ended("m", 1, &RuntimeError::SlotNotFound("m".into()));
+        assert!(!st.models.contains_key("m"));
+        assert_eq!(failed(&st), 0, "the request asked for other settings");
+
+        // The load is cancelled while a request waits for the same settings.
+        st.models
+            .insert("m".into(), loading(&LoadPreset::default()));
+        st.load_ended("m", 1, &RuntimeError::Cancelled("m".into()));
+        assert!(!st.models.contains_key("m"));
+        assert_eq!(failed(&st), 0, "it is planned again");
+
+        // The load the request asked for fails.
+        st.models
+            .insert("m".into(), loading(&LoadPreset::default()));
+        st.load_ended("m", 1, &RuntimeError::SlotNotFound("m".into()));
+        assert!(st.queue[0].failure.is_some());
+        assert!(st.queue[1].failure.is_none(), "another model's request");
     }
 
     #[test]
@@ -2883,7 +3014,6 @@ mod tests {
     fn snapshot_queue_eta_and_retry_after_secs() {
         let mut active = entry(ModelPhase::Loading, 0, 8 * GIB);
         active.placement.profile.load_ms = 10_000;
-        active.load_started = Some(Instant::now() - Duration::from_secs(3));
 
         let t_a = ticket(1, "a", 8 * GIB);
         let t_b1 = ticket(2, "b", 8 * GIB);
@@ -2913,6 +3043,9 @@ mod tests {
                     ..Default::default()
                 },
             );
+            // Set last: building the tickets above scans the hardware, which can take seconds.
+            st.models.get_mut("a").expect("active model").load_started =
+                Some(Instant::now() - Duration::from_secs(3));
         }
         let scheduler = Scheduler { inner };
         let snap = scheduler.snapshot();

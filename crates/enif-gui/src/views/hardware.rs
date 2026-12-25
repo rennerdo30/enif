@@ -2979,7 +2979,7 @@ pub(crate) fn draw_auto_tune(
         paint_progress(ui, bar, Some(frac), pal.accent, pal.line_soft);
     }
 
-    if st.phase == TunePhase::Failed
+    if st.phase != TunePhase::Running
         && let Some(err) = &st.error
     {
         ui.add_space(6.0);

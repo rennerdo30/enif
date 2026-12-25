@@ -997,7 +997,7 @@ Shutting down Enif server..."
             );
             println!("{}", "-".repeat(96));
             for slot in status.slots {
-                let mut summary = slot.preset.summary();
+                let mut summary = slot.preset.summary(slot.engine);
                 if let Some(moe) = slot.moe_plan.as_ref().and_then(|p| p.short_summary()) {
                     summary = format!("{summary} · {moe}");
                 }
@@ -1101,7 +1101,7 @@ Shutting down Enif server..."
                 slot.model_id,
                 slot.port,
                 slot.backend,
-                slot.preset.summary()
+                slot.preset.summary(slot.engine)
             );
             Ok(())
         }

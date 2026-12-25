@@ -169,7 +169,7 @@ export function TunePanel({ status, canOperate }: { status: TuneStatus; canOpera
           <Meter value={doneCount} max={status.planned} label={t('tune.heading')} />
         </div>
       )}
-      {status.phase === 'failed' && status.error && (
+      {!running && status.error && (
         <div className="mt-2">
           <ErrorNote>{status.error}</ErrorNote>
         </div>
