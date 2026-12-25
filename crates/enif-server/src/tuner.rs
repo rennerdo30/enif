@@ -43,6 +43,15 @@ const TARGET_PROMPT_TOKENS: u32 = 4096;
 const MIN_PROMPT_TOKENS: u32 = 256;
 /// Tokens generated to measure reply speed.
 const DECODE_TOKENS: u32 = 128;
+/// Fewest reply tokens that still give a usable reply speed (MLX models may stop early).
+const MIN_DECODE_TOKENS: u64 = 64;
+/// Bias added to the stop tokens of MLX models so they never win while measuring.
+const MLX_SUPPRESS_BIAS: f64 = -100.0;
+/// How much faster than the saved preset an MLX setting must be to get a mark: repeated
+/// measurements of the same setting differ by a few percent.
+const MLX_MIN_GAIN: f64 = 1.05;
+/// Requests a trial admits itself: one while loading and one that it holds while measuring.
+const REQUESTS_PER_TRIAL: u64 = 2;
 /// Room left in the context next to the prompt and the reply.
 const CONTEXT_MARGIN_TOKENS: u32 = 256;
 const WARMUP_TOKENS: u32 = 8;
@@ -512,6 +521,8 @@ async fn run(job: &Arc<Job>, state: &ServerState, model: &LocalModel, base: Load
         None
     };
 
+    // The run only counts as finished once the model is back, so no new run starts too early.
+    restore(state, model, was_loaded).await;
     job.update(|s| {
         if let Some(stop) = finished {
             s.phase = TunePhase::Stopped;
@@ -529,7 +540,6 @@ async fn run(job: &Arc<Job>, state: &ServerState, model: &LocalModel, base: Load
         s.finished_at = Some(Utc::now());
         rank(s);
     });
-    restore(state, model, was_loaded).await;
 }
 
 /// The preset with the expert placement a trial actually used, so a variant of it keeps it.
@@ -700,7 +710,8 @@ fn best_trial(job: &Job) -> Option<TuneTrial> {
 }
 
 /// Picks the best trials: balanced (geometric mean of both speeds relative to the reference),
-/// fastest replies and fastest prompt processing.
+/// fastest replies and fastest prompt processing. The reference keeps a mark unless another
+/// trial is faster by more than the engine's measurement noise.
 fn rank(s: &mut TuneStatus) {
     let ok: Vec<(usize, f64, f64)> = s
         .trials
@@ -716,16 +727,22 @@ fn rank(s: &mut TuneStatus) {
         .and_then(|i| ok.iter().find(|(j, ..)| *j == i))
         .or_else(|| ok.first())
         .copied();
-    let Some((_, pp0, tg0)) = reference else {
+    let Some((reference_index, pp0, tg0)) = reference else {
         s.best_balanced = None;
         s.best_replies = None;
         s.best_long_prompts = None;
         return;
     };
+    let min_gain = if s.engine == ModelEngine::Mlx {
+        MLX_MIN_GAIN
+    } else {
+        1.0
+    };
     let pick = |score: &dyn Fn(f64, f64) -> f64| {
         ok.iter()
             .max_by(|a, b| score(a.1, a.2).total_cmp(&score(b.1, b.2)))
-            .map(|(i, ..)| *i)
+            .filter(|(_, pp, tg)| score(*pp, *tg) >= score(pp0, tg0) * min_gain)
+            .map_or(Some(reference_index), |(i, ..)| Some(*i))
     };
     s.best_balanced = pick(&|pp, tg| ((pp / pp0) * (tg / tg0)).sqrt());
     s.best_replies = pick(&|_, tg| tg);
@@ -823,17 +840,19 @@ async fn measure(
     model: &LocalModel,
     preset: &LoadPreset,
 ) -> TrialOutcome {
-    if state.runtime.get_slot(&model.id).await.is_some()
-        && let Err(err) = state.scheduler.unload(&model.id).await
-    {
-        return TrialOutcome::Failed(err.to_string());
+    if server_busy(state, 0) {
+        return TrialOutcome::Stop(TuneStop::OtherRequests);
     }
+    state.scheduler.unload_when_idle(&model.id).await;
     if job.is_cancelled() {
         return TrialOutcome::Stop(TuneStop::Cancelled);
     }
     if server_busy(state, 0) {
         return TrialOutcome::Stop(TuneStop::OtherRequests);
     }
+    let own_requests = state.scheduler.admitted_requests() + REQUESTS_PER_TRIAL;
+    // Also true after a request that already finished: it slowed the measurement down.
+    let disturbed = || server_busy(state, 1) || state.scheduler.admitted_requests() != own_requests;
     let cfg = state.config.read().await.clone();
     let hw = state.hardware.read().await.clone();
     let slot = match state.scheduler.load(model, preset.clone(), &cfg, &hw).await {
@@ -859,32 +878,35 @@ async fn measure(
     let mut measured_tokens = None;
 
     if model.engine == ModelEngine::Mlx {
-        if let Err(err) = complete_mlx_stream(state, &base, "Hello", WARMUP_TOKENS, 1).await {
+        let stop_tokens = mlx_stop_tokens(&model.path).await;
+        if let Err(err) =
+            complete_mlx_stream(state, &base, "Hello", WARMUP_TOKENS, &stop_tokens).await
+        {
             return TrialOutcome::Failed(err);
         }
         for run_idx in 0..RUNS_PER_TRIAL {
-            if server_busy(state, 1) {
+            if disturbed() {
                 return TrialOutcome::Stop(TuneStop::OtherRequests);
             }
             // Vary the prompt seed per run so mlx_lm.server's LRU prompt cache does not skew run 2.
             let prompt = synthetic_prompt_with_seed(prompt_tokens, (run_idx as u64) + 1);
-            let (pp, tg, pn) = match complete_mlx_stream(
-                state,
-                &base,
-                &prompt,
-                DECODE_TOKENS,
-                prompt_tokens,
-            )
-            .await
+            let run = match complete_mlx_stream(state, &base, &prompt, DECODE_TOKENS, &stop_tokens)
+                .await
             {
-                Ok(m) => m,
+                Ok(run) => run,
                 Err(err) => return TrialOutcome::Failed(err),
             };
-            best_pp = best_pp.max(pp);
-            best_tg = best_tg.max(tg);
-            measured_tokens = Some(pn);
+            if run.reply_tokens < MIN_DECODE_TOKENS {
+                return TrialOutcome::Failed(format!(
+                    "The model stopped after {} of {DECODE_TOKENS} tokens, too few to measure reply speed",
+                    run.reply_tokens
+                ));
+            }
+            best_pp = best_pp.max(run.prefill_tps);
+            best_tg = best_tg.max(run.decode_tps);
+            measured_tokens = Some(run.prompt_tokens);
         }
-        if server_busy(state, 1) {
+        if disturbed() {
             return TrialOutcome::Stop(TuneStop::OtherRequests);
         }
         drop(lease);
@@ -905,7 +927,7 @@ async fn measure(
         return TrialOutcome::Failed(err);
     }
     for _ in 0..RUNS_PER_TRIAL {
-        if server_busy(state, 1) {
+        if disturbed() {
             return TrialOutcome::Stop(TuneStop::OtherRequests);
         }
         let timings = match complete(state, &base, &prompt, DECODE_TOKENS).await {
@@ -921,7 +943,7 @@ async fn measure(
         best_tg = best_tg.max(tg);
         measured_tokens = timings.get("prompt_n").and_then(Value::as_u64);
     }
-    if server_busy(state, 1) {
+    if disturbed() {
         return TrialOutcome::Stop(TuneStop::OtherRequests);
     }
     drop(lease);
@@ -1039,9 +1061,7 @@ fn parse_mlx_sse_chunk(line: &str) -> MlxSseEvent {
             d.get("content")
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.is_empty())
-                || d.get("reasoning_content")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty())
+                || crate::translate::reasoning_text(d).is_some()
         });
     let usage = value.get("usage");
     MlxSseEvent {
@@ -1057,23 +1077,66 @@ fn parse_mlx_sse_chunk(line: &str) -> MlxSseEvent {
     }
 }
 
-/// Streams one OpenAI-compatible chat completion from `mlx_lm.server`, returning
-/// `(prefill_tps, decode_tps, prompt_tokens)` derived from TTFT and total decode duration.
-async fn complete_mlx_stream(
-    state: &ServerState,
-    base: &str,
-    prompt: &str,
-    tokens: u32,
-    fallback_prompt_tokens: u32,
-) -> Result<(f64, f64, u64), String> {
-    let body = json!({
-        "model": "default_model",
+/// Token ids that end a reply of the MLX model in `dir`. `mlx_lm.server` has no `ignore_eos`, so
+/// the measurement suppresses these to get replies of full length.
+async fn mlx_stop_tokens(dir: &std::path::Path) -> Vec<u64> {
+    let mut ids = Vec::new();
+    for file in ["generation_config.json", "config.json"] {
+        let Ok(bytes) = tokio::fs::read(dir.join(file)).await else {
+            continue;
+        };
+        let Ok(config) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        match config.get("eos_token_id") {
+            Some(Value::Array(list)) => ids.extend(list.iter().filter_map(Value::as_u64)),
+            Some(id) => ids.extend(id.as_u64()),
+            None => {}
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// Chat request that measures `tokens` reply tokens without letting the model stop early.
+fn mlx_measure_body(prompt: &str, tokens: u32, stop_tokens: &[u64]) -> Value {
+    let mut body = json!({
+        "model": crate::forward::MLX_WIRE_MODEL,
         "messages": [{ "role": "user", "content": prompt }],
         "max_tokens": tokens,
         "temperature": 0.0,
         "stream": true,
         "stream_options": { "include_usage": true },
     });
+    if !stop_tokens.is_empty() {
+        let bias: serde_json::Map<String, Value> = stop_tokens
+            .iter()
+            .map(|id| (id.to_string(), json!(MLX_SUPPRESS_BIAS)))
+            .collect();
+        body["logit_bias"] = Value::Object(bias);
+    }
+    body
+}
+
+/// Speeds of one measured request to `mlx_lm.server`.
+struct MlxRun {
+    prefill_tps: f64,
+    decode_tps: f64,
+    prompt_tokens: u64,
+    reply_tokens: u64,
+}
+
+/// Streams one chat completion from `mlx_lm.server` and derives its speeds from the time to the
+/// first token and the time until the end.
+async fn complete_mlx_stream(
+    state: &ServerState,
+    base: &str,
+    prompt: &str,
+    tokens: u32,
+    stop_tokens: &[u64],
+) -> Result<MlxRun, String> {
+    let body = mlx_measure_body(prompt, tokens, stop_tokens);
     let t_start = Instant::now();
     let response = state
         .http
@@ -1152,13 +1215,17 @@ async fn complete_mlx_stream(
     let Some(t_first) = t_first else {
         return Err("mlx_lm.server returned no tokens".to_string());
     };
-    let prompt_n = prompt_tokens.unwrap_or(u64::from(fallback_prompt_tokens));
+    // The prompts are one token per word, so the word count stands in for a missing count.
+    let prompt_n = prompt_tokens.unwrap_or_else(|| prompt.split(' ').count() as u64);
     let completion_n = completion_tokens.unwrap_or(delta_chunks).max(1);
     let ttft_secs = t_first.duration_since(t_start).as_secs_f64().max(1e-4);
     let decode_secs = t_end.duration_since(t_first).as_secs_f64().max(1e-4);
-    let prefill_tps = (prompt_n as f64) / ttft_secs;
-    let decode_tps = ((completion_n.saturating_sub(1).max(1)) as f64) / decode_secs;
-    Ok((prefill_tps, decode_tps, prompt_n))
+    Ok(MlxRun {
+        prefill_tps: (prompt_n as f64) / ttft_secs,
+        decode_tps: ((completion_n.saturating_sub(1).max(1)) as f64) / decode_secs,
+        prompt_tokens: prompt_n,
+        reply_tokens: completion_n,
+    })
 }
 
 /// About `tokens` tokens of varied words (the content does not matter, only the length).
@@ -1183,10 +1250,9 @@ fn synthetic_prompt_with_seed(tokens: u32, salt: u64) -> String {
 }
 
 /// Puts the model back: reloaded with its saved preset if it was loaded before, else unloaded.
+/// Requests that are using it finish first.
 async fn restore(state: &ServerState, model: &LocalModel, was_loaded: bool) {
-    if state.runtime.get_slot(&model.id).await.is_some() {
-        let _ = state.scheduler.unload(&model.id).await;
-    }
+    state.scheduler.unload_when_idle(&model.id).await;
     if was_loaded && let Err(err) = state.load_model(&model.id, None).await {
         tracing::warn!("Auto-tune could not reload '{}': {err}", model.id);
     }
@@ -1393,6 +1459,58 @@ mod tests {
         assert!(parse_mlx_sse_chunk("data: [DONE]").done);
         let err = parse_mlx_sse_chunk(r#"data: {"error":{"message":"OOM"}}"#);
         assert_eq!(err.error.as_deref(), Some("OOM"));
+    }
+
+    #[test]
+    fn mlx_reasoning_chunks_count_as_reply_tokens() {
+        // As streamed by `mlx_lm.server` 0.32.2 for a model that reasons first.
+        let ev = parse_mlx_sse_chunk(
+            r#"data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"default_model","choices":[{"index":0,"finish_reason":null,"delta":{"role":"assistant","reasoning":"Okay"}}]}"#,
+        );
+        assert!(ev.has_delta);
+    }
+
+    #[tokio::test]
+    async fn mlx_measurement_suppresses_the_stop_tokens_of_the_model() {
+        let dir = std::env::temp_dir().join(format!("enif-mlx-stop-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(mlx_stop_tokens(&dir).await.is_empty(), "no config files");
+        std::fs::write(dir.join("config.json"), r#"{"eos_token_id": 151645}"#).unwrap();
+        std::fs::write(
+            dir.join("generation_config.json"),
+            r#"{"eos_token_id": [151645, 151643]}"#,
+        )
+        .unwrap();
+        let ids = mlx_stop_tokens(&dir).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(ids, vec![151_643, 151_645]);
+
+        let body = mlx_measure_body("Hello", DECODE_TOKENS, &ids);
+        assert_eq!(body["max_tokens"], DECODE_TOKENS);
+        assert_eq!(body["logit_bias"]["151643"], MLX_SUPPRESS_BIAS);
+        assert_eq!(body["logit_bias"]["151645"], MLX_SUPPRESS_BIAS);
+        let plain = mlx_measure_body("Hello", WARMUP_TOKENS, &[]);
+        assert!(plain.get("logit_bias").is_none());
+    }
+
+    #[test]
+    fn mlx_recommendation_ignores_gains_within_the_noise() {
+        let mut s = status(vec![
+            trial_with(Some(2100.0), Some(49.5), true),
+            trial_with(Some(2130.0), Some(50.5), false),
+            trial_with(Some(1500.0), Some(40.0), false),
+        ]);
+        s.engine = ModelEngine::Mlx;
+        rank(&mut s);
+        assert_eq!(s.best_balanced, Some(0));
+        assert_eq!(s.best_replies, Some(0));
+        assert_eq!(s.best_long_prompts, Some(0));
+
+        s.trials[1] = trial_with(Some(2100.0), Some(80.0), false);
+        rank(&mut s);
+        assert_eq!(s.best_balanced, Some(1), "a clear gain is recommended");
+        assert_eq!(s.best_replies, Some(1));
+        assert_eq!(s.best_long_prompts, Some(0));
     }
 
     #[test]

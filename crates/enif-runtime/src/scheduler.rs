@@ -228,6 +228,8 @@ struct ModelEntry {
     /// Requests that were already waiting when this model became ready. While any of them is
     /// still queued the model is not a swap victim, so one load serves the whole batch.
     batch: HashSet<u64>,
+    /// Unloaded as soon as its running requests finish; admits no new ones until then.
+    retiring: bool,
 }
 
 #[derive(Clone)]
@@ -508,6 +510,8 @@ struct State {
     queue: VecDeque<Ticket>,
     next_id: u64,
     limits: Limits,
+    /// Requests admitted to any model since startup (idle checks excluded).
+    admitted: u64,
 }
 
 enum Action {
@@ -639,6 +643,7 @@ impl Scheduler {
                     models: HashMap::new(),
                     queue: VecDeque::new(),
                     next_id: 1,
+                    admitted: 0,
                     limits: Limits {
                         max_loaded: defaults.server.max_loaded_models,
                         vram_budget: None,
@@ -905,6 +910,49 @@ impl Scheduler {
         result
     }
 
+    /// Unloads `model_id` once the requests already using it have finished, and returns when it
+    /// is gone. Requests that arrive meanwhile stay queued and load the model again with their
+    /// own settings, unlike [`Scheduler::unload`], which fails them.
+    pub async fn unload_when_idle(&self, model_id: &str) {
+        let mut requested = false;
+        loop {
+            let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut st = self.inner.lock();
+                if st.closing {
+                    return;
+                }
+                let awaited = st.queue.iter().any(|t| t.model_id == model_id);
+                let Some(entry) = st.models.get_mut(model_id) else {
+                    return;
+                };
+                if requested && !entry.retiring {
+                    // Already unloaded and loaded again by a waiting request.
+                    return;
+                }
+                entry.retiring = true;
+                if entry.phase == ModelPhase::Loading && !awaited {
+                    entry.cancel.cancel();
+                    entry.phase = ModelPhase::Unloading;
+                    entry.load_started = None;
+                }
+            }
+            if !requested {
+                requested = true;
+                self.inner.plan();
+            }
+            notified.await;
+        }
+    }
+
+    /// Requests admitted to any model since startup, not counting idle checks. Comparing two
+    /// readings shows whether other requests ran in between, even ones that already finished.
+    pub fn admitted_requests(&self) -> u64 {
+        self.inner.lock().admitted
+    }
+
     pub async fn unload_all(&self) {
         let ids: Vec<_> = self.inner.lock().models.keys().cloned().collect();
         for id in ids {
@@ -1095,6 +1143,7 @@ impl Inner {
         entry.purpose = Purpose::User;
         entry.in_flight += 1;
         entry.last_used = Instant::now();
+        st.admitted += 1;
         Some(Lease {
             probe: false,
             task: entry.task,
@@ -1121,6 +1170,7 @@ impl Inner {
                 .iter()
                 .map(|(k, e)| (k.clone(), e.phase))
                 .collect();
+            Self::retire_locked(&mut st, &mut actions);
             self.plan_locked(&mut st, &mut actions);
             !actions.is_empty()
                 || before
@@ -1135,13 +1185,35 @@ impl Inner {
         }
     }
 
+    /// Unloads retiring models whose requests have finished and drains the others.
+    fn retire_locked(st: &mut State, actions: &mut Vec<Action>) {
+        if st.closing {
+            return;
+        }
+        for (id, entry) in &mut st.models {
+            if !entry.retiring || !matches!(entry.phase, ModelPhase::Ready | ModelPhase::Draining) {
+                continue;
+            }
+            if entry.in_flight == 0 {
+                entry.phase = ModelPhase::Unloading;
+                entry.load_started = None;
+                actions.push(Action::Unload {
+                    model_id: id.clone(),
+                    generation: entry.generation,
+                });
+            } else {
+                entry.phase = ModelPhase::Draining;
+            }
+        }
+    }
+
     fn plan_locked(&self, st: &mut State, actions: &mut Vec<Action>) {
         if st.closing {
             return;
         }
         // Draining marks are recomputed from the current queue on every pass.
         for entry in st.models.values_mut() {
-            if entry.phase == ModelPhase::Draining {
+            if entry.phase == ModelPhase::Draining && !entry.retiring {
                 entry.phase = ModelPhase::Ready;
             }
         }
@@ -1333,6 +1405,7 @@ impl Inner {
                         load_started: Some(Instant::now()),
                         cancel: cancel.clone(),
                         batch: HashSet::new(),
+                        retiring: false,
                     },
                 );
                 let placement = device
@@ -1699,6 +1772,7 @@ mod tests {
             load_started: (phase == ModelPhase::Loading).then(Instant::now),
             cancel: CancellationToken::new(),
             batch: HashSet::new(),
+            retiring: false,
         }
     }
 
@@ -2568,6 +2642,84 @@ mod tests {
             scheduler.inner.lock().models["m"].phase,
             ModelPhase::Unloading
         );
+    }
+
+    #[tokio::test]
+    async fn unloading_when_idle_waits_for_running_requests_and_keeps_new_ones_queued() {
+        let inner = scheduler_with(
+            vec![("m", entry(ModelPhase::Ready, 0, GIB))],
+            Vec::new(),
+            limits(2, None),
+        );
+        let scheduler = Scheduler { inner };
+        let running = scheduler.try_acquire_loaded("m").expect("model is ready");
+
+        let retiring = scheduler.clone();
+        let unload = tokio::spawn(async move { retiring.unload_when_idle("m").await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!unload.is_finished(), "a request is still running");
+        assert_eq!(
+            scheduler.inner.lock().models["m"].phase,
+            ModelPhase::Draining
+        );
+        assert!(
+            scheduler.try_acquire_loaded("m").is_none(),
+            "no new request may join a model that is about to go"
+        );
+        // Another planning pass must not make the model available again.
+        scheduler.inner.plan_and_notify();
+        assert_eq!(
+            scheduler.inner.lock().models["m"].phase,
+            ModelPhase::Draining
+        );
+        scheduler.inner.lock().queue.push_back(ticket(7, "m", GIB));
+
+        drop(running);
+        tokio::time::timeout(Duration::from_secs(5), unload)
+            .await
+            .expect("unloads once the request is done")
+            .expect("no panic");
+        let st = scheduler.inner.lock();
+        assert!(
+            st.queue.iter().all(|t| t.failure.is_none()),
+            "the waiting request must not fail"
+        );
+        assert!(st.models.get("m").is_none_or(|e| !e.retiring));
+    }
+
+    #[tokio::test]
+    async fn unloading_when_idle_returns_for_unknown_and_abandoned_loading_models() {
+        let loading = entry(ModelPhase::Loading, 0, GIB);
+        let token = loading.cancel.clone();
+        let inner = scheduler_with(vec![("m", loading)], Vec::new(), limits(2, None));
+        let scheduler = Scheduler { inner };
+        scheduler.unload_when_idle("unknown").await;
+
+        let retiring = scheduler.clone();
+        let unload = tokio::spawn(async move { retiring.unload_when_idle("m").await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(token.is_cancelled(), "nobody waits for this load");
+        // What the cancelled load does when it ends.
+        scheduler.inner.lock().models.remove("m");
+        scheduler.inner.plan_and_notify();
+        tokio::time::timeout(Duration::from_secs(5), unload)
+            .await
+            .expect("returns once the load is gone")
+            .expect("no panic");
+    }
+
+    #[test]
+    fn admitted_requests_count_finished_ones_but_not_idle_checks() {
+        let mut idle = entry(ModelPhase::Ready, 0, GIB);
+        idle.last_used = Instant::now()
+            .checked_sub(Duration::from_secs(60))
+            .expect("uptime is over a minute");
+        let inner = scheduler_with(vec![("m", idle)], Vec::new(), limits(2, None));
+        let scheduler = Scheduler { inner };
+        drop(scheduler.probe("m").expect("idle model can be checked"));
+        assert_eq!(scheduler.admitted_requests(), 0);
+        drop(scheduler.try_acquire_loaded("m").expect("model is ready"));
+        assert_eq!(scheduler.admitted_requests(), 1);
     }
 
     #[tokio::test]

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **Fixed: auto-tune for Apple Silicon MLX models.** KV cache quantization now takes effect from the first token, so the trials compare what they claim to compare. Models that reason before answering no longer fail with *returned no tokens*. Reply speed is measured over the full 128 tokens, and a setting is only recommended when it is clearly faster than the saved preset.
+- **Fixed: MLX KV cache quantization (`mlx_kv_bits`) saved no memory below 5,000 tokens** and stopped models with a sliding-window cache, such as Gemma 3, at that point. Those caches now stay unquantized.
+- **Fixed: auto-tune could end other requests with an error.** It now lets running requests finish before it unloads a model, and requests that arrive meanwhile wait. It also notices short requests that came and went during a measurement, and a run only counts as finished once the model is back.
+- **Fixed: reasoning text of MLX models** was missing from `/v1/responses` and `/v1/messages`, and their time to first token was measured too late.
+- **Fixed: replies from MLX models** name the model instead of `default_model`, and `enif ps` shows their KV cache setting.
+
 ## 0.1.0-beta.14
 
 - **Auto-tune UI, engine upgrades & 1M-token context selection.** Added a dedicated **Models → Auto-tune** subtab and per-row **Auto-tune** shortcut buttons in both the Web UI and Desktop GUI (plus a header shortcut in **Presets**), displaying setting diff badges (`FA off`, `KV q8_0`, `DirectIO on/off`, `MTP on`), MLX KV cache columns, and progress meters. Expanded `tuner.rs` and `enif tune` to cleanly reject non-chat engines/models (Whisper, Stable Diffusion, ONNX, embeddings, rerankers, speech), tune Apple Silicon MLX KV cache bits via streaming `/v1/chat/completions` with distinct prompt seeds per run, probe Flash Attention and `Q8_0` KV cache quantization, scale MoE layer offload steps with model depth (including stepping down from `AllCpu`), probe MoE Direct I/O and MTP speculative decoding (skipping `AllCpu`), fix the cancel lost-wakeup race, and exit cleanly on a second `Ctrl+C`. Upgraded context length controls in **Presets** up to **1M** (`1,048,576` tokens) with `4K`..`1M` + `Native` quick-pick chips, logarithmic sliders, and direct numeric input (`200000`, `256k`, `1m`).

@@ -277,7 +277,7 @@ When a single model exceeds all GPUs on one machine, list one or more private-ne
 
 On Apple Silicon Macs, native MLX directories (`config.json` + MLX-quantized `.safetensors`) run via `mlx_lm.server` with these preset controls:
 
-- **`mlx_kv_bits`**: quantizes the MLX KV cache to cut unified-memory usage on long contexts. Note that enabling `--kv-bits` disables continuous batching inside `mlx_lm.server`, so concurrent requests are served sequentially.
+- **`mlx_kv_bits`**: quantizes the MLX KV cache to save unified memory. It saves memory, not time: prompts are usually processed more slowly. Enabling `--kv-bits` also disables continuous batching inside `mlx_lm.server`, so concurrent requests are served one after another. Enif quantizes from the first token (`--quantized-kv-start 0`); add `--quantized-kv-start N` to the extra arguments to start later. Sliding-window caches (for example in Gemma 3) cannot be quantized and stay as they are.
 - **`mlx_cache_limit_mib`**: calls `mx.set_cache_limit(...)` before starting the server so freed Metal buffers cannot grow into memory planned for other `llama.cpp` or ONNX models.
 - **`mlx_distributed`**: launches `mlx.launch` across multiple Macs with `backend` (`auto`, `ring`, `jaccl`, `jaccl_ring`, or `mpi`), `strategy` (`pipeline` or `tensor`), `hosts` (IP addresses required for `ring`), or `hostfile` (required for `jaccl` / `jaccl-ring` RDMA setups).
 
@@ -419,7 +419,7 @@ For **`llama.cpp` chat models** (embedding, reranking, speech, Whisper, ONNX, an
 6. **MoE Direct I/O:** toggles `LLAMA_MOE_CACHE_DIRECT_IO` when offloading with an active GPU cache or pin.
 7. **MTP speculative decoding:** toggles `SpeculativeMode::Mtp` vs. `Off` when the model has an `mtp-*.gguf` draft file or embedded MTP heads and experts are not all in RAM (`AllCpu`).
 
-For **Apple Silicon MLX models** (macOS ARM64): sweeps unquantized (`Auto`), `8-bit`, and `4-bit` KV cache quantization against `mlx_lm.server` using streaming `/v1/chat/completions` (`model: "default_model"`) with distinct prompt seeds per run so prompt caching does not skew repeat measurements.
+For **Apple Silicon MLX models** (macOS ARM64): sweeps unquantized (`Auto`), `8-bit`, and `4-bit` KV cache quantization against `mlx_lm.server` using streaming `/v1/chat/completions` (`model: "default_model"`) with distinct prompt seeds per run so prompt caching does not skew repeat measurements. Quantization mainly saves memory, so the unquantized setting often wins; the run shows how much speed a smaller cache costs.
 
 Every trial after the baseline builds on the best result so far, so the number of trials is only known as the run goes ("Measuring: 3 of about 7 done").
 
@@ -443,6 +443,8 @@ Each row shows the micro-batch, for MoE models where the experts ended up and th
 | fastest replies | Highest reply speed; pick it for chat and agents with short prompts |
 | fastest prompts | Highest prompt speed; pick it for long documents, RAG and large tool definitions |
 
+For MLX models a setting must be at least 5% faster than the saved preset to get a mark. Smaller differences are within the measurement noise, and the saved preset keeps the mark.
+
 The CLI prints the same as lines:
 
 ```text
@@ -459,7 +461,7 @@ Applying needs the Operator role; a preset with extra arguments different from t
 
 ### Rules and limits
 
-- **The server must be idle.** Auto-tune refuses to start while requests are running or queued, and stops as soon as other requests arrive (*Stopped because other requests arrived*). The scheduler may unload other idle models to make room for trials.
+- **The server must be idle.** Auto-tune refuses to start while requests are running or queued, and stops as soon as other requests arrive (*Stopped because other requests arrived*). Those requests are answered normally: a running one finishes first, and a new one waits until the model is back. The scheduler may unload other idle models to make room for trials.
 - **The model is put back** afterwards: reloaded with its saved preset if it was loaded before the run, otherwise unloaded. Other models it displaced are not reloaded; they load again on their next request.
 - **One run at a time.** The status lives in memory and is gone after a server restart.
 - **Scope.** Context length, threads and parallel slots stay as saved. Tune context length (up to 1M / `1,048,576` tokens with quick-picks, logarithmic slider, and direct entry) first, then run auto-tune.
