@@ -117,7 +117,7 @@
         <div class="wrap stage-grid">
           <div class="copy">
             <a class="pill" href="https://github.com/rennerdo30/enif/releases" data-release="notes">
-              <span class="pill-tag" data-version>v0.1.0-beta.14</span>
+              <span class="pill-tag" data-version>v0.1.0-beta.15</span>
               <span>What's new</span>
               <svg class="i" aria-hidden="true"><use href="#i-arrow"/></svg>
             </a>
@@ -580,7 +580,7 @@ qwen3-30b-a3b-Q4_K_M  cuda     19.84 GiB  42
               <button type="button" role="tab" id="dl-tab-docker" aria-controls="dl-docker" aria-selected="false" tabindex="-1" data-os="docker"><svg class="i" aria-hidden="true"><use href="#i-box"/></svg>Docker</button>
             </div>
             <div class="dl-panel" role="tabpanel" id="dl-windows" aria-labelledby="dl-tab-windows">
-              <p class="dl-title">Windows <span>Desktop app and CLI · 64-bit Windows 10 and 11 · <span data-version>v0.1.0-beta.14</span></span></p>
+              <p class="dl-title">Windows <span>Desktop app and CLI · 64-bit Windows 10 and 11 · <span data-version>v0.1.0-beta.15</span></span></p>
               <div class="dl-buttons">
                 <a class="btn btn-primary" data-release="setup" href="https://github.com/rennerdo30/enif/releases"><svg class="i" aria-hidden="true"><use href="#i-download"/></svg>Installer <small>.exe</small></a>
                 <a class="btn btn-ghost" data-release="win-zip" href="https://github.com/rennerdo30/enif/releases"><svg class="i" aria-hidden="true"><use href="#i-download"/></svg>Portable <small>.zip</small></a>
@@ -613,12 +613,12 @@ qwen3-30b-a3b-Q4_K_M  cuda     19.84 GiB  42
               <div class="cmd"><pre id="cmd-docker"><code># NVIDIA CUDA (amd64)
 docker run -d --name enif --restart unless-stopped \
   --gpus all -p 1234:1234 -v enif-data:/var/lib/enif \
-  ghcr.io/rennerdo30/enif:<span data-docker-tag>0.1.0-beta.14</span>-cuda
+  ghcr.io/rennerdo30/enif:<span data-docker-tag>0.1.0-beta.15</span>-cuda
 
 # Other image tags:
-# ghcr.io/rennerdo30/enif:<span data-docker-tag>0.1.0-beta.14</span>-rocm
-# ghcr.io/rennerdo30/enif:<span data-docker-tag>0.1.0-beta.14</span>-cpu
-# ghcr.io/rennerdo30/enif:<span data-docker-tag>0.1.0-beta.14</span>-runpod-serverless</code></pre><button class="copy-btn" type="button" data-copy="#cmd-docker"><svg class="i" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></div>
+# ghcr.io/rennerdo30/enif:<span data-docker-tag>0.1.0-beta.15</span>-rocm
+# ghcr.io/rennerdo30/enif:<span data-docker-tag>0.1.0-beta.15</span>-cpu
+# ghcr.io/rennerdo30/enif:<span data-docker-tag>0.1.0-beta.15</span>-runpod-serverless</code></pre><button class="copy-btn" type="button" data-copy="#cmd-docker"><svg class="i" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></div>
               <p class="dl-note">Without an NVIDIA GPU, leave out <code>--gpus all</code> and use <code>-cpu</code> (or <code>-rocm</code> for AMD). Deploy on RunPod (Pods, Load-Balancing Serverless <code>/ping</code>, Queue-Based <code>-runpod-serverless</code>, Instant Clusters), Vast.ai, Modal or Lambda Labs with templates in <code>deploy/</code>. Pre-releases use version tags only; <code>cuda</code>, <code>rocm</code>, <code>cpu</code>, <code>runpod-serverless</code> and <code>latest</code> follow stable releases. <a href="https://github.com/rennerdo30/enif/blob/main/docs/cloud-deployment.md">Cloud deployment guide</a></p>
             </div>
           </div>

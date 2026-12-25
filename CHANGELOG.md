@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-beta.15
 
 - **Fixed: auto-tune for Apple Silicon MLX models.** KV cache quantization now takes effect from the first token, so the trials compare what they claim to compare. Models that reason before answering no longer fail with *returned no tokens*. Replies are kept from ending early, so reply speed is measured over up to 128 tokens instead of a handful, and a setting is only recommended when it is clearly faster than the saved preset. Settings that a model cannot use are listed as failed, and vision models are no longer offered, because the settings have no effect on them.
 - **Fixed: MLX KV cache quantization (`mlx_kv_bits`) saved no memory below 5,000 tokens** and made many models fail every request from there on, for example gpt-oss, Gemma 2 and DeepSeek V3. Enif now tries a quantized cache once when it loads a model. Models that can use it are quantized from the first token, all others run without it. Vision models and models spread over several Macs behave as before.
