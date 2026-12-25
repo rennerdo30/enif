@@ -26,6 +26,7 @@ pub use scheduler::{
 };
 pub use tools::{
     ConverterInstallStatus, ConverterToolKind, ConverterToolStatus, ConverterToolsStatus,
-    LlamaToolBinaries, discover_converter_tools, discover_llama_tools, ensure_mlx_server_launcher,
-    free_disk_bytes, install_converter_tool, is_mlx_supported, venv_python_path,
+    LlamaToolBinaries, MLX_KV_QUANT_UNSUPPORTED, discover_converter_tools, discover_llama_tools,
+    ensure_mlx_server_launcher, free_disk_bytes, install_converter_tool, is_mlx_supported,
+    venv_python_path,
 };

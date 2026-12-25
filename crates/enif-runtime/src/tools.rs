@@ -269,31 +269,60 @@ if memory_limit:
         mx.set_memory_limit(val)
 
 
-def keep_unquantizable_caches(cache_class):
-    """Lets KV quantization skip caches that mlx-lm cannot quantize instead of failing."""
-    quantize = cache_class.to_quantized
+def install_kv_quantization_check():
+    """Makes --kv-bits safe: every loaded model is tried once with a quantized cache.
 
-    def to_quantized(self, group_size=64, bits=4):
-        # MLX only quantizes tensors whose last dimension is a multiple of the group size.
-        for tensor in (self.keys, self.values):
-            if tensor is not None and tensor.shape[-1] % group_size:
-                return self
+    By default mlx-lm starts to quantize at token 5000, and models that cannot work with a
+    quantized cache fail every request from there on. With this check, models that pass are
+    quantized from the first token, and all others run without quantization.
+    """
+    from mlx_lm import server
+    from mlx_lm.generate import maybe_quantize_kv_cache
+    from mlx_lm.models.cache import RotatingKVCache, make_prompt_cache
+
+    quantize_rotating = RotatingKVCache.to_quantized
+
+    def quantize_or_keep(self, *args, **kwargs):
+        # Not implemented for sliding-window caches, but their window limits the size already.
         try:
-            return quantize(self, group_size=group_size, bits=bits)
+            return quantize_rotating(self, *args, **kwargs)
         except NotImplementedError:
-            # Sliding-window caches: the window already limits their size.
             return self
 
-    cache_class.to_quantized = to_quantized
+    def try_quantized(model, args):
+        cache = make_prompt_cache(model)
+        prompt = mx.array([[0, 0]])
+        mx.eval(model(prompt, cache=cache))
+        maybe_quantize_kv_cache(cache, 0, args.kv_group_size, args.kv_bits)
+        if not any(hasattr(c, "bits") for c in cache):
+            raise ValueError("none of its caches can be quantized")
+        mx.eval(model(prompt, cache=cache))
+        mx.eval(model(prompt[:, :1], cache=cache))
 
+    load_model = server.ModelProvider._load
 
-try:
-    from mlx_lm.models.cache import KVCache, RotatingKVCache
+    def load_and_check(self, *args, **kwargs):
+        load_model(self, *args, **kwargs)
+        options = self.cli_args
+        if options.kv_bits is None or self.is_distributed:
+            return
+        try:
+            for model in (self.model, self.draft_model):
+                if model is not None:
+                    try_quantized(model, options)
+        except Exception as exc:
+            sys.stderr.write(
+                f"KV cache quantization is not supported by this model, running without it: {exc}\n"
+            )
+            sys.stderr.flush()
+            options.kv_bits = None
+            return
+        if not any(a.split("=")[0] == "--quantized-kv-start" for a in sys.argv):
+            options.quantized_kv_start = 0
 
-    keep_unquantizable_caches(KVCache)
-    keep_unquantizable_caches(RotatingKVCache)
-except (ImportError, AttributeError):
-    pass
+    RotatingKVCache.to_quantized = quantize_or_keep
+    server.ModelProvider._load = load_and_check
+
 
 if os.environ.get("ENIF_MLX_VLM") == "1":
     try:
@@ -305,11 +334,19 @@ if os.environ.get("ENIF_MLX_VLM") == "1":
         )
         sys.exit(1)
 else:
+    try:
+        install_kv_quantization_check()
+    except (ImportError, AttributeError) as exc:
+        # Another mlx-lm version: keep its own behaviour.
+        sys.stderr.write(f"KV cache quantization check is not available: {exc}\n")
     from mlx_lm.server import main
 
 if __name__ == "__main__":
     main()
 "#;
+
+/// Start of the line the launcher prints when a loaded model cannot use a quantized KV cache.
+pub const MLX_KV_QUANT_UNSUPPORTED: &str = "KV cache quantization is not supported by this model";
 
 /// Writes `<runtime_dir>/tools/mlx-convert/enif_mlx_server.py` if missing or changed.
 pub fn ensure_mlx_server_launcher(runtime_dir: &Path) -> std::io::Result<PathBuf> {
@@ -1055,12 +1092,20 @@ mod tests {
         assert!(body.contains("mlx_vlm.server"));
         assert!(body.contains("mlx_lm.server"));
         assert!(body.contains("uv pip install mlx-vlm"));
-        let guard = body
-            .find("keep_unquantizable_caches(RotatingKVCache)")
-            .expect("sliding-window caches must be protected from quantization");
-        assert!(body.contains("keep_unquantizable_caches(KVCache)"));
-        let dispatch = body.find("import main").expect("server import");
-        assert!(guard < dispatch, "the guard must run before the server");
+        let check = body
+            .find("        install_kv_quantization_check()")
+            .expect("models must be tried with a quantized cache");
+        let start = body
+            .find("from mlx_lm.server import main")
+            .expect("server import");
+        assert!(
+            check < start,
+            "the check must be in place before the server"
+        );
+        assert!(
+            body.contains(MLX_KV_QUANT_UNSUPPORTED),
+            "auto-tune looks for this line"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -55,8 +55,7 @@ const LONG_REPLY_INSTRUCTION: &str = "\n\nRepeat all of the words above in the s
 /// Requests a trial admits itself: one while loading and one that it holds while measuring.
 const REQUESTS_PER_TRIAL: u64 = 2;
 /// How long requests of others may keep running before auto-tune leaves the model as it is.
-/// Well below the default queue timeout, so requests waiting behind them still get a turn.
-const DRAIN_PATIENCE: Duration = Duration::from_secs(120);
+const MAX_DRAIN_PATIENCE: Duration = Duration::from_secs(120);
 /// Room left in the context next to the prompt and the reply.
 const CONTEXT_MARGIN_TOKENS: u32 = 256;
 const WARMUP_TOKENS: u32 = 8;
@@ -133,6 +132,9 @@ pub struct TuneStatus {
     pub phase: TunePhase,
     pub stop_reason: Option<TuneStop>,
     pub error: Option<String>,
+    /// Why the model could not be put back after the run.
+    #[serde(default)]
+    pub restore_error: Option<String>,
     pub started_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
     /// Trials expected in total (later stages are planned from earlier results).
@@ -239,6 +241,7 @@ impl Tuner {
             phase: TunePhase::Running,
             stop_reason: None,
             error: None,
+            restore_error: None,
             started_at: Utc::now(),
             finished_at: None,
             planned: planned_trials_for(&model, &base),
@@ -301,6 +304,10 @@ fn validate_model(model: &LocalModel, preset: &LoadPreset) -> Result<(), TuneErr
         )),
         ModelEngine::Onnx => Err(TuneError::UnsupportedEngine(
             "Auto-tuning applies to chat LLMs only; ONNX speech models are not supported.".to_string(),
+        )),
+        // Their server quantizes the KV cache from token 5000 on, more than a trial measures.
+        ModelEngine::Mlx if model.supports_vision() => Err(TuneError::UnsupportedEngine(
+            "Auto-tune compares KV cache settings for MLX models. They have no effect on vision models at the prompt lengths it measures.".to_string(),
         )),
         ModelEngine::Mlx => {
             if enif_runtime::is_mlx_supported() {
@@ -527,8 +534,7 @@ async fn run(job: &Arc<Job>, state: &ServerState, model: &LocalModel, base: Load
     };
 
     // The run only counts as finished once the model is back, so no new run starts too early.
-    let other_requests = finished == Some(TuneStop::OtherRequests);
-    let restored = restore(state, model, was_loaded, other_requests).await;
+    let restored = restore(state, model, was_loaded).await;
     if let Err(err) = &restored {
         tracing::warn!("Auto-tune could not put the model back: {err}");
     }
@@ -542,9 +548,7 @@ async fn run(job: &Arc<Job>, state: &ServerState, model: &LocalModel, base: Load
             s.phase = TunePhase::Failed;
             s.error = s.trials.iter().find_map(|t| t.error.clone());
         }
-        if let Err(err) = restored {
-            s.error.get_or_insert(err);
-        }
+        s.restore_error = restored.err();
         for t in &mut s.trials {
             t.running = false;
         }
@@ -855,11 +859,7 @@ async fn measure(
     if server_busy(state, 0) {
         return TrialOutcome::Stop(TuneStop::OtherRequests);
     }
-    if !state
-        .scheduler
-        .unload_when_idle(&model.id, DRAIN_PATIENCE)
-        .await
-    {
+    if !unload_when_idle(state, model).await {
         return TrialOutcome::Stop(TuneStop::OtherRequests);
     }
     if job.is_cancelled() {
@@ -890,6 +890,10 @@ async fn measure(
     let Some(lease) = state.scheduler.try_acquire_loaded(&model.id) else {
         return TrialOutcome::Failed("The model was unloaded right after loading".into());
     };
+    if state.scheduler.requested_preset(&model.id).as_ref() != Some(preset) {
+        // Another load of this model came first, so these are not the trial's settings.
+        return TrialOutcome::Stop(TuneStop::OtherRequests);
+    }
     let base = lease.upstream_base_url().to_string();
     let prompt_tokens = (preset
         .context_length
@@ -911,6 +915,19 @@ async fn measure(
             complete_mlx_stream(state, &base, "Hello", WARMUP_TOKENS, &stop_tokens).await
         {
             return failed(err);
+        }
+        // The launcher tries the cache right after loading, before the first reply.
+        if preset.mlx_kv_bits.is_some()
+            && state
+                .runtime
+                .get_slot(&model.id)
+                .await
+                .is_some_and(|slot| kv_quant_unsupported(&slot.recent_logs))
+        {
+            return failed(format!(
+                "{}. It runs without it.",
+                enif_runtime::MLX_KV_QUANT_UNSUPPORTED
+            ));
         }
         for run_idx in 0..RUNS_PER_TRIAL {
             if disturbed() {
@@ -1295,24 +1312,30 @@ fn synthetic_prompt_with_seed(tokens: u32, salt: u64) -> String {
     out
 }
 
+/// Whether the MLX launcher found that the loaded model cannot use a quantized KV cache.
+fn kv_quant_unsupported(logs: &[String]) -> bool {
+    logs.iter()
+        .any(|line| line.contains(enif_runtime::MLX_KV_QUANT_UNSUPPORTED))
+}
+
+/// Unloads the model once others are done with it. `false` when they take too long: requests
+/// waiting behind them must still get their turn before the queue timeout.
+async fn unload_when_idle(state: &ServerState, model: &LocalModel) -> bool {
+    let queue_timeout = Duration::from_secs(state.config.read().await.server.queue_timeout_secs);
+    state
+        .scheduler
+        .unload_when_idle(&model.id, MAX_DRAIN_PATIENCE.min(queue_timeout / 2))
+        .await
+}
+
 /// Puts the model back: loaded with its saved preset if it was loaded before, else unloaded.
 /// Requests that are using it finish first. The error says why the model is not back.
-async fn restore(
-    state: &ServerState,
-    model: &LocalModel,
-    was_loaded: bool,
-    other_requests: bool,
-) -> Result<(), String> {
+async fn restore(state: &ServerState, model: &LocalModel, was_loaded: bool) -> Result<(), String> {
     let saved = state.config.read().await.preset_for(&model.id);
     let has_saved_preset = state.scheduler.requested_preset(&model.id).as_ref() == Some(&saved);
-    // A waiting request may have loaded it with the saved preset already.
-    let keep = has_saved_preset && (was_loaded || other_requests);
-    if !keep
-        && !state
-            .scheduler
-            .unload_when_idle(&model.id, DRAIN_PATIENCE)
-            .await
-    {
+    // It may run with the saved preset already, for the baseline or for a waiting request.
+    let keep = has_saved_preset && (was_loaded || state.scheduler.is_wanted(&model.id));
+    if !keep && !unload_when_idle(state, model).await {
         return Err(format!(
             "'{}' is still answering another request. It keeps the settings of the last trial until it is loaded again.",
             model.display_name
@@ -1354,6 +1377,7 @@ mod tests {
             phase: TunePhase::Done,
             stop_reason: None,
             error: None,
+            restore_error: None,
             started_at: Utc::now(),
             finished_at: None,
             planned: trials.len(),
@@ -1528,6 +1552,21 @@ mod tests {
         assert!(parse_mlx_sse_chunk("data: [DONE]").done);
         let err = parse_mlx_sse_chunk(r#"data: {"error":{"message":"OOM"}}"#);
         assert_eq!(err.error.as_deref(), Some("OOM"));
+    }
+
+    #[test]
+    fn mlx_settings_without_effect_are_not_compared() {
+        let mut vision = dummy_model("vl", ModelEngine::Mlx, std::path::Path::new("."));
+        vision.mmproj_path = Some("mmproj".into());
+        let err = validate_model(&vision, &LoadPreset::default()).expect_err("nothing to compare");
+        assert!(err.to_string().contains("vision"), "{err}");
+
+        let refused = format!(
+            "{}, running without it: bad shape",
+            enif_runtime::MLX_KV_QUANT_UNSUPPORTED
+        );
+        assert!(kv_quant_unsupported(&["Starting httpd".into(), refused]));
+        assert!(!kv_quant_unsupported(&["Starting httpd".into()]));
     }
 
     #[test]

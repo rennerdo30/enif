@@ -58,7 +58,7 @@ pub(crate) fn is_model_tunable(
     hw: &enif_hw::HardwareSnapshot,
 ) -> bool {
     match model.engine {
-        ModelEngine::Mlx => hw.os == "macos" && hw.arch == "aarch64",
+        ModelEngine::Mlx => hw.os == "macos" && hw.arch == "aarch64" && !model.supports_vision(),
         ModelEngine::LlamaCpp => {
             !model.is_embedding()
                 && !preset.embeddings
@@ -2979,9 +2979,8 @@ pub(crate) fn draw_auto_tune(
         paint_progress(ui, bar, Some(frac), pal.accent, pal.line_soft);
     }
 
-    if st.phase != TunePhase::Running
-        && let Some(err) = &st.error
-    {
+    let run_error = st.error.as_ref().filter(|_| st.phase == TunePhase::Failed);
+    for err in run_error.into_iter().chain(&st.restore_error) {
         ui.add_space(6.0);
         ui.label(regular(err, type_scale::LABEL, pal.red));
     }

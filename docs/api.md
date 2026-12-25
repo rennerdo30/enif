@@ -898,6 +898,7 @@ The current or last run, or `null` if none ran since the server started:
   "phase": "done",
   "stop_reason": null,
   "error": null,
+  "restore_error": null,
   "started_at": "2026-12-14T09:00:00Z",
   "finished_at": "2026-12-14T09:11:42Z",
   "planned": 7,
@@ -911,7 +912,7 @@ The current or last run, or `null` if none ran since the server started:
 }
 ```
 
-`phase` is `running`, `done`, `stopped` or `failed`; `stop_reason` is `cancelled` or `other_requests` (traffic arrived). The `best_*` fields are indexes into `trials`.
+`phase` is `running`, `done`, `stopped` or `failed`; `stop_reason` is `cancelled` or `other_requests` (traffic arrived). `restore_error` says why the model could not be put back after the run, otherwise it is `null`. The `best_*` fields are indexes into `trials`.
 
 #### POST /api/tune
 

@@ -1156,8 +1156,8 @@ async fn resolve_or_jit_load(
         ));
     };
     // A loaded model that is draining or reloading queues even when JIT loading is off.
-    let known = slots.iter().any(|s| s.model_id == model.id)
-        || state.scheduler.requested_preset(&model.id).is_some();
+    let known =
+        slots.iter().any(|s| s.model_id == model.id) || state.scheduler.is_coming_back(&model.id);
     if !cfg.server.jit_load && !known {
         return Err(openai_error(
             StatusCode::NOT_FOUND,

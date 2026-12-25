@@ -1442,6 +1442,7 @@ fn render_all_screenshots() {
                         phase: enif_server::tuner::TunePhase::Done,
                         stop_reason: None,
                         error: None,
+                        restore_error: None,
                         started_at: chrono::Utc::now() - Duration::seconds(245),
                         finished_at: Some(chrono::Utc::now()),
                         planned: 3,

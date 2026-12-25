@@ -281,6 +281,8 @@ export interface TuneStatus {
   phase: TunePhase
   stop_reason: 'cancelled' | 'other_requests' | null
   error: string | null
+  /** Why the model could not be put back after the run. */
+  restore_error?: string | null
   started_at: string
   finished_at: string | null
   planned: number

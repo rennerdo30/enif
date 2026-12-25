@@ -808,30 +808,6 @@ pub struct MlxServerBackend {
     pub launcher_path: Option<PathBuf>,
 }
 
-/// Token from which `mlx_lm.server` quantizes the KV cache (`--quantized-kv-start`).
-const MLX_QUANTIZED_KV_START: u32 = 0;
-/// Model types whose `mlx-lm` code computes with the cached tensors itself.
-const MLX_DIRECT_CACHE_MODELS: [&str; 1] = ["plamo2"];
-
-/// Whether `mlx-lm` can quantize the KV cache of the model in `dir`. Models with compressed
-/// (multi-head latent) attention, such as DeepSeek V3, compute with the cached tensors
-/// themselves, and every request fails once those are quantized.
-fn mlx_kv_cache_quantizable(dir: &Path) -> bool {
-    let config: Option<serde_json::Value> = std::fs::read(dir.join("config.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-    let Some(config) = config else { return true };
-    let unsupported = |c: &serde_json::Value| {
-        c.get("kv_lora_rank")
-            .and_then(serde_json::Value::as_u64)
-            .is_some_and(|rank| rank > 0)
-            || c.get("model_type")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|t| MLX_DIRECT_CACHE_MODELS.contains(&t))
-    };
-    !unsupported(&config) && !config.get("text_config").is_some_and(unsupported)
-}
-
 const MLX_PROTECTED_FLAGS: [&str; 3] = ["--host", "--port", "--model"];
 
 fn append_validated_mlx_extra_args(dst: &mut Vec<String>, extra_args: &[String]) {
@@ -957,32 +933,13 @@ impl InferenceBackend for MlxServerBackend {
         let is_distributed = dist_target.is_some();
 
         let mut notes = Vec::new();
-        let kv_bits = preset.mlx_kv_bits.filter(|bits| {
-            let supported = mlx_kv_cache_quantizable(&model_dir);
-            if !supported {
-                tracing::warn!(
-                    "Ignoring the {bits}-bit KV cache setting for '{}': mlx-lm cannot quantize the cache of this architecture",
-                    model.id
-                );
-            }
-            supported
-        });
-        if let Some(bits) = kv_bits {
+        if let Some(bits) = preset.mlx_kv_bits {
             if matches!(bits, 2 | 3 | 4 | 6 | 8) {
                 base_args.extend(["--kv-bits".to_string(), bits.to_string()]);
                 if let Some(group_size) = preset.mlx_kv_group_size
                     && group_size > 0
                 {
                     base_args.extend(["--kv-group-size".to_string(), group_size.to_string()]);
-                }
-                // By default the server only quantizes from token 5000 on. Memory planning counts
-                // on a quantized cache from the start. Enif's launcher keeps caches that cannot be
-                // quantized from failing; without it, leave the server's default.
-                if self.launcher_path.is_some() {
-                    base_args.extend([
-                        "--quantized-kv-start".to_string(),
-                        MLX_QUANTIZED_KV_START.to_string(),
-                    ]);
                 }
             }
             notes.push(LaunchNote::MlxKvQuantDisablesBatching);
@@ -1885,48 +1842,8 @@ mod tests {
         assert!(spec.executable_override.is_none());
         assert_eq!(spec.args[0], launcher.to_string_lossy());
         assert!(spec.args.windows(2).any(|w| w == ["--kv-bits", "4"]));
-        assert!(
-            spec.args
-                .windows(2)
-                .any(|w| w == ["--quantized-kv-start", "0"]),
-            "mlx_lm.server would keep the first 5000 tokens unquantized"
-        );
         assert!(spec.args.windows(2).any(|w| w == ["--port", "8091"]));
         assert!(!spec.args.contains(&"--pipeline".to_string()));
-        let unquantized = LoadPreset::default();
-        let plain = backend.build_launch_spec(&model, &unquantized, 8091, 32 * GIB, 32 * GIB);
-        assert!(!plain.args.iter().any(|a| a == "--quantized-kv-start"));
-        // Without Enif's launcher nothing protects sliding-window caches, so keep the default.
-        let bare = MlxServerBackend::new(BackendPreference::Metal, Some(py.clone()), None)
-            .build_launch_spec(&model, &single_preset, 8091, 32 * GIB, 32 * GIB);
-        assert!(!bare.args.iter().any(|a| a == "--quantized-kv-start"));
-
-        // Architectures that fail on a quantized cache run without the setting.
-        let dir = std::env::temp_dir().join(format!("enif-mlx-mla-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        for (config, quantized) in [
-            (r#"{"model_type":"qwen3"}"#, true),
-            (r#"{"model_type":"deepseek_v3","kv_lora_rank":512}"#, false),
-            (
-                r#"{"model_type":"kimi_vl","text_config":{"kv_lora_rank":512}}"#,
-                false,
-            ),
-            (r#"{"model_type":"plamo2"}"#, false),
-        ] {
-            std::fs::write(dir.join("config.json"), config).unwrap();
-            let local = LocalModel {
-                path: dir.clone(),
-                ..model.clone()
-            };
-            let spec = backend.build_launch_spec(&local, &single_preset, 8091, GIB, GIB);
-            assert_eq!(
-                spec.args.iter().any(|a| a == "--kv-bits"),
-                quantized,
-                "{config}"
-            );
-            assert_eq!(spec.notes.is_empty(), !quantized, "{config}");
-        }
-        let _ = std::fs::remove_dir_all(&dir);
         assert!(
             spec.env
                 .contains(&("HF_HUB_OFFLINE".to_string(), "1".to_string()))

@@ -613,6 +613,30 @@ impl Drop for TicketGuard {
     }
 }
 
+/// Puts a model back into service when [`Scheduler::unload_when_idle`] ends without unloading it.
+struct RetireGuard<'a> {
+    inner: &'a Arc<Inner>,
+    model_id: &'a str,
+}
+
+impl Drop for RetireGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut st = self.inner.lock();
+            let Some(entry) = st.models.get_mut(self.model_id).filter(|e| {
+                e.retiring && matches!(e.phase, ModelPhase::Ready | ModelPhase::Draining)
+            }) else {
+                return;
+            };
+            entry.retiring = false;
+            entry.phase = ModelPhase::Ready;
+        }
+        if tokio::runtime::Handle::try_current().is_ok() {
+            self.inner.plan_and_notify();
+        }
+    }
+}
+
 /// Admission of one request to a loaded model. The slot counts as busy until the lease drops;
 /// keep it alive for the whole request, including streamed responses.
 pub struct Lease {
@@ -947,15 +971,20 @@ impl Scheduler {
     /// their own settings, unlike [`Scheduler::unload`], which fails them.
     ///
     /// When requests still run after `patience`, the model goes back into service unchanged, so
-    /// one endless request cannot block all others, and the result is `false`.
+    /// one endless request cannot block all others, and the result is `false`. The same happens
+    /// when the returned future is dropped.
     pub async fn unload_when_idle(&self, model_id: &str, patience: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + patience;
         let mut requested = false;
+        let _back_into_service = RetireGuard {
+            inner: &self.inner,
+            model_id,
+        };
         loop {
             let notified = self.inner.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let (in_use, gave_up) = {
+            let in_use = {
                 let mut st = self.inner.lock();
                 if st.closing {
                     return true;
@@ -969,22 +998,18 @@ impl Scheduler {
                 }
                 let in_use = matches!(entry.phase, ModelPhase::Ready | ModelPhase::Draining)
                     && entry.in_flight > 0;
-                let gave_up = in_use && tokio::time::Instant::now() >= deadline;
-                entry.retiring = !gave_up;
-                if gave_up {
-                    entry.phase = ModelPhase::Ready;
-                } else if entry.phase == ModelPhase::Loading {
+                if in_use && tokio::time::Instant::now() >= deadline {
+                    return false;
+                }
+                entry.retiring = true;
+                if entry.phase == ModelPhase::Loading {
                     // Requests waiting for this load are planned again once it has ended.
                     entry.cancel.cancel();
                     entry.phase = ModelPhase::Unloading;
                     entry.load_started = None;
                 }
-                (in_use, gave_up)
+                in_use
             };
-            if gave_up {
-                self.inner.plan_and_notify();
-                return false;
-            }
             if !requested {
                 requested = true;
                 self.inner.plan();
@@ -1001,6 +1026,23 @@ impl Scheduler {
     /// adapted it to the free memory. `None` when the model is not loaded or loading.
     pub fn requested_preset(&self, model_id: &str) -> Option<LoadPreset> {
         self.inner.lock().models.get(model_id)?.requested.clone()
+    }
+
+    /// Whether a request is using `model_id` or waiting for it.
+    pub fn is_wanted(&self, model_id: &str) -> bool {
+        let st = self.inner.lock();
+        st.models.get(model_id).is_some_and(|e| e.in_flight > 0)
+            || st.queue.iter().any(|t| t.model_id == model_id)
+    }
+
+    /// Whether `model_id` is being loaded, or only unloaded for a moment by
+    /// [`Scheduler::unload_when_idle`].
+    pub fn is_coming_back(&self, model_id: &str) -> bool {
+        self.inner
+            .lock()
+            .models
+            .get(model_id)
+            .is_some_and(|e| e.retiring || e.phase == ModelPhase::Loading)
     }
 
     /// Requests admitted to any model since startup, not counting idle checks. Comparing two
@@ -1025,6 +1067,9 @@ impl Scheduler {
             }
             if let Some(entry) = st.models.get_mut(model_id) {
                 if let Some((_, preset, _)) = &mut entry.recovery {
+                    preset.keep_loaded = pinned;
+                }
+                if let Some(preset) = &mut entry.requested {
                     preset.keep_loaded = pinned;
                 }
                 let changed = entry.pinned != pinned;
@@ -2764,6 +2809,53 @@ mod tests {
         assert!(
             scheduler.try_acquire_loaded("m").is_some(),
             "the model serves other requests again"
+        );
+
+        // The same when the caller stops waiting, for example because the user pressed Stop.
+        let abandoned = tokio::time::timeout(
+            Duration::from_millis(50),
+            scheduler.unload_when_idle("m", PATIENCE),
+        );
+        assert!(abandoned.await.is_err());
+        assert!(!scheduler.is_coming_back("m"));
+        assert!(scheduler.try_acquire_loaded("m").is_some());
+    }
+
+    #[test]
+    fn a_model_only_comes_back_when_it_loads_or_is_retired_for_a_moment() {
+        let mut retired = entry(ModelPhase::Unloading, 0, GIB);
+        retired.retiring = true;
+        let mut failing = entry(ModelPhase::Loading, 0, GIB);
+        failing.requested = Some(LoadPreset::default());
+        let inner = scheduler_with(
+            vec![
+                ("loading", failing),
+                ("retired", retired),
+                ("unloaded", entry(ModelPhase::Unloading, 0, GIB)),
+                ("busy", entry(ModelPhase::Ready, 1, GIB)),
+            ],
+            vec![ticket(1, "queued", GIB)],
+            limits(4, None),
+        );
+        let scheduler = Scheduler { inner };
+        assert!(scheduler.is_coming_back("loading"));
+        assert!(scheduler.is_coming_back("retired"));
+        assert!(
+            !scheduler.is_coming_back("unloaded"),
+            "an operator's unload must stay one"
+        );
+        assert!(!scheduler.is_coming_back("unknown"));
+
+        assert!(scheduler.is_wanted("busy"));
+        assert!(scheduler.is_wanted("queued"));
+        assert!(!scheduler.is_wanted("unloaded"));
+
+        // Pinning also counts for a load that is still running.
+        scheduler.set_pinned("loading", true);
+        assert!(
+            scheduler
+                .requested_preset("loading")
+                .is_some_and(|p| p.keep_loaded)
         );
     }
 

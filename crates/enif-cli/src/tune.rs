@@ -278,10 +278,7 @@ fn print_summary(status: &TuneStatus) {
         TunePhase::Failed => println!("No setting could be measured."),
         TunePhase::Running => {}
     }
-    // For example when the model could not be put back. Failed runs list their errors per trial.
-    if matches!(status.phase, TunePhase::Done | TunePhase::Stopped)
-        && let Some(error) = &status.error
-    {
+    if let Some(error) = &status.restore_error {
         println!("Note: {error}");
     }
 }
@@ -419,6 +416,7 @@ mod tests {
             phase: TunePhase::Done,
             stop_reason: None,
             error: None,
+            restore_error: None,
             started_at: Utc::now(),
             finished_at: None,
             planned: 2,

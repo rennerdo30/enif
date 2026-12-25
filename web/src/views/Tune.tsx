@@ -27,7 +27,8 @@ const refresh = () => queryClient.invalidateQueries({ queryKey: TUNE_KEY })
 export function isModelTunable(model: LocalModel, preset: LoadPreset | undefined, hardware: Hardware): boolean {
   const engine = model.engine ?? 'llama_cpp'
   if (engine === 'mlx') {
-    return hardware.os === 'macos' && hardware.arch === 'aarch64'
+    const vision = model.metadata?.supports_vision || model.mmproj_path != null
+    return hardware.os === 'macos' && hardware.arch === 'aarch64' && !vision
   }
   if (engine !== 'llama_cpp') return false
   if (model.metadata?.is_embedding_model || preset?.embeddings) return false
@@ -169,9 +170,14 @@ export function TunePanel({ status, canOperate }: { status: TuneStatus; canOpera
           <Meter value={doneCount} max={status.planned} label={t('tune.heading')} />
         </div>
       )}
-      {!running && status.error && (
+      {status.phase === 'failed' && status.error && (
         <div className="mt-2">
           <ErrorNote>{status.error}</ErrorNote>
+        </div>
+      )}
+      {status.restore_error && (
+        <div className="mt-2">
+          <ErrorNote>{status.restore_error}</ErrorNote>
         </div>
       )}
       {status.trials.length > 0 && (
