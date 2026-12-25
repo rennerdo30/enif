@@ -53,7 +53,7 @@ fn valid_speech(data: &[u8]) -> bool {
 
 fn completions_check_body(model: &str, engine: Option<enif_core::ModelEngine>) -> Value {
     let wire_model = if engine == Some(enif_core::ModelEngine::Mlx) {
-        "default_model"
+        crate::forward::MLX_WIRE_MODEL
     } else {
         model
     };

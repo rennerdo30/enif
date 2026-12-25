@@ -31,8 +31,12 @@ use crate::gateway::{
 use crate::speech;
 use crate::translate::{
     SseEvent, SseParser, StreamTranslator, UsageInfo, anthropic, error_message, gemini,
-    openai_error_body,
+    openai_error_body, reasoning_text,
 };
+
+/// Name under which `mlx_lm.server` serves the model it was started with. Any other name makes
+/// it look for that model on Hugging Face.
+pub(crate) const MLX_WIRE_MODEL: &str = "default_model";
 
 /// Other cluster nodes tried for one target after a node fails to answer.
 const MAX_NODE_FAILOVERS: usize = 2;
@@ -578,7 +582,7 @@ fn openai_body_for_engine(
     let mut body = call.openai_body.clone();
     if let Some(obj) = body.as_object_mut() {
         let wire_model = if local_engine == Some(enif_core::ModelEngine::Mlx) {
-            "default_model"
+            MLX_WIRE_MODEL
         } else {
             model
         };
@@ -1102,9 +1106,14 @@ pub async fn run(state: &ServerState, mut call: InferenceCall) -> Response {
             .saturating_add(usage.completion_tokens.unwrap_or(0));
         state.rate_limiter.record_tokens(key_id, total);
     }
+    let mut canonical = canonical;
+    let renamed = canonical
+        .as_mut()
+        .is_some_and(|body| restore_model_name(body, &log.model));
     log_finish(state, log, started, status, None, preview);
 
     let body: Bytes = match (upstream == call.protocol, call.protocol, canonical) {
+        (true, _, Some(c)) if renamed => Bytes::from(c.to_string()),
         (true, _, _) | (_, _, None) => bytes,
         (false, Protocol::Anthropic, Some(c)) => {
             Bytes::from(anthropic::response_from_openai(&c, &client_model).to_string())
@@ -1166,6 +1175,37 @@ fn finish_error(
     response
 }
 
+/// Replaces the wire name an MLX server echoes with the model's real id. Returns whether the
+/// body changed.
+fn restore_model_name(body: &mut Value, model: &str) -> bool {
+    if model == MLX_WIRE_MODEL || body.get("model").and_then(Value::as_str) != Some(MLX_WIRE_MODEL)
+    {
+        return false;
+    }
+    body["model"] = json!(model);
+    true
+}
+
+/// [`restore_model_name`] for one streamed event; events from other servers are not re-encoded.
+fn event_with_model_name(event: SseEvent, model: &str) -> SseEvent {
+    if !event.data.contains(MLX_WIRE_MODEL) {
+        return event;
+    }
+    match event.parse_json() {
+        Some(mut body) if body.is_object() => {
+            if restore_model_name(&mut body, model) {
+                SseEvent {
+                    event: event.event,
+                    data: body.to_string(),
+                }
+            } else {
+                event
+            }
+        }
+        _ => event,
+    }
+}
+
 /// Watches the canonical (OpenAI) chunks of a stream for timing, preview and usage.
 #[derive(Default)]
 struct StreamStats {
@@ -1189,10 +1229,7 @@ impl StreamStats {
             .or_else(|| v.pointer("/choices/0/text").and_then(Value::as_str))
             .unwrap_or_default();
         let produced = !text.is_empty()
-            || delta
-                .and_then(|d| d.get("reasoning_content"))
-                .and_then(Value::as_str)
-                .is_some_and(|r| !r.is_empty())
+            || delta.and_then(reasoning_text).is_some()
             || delta.and_then(|d| d.get("tool_calls")).is_some();
         if produced {
             if self.ttft_ms.is_none() {
@@ -1224,6 +1261,7 @@ fn stream_response(
         // The slot stays busy (not evictable) until the stream ends.
         let _guard = guard;
         let passthrough = upstream == client;
+        let served_model = log.model.clone();
         let mut to_openai: Option<Box<dyn StreamTranslator>> = match upstream {
             Protocol::OpenAi => None,
             Protocol::Anthropic => Some(Box::new(anthropic::ToOpenAiStream::new(&client_model))),
@@ -1260,6 +1298,9 @@ fn stream_response(
                 }
                 let out: Vec<SseEvent> = if passthrough {
                     events
+                        .into_iter()
+                        .map(|e| event_with_model_name(e, &served_model))
+                        .collect()
                 } else if let Some(f) = from_openai.as_mut() {
                     let mut out: Vec<SseEvent> =
                         canonical.iter().flat_map(|e| f.on_event(e)).collect();
@@ -2227,6 +2268,44 @@ mod tests {
 
         let remote = openai_body_for_engine(&call, "mlx-community/Qwen3-8B-4bit", None);
         assert_eq!(remote["model"], "mlx-community/Qwen3-8B-4bit");
+    }
+
+    #[test]
+    fn mlx_replies_carry_the_real_model_name() {
+        let id = "mlx-community/Qwen3-8B-4bit";
+        let mut body = json!({ "model": "default_model", "choices": [] });
+        assert!(restore_model_name(&mut body, id));
+        assert_eq!(body["model"], id);
+        assert!(!restore_model_name(&mut body, id), "already right");
+
+        let chunk = json!({
+            "model": "default_model",
+            "choices": [{ "index": 0, "delta": { "content": "Hi" } }]
+        });
+        let renamed = event_with_model_name(SseEvent::json(&chunk), id)
+            .parse_json()
+            .expect("still JSON");
+        assert_eq!(renamed["model"], id);
+        assert_eq!(renamed["choices"], chunk["choices"]);
+
+        // Other servers' events pass through untouched, even when they mention the name.
+        for data in [
+            r#"{"model": "other",  "choices": [{"delta": {"content": "default_model"}}]}"#,
+            "[DONE]",
+        ] {
+            assert_eq!(event_with_model_name(SseEvent::data(data), id).data, data);
+        }
+    }
+
+    #[test]
+    fn mlx_reasoning_chunks_set_the_first_token_time() {
+        let mut stats = StreamStats::default();
+        let chunk = json!({
+            "model": "default_model",
+            "choices": [{ "index": 0, "delta": { "role": "assistant", "reasoning": "Okay" } }]
+        });
+        stats.observe(&SseEvent::json(&chunk), Instant::now());
+        assert!(stats.ttft_ms.is_some());
     }
 
     #[test]

@@ -138,6 +138,14 @@ pub fn openai_content_text(content: Option<&Value>) -> String {
     }
 }
 
+/// Reasoning text of an OpenAI-format message or stream delta. `llama-server` and most providers
+/// call the field `reasoning_content`; `mlx_lm.server` and some others call it `reasoning`.
+pub fn reasoning_text(message: &Value) -> Option<&str> {
+    ["reasoning_content", "reasoning"]
+        .into_iter()
+        .find_map(|field| message.get(field)?.as_str().filter(|text| !text.is_empty()))
+}
+
 /// Splits a `data:` URL into (media type, base64 data).
 pub fn parse_data_url(url: &str) -> Option<(String, String)> {
     let rest = url.strip_prefix("data:")?;

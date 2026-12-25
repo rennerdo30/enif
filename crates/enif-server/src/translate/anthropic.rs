@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use super::{
     DEFAULT_MAX_TOKENS, SseEvent, StreamTranslator, UsageInfo, openai_chunk, openai_content_text,
-    openai_usage, openai_usage_chunk, parse_data_url,
+    openai_usage, openai_usage_chunk, parse_data_url, reasoning_text,
 };
 
 /// Header carrying the Anthropic API version.
@@ -504,11 +504,7 @@ pub fn response_to_openai(body: &Value, model: &str) -> Value {
 pub fn response_from_openai(body: &Value, model: &str) -> Value {
     let message = body.pointer("/choices/0/message");
     let mut content = Vec::new();
-    if let Some(r) = message
-        .and_then(|m| m.get("reasoning_content"))
-        .and_then(Value::as_str)
-        .filter(|r| !r.is_empty())
-    {
+    if let Some(r) = message.and_then(reasoning_text) {
         content.push(json!({ "type": "thinking", "thinking": r, "signature": "" }));
     }
     let text = openai_content_text(message.and_then(|m| m.get("content")));
@@ -809,11 +805,7 @@ impl StreamTranslator for FromOpenAiStream {
         self.start(&mut out);
         self.usage.absorb(&v);
         let delta = v.pointer("/choices/0/delta");
-        if let Some(r) = delta
-            .and_then(|d| d.get("reasoning_content"))
-            .and_then(Value::as_str)
-            .filter(|r| !r.is_empty())
-        {
+        if let Some(r) = delta.and_then(reasoning_text) {
             if self.open != Some(Block::Thinking) {
                 self.open_block(
                     Block::Thinking,
@@ -1109,5 +1101,26 @@ mod tests {
             .unwrap();
         assert_eq!(delta["delta"]["stop_reason"], "tool_use");
         assert_eq!(delta["usage"]["output_tokens"], 4);
+    }
+
+    #[test]
+    fn mlx_reasoning_field_becomes_thinking() {
+        let body = json!({
+            "choices": [{
+                "message": { "role": "assistant", "content": "Hi", "reasoning": "hmm" },
+                "finish_reason": "stop"
+            }]
+        });
+        let message = response_from_openai(&body, "m");
+        assert_eq!(message["content"][0]["type"], "thinking");
+        assert_eq!(message["content"][0]["thinking"], "hmm");
+        assert_eq!(message["content"][1]["text"], "Hi");
+
+        let chunk = openai_chunk("i", "m", 0, json!({ "reasoning": "hmm" }), None);
+        let out = run(
+            &mut FromOpenAiStream::new("m"),
+            &[SseEvent::json(&chunk), SseEvent::data("[DONE]")],
+        );
+        assert!(out.iter().any(|e| e.data.contains("thinking_delta")));
     }
 }

@@ -28,7 +28,9 @@ use uuid::Uuid;
 
 use crate::forward::{self, Endpoint, InferenceCall};
 use crate::gateway::{KeyPolicy, RequestClient, ResponseOwner, ServerState};
-use crate::translate::{SseEvent, SseParser, UsageInfo, error_message, openai_error_body};
+use crate::translate::{
+    SseEvent, SseParser, UsageInfo, error_message, openai_error_body, reasoning_text,
+};
 
 const MAX_STORED_RESPONSES: usize = 512;
 const MAX_STORED_RESPONSES_BYTES: usize = 64 * 1024 * 1024;
@@ -959,10 +961,7 @@ fn build_completed_response(
         .and_then(|m| m.get("content"))
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let reasoning = message
-        .and_then(|m| m.get("reasoning_content"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+    let reasoning = message.and_then(reasoning_text).unwrap_or_default();
     let mut usage = UsageInfo::default();
     usage.absorb(chat_body);
 
@@ -1278,11 +1277,7 @@ impl ResponsesStreamTranslator {
             return out;
         };
 
-        if let Some(reasoning_delta) = delta
-            .get("reasoning_content")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(reasoning_delta) = reasoning_text(delta) {
             if self.reasoning.is_none() {
                 let output_index = self.next_output_index;
                 self.next_output_index += 1;
@@ -1753,6 +1748,26 @@ mod tests {
         assert_eq!(output[1]["type"], "message");
         assert_eq!(output[2]["type"], "function_call");
         assert_eq!(output[2]["arguments"], "{\"q\":\"hi\"}");
+    }
+
+    #[test]
+    fn mlx_reasoning_field_reaches_the_responses_api() {
+        let body = json!({
+            "choices": [{ "message": { "content": "Hi", "reasoning": "hmm" }, "finish_reason": "stop" }]
+        });
+        let (response, _) = build_completed_response("resp_1", "m", 100, None, &body);
+        assert_eq!(response["output"][0]["type"], "reasoning");
+
+        let mut tr = ResponsesStreamTranslator::new("resp_1".into(), "m".into(), 100, None);
+        let _ = tr.start();
+        let events = tr.on_event(&SseEvent::json(&json!({
+            "choices": [{ "delta": { "reasoning": "hmm" } }]
+        })));
+        assert!(
+            events
+                .iter()
+                .any(|e| e.event.as_deref() == Some("response.reasoning_text.delta"))
+        );
     }
 
     #[test]
