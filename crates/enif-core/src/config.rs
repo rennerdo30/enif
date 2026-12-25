@@ -503,7 +503,9 @@ impl LoadPreset {
             Some(n) => format!("GPU: {n}L"),
         };
         let fa = if self.flash_attention { "FA" } else { "no-FA" };
-        let kv = if self.kv_cache_k == self.kv_cache_v {
+        let kv = if let Some(bits) = self.mlx_kv_bits {
+            format!("KV:{bits}-bit")
+        } else if self.kv_cache_k == self.kv_cache_v {
             format!("KV:{}", self.kv_cache_k.cli_value())
         } else {
             format!(
@@ -1466,6 +1468,15 @@ mod tests {
             s.host = host.into();
             assert_eq!(s.base_url(), url, "{host}");
         }
+    }
+
+    #[test]
+    fn summary_shows_the_mlx_kv_setting() {
+        let mut preset = LoadPreset::default();
+        assert!(preset.summary().contains("KV:f16"));
+        preset.mlx_kv_bits = Some(8);
+        assert!(preset.summary().contains("KV:8-bit"));
+        assert!(!preset.summary().contains("KV:f16"));
     }
 
     #[test]

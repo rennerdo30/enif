@@ -808,6 +808,9 @@ pub struct MlxServerBackend {
     pub launcher_path: Option<PathBuf>,
 }
 
+/// Token from which `mlx_lm.server` quantizes the KV cache (`--quantized-kv-start`).
+const MLX_QUANTIZED_KV_START: u32 = 0;
+
 const MLX_PROTECTED_FLAGS: [&str; 3] = ["--host", "--port", "--model"];
 
 fn append_validated_mlx_extra_args(dst: &mut Vec<String>, extra_args: &[String]) {
@@ -940,6 +943,15 @@ impl InferenceBackend for MlxServerBackend {
                     && group_size > 0
                 {
                     base_args.extend(["--kv-group-size".to_string(), group_size.to_string()]);
+                }
+                // By default the server only quantizes from token 5000 on. Memory planning counts
+                // on a quantized cache from the start. Enif's launcher keeps caches that cannot be
+                // quantized from failing; without it, leave the server's default.
+                if self.launcher_path.is_some() {
+                    base_args.extend([
+                        "--quantized-kv-start".to_string(),
+                        MLX_QUANTIZED_KV_START.to_string(),
+                    ]);
                 }
             }
             notes.push(LaunchNote::MlxKvQuantDisablesBatching);
@@ -1842,8 +1854,21 @@ mod tests {
         assert!(spec.executable_override.is_none());
         assert_eq!(spec.args[0], launcher.to_string_lossy());
         assert!(spec.args.windows(2).any(|w| w == ["--kv-bits", "4"]));
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|w| w == ["--quantized-kv-start", "0"]),
+            "mlx_lm.server would keep the first 5000 tokens unquantized"
+        );
         assert!(spec.args.windows(2).any(|w| w == ["--port", "8091"]));
         assert!(!spec.args.contains(&"--pipeline".to_string()));
+        let unquantized = LoadPreset::default();
+        let plain = backend.build_launch_spec(&model, &unquantized, 8091, 32 * GIB, 32 * GIB);
+        assert!(!plain.args.iter().any(|a| a == "--quantized-kv-start"));
+        // Without Enif's launcher nothing protects sliding-window caches, so keep the default.
+        let bare = MlxServerBackend::new(BackendPreference::Metal, Some(py.clone()), None)
+            .build_launch_spec(&model, &single_preset, 8091, 32 * GIB, 32 * GIB);
+        assert!(!bare.args.iter().any(|a| a == "--quantized-kv-start"));
         assert!(
             spec.env
                 .contains(&("HF_HUB_OFFLINE".to_string(), "1".to_string()))

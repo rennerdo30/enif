@@ -268,6 +268,23 @@ if memory_limit:
     if hasattr(mx, "set_memory_limit"):
         mx.set_memory_limit(val)
 
+# mlx-lm raises NotImplementedError when KV quantization reaches a sliding-window cache. The
+# window already limits its size, so keep such a cache as it is.
+try:
+    from mlx_lm.models.cache import RotatingKVCache
+
+    quantize_rotating = RotatingKVCache.to_quantized
+
+    def to_quantized_or_keep(self, *args, **kwargs):
+        try:
+            return quantize_rotating(self, *args, **kwargs)
+        except NotImplementedError:
+            return self
+
+    RotatingKVCache.to_quantized = to_quantized_or_keep
+except (ImportError, AttributeError):
+    pass
+
 if os.environ.get("ENIF_MLX_VLM") == "1":
     try:
         from mlx_vlm.server import main
@@ -1028,6 +1045,11 @@ mod tests {
         assert!(body.contains("mlx_vlm.server"));
         assert!(body.contains("mlx_lm.server"));
         assert!(body.contains("uv pip install mlx-vlm"));
+        let guard = body
+            .find("RotatingKVCache.to_quantized = ")
+            .expect("sliding-window caches must be protected from quantization");
+        let dispatch = body.find("import main").expect("server import");
+        assert!(guard < dispatch, "the guard must run before the server");
         let _ = std::fs::remove_dir_all(root);
     }
 }
